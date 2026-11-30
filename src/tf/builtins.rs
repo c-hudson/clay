@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
 use super::{TfEngine, TfProcess, TfCommandResult, RecallOptions, RecallSource, RecallWorld, RecallRange, RecallMatchStyle};
 
@@ -312,7 +312,8 @@ fn invalid_enum_value(cmd: &str, opt: char, value: &str, valid: &[&str]) -> TfCo
 /// which are otherwise removed from the generated text.
 /// `/quote`'s `<pre>`, `<suf>` and ANSI stripping, applied to one line of its source.
 pub(crate) fn decorate_quote_line(prefix: &str, line: &str, suffix: &str, strip_ansi: bool) -> String {
-    let line = format!("{}{}{}", prefix, line, suffix);
+    // `-A` keeps colour codes, never a link mark: that is Clay's own, with this run's key.
+    let line = format!("{}{}{}", prefix, crate::linkmark::strip(line), suffix);
     if strip_ansi { crate::util::strip_ansi_codes(&line) } else { line }
 }
 
@@ -1143,6 +1144,36 @@ pub(crate) fn load_file_internal(engine: &mut TfEngine, filename: &str, quiet: b
         }
     };
 
+    let mut reader = BufReader::new(file);
+
+    // muddler's config file (`crate::muddler`) is no script: its worlds are handed to the
+    // App, which adds the ones Clay doesn't have. The peek consumes nothing, so a
+    // TinyFugue file is read below exactly as it always was.
+    let muddlers = reader.fill_buf().map(|head| crate::muddler::is_muddler(&resolved, head))
+        .unwrap_or_else(|_| crate::muddler::is_muddler(&resolved, &[]));
+    if muddlers {
+        let mut bytes = Vec::new();
+        if let Err(e) = reader.read_to_end(&mut bytes) {
+            return fire_loadfail(
+                engine,
+                &format!("{} {}", resolved, e),
+                format!("Cannot read '{}': {}", resolved, e),
+            );
+        }
+        let quiet = quiet || engine.quiet_loads > 0;
+        if !quiet {
+            engine.emit_output(format!("% Loading worlds from {}.", resolved));
+        }
+        engine.emit(super::effects::TfEffect::ImportWorlds {
+            source: resolved.clone(),
+            entries: crate::muddler::parse(&bytes),
+            quiet,
+        });
+        super::hooks::fire_hook(engine, super::TfHookEvent::Load, &resolved);
+        engine.set_global("?", super::TfValue::Integer(1));
+        return TfCommandResult::Success(None);
+    }
+
     // Track that we're loading this file (for nested loads)
     engine.loading_files.push(resolved.clone());
     // Each load of a file may warn about a readable password in it once.
@@ -1157,7 +1188,6 @@ pub(crate) fn load_file_internal(engine: &mut TfEngine, filename: &str, quiet: b
     // Every line's effects are emitted as the line runs (see `super::effects`): output,
     // errors (each tagged with its file and line), sends and Clay commands - a .tfrc's
     // /addworld, /world, /log and /repeat lines included - in the order they happened.
-    let reader = BufReader::new(file);
     let lines_iter = reader.lines().map(|l| l.unwrap_or_default());
     if quiet {
         engine.quiet_loads += 1;

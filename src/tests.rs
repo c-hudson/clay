@@ -9729,7 +9729,7 @@ third
         }
         app.ws_server = Some(server);
 
-        app.ws_broadcast(WsMessage::PendingReleased { world_index: 0, count: 3 });
+        app.ws_broadcast(WsMessage::PendingReleased { world_index: 0, count: 3, through_seq: None });
         assert!(rx.try_recv().is_err(), "a client that hasn't received InitialState must not get a broadcast");
 
         // Flip the flag and confirm the same broadcast now goes through - proves the
@@ -9738,7 +9738,7 @@ third
             let mut clients = app.ws_server.as_ref().unwrap().clients.write().unwrap();
             clients.get_mut(&client_id).unwrap().received_initial_state = true;
         }
-        app.ws_broadcast(WsMessage::PendingReleased { world_index: 0, count: 3 });
+        app.ws_broadcast(WsMessage::PendingReleased { world_index: 0, count: 3, through_seq: None });
         let received = rx.try_recv();
         assert!(received.is_ok(), "the same broadcast must be delivered once received_initial_state is true");
     }
@@ -10334,7 +10334,9 @@ third
             mcp_enabled: true,
             mccp2_enabled: true,
             status_panel: Some(false),
+            pueblo_enabled: Some(false),
             hidden: Some(false),
+            hide_input: Some(false),
             world_type: "mud_timed_prompt".to_string(),
             prompt_wait_ms: 2500,
             tf_type: String::new(),
@@ -10508,6 +10510,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Slack,
@@ -10534,6 +10537,7 @@ third
                 String::new(), 1000, None, String::new(), String::new(), String::new(),
                 String::new(), String::new(), String::new(), String::new(),
                 None, on, gag, None, None, None, None,
+                None, None,
             );
         };
         save(&mut app, None, None);
@@ -10566,6 +10570,7 @@ third
                 String::new(), 1000, None, String::new(), String::new(), String::new(),
                 String::new(), String::new(), String::new(), String::new(),
                 None, None, None, None, commands, None, None,
+                None, None,
             );
         };
         save(&mut app, None);
@@ -10599,6 +10604,7 @@ third
             "mud_timed_prompt".to_string(), 2500, None, "xoxb-new".to_string(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::MudTimedPrompt);
@@ -10623,6 +10629,7 @@ third
             "shell".to_string(), 0, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Shell);
@@ -10652,6 +10659,7 @@ third
             "mud".to_string(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Mud);
@@ -10842,6 +10850,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "hunter2",
@@ -10863,6 +10872,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "hunter2",
@@ -10884,6 +10894,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "newpassword",
@@ -10963,6 +10974,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
         assert!(!app.worlds[0].settings.mccp2_enabled);
         match rx.try_recv() {
@@ -10982,6 +10994,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
+            None, None,
         );
         assert!(rx.try_recv().is_err(), "an unchanged save must not re-send the toggle");
     }
@@ -11492,6 +11505,7 @@ third
                 String::new(), "0".to_string(), true, true, true, String::new(), 1000, None,
                 String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(),
                 None, None, None, None, None, None, None,
+                None, None,
             );
             assert!(!app.worlds[0].settings.status_panel, "B={handler_b}: None leaves it");
             assert!(app.set_world_status_panel(0, true).contains("shown"));
@@ -12270,7 +12284,9 @@ third
             history_on_demand: false,
             grep_archive: false,
             resume_session: false,
+            shown_through: false,
             info_report: false,
+            link_key: 0,
             shell_worlds: true,
             emoji_json: String::new(),
             emoji_categories_json: String::new(),
@@ -13850,7 +13866,7 @@ third
         }
         app.current_world_index = 0;
         app.console_tui = true;
-        let mut fed = |app: &mut App, world: usize, bytes: &[u8]| -> bool {
+        let fed = |app: &mut App, world: usize, bytes: &[u8]| -> bool {
             app.needs_output_redraw = false;
             app.process_server_data(world, bytes, 24, 80, false);
             app.needs_output_redraw
@@ -13912,7 +13928,7 @@ third
         assert_eq!(app.remote_message_draw(&WsMessage::WorldDisconnected { world_index: 1 }), All);
 
         // And the handlers leave the output flag alone where nothing in the output changed.
-        let mut applied = |app: &mut App, msg: WsMessage| -> bool {
+        let applied = |app: &mut App, msg: WsMessage| -> bool {
             app.needs_output_redraw = false;
             app.handle_remote_ws_message(msg);
             app.needs_output_redraw
@@ -23393,6 +23409,9 @@ third
         let id = app.worlds[0].connection_id;
         app.handle_world_connect_result(&name, id, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
+        // A connect-time login waits a moment for a Pueblo banner (`pueblo::LOGIN_HOLD_*`):
+        // the wait is over, as the loop's timer would find.
+        app.finish_due_fansi_logins(std::time::Instant::now() + crate::pueblo::LOGIN_HOLD_MAX);
         let mut sent = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
             if let WriteCommand::Text(t) = cmd {
@@ -23700,6 +23719,9 @@ third
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
         app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
+        // Held a moment for a Pueblo banner; the wait is over.
+        assert!(rx.try_recv().is_err(), "the login waits for the game's first words");
+        app.finish_due_fansi_logins(std::time::Instant::now() + crate::pueblo::LOGIN_HOLD_MAX);
         match rx.try_recv() {
             Ok(WriteCommand::Text(t)) => assert_eq!(t, "connect bob pw"),
             other => panic!("expected the auto-login, got {:?}", other.map(|_| ())),
@@ -23713,6 +23735,141 @@ third
         app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         assert!(rx.try_recv().is_err(), "no login with -l");
+    }
+
+    /// How many times world `idx` holds Clay's "Connected!" line, shown or held.
+    fn connected_lines(app: &App, idx: usize) -> usize {
+        let world = &app.worlds[idx];
+        world.output_lines.iter().chain(world.pending_lines.iter()).filter(|l| l.text == CONNECTED_LINE).count()
+    }
+
+    /// Every successful connection says "Connected!" once, whichever path made it (user
+    /// ruling 2026-11-23). Only the auto-reconnect and one of the console loop's two
+    /// copies of the `ConnectionSuccess` arm used to say it, so a typed connect showed it
+    /// or not by the order its event arrived in.
+    #[test]
+    fn every_successful_connection_says_connected_once() {
+        // What comes back as a WorldConnectResult: the auto-reconnect, the console's
+        // connect through the TLS proxy, a client's connect.
+        for origin in [ConnectOrigin::AutoReconnect, ConnectOrigin::Console,
+                       ConnectOrigin::Client { report_failure: true, client_id: 0 }] {
+            let mut app = client_connect_app(Encoding::Utf8);
+            let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
+            app.handle_world_connect_result("Fansi", 3, origin, Ok((tx, None, false, None, None)));
+            assert!(app.worlds[0].connected, "{origin:?}");
+            assert_eq!(connected_lines(&app, 0), 1, "{origin:?}");
+        }
+
+        // The console's own direct connect: its ConnectionSuccess event, whose arms (the
+        // console loop's two and the headless loop's) call exactly this.
+        let mut app = client_connect_app(Encoding::Utf8);
+        let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
+        app.handle_connection_success("Fansi", tx, None, false);
+        assert_eq!(connected_lines(&app, 0), 1);
+
+        // A world connected in the background: said there, and no activity for it (the
+        // MUD's own text is the activity).
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.worlds.push(World::new("Front"));
+        app.current_world_index = 1;
+        let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
+        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
+        assert_eq!(connected_lines(&app, 0), 1);
+        assert_eq!(connected_lines(&app, 1), 0);
+        assert_eq!(app.worlds[0].unseen_lines, 0, "the line announces nothing");
+
+        // A result for a connection the world has moved on from connects nothing and
+        // says nothing.
+        let mut app = client_connect_app(Encoding::Utf8);
+        let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
+        app.handle_world_connect_result("Fansi", 2, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
+        assert!(!app.worlds[0].connected);
+        assert_eq!(connected_lines(&app, 0), 0);
+
+        // A chat world says its own "Connected to ..." line (handle_chat_event), not this one.
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.worlds[0].settings.world_type = WorldType::Slack;
+        let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
+        app.handle_connection_success("Fansi", tx, None, true);
+        assert!(app.worlds[0].connected);
+        assert_eq!(connected_lines(&app, 0), 0);
+    }
+
+    /// A gagged TF CONNECT hook hides "Connected!", as real tf's hides its own message for
+    /// the event (user ruling 2026-11-23). The hook still runs; one that isn't gagged, or
+    /// is for another world, hides nothing; a one-shot hook hides the connect it ran for.
+    #[test]
+    fn a_gagged_tf_connect_hook_hides_the_connected_line() {
+        fn connect(app: &mut App) {
+            let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
+            let id = app.worlds[0].connection_id;
+            app.handle_world_connect_result("Fansi", id, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
+            assert!(app.worlds[0].connected);
+        }
+        fn said(app: &App, text: &str) -> bool {
+            app.worlds.iter().any(|w| w.output_lines.iter().chain(w.pending_lines.iter()).any(|l| l.text == text))
+        }
+
+        // Gagged: the hook runs, the line is not said.
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.tf_engine.execute("/def -ag -hCONNECT quiet_connect = /echo HOOK-RAN");
+        connect(&mut app);
+        assert!(said(&app, "HOOK-RAN"), "the hook itself still runs");
+        assert_eq!(connected_lines(&app, 0), 0);
+
+        // The console's direct connect goes through the same function.
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.tf_engine.execute("/def -ag -hCONNECT quiet_connect = /echo HOOK-RAN");
+        let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
+        app.handle_connection_success("Fansi", tx, None, false);
+        assert_eq!(connected_lines(&app, 0), 0);
+
+        // A hook without the gag attribute hides nothing.
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.tf_engine.execute("/def -hCONNECT loud_connect = /echo HOOK-RAN");
+        connect(&mut app);
+        assert!(said(&app, "HOOK-RAN"));
+        assert_eq!(connected_lines(&app, 0), 1);
+
+        // A gagged hook for another world hides nothing in this one.
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.worlds.push(World::new("Other"));
+        app.tf_engine.execute("/def -ag -wOther -hCONNECT quiet_other = /echo HOOK-RAN");
+        connect(&mut app);
+        assert!(!said(&app, "HOOK-RAN"));
+        assert_eq!(connected_lines(&app, 0), 1);
+
+        // A one-shot gagged hook hides the connect it ran for, and only that one.
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.tf_engine.execute("/def -ag -n1 -hCONNECT quiet_once = /echo HOOK-RAN");
+        connect(&mut app);
+        assert_eq!(connected_lines(&app, 0), 0, "asked before the hook ran and was removed");
+        app.worlds[0].connected = false;
+        app.worlds[0].connection_id += 1;
+        connect(&mut app);
+        assert_eq!(connected_lines(&app, 0), 1, "the hook is gone");
+    }
+
+    /// The line is said by `handle_connection_success` alone. A caller with a copy of its
+    /// own is how the console came to say it from one loop path and not the other.
+    #[test]
+    fn no_connect_path_says_connected_itself() {
+        let code_lines = |path: &str| -> Vec<String> {
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+                .lines().map(str::trim).filter(|l| !l.starts_with("//")).map(str::to_string).collect()
+        };
+        let main_rs = code_lines("src/main.rs");
+        let uses: Vec<&String> = main_rs.iter().filter(|l| l.contains("CONNECTED_LINE")).collect();
+        assert_eq!(uses.len(), 2, "the constant and its one use in handle_connection_success: {uses:?}");
+        assert!(uses.iter().any(|l| l.contains("self.emit_reconnect_status(world_idx, CONNECTED_LINE)")), "{uses:?}");
+        for path in ["src/main.rs", "src/apploop.rs", "src/daemon.rs", "src/commands.rs", "src/remote_client.rs"] {
+            let said: Vec<String> = code_lines(path).into_iter()
+                .filter(|l| l.contains("\"Connected!\"") && !l.contains("const CONNECTED_LINE")).collect();
+            assert!(said.is_empty(), "{path} says the line itself: {said:?}");
+            if path != "src/main.rs" {
+                assert!(!code_lines(path).iter().any(|l| l.contains("CONNECTED_LINE")), "{path} says the line itself");
+            }
+        }
     }
 
 #[test]
@@ -25596,6 +25753,7 @@ fn the_server_refuses_a_world_name_that_is_not_one_word() {
             "utf8".into(), "Connect".into(), "NOP".into(), String::new(), String::new(), "0".into(),
             false, false, true, "mud".into(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(), None, None, None, None, None, None, None,
+            None, None,
         )
     };
     let refusal = rename(&mut app, "my mud", "mud.example");
@@ -25721,6 +25879,7 @@ fn renaming_a_world_carries_the_actions_that_name_it() {
             "utf8".into(), "Connect".into(), "NOP".into(), String::new(), String::new(), "0".into(),
             false, false, true, "mud".into(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(), None, None, None, None, None, None, None,
+            None, None,
         )
     };
     rename(&mut app, "my mud");
@@ -25892,6 +26051,123 @@ fn app_js_leaves_a_hidden_shell_world_out_like_the_server() {
     assert!(include_str!("web/index.html").contains("<div id=\"world-edit-hide-toggle\" class=\"toggle\"></div>"));
 }
 
+/// Hide Input (user request 2026-11-27): a live shell world with it on takes every row of
+/// the console - no status bar, no input - and gives them back with the switch off, for
+/// another world on screen, while split, and when its shell exits (so /connect can be
+/// typed). The saved input height is never touched.
+#[test]
+fn a_shell_world_with_hide_input_takes_the_whole_console() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut app = App::new();
+    app.worlds.clear();
+    app.worlds.push(World::new("alpha"));
+    let mut term = World::new("term");
+    term.settings.world_type = WorldType::Shell;
+    term.settings.hide_input = true;
+    // A screen the server reports live and no session here: the SSH console's case, and
+    // `shell_live` the same as for a running session.
+    term.shell_screen = Some(crate::shell::ShellScreen::new(40, 12));
+    app.worlds.push(term);
+    app.current_world_index = 1;
+    app.input_height = 3;
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    let mut draw = |app: &mut App| -> u16 {
+        terminal.draw(|f| rendering::ui(f, app)).unwrap();
+        app.output_height
+    };
+    assert!(app.console_hides_chrome());
+    assert_eq!(draw(&mut app), 12, "the terminal has every row");
+    assert_eq!(app.input_height, 3, "the saved height is left alone");
+    assert!((0..12).all(|row| !app.on_separator_row(row)), "no bar to drag");
+    // Off: the bar (one row) and the input (three) come back.
+    app.worlds[1].settings.hide_input = false;
+    assert_eq!(draw(&mut app), 8);
+    app.worlds[1].settings.hide_input = true;
+    assert_eq!(draw(&mut app), 12);
+    // Another world on screen has its own layout.
+    app.current_world_index = 0;
+    assert_eq!(draw(&mut app), 8);
+    app.current_world_index = 1;
+    // Split, the bar and the input serve both panes.
+    app.split = Some(ConsoleSplit { other: 0, focus_top: false });
+    assert!(!app.console_hides_chrome(), "not while split");
+    app.split = None;
+    // Hide Input on any other type does nothing.
+    app.worlds[0].settings.hide_input = true;
+    assert!(!app.hides_input(0));
+    // Exited: the input comes back for /connect.
+    app.worlds[1].shell_screen.as_mut().unwrap().set_exited();
+    assert_eq!(draw(&mut app), 8, "an exited shell gives the rows back");
+}
+
+/// A frozen shell screen taller than the view it ends up in (Hide Input gives the rows
+/// back when the shell exits) is shown as far down as its cursor, which sits under the
+/// exit note; a live one, the view's own size, from its top.
+#[test]
+fn a_frozen_shell_screen_shows_down_to_its_cursor() {
+    let mut s = crate::shell::ShellScreen::new(40, 12);
+    s.cursor.row = 11;
+    assert_eq!(s.first_shown_row(8), 0, "live: from the top");
+    s.set_exited();
+    assert_eq!(s.first_shown_row(8), 4, "frozen and taller: down to the cursor");
+    assert_eq!(s.first_shown_row(12), 0, "it fits: from the top");
+    s.cursor.row = 3;
+    assert_eq!(s.first_shown_row(8), 0, "everything down to the cursor fits: from the top");
+}
+
+/// The console's world editor (the SSH console's too) shows Hide Input for a shell world
+/// only, and its Save sets it.
+#[test]
+fn the_console_world_editor_has_hide_input_for_a_shell_world() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use popup::definitions::world_editor::{WORLD_BTN_SAVE, WORLD_FIELD_HIDE_INPUT};
+    let mut app = app_with_a_shell_world(false);
+    app.open_world_editor_popup_new(0, false);
+    let visible = |app: &App| app.popup_manager.current().and_then(|s| s.field(WORLD_FIELD_HIDE_INPUT)).is_some_and(|f| f.visible);
+    assert!(!visible(&app), "a MUD world has no Hide Input");
+    app.popup_manager.close_all();
+    app.open_world_editor_popup_new(1, false);
+    assert!(visible(&app), "a shell world does");
+    let state = app.popup_manager.current_mut().unwrap();
+    if state.editing {
+        state.commit_edit();
+    }
+    if let Some(popup::FieldKind::Toggle { value }) = state.field_mut(WORLD_FIELD_HIDE_INPUT).map(|f| &mut f.kind) {
+        *value = true;
+    }
+    state.select_button(WORLD_BTN_SAVE);
+    crate::input_handler::handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+    assert!(app.worlds[1].settings.hide_input, "saved");
+}
+
+/// app.js reads Hide Input as main.rs App::hides_input does (a live shell world's, with
+/// the switch on) and applies it as console_hides_chrome does (not while split), as a body
+/// class rather than an inline display the grep, note and MCP modes overwrite. The status
+/// bar goes; the textarea stays rendered - never display:none - because typed letters, an
+/// IME, paste and the Android keyboard reach the shell only through it.
+#[test]
+fn app_js_hides_the_input_like_the_server() {
+    let js = include_str!("web/app.js");
+    for part in [
+        "function hidesInput(w) {",
+        "return !!(w && w.settings && w.settings.world_type === 'shell' && w.settings.hide_input === true\n            && w.shell && w.shell.live);",
+        "const on = !splitPane && hidesInput(worlds[currentWorldIndex]);",
+        "document.body.classList.toggle('shell-full', on);",
+        "if (!drawingSplit) applyShellFull();",
+        "if (e.target.closest('#output-container') && !document.body.classList.contains('shell-full')) {",
+        "elements.worldEditHideInputField?.classList.toggle('visible', isShell && worldEditHideInputKnown);",
+        "hide_input: worldEditHideInputKnown ? elements.worldEditHideInputToggle.classList.contains('active') : null,",
+        "function shellFirstShownRow(s, rows) {",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    let css = include_str!("web/style.css");
+    assert!(css.contains("body.shell-full #status-bar { display: none !important; }"));
+    let input = css.split("body.shell-full #input {").nth(1).and_then(|r| r.split('}').next()).expect("a body.shell-full #input rule");
+    assert!(input.contains("position: fixed;") && !input.contains("display") && !input.contains("visibility"), "{input}");
+    assert!(include_str!("web/index.html").contains("<div id=\"world-edit-hide-input-toggle\" class=\"toggle\"></div>"));
+}
+
 /// A bare /server (user request 2026-11-21) opens the console's Server popup; its Save
 /// writes this machine's client.dat (src/clientconf.rs), the password encrypted, and
 /// nothing of it reaches settings.dat. `/server host` still asks to confirm.
@@ -26005,5 +26281,185 @@ fn app_js_keeps_this_machines_server_page_on_this_machine() {
     // Nothing in the page reads a stored secret out of CLIENT_CONF.
     for gone in ["sv.password", "sv.authKey", "CLIENT_CONF.server.password", "CLIENT_CONF.server.authKey"] {
         assert!(!js.contains(gone), "app.js still reads {gone}");
+    }
+}
+
+/// World 0, "Burst": `shown` lines broadcast (seqs from 0) and `held` more in
+/// `pending_lines`, paused - a backlog nobody has paged through. World 1, "Quiet", is the
+/// console's.
+fn app_with_a_backlog(shown: u64, held: u64) -> App {
+    let mut app = App::new();
+    app.worlds.clear();
+    app.worlds.push(World::new("Burst"));
+    app.worlds.push(World::new("Quiet"));
+    app.current_world_index = 1;
+    app.settings.more_mode_enabled = true;
+    for i in 0..shown + held {
+        let seq = app.worlds[0].next_seq;
+        app.worlds[0].next_seq += 1;
+        let line = OutputLine::new(format!("line {i}"), seq);
+        if i < shown {
+            app.worlds[0].output_lines.push(line);
+        } else {
+            app.worlds[0].pending_lines.push(line);
+        }
+    }
+    app.worlds[0].scroll_to_bottom();
+    app.worlds[0].paused = held > 0;
+    app
+}
+
+/// The `ShownThrough` marks broadcast since the log was last cleared.
+fn shown_through_marks(app: &App) -> Vec<(usize, u64)> {
+    app.ws_broadcast_log.lock().unwrap().iter().filter_map(|m| match m {
+        WsMessage::ShownThrough { world_index, seq } => Some((*world_index, *seq)),
+        _ => None,
+    }).collect()
+}
+
+/// A release says where it ended (user report 2026-11-29): each client's hold is its own
+/// window's, so "this many" let go of the wrong lines wherever a window held more than the
+/// server. The seq is the world's shown mark too.
+#[test]
+fn a_release_says_where_it_ended() {
+    let mut app = app_with_a_backlog(5, 10);
+    app.ws_broadcast_log.lock().unwrap().clear();
+    app.release_pending_lines(1, 0, 3);
+    let left = app.worlds[0].pending_lines.first().map(|l| l.seq).expect("some still held");
+    let released = {
+        let log = app.ws_broadcast_log.lock().unwrap();
+        log.iter().find_map(|m| match m {
+            WsMessage::PendingReleased { world_index: 0, count, through_seq } => Some((*count, *through_seq)),
+            _ => None,
+        })
+    };
+    assert_eq!(released, Some(((left - 5) as usize, Some(left - 1))), "how many, and the last one's seq");
+    assert_eq!(app.worlds[0].shown_seq, Some(left - 1));
+    // The console's own Tab (release_pending_up_to) and its flush say the same.
+    app.ws_broadcast_log.lock().unwrap().clear();
+    app.current_world_index = 0;
+    app.release_pending_screenful();
+    let top = app.worlds[0].output_lines.last().map(|l| l.seq);
+    let log = app.ws_broadcast_log.lock().unwrap();
+    assert!(log.iter().any(|m| matches!(m, WsMessage::PendingReleased { world_index: 0, through_seq, .. } if *through_seq == top)), "{log:?}");
+}
+
+/// An interface's `ShownThrough`: clamped to what has been broadcast (never into
+/// `pending_lines`), told to everyone only when the mark moves, and - at the newest line
+/// with nothing held - the server's own count (the console's page) starts afresh.
+#[test]
+fn a_shown_mark_is_clamped_told_once_and_catches_the_count_up() {
+    let mut app = app_with_a_backlog(5, 3);
+    app.worlds[0].lines_since_pause = 7;
+    app.ws_broadcast_log.lock().unwrap().clear();
+    app.note_shown_through(0, 100);
+    assert_eq!(shown_through_marks(&app), vec![(0, 4)], "clamped below the held lines");
+    assert_eq!(app.worlds[0].shown_seq, Some(4));
+    assert!(app.worlds[0].paused && app.worlds[0].lines_since_pause == 7, "lines still held: the pause stands");
+    app.note_shown_through(0, 3);
+    app.note_shown_through(0, 4);
+    assert_eq!(shown_through_marks(&app).len(), 1, "told only when the mark moves");
+
+    // Everything shown, nothing held (the console showed the line that paused it).
+    let mut app = app_with_a_backlog(5, 0);
+    app.worlds[0].paused = true;
+    app.worlds[0].lines_since_pause = 20;
+    app.note_shown_through(0, 4);
+    assert!(!app.worlds[0].paused && app.worlds[0].lines_since_pause == 0, "caught up: counts afresh");
+    // A line the console shows only part of keeps its pause.
+    let mut app = app_with_a_backlog(5, 0);
+    app.worlds[0].paused = true;
+    app.worlds[0].visual_line_offset = 2;
+    app.note_shown_through(0, 4);
+    assert!(app.worlds[0].paused, "the rest of that line is still to come on the console");
+    // No world, no lines: nothing.
+    let mut app = app_with_a_backlog(0, 0);
+    app.note_shown_through(0, 4);
+    app.note_shown_through(9, 4);
+    assert!(shown_through_marks(&app).is_empty());
+}
+
+/// The console's switch shows the world left and the world arrived at down to their newest
+/// line; a headless server's (a client's typed `/worlds`) shows nothing.
+#[test]
+fn the_consoles_switch_shows_both_worlds_and_a_headless_one_does_not() {
+    let mut app = app_with_a_backlog(5, 0);
+    for i in 0..3u64 {
+        let seq = app.worlds[1].next_seq;
+        app.worlds[1].next_seq += 1;
+        app.worlds[1].output_lines.push(OutputLine::new(format!("quiet {i}"), seq));
+    }
+    app.worlds[1].scroll_to_bottom();
+    app.console_tui = true;
+    app.ws_broadcast_log.lock().unwrap().clear();
+    app.switch_world(0);
+    let mut marks = shown_through_marks(&app);
+    marks.sort();
+    assert_eq!(marks, vec![(0, 4), (1, 2)]);
+
+    let mut app = app_with_a_backlog(5, 0);
+    app.console_tui = false;
+    app.ws_broadcast_log.lock().unwrap().clear();
+    app.switch_world(0);
+    assert!(shown_through_marks(&app).is_empty(), "no console showed anything");
+}
+
+/// A client's `ShownThrough` reaches `note_shown_through` through the master server's
+/// handler, and the server says it takes one.
+#[test]
+fn the_master_server_takes_shown_through() {
+    let mut app = app_with_a_backlog(5, 0);
+    assert!(matches!(app.build_initial_state(0), WsMessage::InitialState { shown_through: true, .. }));
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    app.ws_broadcast_log.lock().unwrap().clear();
+    let _ = app.handle_ws_client_msg(7, WsMessage::ShownThrough { world_index: 0, seq: 3 }, &event_tx);
+    assert_eq!(shown_through_marks(&app), vec![(0, 3)]);
+}
+
+/// The SSH console holds nothing of its own, so it only tells: each switch's
+/// `MarkWorldSeen`, then - to a server that takes it - the newest line it has of the world
+/// left and of the world arrived at (one scrolled back shows no bottom).
+#[test]
+fn the_ssh_console_tells_its_switches() {
+    let mut app = app_with_a_backlog(5, 0);
+    app.worlds[0].max_received_seq = 4;
+    app.worlds[1].max_received_seq = 9;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.send_remote_switch(&tx, 0, 1, None);
+    let mut got = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        got.push(m);
+    }
+    assert!(matches!(got.as_slice(), [WsMessage::MarkWorldSeen { world_index: 0, previous_world_index: Some(1), .. }]), "an older server: {got:?}");
+
+    app.server_shown_through = true;
+    app.worlds[0].scroll_offset = 0; // scrolled back on Burst
+    app.send_remote_switch(&tx, 1, 0, None);
+    got.clear();
+    while let Ok(m) = rx.try_recv() {
+        got.push(m);
+    }
+    assert!(matches!(got.as_slice(), [WsMessage::MarkWorldSeen { world_index: 1, .. }, WsMessage::ShownThrough { world_index: 1, seq: 9 }]), "{got:?}");
+}
+
+/// The web client (also the Android app and the WebView GUI) keeps its holds in step by
+/// position, as the native GUI does (ui/more.rs).
+#[test]
+fn app_js_keeps_more_in_step_by_position() {
+    let js = include_str!("web/app.js");
+    for part in [
+        "serverShownThrough = !!msg.shown_through;",
+        "function releaseShownThrough(worldIndex, seq) {",
+        "if (typeof msg.through_seq === 'number') {\n                    releaseShownThrough(msg.world_index, msg.through_seq);",
+        "case 'ShownThrough':\n                // Another interface showed this world through a line: let go of what is\n                // held here up to it.\n                releaseShownThrough(msg.world_index, msg.seq);",
+        "const rows = (m.paused || !pages || shownThroughLine(m, obj)) ? 0 :",
+        "if (!serverShownThrough || typeof seq !== 'number' || !worlds[worldIndex]) return;",
+        "send({ type: 'ShownThrough', world_index: worldIndex, seq: seq });",
+        "showHeldLines(currentWorldIndex, n, true);",
+        "doReleasePending(currentWorldIndex, 0, true);",
+        "reportSwitchShown(previousWorldIndex, leftAtBottom, index);",
+        "reportSwitchShown(previousWorldIndex, leftAtBottom, currentWorldIndex);",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
     }
 }

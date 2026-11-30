@@ -426,6 +426,16 @@ impl ShellScreen {
         }
     }
 
+    /// The first of the screen's rows a view `rows` tall shows. A live screen is the view's
+    /// own size (`shell_dimensions`), so its top. A frozen one can be taller than the view
+    /// it ends up in - a shell with Hide Input that exits gives the input and status rows
+    /// back - and is shown as far down as its cursor, which sits under the exit note, so
+    /// the note and the last prompt stay on screen. app.js `shellFirstShownRow` and the
+    /// native GUI's `shell_output` are its copies.
+    pub fn first_shown_row(&self, rows: u16) -> u16 {
+        if self.live { 0 } else { (self.cursor.row + 1).saturating_sub(rows) }
+    }
+
     /// The session ended: freeze the screen.
     pub fn set_exited(&mut self) {
         self.live = false;

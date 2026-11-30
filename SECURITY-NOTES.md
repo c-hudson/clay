@@ -168,6 +168,11 @@ there's nothing to configure. To forget a pin, remove its line from
 - **Media auto-download:** a MUD can no longer make Clay fetch arbitrary URLs — only
   `http`/`https` media URLs are allowed, and internal/loopback/`file://` targets are
   refused.
+- **Links from a game (Pueblo):** a link's command is sent to the game as text and is
+  never read as a Clay command, a TinyFugue command or an action, whatever it starts with.
+  Only the running Clay can mark text as a link (its marks carry a random key), so text a
+  game or another player sends cannot make itself one. A game's picture is fetched only
+  from `http`/`https` addresses outside your own network.
 - WebSocket frames are size-capped, credential comparisons are constant-time, and a few
   crash-resistance/logging issues were cleaned up.
 

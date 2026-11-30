@@ -17,6 +17,9 @@
 //!   `vertical-align: middle` puts it. Where the browser makes that row taller, here rows
 //!   stay one em, so the image reaches a little into the rows around it; it paints last.
 //! - Underlines skip descenders (`text-decoration-skip-ink`), see `ink`.
+//! - A picture the game sent (gamepic.rs) is a line of its own that takes the rows its
+//!   size needs: the first row holds the line's text, the rest nothing, and the picture is
+//!   painted over them once, from whichever of its rows is on screen.
 
 use crate::reveal::Draw;
 use std::cell::RefCell;
@@ -34,6 +37,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::emoji::{self, Look};
 use super::fonts::{FontClass, Fonts, class_of};
+use super::gamepic;
 use super::ink;
 use crate::native_gui::core::style::{Cell, DiscordEmoji, GlyphFit, Rgb, Run, StyledLine, glyph_fit, glyph_fit_candidate};
 use crate::native_gui::core::wrap::{rows_in_columns, wrap_rows};
@@ -76,6 +80,8 @@ pub struct OutputSnapshot {
     pub selection_bg: Rgb,
     /// The link under the mouse: (line, bytes), drawn brighter (`.output-link:hover`).
     pub hover_link: Option<(u64, Range<usize>)>,
+    /// The link chosen in link mode (links.rs): (line, bytes), drawn reversed.
+    pub chosen_link: Option<(u64, Range<usize>)>,
     /// The scroll bar's thumb (the theme's fg-muted), and its colour while the mouse is
     /// on the bar or dragging it (fg-secondary): style.css `#output-container`'s.
     pub bar_thumb: Hsla,
@@ -166,6 +172,15 @@ pub struct Scroll {
     pub view_rows: usize,
     /// After the last layout: whole cells of the font across the view.
     pub view_cols: usize,
+    /// After the last layout: the width rows are laid out in, and a cell's.
+    view_w: f32,
+    ch: f32,
+    /// The last of the dropped pictures this pane's window let go of
+    /// (`gamepic::forget_dropped`).
+    pic_dropped: u64,
+    /// The layout found the mouse no longer on the link that was lit: what it is on now
+    /// (`take_hover`).
+    hover_now: Option<Option<(u64, Range<usize>)>>,
     /// Rows per line at the current width, font and style, so counting rows below the
     /// view costs a layout only once per line. Each count is kept with the styled line it
     /// was measured from (`RowCount`): a line is re-decorated under the same id when its ▶
@@ -196,6 +211,10 @@ pub struct Scroll {
     pub wheel_rest: f32,
     /// A line to show in the middle of the view at the next layout (F5's match).
     center: Option<u64>,
+    /// After the last paint: a shell world's cursor cell (window coordinates), or None. An
+    /// input method's window is put there while Hide Input leaves no input field to put it
+    /// by (`ClayView::bounds_for_range`).
+    pub shell_cursor_cell: Option<Bounds<Pixels>>,
 }
 
 pub type ScrollHandle = Rc<RefCell<Scroll>>;
@@ -203,20 +222,34 @@ pub type ScrollHandle = Rc<RefCell<Scroll>>;
 /// A line's row count and the styled line it was counted from. The `Weak` keeps that
 /// line's allocation (not its contents) alive, so a re-decorated line - a new `Arc` - can
 /// never land at the same address and pass for the one counted.
+///
+/// A picture line's rows are its picture's (gamepic.rs): 16 kept for one on its way, the
+/// rows its size needs once it is here, one when it can't be had. So its count is also
+/// only as good as the pictures' generation it was taken at - without that, the count
+/// from before a picture arrived would be drawn from for good.
 struct RowCount {
     of: std::sync::Weak<StyledLine>,
     rows: usize,
+    /// `gamepic::generation()` when counted, for a picture line.
+    pic_gen: Option<u64>,
 }
 
 impl RowCount {
-    fn new(of: &Arc<StyledLine>, rows: usize) -> Self {
-        RowCount { of: Arc::downgrade(of), rows }
+    fn new(of: &Arc<StyledLine>, rows: usize, pic_gen: Option<u64>) -> Self {
+        RowCount { of: Arc::downgrade(of), rows, pic_gen }
     }
 
-    /// The count, if it was taken from this very line.
+    /// The count, if it was taken from this very line (and no picture has changed since).
     fn for_line(&self, line: &Arc<StyledLine>) -> Option<usize> {
-        std::ptr::eq(self.of.as_ptr(), Arc::as_ptr(line)).then_some(self.rows)
+        (std::ptr::eq(self.of.as_ptr(), Arc::as_ptr(line)) && self.pic_gen.is_none_or(|g| g == gamepic::generation())).then_some(self.rows)
     }
+}
+
+/// The pictures' generation a picture line is counted or laid out at, `None` for any
+/// other line. Read **before** the picture's look is: taken after, a look that changed in
+/// between would be kept as the new generation's.
+fn pic_gen_of(line: &StyledLine) -> Option<u64> {
+    line.picture().is_some().then(gamepic::generation)
 }
 
 /// `cache`'s count for line `id` when it was taken from `line`, else `measure`d now and
@@ -225,9 +258,32 @@ fn cached_rows(cache: &mut HashMap<u64, RowCount>, id: u64, line: &Arc<StyledLin
     if let Some(rows) = cache.get(&id).and_then(|c| c.for_line(line)) {
         return rows;
     }
+    let pic_gen = pic_gen_of(line);
     let rows = measure();
-    cache.insert(id, RowCount::new(line, rows));
+    cache.insert(id, RowCount::new(line, rows, pic_gen));
     rows
+}
+
+/// What a picture line is measured against where nothing is laid out (more-mode's cost of
+/// a line as it arrives, the scroll bar's sense of the whole): the width rows are laid
+/// out in, a row's height, and a cell's width for the line's prefix.
+#[derive(Clone, Copy, Debug)]
+pub struct PicView {
+    pub width: f32,
+    pub row_h: f32,
+    pub ch: f32,
+}
+
+/// The rows a line not laid out will take: a picture line's by the pictures' rule, as
+/// its picture stands now (never fetching it), any other's by its wrap in whole columns.
+pub fn estimated_rows(line: &StyledLine, cols: usize, wrapspace: usize, view: PicView) -> usize {
+    if let Some(span) = line.picture() {
+        let left = unicode_width::UnicodeWidthStr::width(&line.text[..span.start]) as f32 * view.ch;
+        if let Some(place) = gamepic::place(gamepic::peek(span.url).as_ref(), view.width - left, view.row_h) {
+            return place.rows();
+        }
+    }
+    rows_in_columns(&line.text, &line.breaks, cols, wrapspace)
 }
 
 /// A line's layout kept between frames (`Scroll::laid`), with what it was laid out from.
@@ -238,6 +294,8 @@ struct LaidEntry {
     used: u64,
     /// `emoji::generation()` when laid out, for a line holding a Discord emoji.
     emoji_gen: Option<u64>,
+    /// `gamepic::generation()` it was laid out at, for a picture line.
+    pic_gen: Option<u64>,
 }
 
 impl Scroll {
@@ -247,7 +305,7 @@ impl Scroll {
         let frame = self.frame;
         if let Some(e) = self.laid.get_mut(&id) {
             let same = std::ptr::eq(e.of.as_ptr(), Arc::as_ptr(line));
-            let fresh = e.emoji_gen.is_none_or(|g| g == emoji::generation());
+            let fresh = e.emoji_gen.is_none_or(|g| g == emoji::generation()) && e.pic_gen.is_none_or(|g| g == gamepic::generation());
             if same && fresh {
                 e.used = frame;
                 return e.laid.clone();
@@ -255,7 +313,7 @@ impl Scroll {
         }
         let laid = Rc::new(lay());
         let emoji_gen = laid.styled.runs.iter().any(|r| r.emoji.is_some()).then(emoji::generation);
-        self.laid.insert(id, LaidEntry { of: Arc::downgrade(line), laid: laid.clone(), used: frame, emoji_gen });
+        self.laid.insert(id, LaidEntry { of: Arc::downgrade(line), laid: laid.clone(), used: frame, emoji_gen, pic_gen: laid.pic_gen });
         laid
     }
 
@@ -278,6 +336,10 @@ impl Default for Scroll {
             rows_above: 0,
             view_rows: 24,
             view_cols: 80,
+            view_w: 0.0,
+            ch: 0.0,
+            pic_dropped: 0,
+            hover_now: None,
             rows_cache: (0, 0, 0),
             rows: HashMap::new(),
             estimates: HashMap::new(),
@@ -288,6 +350,7 @@ impl Default for Scroll {
             bar: None,
             wheel_rest: 0.0,
             center: None,
+            shell_cursor_cell: None,
         }
     }
 }
@@ -380,6 +443,40 @@ impl Scroll {
         let k = row.stops.windows(2).position(|w| x >= w[0].1 && x < w[1].1)?;
         Some(Pos { id: row.id, byte: row.stops[k].0 })
     }
+
+    /// Where bytes `range` of line `id` are on screen as of the last frame: (left, right,
+    /// top) for each painted row holding some of them, top to bottom.
+    pub fn spans_of(&self, id: u64, range: &Range<usize>) -> Vec<(f32, f32, f32)> {
+        self.hits
+            .iter()
+            .filter(|r| r.id == id)
+            .filter_map(|r| {
+                let first = r.stops.iter().find(|(b, _)| range.contains(b))?;
+                let end = r.stops.iter().find(|(b, _)| *b >= range.end).or(r.stops.last())?;
+                (end.1 > first.1).then_some((first.1, end.1, r.top))
+            })
+            .collect()
+    }
+
+    /// What the last layout found under a mouse that had been on another link (or none
+    /// now): `Some` once, for the view to light instead.
+    pub fn take_hover(&mut self) -> Option<Option<(u64, Range<usize>)>> {
+        self.hover_now.take()
+    }
+
+    /// The rows line `id` was last counted at, for the offscreen harness's reports.
+    #[cfg(feature = "native-gui-snapshot")]
+    pub fn rows_counted(&self, id: u64) -> Option<usize> {
+        self.rows.get(&id).map(|c| c.rows)
+    }
+
+    /// What a picture line not laid out is measured against in this pane (`PicView`).
+    /// Before the first layout: a guess from the cells.
+    pub fn pic_view(&self) -> PicView {
+        let ch = if self.ch > 0.0 { self.ch } else { self.row_h * 0.6 };
+        let width = if self.view_w > 0.0 { self.view_w } else { self.view_cols as f32 * ch };
+        PicView { width, row_h: self.row_h, ch }
+    }
 }
 
 struct Metrics {
@@ -410,6 +507,34 @@ struct LaidLine {
     fit: Vec<Option<GlyphFit>>,
     /// Holds right-to-left text: such rows are reshaped for display.
     rtl: bool,
+    /// A picture line drawn as its picture, or with room kept for it.
+    pic: Option<LaidPic>,
+    /// `gamepic::generation()` this was laid out at, for a picture line - however it is
+    /// drawn: one drawn as its link changes with its picture's look too.
+    pic_gen: Option<u64>,
+}
+
+/// A picture in a laid-out line.
+struct LaidPic {
+    url: String,
+    /// The byte the picture's own text starts at (what is before it is the prefix).
+    start: usize,
+    /// Its left edge within the line: the prefix's width.
+    left: f32,
+    /// The width its own text would take, where room is kept for it.
+    text_w: f32,
+    place: gamepic::Place,
+}
+
+impl LaidPic {
+    /// How far the picture reaches on its row `row`, for the mouse: the picture's width
+    /// on every row of one that is here; where room is kept, its text's place on the first.
+    fn width_on(&self, row: usize) -> Option<f32> {
+        match self.place {
+            gamepic::Place::Box(b) => Some(b.width),
+            gamepic::Place::Reserved => (row == 0).then_some(self.text_w),
+        }
+    }
 }
 
 struct VisibleRow {
@@ -626,8 +751,41 @@ fn lay_out(styled: Arc<StyledLine>, snapshot: &OutputSnapshot, m: &Metrics, widt
     // `max-width: (wrap-columns - wrapspace) ch` plus the wrapspace padding: rows are at
     // most wrap-columns wide.
     let width = if snapshot.wrap_columns > 0 { width.min(snapshot.wrap_columns as f32 * m.ch) } else { width };
-    let rows = wrap_rows(text, &styled.breaks, width, indent, &|i| x[i]);
-    LaidLine { styled, layout, text_runs, x, cluster_origin, rows, no_glyph, fit, rtl }
+    let mut rows = wrap_rows(text, &styled.breaks, width, indent, &|i| x[i]);
+    // A picture line: the rows its picture takes, by the one size rule, as the picture
+    // stands now. The first row holds the line's text (the prefix is drawn; the picture's
+    // own words are not, while the picture or its room is there), the rest hold nothing.
+    // Only looked at, never fetched: that waits until the line is painted.
+    let (mut pic, mut pic_gen) = (None, None);
+    if let Some(span) = styled.picture() {
+        pic_gen = Some(gamepic::generation());
+        let left = x[span.start];
+        if let Some(place) = gamepic::place(gamepic::peek(span.url).as_ref(), width - left, m.row) {
+            rows = picture_rows(n, place);
+            no_glyph[span.start..].fill(true);
+            pic = Some(LaidPic { url: span.url.to_string(), start: span.start, left, text_w: x[n] - left, place });
+        }
+    }
+    LaidLine { styled, layout, text_runs, x, cluster_origin, rows, no_glyph, fit, rtl, pic, pic_gen }
+}
+
+/// A picture line's rows: as many as its picture is placed over, the first holding all of
+/// the line's text (`n` bytes) and the rest none of it.
+fn picture_rows(n: usize, place: gamepic::Place) -> Vec<Range<usize>> {
+    std::iter::once(0..n).chain(std::iter::repeat_n(n..n, place.rows().saturating_sub(1))).collect()
+}
+
+/// One row of a picture line, for the mouse: the prefix's characters on the first row
+/// (`x`: each byte's place in the line), then the picture as one step as wide as it is
+/// drawn - on every row of it, so the mouse finds it (its link, its text to copy) anywhere
+/// on it. `origin` is the pane's left edge.
+fn picture_stops(pic: &LaidPic, row: usize, text: &str, x: &[f32], origin: f32) -> Vec<(usize, f32)> {
+    let mut stops: Vec<(usize, f32)> = if row == 0 { text[..pic.start].char_indices().map(|(o, _)| (o, origin + x[o])).collect() } else { Vec::new() };
+    match pic.width_on(row) {
+        Some(w) => stops.extend([(pic.start, origin + pic.left), (text.len(), origin + pic.left + w)]),
+        None => stops.push((text.len(), origin + pic.left)),
+    }
+    stops
 }
 
 /// How wide a Discord emoji is: its image at the web's height, a square until the image
@@ -848,8 +1006,10 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
         if let Some(r) = st.rows.get(id).and_then(|c| c.for_line(line)) {
             return r;
         }
-        let r = laid_for(i, st, laid).rows.len().max(1);
-        st.rows.insert(*id, RowCount::new(line, r));
+        // (A picture line's count is as old as the layout it is read from.)
+        let l = laid_for(i, st, laid);
+        let r = l.rows.len().max(1);
+        st.rows.insert(*id, RowCount::new(line, r, l.pic_gen));
         r
     };
 
@@ -891,6 +1051,10 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
     }
     st.rows_below = below;
     st.set_view(view_rows, view_cols, window);
+    // What a picture line is measured against, here and in more-mode's count.
+    let pic_view = PicView { width: if snapshot.wrap_columns > 0 { width.min(snapshot.wrap_columns as f32 * metrics.ch) } else { width }, row_h: metrics.row, ch: metrics.ch };
+    (st.view_w, st.ch) = (pic_view.width, pic_view.ch);
+    gamepic::note_view(pic_view.width, pic_view.row_h, window.scale_factor());
     crate::crashlog::set_context("view", format!("{view_cols}x{view_rows} follow={} shown={n}", st.follow));
     // Rows in all, for the scroll bar: a line laid out by its rows, one that isn't by
     // its count in columns at the wrap the layout uses.
@@ -902,7 +1066,7 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
             .iter()
             .map(|(id, line)| match rows.get(id).and_then(|c| c.for_line(line)) {
                 Some(r) => r,
-                None => cached_rows(estimates, *id, line, || rows_in_columns(&line.text, &line.breaks, cols, snapshot.wrapspace)),
+                None => cached_rows(estimates, *id, line, || estimated_rows(line, cols, snapshot.wrapspace, pic_view)),
             })
             .sum()
     };
@@ -998,9 +1162,13 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
         .map(|vr| {
             let line = &lines[vr.line];
             let range = line.rows[vr.row].clone();
+            let text = &line.styled.text;
+            if let Some(pic) = &line.pic {
+                let stops = picture_stops(pic, vr.row, text, &line.x, f32::from(content.origin.x));
+                return HitRow { id: ids[vr.line], top: vr.top, stops };
+            }
             let left = f32::from(content.origin.x) + if vr.row > 0 { indent } else { 0.0 };
             let x0 = line.x[range.start];
-            let text = &line.styled.text;
             let mut stops: Vec<(usize, f32)> =
                 text[range.clone()].char_indices().map(|(o, _)| (range.start + o, left + line.x[range.start + o] - x0)).collect();
             stops.push((range.end, left + line.x[range.end] - x0));
@@ -1011,6 +1179,21 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
         let mut st = scroll.borrow_mut();
         st.hits = hits;
         st.row_h = metrics.row;
+        // The link the mouse rests on can scroll away under it - a click on an exit
+        // brings the next room - and its light and its panel would go with it. What is
+        // under the mouse is found again from this frame's rows, and the view draws once
+        // more with it. Only while a link is lit: a mouse resting on text costs nothing.
+        if let Some(lit) = &snapshot.hover_link {
+            let at = window.mouse_position();
+            let now = st.byte_at(f32::from(at.x), f32::from(at.y)).and_then(|p| {
+                let k = ids.iter().position(|id| *id == p.id)?;
+                super::select::link_at(&lines[k].styled, p.byte).map(|r| (p.id, r))
+            });
+            if now.as_ref() != Some(lit) {
+                st.hover_now = Some(now);
+                window.request_animation_frame();
+            }
+        }
     }
 
     // The text-reveal effect's frame for each laid-out line with an anchor: the layout's
@@ -1022,6 +1205,10 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
         .zip(&ids)
         .map(|(l, id)| {
             let rs = snapshot.reveal.as_ref()?;
+            // A picture is never typed on.
+            if l.pic.is_some() {
+                return None;
+            }
             let at = rs.anchors.get(id)?;
             let row_lens: Vec<usize> = l.rows.iter().map(|r| l.styled.text[r.clone()].chars().count()).collect();
             let f = rs.reveal.frame(*id, now.saturating_duration_since(*at), &row_lens)?;
@@ -1073,6 +1260,9 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
             let left = f32::from(p.content.origin.x) + if vr.row > 0 { indent } else { 0.0 };
             let x0 = line.x[range.start];
             let baseline = vr.top + half_leading + m.ascent;
+            // A picture's own text isn't drawn while the picture (or its room) is: of its
+            // line, only the prefix is text.
+            let text_end = line.pic.as_ref().map_or(usize::MAX, |p| p.start);
 
             // A /highlight colour fills the whole row, edge to edge (`display: block`).
             if let Some(bg) = line.styled.line_bg {
@@ -1109,7 +1299,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
             for run in &line.styled.runs {
                 let (s, e) = (at, at + run.len);
                 at = e;
-                let (s, e) = (s.max(range.start), e.min(range.end));
+                let (s, e) = (s.max(range.start), e.min(range.end).min(text_end));
                 if s >= e || (run.blink && !blink_on) {
                     continue;
                 }
@@ -1143,8 +1333,9 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
             if let Some(sel) = p.snapshot.selection.get(&p.ids[vr.line]) {
                 let n = line.styled.text.len();
                 let last_row = vr.row + 1 == line.rows.len();
-                let (s, e) = (sel.start.max(range.start), sel.end.min(range.end));
-                let newline = last_row && sel.end > n && sel.start <= n;
+                let (s, e) = (sel.start.max(range.start), sel.end.min(range.end).min(text_end));
+                // (A selected picture is tinted where it is painted, below.)
+                let newline = last_row && sel.end > n && sel.start <= n && line.pic.is_none();
                 if s < e || newline {
                     let sx = left + line.x[s.min(range.end)] - x0;
                     let ex = left + line.x[e.max(s).min(range.end)] - x0 + if newline { m.ch } else { 0.0 };
@@ -1167,9 +1358,22 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 style_ends.iter().find(|(end, ..)| i < *end).map(|&(_, c, u, b)| (c, u, b)).unwrap_or(([255, 255, 255], false, false))
             };
             let hover = p.snapshot.hover_link.as_ref().filter(|(id, _)| *id == p.ids[vr.line]).map(|(_, r)| r.clone());
-            let fg_at = |i: usize| match &hover {
+            // Link mode's choice (links.rs), reversed: its own colour behind it, the
+            // output's background for its letters.
+            let chosen = p.snapshot.chosen_link.as_ref().filter(|(id, _)| *id == p.ids[vr.line]).map(|(_, r)| r.clone());
+            if let Some(c) = &chosen {
+                let (s, e) = (c.start.max(range.start), c.end.min(range.end).min(text_end));
+                if s < e {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(left + line.x[s] - x0), px(vr.top + half_leading)), size(px(line.x[e] - line.x[s]), px(m.ascent + m.descent))),
+                        hsla(style_at(s).0),
+                    ));
+                }
+            }
+            let fg_at = |i: usize| match (&chosen, &hover) {
+                (Some(r), _) if r.contains(&i) => p.snapshot.background,
                 // `filter: brightness(1.3)`.
-                Some(r) if r.contains(&i) => style_at(i).0.map(|c| (c as f32 * 1.3).min(255.0) as u8),
+                (_, Some(r)) if r.contains(&i) => style_at(i).0.map(|c| (c as f32 * 1.3).min(255.0) as u8),
                 _ => style_at(i).0,
             };
             // The colour a revealing character is drawn in: the accent while it glitches,
@@ -1273,7 +1477,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
             for run in &line.styled.runs {
                 let (s, e) = (at, at + run.len);
                 at = e;
-                let (s, e) = (s.max(range.start), e.min(range.end));
+                let (s, e) = (s.max(range.start), e.min(range.end).min(text_end));
                 if s >= e || !underlined(run) || (run.blink && !blink_on) {
                     continue;
                 }
@@ -1324,7 +1528,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 let (s, e) = (at, at + run.len);
                 at = e;
                 let Some(cell) = run.cell else { continue };
-                let (s, e) = (s.max(range.start), e.min(range.end));
+                let (s, e) = (s.max(range.start), e.min(range.end).min(line.pic.as_ref().map_or(usize::MAX, |p| p.start)));
                 if s >= e {
                     continue;
                 }
@@ -1360,7 +1564,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 let s = at;
                 at += run.len;
                 let Some(e) = &run.emoji else { continue };
-                if !range.contains(&s) {
+                if !range.contains(&s) || line.pic.as_ref().is_some_and(|p| s >= p.start) {
                     continue;
                 }
                 if p.frames[vr.line].is_some() && matches!(reveal_draw(p.frames[vr.line].as_ref(), line, vr.row, &range, s), Draw::Hide) {
@@ -1384,13 +1588,40 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 }
             }
         }
+        // The game's pictures (gamepic.rs): each once, from whichever of its rows is on
+        // screen, the pane's mask cutting what is outside. Being painted is what fetches
+        // one, and what keeps it from being dropped. A picture that arrived or went since
+        // this layout is drawn by the next one.
+        let mut painted: Vec<bool> = Vec::new();
+        for vr in &p.rows {
+            let line = &p.lines[vr.line];
+            let Some(pic) = &line.pic else { continue };
+            if painted.is_empty() {
+                painted = vec![false; p.lines.len()];
+            }
+            if std::mem::replace(&mut painted[vr.line], true) {
+                continue;
+            }
+            let (gamepic::Place::Box(b), gamepic::Look::Ready(l)) = (pic.place, gamepic::shown(&pic.url)) else { continue };
+            let at = point(px(f32::from(p.content.origin.x) + pic.left), px(vr.top - vr.row as f32 * m.row));
+            let b = Bounds::new(at, size(px(b.width), px(b.height)));
+            let _ = window.paint_image(b, b, Corners::default(), l.image.clone(), 0, false);
+            // Selected (its text is what is copied): tinted, as a browser tints one.
+            let n = line.styled.text.len();
+            if p.snapshot.selection.get(&p.ids[vr.line]).is_some_and(|sel| sel.start < n && sel.end > pic.start) {
+                window.paint_quad(fill(b, hsla_alpha(p.snapshot.selection_bg, 0.45)));
+            }
+        }
+        gamepic::forget_dropped(window, &mut p.snapshot.scroll.borrow_mut().pic_dropped);
         // A shell world's cursor, in the grid. The grid is monospace, so the column's x is
         // col * ch; the row's top comes from the laid-out row (no wrapping on a shell).
+        let mut cursor_cell = None;
         if let Some(c) = p.snapshot.shell_cursor {
             if let Some(vr) = p.rows.iter().find(|vr| vr.line == c.row as usize && vr.row == 0) {
                 let left = f32::from(p.content.origin.x);
                 let x = left + c.col as f32 * m.ch;
                 let top = vr.top;
+                cursor_cell = Some(Bounds::new(point(px(x), px(top)), size(px(m.ch), px(m.row))));
                 let cell = match c.shape {
                     // Underline: a bar along the bottom of the cell.
                     1 => Bounds::new(point(px(x), px(top + m.row - 2.0)), size(px(m.ch), px(2.0))),
@@ -1403,6 +1634,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 window.paint_quad(fill(cell, hsla_alpha(c.color, alpha)));
             }
         }
+        p.snapshot.scroll.borrow_mut().shell_cursor_cell = cursor_cell;
         if blinking {
             let until_flip = if blink_on { 750 - blink_ms } else { 1000 - blink_ms };
             let t = now + std::time::Duration::from_millis(until_flip.max(1));
@@ -1763,5 +1995,141 @@ mod tests {
         let again = Arc::new(StyledLine { text: "x".into(), ..Default::default() });
         assert_eq!(cached_rows(&mut cache, 7, &again, || 3), 3);
         assert_eq!(cached_rows(&mut cache, 7, &without, || 5), 5, "the cache holds one count per id: the latest");
+    }
+
+    const KEY: u64 = 4_503_599_627_000_123;
+
+    /// A picture line as the server sends one (src/pueblo.rs) and `decorate` may prefix it:
+    /// `prefix`, then the picture's mark around its alt text.
+    fn picture_line(prefix: &str, url: &str) -> Arc<StyledLine> {
+        use crate::native_gui::core::style::{Palette, StyleOptions, style_line};
+        let raw = format!("{prefix}{}The map{}", crate::linkmark::open(crate::linkmark::Kind::Picture, KEY, url, "The map").unwrap(), crate::linkmark::CLOSE);
+        let palette = Palette::from_theme(&crate::theme::ThemeColors::dark_default());
+        let line = style_line(&raw, &palette, &StyleOptions { link_key: KEY, ..StyleOptions::default() });
+        assert!(line.picture().is_some(), "{raw:?}");
+        Arc::new(line)
+    }
+
+    /// A pane 800 wide with rows of 20 and cells of 10.
+    const VIEW: PicView = PicView { width: 800.0, row_h: 20.0, ch: 10.0 };
+
+    /// The rows of a picture line are its picture's, by the one size rule: 16 kept while it
+    /// is on its way (or was never drawn), what its size needs once it is here, and its
+    /// link's one row when it can't be had.
+    #[test]
+    fn a_picture_line_takes_the_rows_its_picture_does() {
+        let line = picture_line("", "https://example.com/rows-a.png");
+        assert_eq!(estimated_rows(&line, 80, 0, VIEW), 16, "never drawn yet: room for the largest");
+        gamepic::set_for_test("https://example.com/rows-a.png", gamepic::Look::Loading);
+        assert_eq!(estimated_rows(&line, 80, 0, VIEW), 16, "on its way");
+        // 300x130 at rows of 20: 6.5 rows of picture are 7 rows.
+        gamepic::set_for_test("https://example.com/rows-a.png", gamepic::loaded_for_test((300, 130)));
+        assert_eq!(estimated_rows(&line, 80, 0, VIEW), 7);
+        // Wider than the pane: reduced to it, 1600x400 -> 800x200, 10 rows.
+        gamepic::set_for_test("https://example.com/rows-a.png", gamepic::loaded_for_test((1600, 400)));
+        assert_eq!(estimated_rows(&line, 80, 0, VIEW), 10);
+        // Taller than 16 rows: 16.
+        gamepic::set_for_test("https://example.com/rows-a.png", gamepic::loaded_for_test((500, 5000)));
+        assert_eq!(estimated_rows(&line, 80, 0, VIEW), 16);
+        gamepic::set_for_test("https://example.com/rows-a.png", gamepic::Look::Failed);
+        assert_eq!(estimated_rows(&line, 80, 0, VIEW), 1, "its link: one row of text");
+        // The prefix takes its width off what the picture may have: 20 cells of prefix
+        // leave 600, so 1200x600 is drawn 600x300 - 15 rows, not the 16 of 640x320.
+        let prefixed = picture_line("11/25 10:30> [world] ", "https://example.com/rows-b.png");
+        gamepic::set_for_test("https://example.com/rows-b.png", gamepic::loaded_for_test((1200, 600)));
+        assert_eq!(prefixed.picture().unwrap().start, 21);
+        assert_eq!(estimated_rows(&prefixed, 80, 0, PicView { width: 810.0, ..VIEW }), 15);
+        // A line that is no picture is counted as ever.
+        let text = Arc::new(StyledLine { text: "x".repeat(200), ..Default::default() });
+        assert_eq!(estimated_rows(&text, 80, 0, VIEW), 3);
+    }
+
+    /// The count kept for a picture line is dropped when a picture's look changes - the
+    /// same styled line, another number of rows. Kept, `prepare` would go on drawing 16
+    /// rows of a picture that takes 3 (or 1 row of one that takes 16).
+    #[test]
+    fn a_picture_lines_row_count_is_as_old_as_the_pictures() {
+        let url = "https://example.com/rows-c.png";
+        let line = picture_line("", url);
+        let count = |line: &Arc<StyledLine>| estimated_rows(line, 80, 0, VIEW);
+        let mut cache: HashMap<u64, RowCount> = HashMap::new();
+        assert_eq!(cached_rows(&mut cache, 3, &line, || count(&line)), 16);
+        gamepic::set_for_test(url, gamepic::loaded_for_test((64, 40)));
+        assert_eq!(cached_rows(&mut cache, 3, &line, || count(&line)), 2, "it arrived: counted again");
+        gamepic::set_for_test(url, gamepic::Look::Failed);
+        assert_eq!(cached_rows(&mut cache, 3, &line, || count(&line)), 1, "it failed: counted again");
+        // A line with no picture keeps its count whatever the pictures do.
+        let text = Arc::new(StyledLine { text: "plain".into(), ..Default::default() });
+        assert_eq!(cached_rows(&mut cache, 4, &text, || 1), 1);
+        gamepic::set_for_test("https://example.com/rows-d.png", gamepic::Look::Loading);
+        assert_eq!(cached_rows(&mut cache, 4, &text, || panic!("measured again")), 1);
+    }
+
+    /// A view anchored inside a picture's rows when the picture turns out smaller lands on
+    /// the picture's last row, and the rows below it are counted from the new size.
+    #[test]
+    fn a_view_anchored_in_a_picture_follows_its_rows() {
+        // Ten lines, line 5 the picture: 16 rows while it loads, 3 once it is here.
+        let mut loading = |i: usize| if i == 5 { 16 } else { 1 };
+        assert_eq!(plan_view(10, &mut loading, false, Some((5, 12)), 0, 4), ViewPlan { top: Some((5, 12)), below: 4 });
+        let mut loaded = |i: usize| if i == 5 { 3 } else { 1 };
+        assert_eq!(plan_view(10, &mut loaded, false, Some((5, 12)), 0, 4), ViewPlan { top: Some((5, 2)), below: 1 });
+        // One row up from the bottom of a 7-row view: the line before the picture, its
+        // three rows and three of the lines after it; one row under the view.
+        assert_eq!(plan_view(10, &mut loaded, true, None, -1, 7), ViewPlan { top: Some((4, 0)), below: 1 });
+    }
+
+    /// The mouse finds a picture anywhere on it: every one of its rows is one step from
+    /// its left edge to its right, the first row with the prefix's characters before it.
+    #[test]
+    fn a_pictures_rows_are_one_step_each_for_the_mouse() {
+        // "ab " then the picture's text "The map" (7 bytes): the prefix 30 wide, the
+        // picture drawn 200x50 over three rows of 20, in a pane starting at x = 4.
+        let text = "ab The map";
+        let x: Vec<f32> = (0..=text.len()).map(|i| i as f32 * 10.0).collect();
+        let b = crate::linkmark::picture_box((200.0, 50.0), 800.0, 20.0).unwrap();
+        assert_eq!(b.rows, 3);
+        let pic = LaidPic { url: String::new(), start: 3, left: 30.0, text_w: 70.0, place: gamepic::Place::Box(b) };
+        assert_eq!(picture_rows(text.len(), pic.place), vec![0..10, 10..10, 10..10]);
+        let hits: Vec<HitRow> = (0..3).map(|row| HitRow { id: 9, top: 100.0 + row as f32 * 20.0, stops: picture_stops(&pic, row, text, &x, 4.0) }).collect();
+        assert_eq!(hits[0].stops, vec![(0, 4.0), (1, 14.0), (2, 24.0), (3, 34.0), (10, 234.0)]);
+        assert_eq!(hits[2].stops, vec![(3, 34.0), (10, 234.0)]);
+        let s = Scroll { row_h: 20.0, hits, ..Default::default() };
+        // On the picture, any row: the picture's first byte (where its link is found).
+        for y in [105.0, 125.0, 159.0] {
+            assert_eq!(s.byte_at(40.0, y), Some(Pos { id: 9, byte: 3 }), "y={y}");
+            assert_eq!(s.byte_at(230.0, y), Some(Pos { id: 9, byte: 3 }), "y={y}");
+            assert_eq!(s.byte_at(240.0, y), None, "past its right edge, y={y}");
+        }
+        assert_eq!(s.byte_at(10.0, 105.0), Some(Pos { id: 9, byte: 0 }), "the prefix is text");
+        assert_eq!(s.byte_at(10.0, 145.0), None, "nothing beside the picture on its other rows");
+        // A drag over it takes its whole text: the left half is its start, the right its end.
+        assert_eq!(s.hit(60.0, 145.0), Some(Pos { id: 9, byte: 3 }));
+        assert_eq!(s.hit(200.0, 145.0), Some(Pos { id: 9, byte: 10 }));
+        // Where its bytes are on screen: the same box on each row.
+        assert_eq!(s.spans_of(9, &(3..10)), vec![(34.0, 234.0, 100.0), (34.0, 234.0, 120.0), (34.0, 234.0, 140.0)]);
+        // Room kept for one on its way: its text's place on the first row, nothing below.
+        let waiting = LaidPic { place: gamepic::Place::Reserved, ..pic };
+        assert_eq!(picture_rows(text.len(), waiting.place).len(), 16);
+        assert_eq!(picture_stops(&waiting, 0, text, &x, 4.0), vec![(0, 4.0), (1, 14.0), (2, 24.0), (3, 34.0), (10, 104.0)]);
+        assert_eq!(picture_stops(&waiting, 7, text, &x, 4.0), vec![(10, 34.0)]);
+    }
+
+    #[test]
+    fn a_links_place_on_screen_is_read_from_the_painted_rows() {
+        // A link over bytes 4..9 of line 1, wrapped: "abcdefg" on one row, "hij" on the next.
+        let s = Scroll {
+            row_h: 10.0,
+            hits: vec![
+                HitRow { id: 1, top: 0.0, stops: (0..=7).map(|i| (i, 4.0 + i as f32 * 8.0)).collect() },
+                HitRow { id: 1, top: 10.0, stops: (7..=10).map(|i| (i, 4.0 + (i - 7) as f32 * 8.0)).collect() },
+                HitRow { id: 2, top: 20.0, stops: vec![(0, 4.0), (5, 44.0)] },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(s.spans_of(1, &(4..9)), vec![(36.0, 60.0, 0.0), (4.0, 20.0, 10.0)]);
+        assert_eq!(s.spans_of(1, &(0..2)), vec![(4.0, 20.0, 0.0)]);
+        assert!(s.spans_of(1, &(7..7)).is_empty());
+        assert!(s.spans_of(3, &(0..5)).is_empty(), "a line not on screen");
     }
 }

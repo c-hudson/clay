@@ -256,15 +256,16 @@ impl ClayView {
         }
     }
 
-    /// The rows and columns more-mode pages `world` in: the other pane's when it shows that
-    /// world (and the focused pane doesn't), else the focused pane's.
-    pub(super) fn pane_view_for(&self, world: &str) -> (usize, usize) {
+    /// The rows and columns more-mode pages `world` in, and what a picture line is measured
+    /// against there: the other pane's when it shows that world (and the focused pane
+    /// doesn't), else the focused pane's.
+    pub(super) fn pane_view_for(&self, world: &str) -> (usize, usize, super::output::PicView) {
         let focused = self.session.core.current_world().is_some_and(|w| w.name == world);
         let s = match self.split.as_ref().filter(|p| p.world == world && !focused) {
             Some(pane) => pane.scroll.borrow(),
             None => self.scroll.borrow(),
         };
-        (s.view_rows, s.view_cols)
+        (s.view_rows, s.view_cols, s.pic_view())
     }
 
     /// The other pane's world paused: its view goes to the bottom, where the held lines
@@ -365,7 +366,10 @@ impl ClayView {
             return;
         }
         // A plain click - no text selected, no link followed - moves the focus here.
-        if self.in_other_pane(|this| this.output_mouse_up(ev, cx)).unwrap_or(false) {
+        let plain = self.in_other_pane(|this| this.output_mouse_up(ev, cx)).unwrap_or(false);
+        // A command link clicked here goes to this pane's world, the focus staying put.
+        self.send_clicked_link(cx);
+        if plain {
             self.split_focus_swap(cx);
         }
     }

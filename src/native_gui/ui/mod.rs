@@ -12,11 +12,13 @@ pub mod emoji;
 mod find;
 mod follow;
 pub mod fonts;
+mod gamepic;
 pub mod ink;
 mod input_view;
 mod keep;
 mod keymap;
 mod kit;
+mod links;
 mod map;
 mod native_spell;
 mod opacity;
@@ -59,7 +61,6 @@ use crate::native_gui::core::keys::{Keys, Resolved};
 use crate::native_gui::core::session::Session;
 use crate::native_gui::core::decor::{ActionMatcher, DecorOptions, LineFacts, decorate};
 use crate::native_gui::core::style::{Palette, StyleOptions, StyledLine};
-use crate::native_gui::core::wrap::rows_in_columns;
 use crate::theme::ThemeColors;
 use chrome::{Chrome, Tokens};
 use fonts::Fonts;
@@ -255,6 +256,8 @@ pub struct ClayView {
     /// The other pane is being drawn or handled (`in_other_pane`): the focused pane's Find
     /// filter isn't applied to it.
     drawing_other_pane: bool,
+    /// The game's command links: link mode's choice, a click waiting to be sent (links.rs).
+    links: links::Links,
     /// Every keystroke in this window resumes a paused session (ui/activity.rs).
     _keys: Option<gpui::Subscription>,
 }
@@ -360,6 +363,7 @@ impl ClayView {
             split: None,
             split_size: Default::default(),
             drawing_other_pane: false,
+            links: Default::default(),
             _keys: None,
         };
         view._keys = Some(activity::watch_keys(cx.entity().downgrade(), window, cx));
@@ -386,17 +390,28 @@ impl ClayView {
             match e {
                 Effect::Changed => changed = true,
                 Effect::Event(msg) => match *msg {
-                    crate::websocket::WsMessage::PendingReleased { world_index, count } => {
-                        // Released by any interface: that world counts afresh, and shows as
-                        // many of its own.
-                        let mut released = Vec::new();
-                        if let Some(name) = self.session.core.worlds.get(world_index).map(|w| w.name.clone()) {
-                            let m = self.more.entry(name).or_default();
-                            m.caught_up();
-                            m.release(count);
-                            released = m.take_released();
+                    crate::websocket::WsMessage::PendingReleased { world_index, count, through_seq } => {
+                        // Released by any interface: that world counts afresh, and lets go of
+                        // its own held lines up to where the release ended - or, from an
+                        // older server, as many of them.
+                        match through_seq {
+                            Some(seq) => self.release_shown_through(world_index, seq),
+                            None => {
+                                let mut released = Vec::new();
+                                if let Some(name) = self.session.core.worlds.get(world_index).map(|w| w.name.clone()) {
+                                    let m = self.more.entry(name).or_default();
+                                    m.caught_up();
+                                    m.release(count);
+                                    released = m.take_released();
+                                }
+                                self.reveal_stamp(released);
+                            }
                         }
-                        self.reveal_stamp(released);
+                        changed = true;
+                    }
+                    // Another interface showed a world through a line (more.rs).
+                    crate::websocket::WsMessage::ShownThrough { world_index, seq } => {
+                        self.release_shown_through(world_index, seq);
                         changed = true;
                     }
                     ref m if self.surface_message(m, cx) => {}
@@ -549,7 +564,14 @@ impl ClayView {
         self.follow_other_pane();
         let current = self.session.core.current_world().map(|_| self.session.core.current);
         self.textdiv.note_worlds(&self.session.core.worlds);
+        // A real switch (not the first draw): the world left - when its view was at the
+        // bottom - and the world arrived at were shown down to their newest line drawn,
+        // told once the arrivals below are counted (more.rs).
+        let mut switched: Option<(Option<usize>, usize)> = None;
         if current != self.shown_world {
+            if let (Some(old), Some(new)) = (self.shown_world, current) {
+                switched = Some((self.scroll.borrow().at_bottom().then_some(old), new));
+            }
             if let Some(old) = self.shown_world.and_then(|i| self.session.core.worlds.get(i)) {
                 self.textdiv.leave(old);
             }
@@ -589,11 +611,11 @@ impl ClayView {
         // before they're laid out, since a held line never is.
         // Each world counts against the pane that shows it (`/split`), else the focused one.
         let wrap_columns = self.wrap_columns;
-        let budget = |(rows, cols): (usize, usize)| {
+        let budget = |(rows, cols, pic): (usize, usize, output::PicView)| {
             let cols = if wrap_columns > 0 { cols.min(wrap_columns) } else { cols };
-            (rows.saturating_sub(2), cols)
+            (rows.saturating_sub(2), cols, pic)
         };
-        let budgets: Vec<(usize, usize)> = self.session.core.worlds.iter().map(|w| budget(self.pane_view_for(&w.name))).collect();
+        let budgets: Vec<(usize, usize, output::PicView)> = self.session.core.worlds.iter().map(|w| budget(self.pane_view_for(&w.name))).collect();
         let (indent, show_tags) = (self.wrapspace, self.show_tags);
         let enabled = self.more_mode_enabled();
         // Every world's arrivals count for its own more-mode, on screen or not, as the
@@ -603,7 +625,7 @@ impl ClayView {
         let mut other_paused = false;
         let mut arrived_all: Vec<u64> = Vec::new();
         for (i, world) in self.session.core.worlds.iter().enumerate() {
-            let (threshold, cols) = budgets[i];
+            let (threshold, cols, pic_view) = budgets[i];
             let mut styler = Styler {
                 styled: &mut self.styled,
                 palette: &self.palette,
@@ -617,8 +639,9 @@ impl ClayView {
                 if line.is_hidden(show_tags) {
                     return 0;
                 }
+                // (A picture line by its picture's rows: 16 for one not here yet.)
                 let styled = styler.line(line);
-                rows_in_columns(&styled.text, &styled.breaks, cols, indent)
+                output::estimated_rows(&styled, cols, indent, pic_view)
             };
             let m = self.more.entry(world.name.clone()).or_default();
             // The Activity world never pauses: it is there to watch everything go by.
@@ -637,6 +660,14 @@ impl ClayView {
         }
         // Shown at once: the text-reveal effect types them on from now.
         self.reveal_stamp(arrived_all);
+        if let Some((left, arrived)) = switched {
+            if let Some(left) = left.filter(|&l| l != arrived) {
+                let seq = self.newest_drawn_seq(left);
+                self.report_shown(left, seq);
+            }
+            let seq = self.newest_drawn_seq(arrived);
+            self.report_shown(arrived, seq);
+        }
         // Back at the bottom with nothing held: output flows again.
         if self.scroll.borrow().at_bottom() && self.pending_total() == 0 {
             self.more_mut().paused = false;
@@ -706,6 +737,38 @@ impl ClayView {
         Some(output::RevealSnapshot { reveal, anchors })
     }
 
+    /// Some interface showed world `index` through `seq`: this window lets go of its own
+    /// held lines of it up to there (more.rs).
+    fn release_shown_through(&mut self, index: usize, seq: u64) {
+        let Some(world) = self.session.core.worlds.get(index) else { return };
+        let newest = world.lines.iter().rev().find_map(|l| l.seq);
+        let m = self.more.entry(world.name.clone()).or_default();
+        m.release_through(seq, newest);
+        let released = m.take_released();
+        self.reveal_stamp(released);
+    }
+
+    /// This window showed world `index` through `seq` (a release here, a switch): the
+    /// server tells every other interface, which lets go of its own held lines up to
+    /// there - when the mark moves.
+    pub(super) fn report_shown(&mut self, index: usize, seq: Option<u64>) {
+        let (Some(seq), Some(name)) = (seq, self.session.core.worlds.get(index).map(|w| w.name.clone())) else { return };
+        if self.more.entry(name).or_default().note_shown(seq) {
+            let fx = self.session.core.shown_through(index, seq);
+            // Only the Send matters; the session sends it (or hands it to the leader).
+            let _ = self.session.apply(fx);
+        }
+    }
+
+    /// The newest line this window draws of world `index` (up to its first held line).
+    fn newest_drawn_seq(&self, index: usize) -> Option<u64> {
+        let world = self.session.core.worlds.get(index)?;
+        match self.more.get(&world.name) {
+            Some(m) => m.newest_drawn_seq(world),
+            None => world.lines.iter().rev().find_map(|l| l.seq),
+        }
+    }
+
     /// The shown world's more-mode state, if it has had any arrivals yet.
     fn more(&self) -> Option<&MoreMode> {
         self.session.core.current_world().and_then(|w| self.more.get(&w.name))
@@ -730,6 +793,12 @@ impl ClayView {
         self.session.core.settings.as_ref().is_some_and(|s| s.more_mode_enabled)
     }
 
+    /// How text that is not a world's output is styled (a shell's screen, the prompt): as
+    /// output is, but nothing in it is one of the game's links.
+    pub(super) fn unlinked_style(&self) -> StyleOptions {
+        StyleOptions { link_key: 0, ..self.style.clone() }
+    }
+
     /// Lines will style differently from now on.
     fn restyle(&mut self) {
         self.style_epoch += 1;
@@ -738,6 +807,13 @@ impl ClayView {
 
     /// A keystroke, resolved as every Clay client resolves it.
     fn key_down(&mut self, ks: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let handled = self.key_resolved(ks, window, cx);
+        // "This key left link mode" was this key's alone (links.rs).
+        self.link_mode_key_ends();
+        handled
+    }
+
+    fn key_resolved(&mut self, ks: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Any key closes the right-click menu (as the GUI's does); Escape closes the
         // Debug Selection dialog.
         if self.select.menu.take().is_some() | self.input.menu.take().is_some() {
@@ -784,6 +860,12 @@ impl ClayView {
             return true;
         }
         let Some((code, mods)) = keymap::console_key(ks) else { return false };
+        // Link mode (links.rs) has the keys first: Tab and the arrows step, Enter sends,
+        // anything else leaves and goes on as itself.
+        self.link_mode_key_starts();
+        if self.links.mode.is_some() && self.link_mode_key(code, mods, cx) {
+            return true;
+        }
         // A walk (src/map) stops on a bare Escape, which then goes on to do what it always
         // does (TF's meta key), as in the console.
         if code == crossterm::event::KeyCode::Esc && mods.is_empty() {
@@ -1032,6 +1114,12 @@ impl ClayView {
             self.chrome.tokens = tokens;
         }
         self.chrome.clock = chrome::clock_text(&s.clock_format);
+        // The server's link key (it comes with each InitialState, which brings this here):
+        // a new one makes other marks links, so every line is styled again.
+        if self.style.link_key != self.session.core.server_link_key {
+            self.style.link_key = self.session.core.server_link_key;
+            restyle = true;
+        }
         let offset = s.color_offset_percent as u32;
         if offset != self.style.color_offset_percent || s.show_tags != self.show_tags {
             self.style.color_offset_percent = offset;
@@ -1071,20 +1159,30 @@ impl ClayView {
         use std::hash::{Hash, Hasher};
         const SHELL_ID_BASE: u64 = 0xE000_0000_0000_0000;
         let screen = self.session.core.current_world()?.shell.as_ref()?;
+        // A terminal's text is a program's, never the game's: no link marks in it.
+        let style = self.unlinked_style();
+        // A frozen screen taller than the view (Hide Input gave the rows back when its shell
+        // exited) shows as far down as its cursor, under the exit note
+        // (`ShellScreen::first_shown_row`); a live one is the view's own size.
+        let view_rows = self.scroll.borrow().view_rows.max(1);
+        let first = screen.first_shown_row(view_rows.min(u16::MAX as usize) as u16) as usize;
+        let shown = if screen.live { usize::MAX } else { view_rows };
         let lines = screen
             .lines
             .iter()
             .enumerate()
+            .skip(first)
+            .take(shown)
             .map(|(row, text)| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 text.hash(&mut h);
                 let id = SHELL_ID_BASE | ((row as u64) << 32) | (h.finish() & 0xffff_ffff);
-                (id, Arc::new(crate::native_gui::core::style::style_line(text, &self.palette, &self.style)))
+                (id, Arc::new(crate::native_gui::core::style::style_line(text, &self.palette, &style)))
             })
             .collect();
         let c = &screen.cursor;
-        let cursor = (c.visible && (c.row as usize) < screen.lines.len())
-            .then_some(output::ShellCursor { col: c.col, row: c.row, shape: c.shape, color: self.palette.fg });
+        let cursor = (c.visible && (c.row as usize) < screen.lines.len() && (c.row as usize) >= first)
+            .then_some(output::ShellCursor { col: c.col, row: c.row - first as u16, shape: c.shape, color: self.palette.fg });
         Some((lines, cursor))
     }
 
@@ -1226,6 +1324,11 @@ impl ClayView {
             // Nothing lays the output out here, so the pane is measured for it.
             return self.splash().child(output::view_probe(self.scroll.clone(), self.text_size(), self.fonts.clone())).into_any_element();
         }
+        // The last layout found the mouse on another link than the one lit (text scrolled
+        // under it): that one now.
+        if let Some(now) = self.scroll.borrow_mut().take_hover() {
+            self.select.hover_link = now;
+        }
         // A shell world draws its grid with no wrapping and the real cursor; an
         // ordinary world draws its (wrapped, selectable) lines.
         let shell = self.shell_output();
@@ -1258,6 +1361,7 @@ impl ClayView {
             selection: self.selection_ranges(),
             selection_bg: [self.theme.selection_bg.r, self.theme.selection_bg.g, self.theme.selection_bg.b],
             hover_link: self.select.hover_link.clone(),
+            chosen_link: self.chosen_link(),
             bar_thumb: self.chrome.tokens.muted,
             bar_thumb_hot: self.chrome.tokens.fg2,
             bar_hot: self.select.bar_hot(),
@@ -1276,11 +1380,20 @@ impl ClayView {
             .a11y_synthetic_children(move |b| a11y::add_review_lines(b, review))
             .size_full()
             .map(|d| if bar { d.cursor_default() } else if link { d.cursor_pointer() } else { d.cursor_text() })
-            // Off the output (the bar is on its edge): the bar is no longer lit.
-            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
-                if !*hovered && this.select.bar_hover {
+            // Off the output (the bar is on its edge): the bar is no longer lit, and no
+            // link of this pane's is under the mouse (its panel goes with it).
+            .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                if *hovered {
+                    return;
+                }
+                if this.select.bar_hover {
                     this.select.bar_hover = false;
                     cx.notify();
+                }
+                if other {
+                    this.in_other_pane(|this| this.output_unhover(cx));
+                } else {
+                    this.output_unhover(cx);
                 }
             }))
             .when(!other, |d| {
@@ -1289,6 +1402,7 @@ impl ClayView {
                     .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| this.output_mouse_move(ev, cx)))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _w, cx| {
                         this.output_mouse_up(ev, cx);
+                        this.send_clicked_link(cx);
                     }))
             })
             // The other pane of a split: its own selection, links and wheel; a plain click
@@ -1304,6 +1418,8 @@ impl ClayView {
                     }))
             })
             .child(output_view(snapshot))
+            // What a command link sends, beside it (links.rs).
+            .children(self.link_panel())
             .into_any_element()
     }
 
@@ -1360,6 +1476,14 @@ impl ClayView {
             }
         }
         self.session.core.set_pinned(&pinned);
+    }
+
+    /// Hide Input (main.rs `App::console_hides_chrome`): the world on screen is a live shell
+    /// world with it on and the output is not split, so the window draws no status bar and
+    /// no input bar, and the output (the terminal) takes their rows. Keys reach the shell
+    /// from the root view as before; an input method has `ime_without_input`'s handler.
+    pub(super) fn hides_chrome(&self) -> bool {
+        self.split.is_none() && self.session.core.current_hides_input()
     }
 
     fn report_view(&mut self) {
@@ -1491,6 +1615,7 @@ impl Render for ClayView {
             crate::crashlog::set_context("new_indicator", crate::NewIndicator::from_wire(&s.new_indicator, s.new_line_indicator).name().to_string());
         }
         self.run_later(window, cx);
+        self.link_mode_follows_world();
         self.report_view();
         self.report_pinned();
         self.ask_history();
@@ -1551,12 +1676,16 @@ impl Render for ClayView {
         let map_pane = if grep { None } else { self.map_pane(window, cx) };
         // The status bar is the bottom pane's: the other pane's while a split's top pane has
         // the focus, grey then.
-        let status_bar = (!grep).then(|| match self.split.as_ref().map(|p| p.on_top) {
+        let hides_chrome = self.hides_chrome();
+        let status_bar = (!grep && !hides_chrome).then(|| match self.split.as_ref().map(|p| p.on_top) {
             Some(false) => self.in_other_pane(|this| this.status_bar(false, window, cx)).unwrap_or_else(|| self.status_bar(true, window, cx)),
             _ => self.status_bar(true, window, cx),
         });
-        let show_input = !grep && !matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_));
+        let show_input = !grep && !hides_chrome && !matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_));
         let input_bar = show_input.then(|| self.input_bar(window, cx));
+        // With no input field painted there would be no input handler at all this frame
+        // (GPUI keeps the ones registered while painting), so no IME: one more, here.
+        let ime = hides_chrome.then(|| self.ime_without_input(cx));
         let context_menu = self.context_menu(cx);
         let find_popups = self.find_popups(window, cx);
         let input_menu = self.input_menu(cx);
@@ -1649,6 +1778,7 @@ impl Render for ClayView {
             .children(icon_bar)
             .children(status_bar)
             .children(input_bar)
+            .children(ime)
             .children(self.sr_announcer(window))
             .children(find_popups)
             .children(context_menu)

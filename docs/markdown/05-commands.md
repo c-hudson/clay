@@ -52,6 +52,29 @@ panes in the GUI and the web client, belongs to that program (each console, GUI 
 browser page has its own), and the next `/split` opens at it again; until then the panes
 are half and half. It survives `/reload`.
 
+### /links
+Link mode: choose a link with the keyboard. A Pueblo game (see **Pueblo** in the Telnet
+chapter) marks text as links, and a command link sends the game a command when it is
+used. In the GUI, the web client and the Android app you click or tap one; on the console,
+where the mouse belongs to the terminal, you use link mode. It works in every interface.
+
+```
+/links            # choose the lowest command link on screen (the key: Esc-k)
+```
+
+| Key | What it does |
+|---|---|
+| Tab, Right, Down | The next link (after the last, the first) |
+| Shift+Tab, Left, Up | The link before |
+| Enter | Send the link's command to the world, and leave |
+| Esc, or Esc-k again | Leave without sending |
+| Any other key | Leave, and the key does what it always does |
+
+The chosen link is drawn reversed, and a box shows which link it is (`Link 2/5`), the
+command it sends and the game's hint for it. When no command link is on screen, `/links`
+says so. A link that has scrolled away is not sent. From an action, a macro or a TF key
+binding, `/links` runs in the interface that ran it.
+
 ### /map
 Show or hide the map of the world, and walk to a room on it (see **The Map**).
 

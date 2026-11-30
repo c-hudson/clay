@@ -818,7 +818,7 @@ fn check_state_changes(
                 WsMessage::PendingLinesUpdate { world_index, count } => {
                     events.push(TestEvent::WsBroadcastPending(world_index, count));
                 }
-                WsMessage::PendingReleased { world_index, count } => {
+                WsMessage::PendingReleased { world_index, count, .. } => {
                     events.push(TestEvent::WsBroadcastReleased(world_index, count));
                 }
                 WsMessage::UnseenCleared { world_index } => {

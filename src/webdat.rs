@@ -219,6 +219,8 @@ impl WebDat {
         ws.mcp_enabled = self.mcp_enabled;
         ws.mccp2_enabled = self.mccp2_enabled;
         ws.status_panel = false;
+        // Pueblo is not offered to a visitor (as GMCP is not).
+        ws.pueblo_enabled = false;
         app.worlds.retain(|w| w.is_activity);
         app.worlds.insert(0, world);
     }
@@ -339,6 +341,7 @@ mod tests {
         assert!(ws.world_type.is_mud());
         assert!(ws.has_connection_settings());
         assert!(!ws.status_panel);
+        assert!(!ws.pueblo_enabled);
         assert_eq!(ws.keep_alive_type, KeepAliveType::Nop);
         assert!(ws.msp_enabled && ws.mcp_enabled && ws.mccp2_enabled);
         assert_eq!(ws.prompt_wait_ms, 1000);

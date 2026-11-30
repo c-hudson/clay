@@ -637,9 +637,17 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
         if !world.settings.status_panel {
             writeln!(file, "status_panel=false")?;
         }
+        // Edit World's Pueblo: default `true`, same convention.
+        if !world.settings.pueblo_enabled {
+            writeln!(file, "pueblo_enabled=false")?;
+        }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
             writeln!(file, "hidden=true")?;
+        }
+        // Hide Input, a shell world's (written only when on).
+        if world.settings.hide_input {
+            writeln!(file, "hide_input=true")?;
         }
         // Job 15 (plan Phase 4): same convention - default is `true`.
         if !world.settings.mcp_enabled {
@@ -1376,7 +1384,9 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         "mcp_enabled" => world.settings.mcp_enabled = value == "true",
                         "mccp2_enabled" => world.settings.mccp2_enabled = value == "true",
                         "status_panel" => world.settings.status_panel = value == "true",
+                        "pueblo_enabled" => world.settings.pueblo_enabled = value == "true",
                         "hidden" => world.settings.hidden = value == "true",
+                        "hide_input" => world.settings.hide_input = value == "true",
                         "prompt_wait_ms" => {
                             world.settings.prompt_wait_ms =
                                 value.parse().unwrap_or(crate::DEFAULT_PROMPT_WAIT_MS);
@@ -1782,6 +1792,8 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     }
     writeln!(file, "announce_screen_reader={}", app.settings.announce_screen_reader)?;
     writeln!(file, "status_panel={}", app.settings.status_panel)?;
+    // The link marks in the lines kept below carry this key (src/linkmark.rs).
+    writeln!(file, "link_key={}", app.link_key)?;
     writeln!(file, "update_newest={}", app.settings.update_newest)?;
     writeln!(file, "icon_bar={}", app.settings.icon_bar.name())?;
     for (key, place) in &app.settings.icon_bar_profiles {
@@ -2067,6 +2079,13 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
             // serializes to a tiny, harmless `{...}` literal.
             writeln!(file, "mcp_json={}", json)?;
         }
+        // The Pueblo state, for the reason MCP's is kept: the connection stays and the
+        // game has already switched it. Only when there is something to keep.
+        if world.pueblo != crate::pueblo::PuebloState::default() {
+            if let Ok(json) = serde_json::to_string(&world.pueblo) {
+                writeln!(file, "pueblo_json={}", json)?;
+            }
+        }
         if world.settings.log_enabled {
             writeln!(file, "log_enabled=true")?;
         }
@@ -2081,9 +2100,17 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
         if !world.settings.status_panel {
             writeln!(file, "status_panel=false")?;
         }
+        // Edit World's Pueblo: default `true`, same convention.
+        if !world.settings.pueblo_enabled {
+            writeln!(file, "pueblo_enabled=false")?;
+        }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
             writeln!(file, "hidden=true")?;
+        }
+        // Hide Input, a shell world's (written only when on).
+        if world.settings.hide_input {
+            writeln!(file, "hide_input=true")?;
         }
         // Job 15 (plan Phase 4): same convention as msp_enabled above.
         if !world.settings.mcp_enabled {
@@ -2422,6 +2449,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
         /// than overwrite it with an empty one.
         stats: Option<stats::WorldStats>,
         mcp: Option<mcp::McpState>,
+        pueblo: Option<crate::pueblo::PuebloState>,
         info_diag: Option<crate::protocol_state::SavedDiag>,
         map_here: Option<String>,
         map_walk: Option<crate::map::walk::KeptWalk>,
@@ -2531,6 +2559,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                         mssp_values: std::collections::HashMap::new(),
                         stats: None,
                         mcp: None,
+                        pueblo: None,
                         info_diag: None,
                         map_here: None,
                         map_walk: None,
@@ -2875,6 +2904,11 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                         crate::telnet::set_announce_screen_reader(app.settings.announce_screen_reader);
                     }
                     "status_panel" => app.settings.status_panel = value == "true",
+                    "link_key" => {
+                        if let Ok(key) = value.parse::<u64>() {
+                            app.link_key = key;
+                        }
+                    }
                     "update_newest" => app.settings.update_newest = value == "true",
                     "icon_bar" => {
                         app.settings.icon_bar = crate::IconBarMode::from_name(value);
@@ -3000,7 +3034,9 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             "mcp_enabled" => tw.settings.mcp_enabled = value == "true",
                             "mccp2_enabled" => tw.settings.mccp2_enabled = value == "true",
                             "status_panel" => tw.settings.status_panel = value == "true",
+                            "pueblo_enabled" => tw.settings.pueblo_enabled = value == "true",
                             "hidden" => tw.settings.hidden = value == "true",
+                            "hide_input" => tw.settings.hide_input = value == "true",
                             "prompt_wait_ms" => {
                                 tw.settings.prompt_wait_ms =
                                     value.parse().unwrap_or(crate::DEFAULT_PROMPT_WAIT_MS);
@@ -3081,6 +3117,9 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                                 if let Ok(m) = serde_json::from_str::<mcp::McpState>(value) {
                                     tw.mcp = Some(m);
                                 }
+                            }
+                            "pueblo_json" => {
+                                tw.pueblo = serde_json::from_str(value).ok();
                             }
                             "protocol_diag" => {
                                 tw.info_diag = serde_json::from_str(value).ok();
@@ -3293,6 +3332,9 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
         }
         if let Some(mcp) = tw.mcp {
             world.mcp = mcp;
+        }
+        if let Some(pueblo) = tw.pueblo {
+            world.pueblo = pueblo;
         }
         if let Some(saved) = tw.info_diag {
             world.connected_at = world.protocol.restore_diag(saved);
@@ -3570,7 +3612,9 @@ mod tests {
             auto_reconnect_on_web: true,                   // default: false
             msp_enabled: false,                            // default: true
             status_panel: false,                           // default: true
+            pueblo_enabled: false,                         // default: true
             hidden: true,                                  // default: false
+            hide_input: true,                              // default: false
             mcp_enabled: false,                            // default: true
             mccp2_enabled: false,                          // default: true
             prompt_wait_ms: 2500,                          // default: 1000
@@ -3695,7 +3739,9 @@ mod tests {
         assert_eq!(a.auto_reconnect_on_web, b.auto_reconnect_on_web, "{context}: auto_reconnect_on_web");
         assert_eq!(a.msp_enabled, b.msp_enabled, "{context}: msp_enabled");
         assert_eq!(a.status_panel, b.status_panel, "{context}: status_panel");
+        assert_eq!(a.pueblo_enabled, b.pueblo_enabled, "{context}: pueblo_enabled");
         assert_eq!(a.hidden, b.hidden, "{context}: hidden");
+        assert_eq!(a.hide_input, b.hide_input, "{context}: hide_input");
         assert_eq!(a.mcp_enabled, b.mcp_enabled, "{context}: mcp_enabled");
         assert_eq!(a.mccp2_enabled, b.mccp2_enabled, "{context}: mccp2_enabled");
         assert_eq!(a.prompt_wait_ms, b.prompt_wait_ms, "{context}: prompt_wait_ms");
@@ -3861,6 +3907,29 @@ mod tests {
             reloaded.settings.url_shorteners, app.settings.url_shorteners,
             "url_shorteners must survive a hot reload"
         );
+    }
+
+    /// A shell world's Hide and Hide Input survive a /reload, which reads only the reload
+    /// state: lost there, the terminal would get its input area back after every reload.
+    #[test]
+    fn test_shell_world_hide_switches_survive_reload_state_roundtrip() {
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("shell"));
+        app.worlds[0].settings.world_type = crate::WorldType::Shell;
+        app.worlds[0].settings.hidden = true;
+        app.worlds[0].settings.hide_input = true;
+
+        let mut buf: Vec<u8> = Vec::new();
+        save_reload_state_to(&app, &mut buf).expect("save_reload_state_to failed");
+        let content = String::from_utf8(buf).expect("reload state is valid UTF-8");
+        assert!(content.contains("hide_input=true"), "reload state must carry hide_input, got:\n{content}");
+
+        let mut reloaded = App::new();
+        load_reload_state_from_str(&mut reloaded, &content).expect("load_reload_state_from_str failed");
+        let world = reloaded.worlds.iter().find(|w| w.name == "shell").expect("the shell world came back");
+        assert!(world.settings.hidden, "Hide must survive a reload");
+        assert!(world.settings.hide_input, "Hide Input must survive a reload");
     }
 
     // ------------------------------------------------------------------
@@ -4303,6 +4372,7 @@ mod tests {
             "discord".to_string(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), "Guild".to_string(), "#dev".to_string(), String::new(),
             Some(chat), None, None, None, None, None, None,
+            None, None,
         );
         let s = &app.worlds[0].settings;
         assert_eq!(s.discord_channel, "#dev");
@@ -5125,6 +5195,7 @@ pattern=foo
         assert_ne!(non_default.auto_reconnect_on_web, default.auto_reconnect_on_web, "auto_reconnect_on_web should differ");
         assert_ne!(non_default.msp_enabled, default.msp_enabled, "msp_enabled should differ");
         assert_ne!(non_default.status_panel, default.status_panel, "status_panel should differ");
+        assert_ne!(non_default.pueblo_enabled, default.pueblo_enabled, "pueblo_enabled should differ");
         assert_ne!(non_default.mcp_enabled, default.mcp_enabled, "mcp_enabled should differ");
         assert_ne!(non_default.mccp2_enabled, default.mccp2_enabled, "mccp2_enabled should differ");
         assert_ne!(non_default.prompt_wait_ms, default.prompt_wait_ms, "prompt_wait_ms should differ");

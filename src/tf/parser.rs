@@ -2157,9 +2157,17 @@ File search order (for relative paths):
 
 Use /exit to abort loading early.
 
+muddler's config file (~/.muddler, or any file whose first line is one
+of its records) is read for its worlds instead: each world Clay doesn't
+have is added, with its address, SSL, character, password, login type,
+encoding, keepalive command and logging, and saved. A world Clay
+already has under the name is kept as it is. Nothing else in the file
+is used. With -q only what was added, or could not be, is shown.
+
 Example:
   /load ~/.tf/init.tf
-  /load -q mylib.tf"#.to_string()
+  /load -q mylib.tf
+  /load ~/.muddler"#.to_string()
             )),
             "require" => TfCommandResult::Success(Some(
                 r#"/require [-q] filename
@@ -2413,7 +2421,7 @@ Clay:
   /reload  /version  /quit  /remote  /pause  /ban  /unban
   /flush  /dump  /note  /tag  /notify  /import  /window
   /font  /update  /dict  /urban  /translate  /url  /testmusic
-  /mssp  /msdp  /stats  /info  /chat  /split  /unsplit  /map  /say  /tts
+  /mssp  /msdp  /stats  /info  /chat  /split  /unsplit  /links  /map  /say  /tts
 Variables:
   /set  /unset  /let  /setenv  /listvar  /toggle  /export
 Expressions & Control Flow:
@@ -4590,7 +4598,7 @@ mod tests {
         const CLAY_NATIVE_ONLY: &[&str] = &[
             "actions", "chat", "dict", "dump", "flush", "font", "import", "info",
             "menu", "msdp", "mssp", "note", "notify", "pause", "reload", "remote", "server", "setup", "shell", "stats", "tag",
-            "map", "reach", "split", "testmusic", "tfgag", "tfhelp", "translate", "tts", "unban", "unsplit", "update",
+            "links", "map", "reach", "split", "testmusic", "tfgag", "tfhelp", "translate", "tts", "unban", "unsplit", "update",
             "urban", "url", "web", "window",
         ];
 

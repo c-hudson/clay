@@ -53,7 +53,8 @@ pub(crate) fn grep_regex(pattern: &str, use_regex: bool) -> String {
 /// spans days) `MM/DD HH:MM:SS:world  text`.
 pub(crate) fn grep_line(ts_secs: i64, dated: bool, world: &str, text: &str, strip_ansi: bool) -> String {
     let lt = local_time_from_epoch(ts_secs);
-    let text = if strip_ansi { strip_ansi_codes(text) } else { text.to_string() };
+    // A link mark is never printed: a terminal has no use for it.
+    let text = if strip_ansi { strip_ansi_codes(text) } else { crate::linkmark::strip(text).into_owned() };
     let date = if dated { format!("{:02}/{:02} ", lt.month, lt.day) } else { String::new() };
     format!("{date}{:02}:{:02}:{:02}:{world}  {text}", lt.hour, lt.minute, lt.second)
 }
@@ -1013,10 +1014,13 @@ async fn reconnect_once(
 /// console's worlds, settings and view become the server's again. What belongs to the
 /// console - the input line, its history, an open editor - stays.
 fn apply_initial_state(app: &mut App, msg: WsMessage, ws_tx: &mpsc::UnboundedSender<WsMessage>, version_mismatch_shown: &mut bool) {
-    let WsMessage::InitialState { worlds, current_world_index, settings, splash_lines, actions, server_version, server_version_detail, tf_status, expand_line, picture_upload, history_on_demand, other_views, map, info_report, shell_worlds, .. } = msg else {
+    let WsMessage::InitialState { worlds, current_world_index, settings, splash_lines, actions, server_version, server_version_detail, tf_status, expand_line, picture_upload, history_on_demand, other_views, map, info_report, shell_worlds, link_key, shown_through, .. } = msg else {
         return;
     };
+    app.server_shown_through = shown_through;
     app.server_info_report = info_report;
+    // The server's key: its lines' link marks are links here too (src/linkmark.rs).
+    app.link_key = link_key;
     app.server_shell_worlds = shell_worlds;
     // The map (src/map): the server has one; tell it this console's pane again.
     app.server_map = map;
@@ -1103,6 +1107,7 @@ fn apply_initial_state(app: &mut App, msg: WsMessage, ws_tx: &mpsc::UnboundedSen
         visible_lines,
         visible_columns: Some(width as usize),
         splits: true,
+        links: true,
     });
     // Mark the world we're displaying as seen. Only a world *switch* ever sends
     // MarkWorldSeen otherwise, so the world on screen at connect would keep its
@@ -1614,6 +1619,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                     visible_lines: view.0 as usize,
                     visible_columns: Some(view.1 as usize),
                     splits: true,
+                    links: true,
                 });
                 if split_changed || other.is_some() {
                     if let Some(msg) = app.remote_other_views() {
@@ -2445,7 +2451,7 @@ pub(crate) fn handle_remote_client_key(
                     if let Some(idx) = app.find_world(&name) {
                         let previous_idx = app.current_world_index;
                         app.current_world_index = idx;
-                        let _ = ws_tx.send(WsMessage::MarkWorldSeen { world_index: idx, previous_world_index: Some(previous_idx), other_views: None });
+                        app.send_remote_switch(ws_tx, idx, previous_idx, None);
                         if !app.worlds[idx].connected {
                             if app.worlds[idx].settings.has_connection_settings() {
                                 let _ = ws_tx.send(WsMessage::ConnectWorld { world_index: idx });
@@ -2866,7 +2872,12 @@ pub(crate) fn handle_remote_client_key(
                     app.worlds[idx].settings.login_command = settings.login_command.clone();
                     app.worlds[idx].settings.first_command = settings.first_command.clone();
                     app.worlds[idx].settings.status_panel = settings.status_panel;
+                    app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
                     app.worlds[idx].settings.hidden = settings.hidden;
+                    if app.worlds[idx].settings.hide_input != settings.hide_input {
+                        app.worlds[idx].settings.hide_input = settings.hide_input;
+                        app.needs_output_redraw = true;
+                    }
                     app.worlds[idx].settings.gmcp_packages = settings.gmcp_packages.clone();
                     let (ar_secs, ar_on_web) = crate::WorldSettings::parse_auto_reconnect(&settings.auto_reconnect_secs);
                     app.worlds[idx].settings.auto_reconnect_secs = ar_secs;
@@ -2913,7 +2924,9 @@ pub(crate) fn handle_remote_client_key(
                         keep_alive_gag_enabled: Some(settings.keep_alive_gag_enabled),
                         keep_alive_gag: Some(settings.keep_alive_gag),
                         status_panel: Some(settings.status_panel),
+                        pueblo_enabled: Some(settings.pueblo_enabled),
                         hidden: Some(settings.hidden),
+                        hide_input: Some(settings.hide_input),
                         login_command: Some(settings.login_command),
                         first_command: Some(settings.first_command),
                     });
@@ -2987,6 +3000,22 @@ pub(crate) fn handle_remote_client_key(
     if app.filter_popup.visible {
         handle_remote_filter_popup_key(app, key);
         return false;
+    }
+
+    // Link mode (src/linkmode.rs): the keys are the main console's; Enter's command goes to
+    // the server, which sends it to the world as text (`LinkSend`).
+    app.link_mode_esc = app.link_mode_esc.saturating_sub(1);
+    if app.link_mode.is_some() {
+        match crate::linkmode::link_mode_key(app, &key) {
+            crate::linkmode::LinkKey::Consumed => return false,
+            crate::linkmode::LinkKey::Send { world, command } => {
+                if app.link_key != 0 {
+                    let _ = ws_tx.send(WsMessage::LinkSend { world_index: world, command });
+                }
+                return false;
+            }
+            crate::linkmode::LinkKey::PassOn => {}
+        }
     }
 
     // Ctrl+V literal next: insert next character literally
@@ -3218,6 +3247,8 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
                 app.add_output(&msg);
             }
         }
+        // Link mode is this console's own, typed or sent back by the server.
+        Command::Links => app.toggle_link_mode(),
         Command::Font => app.add_output("Font settings are available in the web and GUI interfaces."),
         Command::Setup => app.open_setup_popup_new(),
         Command::Web => app.open_web_popup_new(),
@@ -3235,7 +3266,7 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
                 // Already shown (the server's WorldSwitched moved this console and marked
                 // it seen): no second claim for the same world.
                 if previous_idx != idx {
-                    let _ = ws_tx.send(WsMessage::MarkWorldSeen { world_index: idx, previous_world_index: Some(previous_idx), other_views: None });
+                    app.send_remote_switch(ws_tx, idx, previous_idx, None);
                 }
                 // From the server, it has connected the world already if it could.
                 if !from_server && !app.worlds[idx].connected {
@@ -3693,7 +3724,7 @@ pub(crate) fn dispatch_remote_action(
             let left = app.current_world_index;
             if app.split_swap_focus() && app.current_world_index != left {
                 let others = app.server_takes_other_views.then(|| vec![left]);
-                let _ = ws_tx.send(WsMessage::MarkWorldSeen { world_index: app.current_world_index, previous_world_index: Some(left), other_views: others });
+                app.send_remote_switch(ws_tx, app.current_world_index, left, others);
             }
         }
         "world_socket_prev" => {
@@ -3814,6 +3845,7 @@ pub(crate) fn dispatch_remote_action(
         "emoji_picker" => {
             app.open_emoji_popup();
         }
+        "link_mode" => app.toggle_link_mode(),
         _ => {}
     }
     // TF-parity plan Job 20 (P2.4): same auto-clear rule as

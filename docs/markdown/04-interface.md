@@ -170,6 +170,13 @@ When a lot of output arrives at once, Clay pauses to let you read. The separator
 - Shows `More: XXXX` in the separator bar
 - Counts lines waiting to be displayed
 
+**Several interfaces at once.** Each interface pauses at its own screen's height, but
+output you have read on one counts as read on all of them. Page through a world on the
+phone, a GUI or the console, or switch to it and see it all on one screen, and every other
+interface shows that world down to the same line, with no `More` for what you've read.
+Output that only scrolls by on a screen you're watching, without a switch or a page,
+doesn't count: Clay can't tell whether anyone is looking at a console left running.
+
 ## Scrollback Navigation
 
 Use PageUp/PageDown to scroll through output history:

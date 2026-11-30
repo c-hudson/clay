@@ -93,7 +93,8 @@ pub fn set_repaint(tx: mpsc::UnboundedSender<()>) {
     *REPAINT.lock().unwrap() = Some(tx);
 }
 
-fn repaint() {
+/// Draw again (also a game's picture arriving: gamepic.rs).
+pub(super) fn repaint() {
     if let Some(tx) = REPAINT.lock().unwrap().as_ref() {
         let _ = tx.unbounded_send(());
     }

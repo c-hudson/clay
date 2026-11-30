@@ -260,6 +260,19 @@ mod tests {
         assert!(s.tick().is_empty(), "the leader's clock keeps the connection");
     }
 
+    /// A click on a command link in a `/window` (links.rs): the follower has no connection,
+    /// so its `LinkSend` waits for its leader to send, as a typed line does.
+    #[test]
+    fn a_followers_link_goes_through_its_leader() {
+        let mut s = follower();
+        let msg = WsMessage::LinkSend { world_index: 1, command: "goto #4".into() };
+        assert!(!is_upkeep(&msg));
+        let rest = s.apply(vec![Effect::Send(Box::new(msg))]);
+        assert!(rest.is_empty());
+        let out = s.take_outbox();
+        assert!(matches!(out.as_slice(), [WsMessage::LinkSend { world_index: 1, command }] if command == "goto #4"), "{out:?}");
+    }
+
     #[test]
     fn a_followers_restart_is_its_leaders_to_do() {
         let mut s = follower();

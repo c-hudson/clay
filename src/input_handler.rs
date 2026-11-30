@@ -1162,8 +1162,10 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     app.worlds[idx].settings.login_command = settings.login_command;
                     app.worlds[idx].settings.first_command = settings.first_command;
                     app.worlds[idx].settings.status_panel = settings.status_panel;
+                    app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
                     // Hide, a shell world's, after its type (set above).
                     app.set_world_hidden(idx, settings.hidden);
+                    app.set_world_hide_input(idx, settings.hide_input);
                     app.worlds[idx].settings.gmcp_packages = settings.gmcp_packages;
                     let (ar_secs, ar_on_web) = crate::WorldSettings::parse_auto_reconnect(&settings.auto_reconnect_secs);
                     app.worlds[idx].settings.auto_reconnect_secs = ar_secs;
@@ -1337,6 +1339,22 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
     if app.search_popup.visible {
         handle_search_popup_key(app, key);
         return KeyAction::None;
+    }
+
+    // Link mode (src/linkmode.rs): Tab and the arrows move between the command links on
+    // screen, Enter sends the chosen one, anything else leaves.
+    app.link_mode_esc = app.link_mode_esc.saturating_sub(1);
+    if app.link_mode.is_some() {
+        match crate::linkmode::link_mode_key(app, &key) {
+            crate::linkmode::LinkKey::Consumed => return KeyAction::None,
+            crate::linkmode::LinkKey::Send { world, command } => {
+                if let Err(why) = app.send_link_command(world, &command) {
+                    app.add_output(why);
+                }
+                return KeyAction::None;
+            }
+            crate::linkmode::LinkKey::PassOn => {}
+        }
     }
 
     // A walk (src/map) stops on a bare Escape; the key goes on to do what it always does
@@ -1709,7 +1727,7 @@ pub(crate) fn perform_completion(app: &mut App) -> bool {
                 // Clay-specific commands
                 "/help", "/disconnect", "/dc", "/worlds", "/world", "/shell", "/connections", "/server",
                 "/setup", "/web", "/actions", "/reload", "/update", "/quit", "/gag",
-                "/testmusic", "/dump", "/edit", "/tag", "/menu", "/notify", "/split", "/unsplit", "/map", "/pause",
+                "/testmusic", "/dump", "/edit", "/tag", "/menu", "/notify", "/split", "/unsplit", "/links", "/map", "/pause",
                 // TF commands (now available with / prefix)
                 "/set", "/unset", "/let", "/echo", "/send", "/beep", "/quote",
                 "/expr", "/test", "/eval", "/if", "/elseif", "/else", "/endif",
@@ -2123,11 +2141,8 @@ fn dispatch_action_impl(action: &str, app: &mut App) -> Option<KeyAction> {
                 // so the broadcast (via the shared App::broadcast_released_lines) can never
                 // diverge from what was actually released - see that helper's doc comment.
                 let released_lines = app.current_world_mut().release_all_pending();
-                let released = released_lines.len();
                 app.broadcast_released_lines(world_idx, &released_lines, None); // console key
-                app.ws_broadcast(WsMessage::PendingReleased { world_index: world_idx, count: released });
-                app.ws_broadcast(WsMessage::PendingLinesUpdate { world_index: world_idx, count: 0 });
-                app.broadcast_activity();
+                app.announce_release(world_idx, &released_lines);
                 app.needs_output_redraw = true;
             } else if !app.current_world().is_at_bottom() {
                 app.current_world_mut().scroll_to_bottom();
@@ -2292,6 +2307,10 @@ fn dispatch_action_impl(action: &str, app: &mut App) -> Option<KeyAction> {
         }
         "emoji_picker" => {
             app.open_emoji_popup();
+            KeyAction::None
+        }
+        "link_mode" => {
+            app.toggle_link_mode();
             KeyAction::None
         }
 

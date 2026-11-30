@@ -257,6 +257,15 @@ impl World {
         self.settings.as_ref().is_some_and(|s| s.world_type == "shell" && s.hidden == Some(true))
     }
 
+    /// A live shell world with Hide Input on: main.rs `App::hides_input`'s copy (an older
+    /// server sends no `hide_input`: the input shows). While it is the world on screen and
+    /// the output is not split, the window draws no status bar and no input
+    /// (`ClayView::hides_chrome`).
+    pub fn hides_input(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| s.world_type == "shell" && s.hide_input == Some(true))
+            && self.shell.as_ref().is_some_and(|s| s.live)
+    }
+
     /// Where the next older lines come from: the oldest archive line once the buffer
     /// starts with some, else the oldest live line (with its time, for a server that has
     /// lost it).
@@ -395,6 +404,9 @@ pub struct ClientCore {
     /// The server takes `ResumeSession` (`InitialState.resume_session`): any use of a
     /// paused window resumes it, not only what it sends.
     server_resumes: bool,
+    /// The server takes `ShownThrough` (`InitialState.shown_through`): this window tells it
+    /// when it shows a world through a line (`shown_through`).
+    server_shown_through: bool,
     /// The server takes `RequestInfo` (`InitialState.info_report`): `/info` opens a window.
     pub server_info_report: bool,
     /// The server can run a shell world (`InitialState.shell_worlds`): the world editor
@@ -424,6 +436,9 @@ pub struct ClientCore {
     pub server_expands_line: bool,
     /// The server takes `PictureUpload` (`InitialState.picture_upload`): Import Picture.
     pub server_picture_upload: bool,
+    /// The server's `InitialState.link_key`: the number its link marks carry
+    /// (src/linkmark.rs), and what says it takes `LinkSend`. 0: no links (an older server).
+    pub server_link_key: u64,
     /// InitialState: the server is a clay_web page; it plays sound of its own; it answers
     /// Change Password (not clay_multi, whose password.dat is the operator's).
     pub server_web_front: bool,
@@ -489,6 +504,7 @@ impl ClientCore {
             paused: false,
             resume_asked: false,
             server_resumes: false,
+            server_shown_through: false,
             server_info_report: false,
             server_shell_worlds: true,
             splash_lines: Vec::new(),
@@ -503,6 +519,7 @@ impl ClientCore {
             server_takes_other_views: false,
             server_expands_line: false,
             server_picture_upload: false,
+            server_link_key: 0,
             server_web_front: false,
             server_sound: true,
             server_change_password: true,
@@ -850,8 +867,9 @@ impl ClientCore {
 
     fn send_view_state(&mut self) {
         if let Some((rows, cols)) = self.view {
-            // `splits`: this GUI splits its own output, so a server-run /split comes back.
-            self.send(WsMessage::UpdateViewState { world_index: self.current, visible_lines: rows, visible_columns: Some(cols), splits: true });
+            // `splits`, `links`: this GUI splits its own output and has its own link mode, so
+            // a /split or /links the server ran comes back.
+            self.send(WsMessage::UpdateViewState { world_index: self.current, visible_lines: rows, visible_columns: Some(cols), splits: true, links: true });
         }
     }
 
@@ -914,6 +932,11 @@ impl ClientCore {
     /// to it, src/shell).
     pub fn current_is_live_shell(&self) -> bool {
         self.worlds.get(self.current).and_then(|w| w.shell.as_ref()).is_some_and(|s| s.live)
+    }
+
+    /// True if the current world hides its input (`World::hides_input`).
+    pub fn current_hides_input(&self) -> bool {
+        self.worlds.get(self.current).is_some_and(World::hides_input)
     }
 
     /// Send a key to the current shell world's program.
@@ -1024,6 +1047,16 @@ impl ClientCore {
         self.take()
     }
 
+    /// This window showed `world` through `seq` (more-mode, `ui/more.rs`): it released held
+    /// lines, or switched to or away from the world. Every other interface lets go of its
+    /// own held lines up to there. Only to a server that takes it.
+    pub fn shown_through(&mut self, world: usize, seq: u64) -> Vec<Effect> {
+        if self.phase == Phase::Online && self.server_shown_through {
+            self.send(WsMessage::ShownThrough { world_index: world, seq });
+        }
+        self.take()
+    }
+
     /// Release `count` screen rows of the server's held output for `world` (0 = all),
     /// counting them released straight away as app.js does.
     pub fn release_pending(&mut self, world: usize, count: usize) -> Vec<Effect> {
@@ -1104,6 +1137,19 @@ impl ClientCore {
         if self.paused && self.server_resumes && !self.resume_asked && self.is_online() {
             self.resume_asked = true;
             self.send(WsMessage::ResumeSession);
+        }
+        self.take()
+    }
+
+    /// A click on a command link, or Enter on one in link mode: the server sends `command`
+    /// to that world as it is written. Only to a server that marks links (`server_link_key`):
+    /// an older one would close the connection on a message it doesn't know.
+    pub fn link_send(&mut self, world_index: usize, command: String) -> Vec<Effect> {
+        if self.server_link_key != 0 && self.is_online() {
+            if let Some(w) = self.worlds.get_mut(world_index) {
+                w.last_activity = Some(Instant::now());
+            }
+            self.send(WsMessage::LinkSend { world_index, command });
         }
         self.take()
     }
@@ -1312,8 +1358,9 @@ impl ClientCore {
                 self.set_status(Status::NeedLogin { multiuser: self.multiuser, error: None });
                 self.changed();
             }
-            WsMessage::InitialState { worlds, settings, current_world_index, your_display_id, actions, tf_status, splash_lines, other_views, expand_line, picture_upload, history_on_demand, server_version, server_version_detail, map, resume_session, info_report, shell_worlds, web_front, server_sound, change_password, .. } => {
+            WsMessage::InitialState { worlds, settings, current_world_index, your_display_id, actions, tf_status, splash_lines, other_views, expand_line, picture_upload, history_on_demand, server_version, server_version_detail, map, resume_session, info_report, shell_worlds, web_front, server_sound, change_password, link_key, shown_through, .. } => {
                 self.server_map = map;
+                self.server_link_key = link_key;
                 self.server_web_front = web_front;
                 self.server_sound = server_sound;
                 self.server_change_password = change_password;
@@ -1325,6 +1372,7 @@ impl ClientCore {
                 self.paused = false;
                 self.resume_asked = false;
                 self.server_resumes = resume_session;
+                self.server_shown_through = shown_through;
                 self.server_version_detail = crate::server_version_detail(&server_version_detail, &server_version);
                 self.server_takes_other_views = other_views;
                 self.server_expands_line = expand_line;
@@ -1381,14 +1429,17 @@ impl ClientCore {
                     }
                 }
             }
-            WsMessage::PendingReleased { world_index, count } => {
+            WsMessage::PendingReleased { world_index, count, through_seq } => {
                 // A gap-fill held back behind the backlog can go now.
                 if self.worlds.get(world_index).is_some_and(|w| w.gap_fill_pending) {
                     self.worlds[world_index].gap_fill_pending = false;
                     self.request_gap_fill(world_index, None, now);
                 }
-                self.out.push(Effect::Event(Box::new(WsMessage::PendingReleased { world_index, count })));
+                self.out.push(Effect::Event(Box::new(WsMessage::PendingReleased { world_index, count, through_seq })));
             }
+            // Another interface showed a world through a line: the window lets go of its own
+            // held lines up to there.
+            m @ WsMessage::ShownThrough { .. } => self.out.push(Effect::Event(Box::new(m))),
             WsMessage::Ping => self.send(WsMessage::Pong),
             WsMessage::Pong => {
                 if self.wake_deadline.take().is_some() {

@@ -7,8 +7,9 @@ the game; the game learns who they are from a **First Command** such as
 Clay command, no settings: the page is the game, with Clay's output, Find, Search
 History, Toggle Tags and an emoji picker around it.
 
-It is a build of its own, made by `build.sh` beside `clay` (`./clay_web`, or
-`./build.sh --only web`), never a release download, and it contains no shell worlds.
+It is a build of its own, made by `./build.sh --all` beside `clay` (`./clay_web`), or
+alone by `./build.sh --only web`. It is never a release download, a plain `./build.sh`
+does not build it, and it contains no shell worlds.
 
 ## Setting it up
 

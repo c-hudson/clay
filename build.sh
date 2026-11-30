@@ -4,10 +4,12 @@
 # Automatically detects available features and falls back gracefully.
 # The GUI it builds is the native one; the WebView GUI is built on Termux only.
 #
-# Usage: ./build.sh [--only clay|multi|web] [--no-shell-worlds]
+# Usage: ./build.sh [--all] [--only clay|multi|web] [--no-shell-worlds]
 #
-# Three binaries come out, copied to this directory (and kept out of git by .gitignore):
+# With no option it builds the standard Clay and nothing else (user request 2026-11-23),
+# copied to this directory (and kept out of git by .gitignore):
 #   ./clay        the client, with shell worlds (the one the releases ship)
+# --all builds the two servers after it as well:
 #   ./clay_multi  the multiuser server: every user a full Clay of their own
 #   ./clay_web    the web gateway: an anonymous page onto one MUD world
 # The two servers never contain shell worlds and are never a release asset. cargo names
@@ -21,10 +23,12 @@ set -e
 # --- Options ---
 WORLD_FEATURE="shell-worlds"
 ONLY=""
+ALL=false
 usage() {
-    echo "Usage: ./build.sh [--only clay|multi|web] [--no-shell-worlds]"
-    echo "  (no option)        build ./clay (with shell worlds), ./clay_multi and ./clay_web"
-    echo "  --only clay        build only ./clay"
+    echo "Usage: ./build.sh [--all] [--only clay|multi|web] [--no-shell-worlds]"
+    echo "  (no option)        build ./clay, the standard Clay (with shell worlds)"
+    echo "  --all              build ./clay, ./clay_multi and ./clay_web"
+    echo "  --only clay        build only ./clay (the same as no option)"
     echo "  --only multi       build only ./clay_multi (the multiuser server)"
     echo "  --only web         build only ./clay_web (the web gateway)"
     echo "  --multiuser        the same as --only multi"
@@ -35,6 +39,7 @@ while [ $# -gt 0 ]; do
         --only) shift; ONLY="$1" ;;
         --only=*) ONLY="${1#--only=}" ;;
         --multiuser) ONLY="multi" ;;
+        --all) ALL=true ;;
         --no-shell-worlds) WORLD_FEATURE="" ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1"; usage; exit 1 ;;
@@ -45,6 +50,11 @@ case "$ONLY" in
     ""|clay|multi|web) ;;
     *) echo "Unknown --only target: $ONLY (clay, multi or web)"; usage; exit 1 ;;
 esac
+if $ALL && [ -n "$ONLY" ]; then
+    echo "--all builds everything and --only builds one binary: give one of them"
+    usage
+    exit 1
+fi
 
 # The minimum is Cargo.toml's rust-version (read from it, so the two can't drift apart).
 REQUIRED_RUST_VERSION=$(grep -m1 '^rust-version' Cargo.toml 2>/dev/null | cut -d'"' -f2)
@@ -602,8 +612,8 @@ echo ""
 echo "Binary:   $BINARY_PATH ($SIZE)"
 echo "Features: $FEATURES"
 echo ""
-# The client's binary at ./clay too, beside the servers built below; $BINARY_PATH stays
-# the client as well (the servers build in their own target directory).
+# The client's binary at ./clay too, beside the servers --all builds below; $BINARY_PATH
+# stays the client as well (the servers build in their own target directory).
 install_binary "$BINARY_PATH" ./clay
 echo "Copied to ./clay"
 echo ""
@@ -623,8 +633,8 @@ if echo "$FEATURES" | grep -q "native-gui"; then
 fi
 echo ""
 
-# --- The servers, unless only the client was asked for ---
-if [ "$ONLY" = "" ]; then
+# --- The servers, only with --all ---
+if $ALL; then
     build_server clay_multi multiuser
     build_server clay_web web-front
     echo ""
@@ -632,5 +642,8 @@ if [ "$ONLY" = "" ]; then
     echo "  ./clay_multi"
     echo "Run the web gateway (the first world of ~/.clay/settings.dat):"
     echo "  ./clay_web"
+    echo ""
+else
+    echo "Not built: the servers ./clay_multi and ./clay_web (./build.sh --all, or --only multi|web)"
     echo ""
 fi

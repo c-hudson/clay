@@ -154,9 +154,10 @@ cargo build --release --features native-gui
 | `multiuser` | The multiuser server, the `clay_multi` binary (off by default; in no release build). Never together with `shell-worlds` or `web-front` |
 | `web-front` | The web gateway, the `clay_web` binary (off by default; in no release build). Never together with `shell-worlds` or `multiuser` |
 
-`build.sh` builds three binaries into the repository directory: `./clay` (with shell
-worlds), `./clay_multi` and `./clay_web`. `./build.sh --only clay|multi|web` builds one of
-them, and `./build.sh --no-shell-worlds` leaves shell worlds out of `./clay`. With cargo, a
+`build.sh` builds the standard Clay into the repository directory: `./clay` (with shell
+worlds). `./build.sh --all` builds the two servers after it as well, `./clay_multi` and
+`./clay_web`; `./build.sh --only multi` or `--only web` builds one server alone, and
+`./build.sh --no-shell-worlds` leaves shell worlds out of `./clay`. With cargo, a
 build that names `--no-default-features` must add `shell-worlds` back itself; the servers
 are `cargo build --release --no-default-features --features multiuser,ssh-transport` and
 `cargo build --release --no-default-features --features web-front,ssh-transport` (cargo

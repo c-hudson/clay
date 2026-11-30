@@ -24,6 +24,16 @@
 //! switch shows the world's own held state, and leaving a world counts afresh only when it
 //! holds nothing (`left`, the console's `switch_world`). app.js does the same. Before this
 //! a switch dropped the hold, so a backlog came out all at once.
+//!
+//! Kept in step with every other interface by position (`shown`): output read on one is
+//! read on all of them. The server's `ShownThrough` (and a release's
+//! `PendingReleased.through_seq`) says the newest line some interface has shown; this
+//! window lets go of its own held lines up to there (`release_through`) and holds none at
+//! or below it. Each hold is sized to its own window, and a release used to say only how
+//! many lines went, so a window holding more than the server kept the rest after they were
+//! paged through elsewhere (user report 2026-11-29). The window tells the server in turn
+//! (`ClayView::report_shown`): a release of its own held lines (`take_popped_seq`) and a
+//! switch (`newest_drawn_seq`).
 
 use std::collections::{HashSet, VecDeque};
 
@@ -32,8 +42,8 @@ use crate::native_gui::core::client::{Line, World};
 #[derive(Default)]
 pub struct MoreMode {
     pub paused: bool,
-    /// Held lines, oldest first, with the rows each takes.
-    held: VecDeque<(u64, usize)>,
+    /// Held lines, oldest first, with the rows each takes and its seq.
+    held: VecDeque<(u64, usize, Option<u64>)>,
     held_set: HashSet<u64>,
     /// Rows shown since the user last caught up.
     since_pause: usize,
@@ -46,6 +56,10 @@ pub struct MoreMode {
     /// (`ClayView::reveal_stamp`).
     arrived: Vec<u64>,
     released: Vec<u64>,
+    /// The newest line of the world some interface has shown (this window included).
+    shown: Option<u64>,
+    /// The newest seq let go of since `take_popped_seq`.
+    popped_seq: Option<u64>,
 }
 
 impl MoreMode {
@@ -96,7 +110,7 @@ impl MoreMode {
             // (released ones, from an older server, and this client's own notices),
             // aren't arrivals; with more-mode off, nothing is counted. Shown at once all
             // the same, unless they are history.
-            if !self.paused && (line.scrollback || line.seq.is_none() || !enabled) {
+            if !self.paused && (line.scrollback || line.seq.is_none() || !enabled || self.is_shown(line.seq)) {
                 if !line.scrollback {
                     self.arrived.push(line.id);
                 }
@@ -107,11 +121,11 @@ impl MoreMode {
                 continue;
             }
             if self.paused {
-                self.hold(line.id, cost);
+                self.hold(line.id, cost, line.seq);
             } else if self.since_pause > 0 && self.since_pause + cost > threshold.max(1) {
                 self.paused = true;
                 paused_now = true;
-                self.hold(line.id, cost);
+                self.hold(line.id, cost, line.seq);
             } else {
                 self.since_pause += cost;
                 self.arrived.push(line.id);
@@ -120,17 +134,70 @@ impl MoreMode {
         paused_now
     }
 
-    fn hold(&mut self, id: u64, rows: usize) {
+    fn hold(&mut self, id: u64, rows: usize, seq: Option<u64>) {
         if self.held_set.insert(id) {
-            self.held.push_back((id, rows));
+            self.held.push_back((id, rows, seq));
         }
     }
 
     fn pop(&mut self) -> Option<usize> {
-        let (id, rows) = self.held.pop_front()?;
+        let (id, rows, seq) = self.held.pop_front()?;
         self.held_set.remove(&id);
         self.released.push(id);
+        if seq > self.popped_seq {
+            self.popped_seq = seq;
+        }
         Some(rows)
+    }
+
+    /// Whether some interface has shown the line with this seq.
+    fn is_shown(&self, seq: Option<u64>) -> bool {
+        matches!((seq, self.shown), (Some(s), Some(m)) if s <= m)
+    }
+
+    /// The newest seq let go of since the last call (the user's release here: reported).
+    pub fn take_popped_seq(&mut self) -> Option<u64> {
+        self.popped_seq.take()
+    }
+
+    /// This window showed the world through `seq`: whether that is news (the mark moved),
+    /// to be told to the server.
+    pub fn note_shown(&mut self, seq: u64) -> bool {
+        if self.shown.is_some_and(|m| seq <= m) {
+            return false;
+        }
+        self.shown = Some(seq);
+        true
+    }
+
+    /// Some interface showed the world through `seq`: let go of every held line up to the
+    /// last one at or below it, oldest first. `newest` is the world's newest seq: when the
+    /// mark has reached it, the count starts afresh. Returns how many lines went.
+    pub fn release_through(&mut self, seq: u64, newest: Option<u64>) -> usize {
+        self.note_shown(seq);
+        let n = self.held.iter().rposition(|&(.., s)| self.is_shown(s)).map_or(0, |i| i + 1);
+        for _ in 0..n {
+            self.pop();
+        }
+        // Not this window's release: nothing to tell.
+        self.popped_seq = None;
+        if newest.is_none_or(|s| self.is_shown(Some(s))) {
+            self.since_pause = 0;
+        }
+        if n > 0 {
+            self.drained();
+        }
+        n
+    }
+
+    /// The newest seq this window draws of `world`: its newest line before the first held
+    /// one (`None`: none, or the held line isn't in the world).
+    pub fn newest_drawn_seq(&self, world: &World) -> Option<u64> {
+        let end = match self.held.front() {
+            Some(&(id, ..)) => world.lines.iter().position(|l| l.id == id)?,
+            None => world.lines.len(),
+        };
+        world.lines[..end].iter().rev().find_map(|l| l.seq)
     }
 
     /// The lines let through since the last call (`pop`), oldest first.
@@ -154,7 +221,7 @@ impl MoreMode {
     /// a line taller than the budget still comes out). Returns the rows shown.
     pub fn release_rows(&mut self, budget: usize) -> usize {
         let mut used = 0;
-        while let Some(&(_, rows)) = self.held.front() {
+        while let Some(&(_, rows, _)) = self.held.front() {
             if used > 0 && used + rows > budget {
                 break;
             }
@@ -424,5 +491,65 @@ mod tests {
         assert!(m.arrivals(&w, true, 4, &mut hidden));
         assert!(m.is_held(10) && !m.is_held(11) && m.is_held(12));
         assert_eq!(m.held(), 2);
+    }
+
+    /// Another interface showed the world through a line (user report 2026-11-29): this
+    /// window lets go of its held lines up to there, oldest first, and keeps the newer ones
+    /// held and paused; once the mark is the world's newest line, it counts afresh.
+    #[test]
+    fn released_through_a_line_shown_elsewhere() {
+        let mut w = World::default();
+        w.lines = (1..=2).map(line).collect();
+        let mut m = MoreMode::default();
+        m.reset(Some(&w));
+        w.lines.extend((3..=10).map(line));
+        assert!(m.arrivals(&w, true, 4, &mut one_row));
+        assert_eq!(m.held(), 4, "3..=6 shown, 7..=10 held");
+        assert_eq!(m.release_through(8, Some(10)), 2);
+        assert_eq!(m.take_released(), vec![7, 8]);
+        assert!(m.paused && m.held() == 2, "9 and 10 are still to be read here");
+        assert_eq!(m.take_popped_seq(), None, "not this window's release: nothing to tell");
+        assert_eq!(m.release_through(10, Some(10)), 2);
+        assert!(!m.paused && m.held() == 0);
+        // A mark older than what is held lets go of nothing.
+        assert_eq!(m.release_through(4, Some(10)), 0);
+    }
+
+    /// A line some interface has shown is never held or counted when it arrives.
+    #[test]
+    fn a_line_shown_elsewhere_is_never_held() {
+        let mut w = World::default();
+        w.lines = (1..=2).map(line).collect();
+        let mut m = MoreMode::default();
+        m.reset(Some(&w));
+        assert_eq!(m.release_through(8, Some(2)), 0);
+        w.lines.extend((3..=10).map(line));
+        assert!(!m.arrivals(&w, true, 4, &mut one_row), "3..=8 are read already: 9 and 10 fit");
+        assert_eq!(m.held(), 0);
+        assert_eq!(m.take_arrived(), (3..=10).collect::<Vec<_>>());
+        w.lines.extend((11..=14).map(line));
+        assert!(m.arrivals(&w, true, 4, &mut one_row), "counting goes on from the mark");
+        assert_eq!(m.held(), 2);
+    }
+
+    /// What this window tells: the newest line it let go of (a user's release), and on a
+    /// switch the newest line it draws - the one before its first held line.
+    #[test]
+    fn what_this_window_has_shown() {
+        let mut w = World::default();
+        w.lines = (1..=2).map(line).collect();
+        let mut m = MoreMode::default();
+        m.reset(Some(&w));
+        assert_eq!(m.newest_drawn_seq(&w), Some(2));
+        w.lines.extend((3..=10).map(line));
+        assert!(m.arrivals(&w, true, 4, &mut one_row));
+        assert_eq!(m.newest_drawn_seq(&w), Some(6));
+        m.release_rows(2);
+        assert_eq!(m.take_popped_seq(), Some(8));
+        assert_eq!(m.take_popped_seq(), None);
+        assert_eq!(m.newest_drawn_seq(&w), Some(8));
+        assert!(m.note_shown(8));
+        assert!(!m.note_shown(8) && !m.note_shown(5), "told only when the mark moves");
+        assert!(m.note_shown(9));
     }
 }

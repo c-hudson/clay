@@ -65,6 +65,14 @@ network destinations are the ones you yourself configure (MUD servers, your own 
 and, in the desktop/web UI, an optional URL-shortening service you can choose to use when
 sharing links — which is only contacted when you explicitly invoke that feature.
 
+One more destination can be chosen by a game rather than by you: a game that speaks the
+Pueblo protocol can put a picture in its text, and the GUI, the web client and the Android
+app then fetch that picture from the address the game gave, as a web browser would. That
+host sees your network address and the time. Only `http`/`https` addresses outside your own
+network are fetched, nothing about you is sent with the request, and the console fetches
+nothing (it shows a link). A world's Pueblo switch in Edit World turns this off for that
+world.
+
 ## Changes to this policy
 
 If Clay's data practices change, this file will be updated accordingly.

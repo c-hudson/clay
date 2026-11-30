@@ -243,8 +243,9 @@ against real tf 5.0b8, mostly by driving it in a pty.
   without close_notify included), `<world> recv <error>` for a failed read, and
   `<world> <address> <port>: <reason>` for a failed connect - ICONFAIL for each address
   of a name that failed before the next was tried, on every connect path (the GUI's,
-  `-D`'s and auto-reconnect's too). Clay keeps its own messages ("Connection closed by
-  server.", "Disconnected.", "Connection failed: <reason>"), which a gagged hook hides.
+  `-D`'s and auto-reconnect's too). Clay keeps its own messages ("Connected!", "Connection
+  closed by server.", "Disconnected.", "Connection failed: <reason>"), which a gagged
+  hook for the event hides ("Connected!" by a gagged CONNECT: user ruling 2026-11-23).
   `/dc` fires no DISCONNECT, as in tf. CONNECT gets the TLS cipher after the world's name,
   named as tf's OpenSSL names it (`mud TLS_AES_256_GCM_SHA384`). PROXY never fires: Clay
   has no `%proxy_host`.
@@ -420,7 +421,9 @@ From the drop-in work (2026-10):
 - **TF truthiness**: a non-numeric string is false; `&`/`|` return an operand.
 - **`/def`**'s default priority is 1.
 - **`/load`**: errors are reported in place, TF-style; a plain-text line aborts the load;
-  any `#` line is a comment.
+  any `#` line is a comment. One file that isn't TinyFugue's is read, not aborted:
+  muddler's `~/.muddler` (known by its name or its first line), for the worlds Clay
+  doesn't have (`src/muddler.rs`; user request 2026-11-24).
 - **`/wrap <n>`** sets the wrap width (`%wrapsize`), not the hanging indent.
 - **`/hilite`**, **`/gag`** and bare **`/limit`** behave and print as in TF.
 - **`-T`** patterns match a world's TF type, or Clay's name for its type.
@@ -510,6 +513,7 @@ only checked on a machine that has it. Changing a default means changing all thr
 | `Esc-f` | `cursor_word_right` |
 | `Esc-h` | `scroll_half_page` |
 | `Esc-j` | `flush_output` |
+| `Esc-k` | `link_mode` |
 | `Esc-l` | `lowercase_word` |
 | `Esc-m` | `scramble_words` |
 | `Esc-n` | `history_search_forward` |

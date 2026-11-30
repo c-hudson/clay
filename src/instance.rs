@@ -282,6 +282,8 @@ impl Policy {
         }
         let allowed = match msg {
             M::ConnectWorld { world_index } | M::DisconnectWorld { world_index } | M::SwitchWorld { world_index } => *world_index == 0,
+            // A link's command is text for the page's one world, as a typed line is.
+            M::LinkSend { world_index, .. } => *world_index == 0,
             M::UpdateViewState { .. } | M::UpdateDimensions { .. } | M::ClientTypeDeclaration { .. } | M::ClientVisibility { .. }
             | M::ResumeSession | M::MarkWorldSeen { .. } | M::OtherViews { .. } | M::MapWatch { .. }
             | M::Ping | M::PongCheck { .. } | M::RequestState | M::RequestScrollback { .. } | M::ReleasePending { .. }

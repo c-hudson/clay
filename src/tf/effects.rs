@@ -43,6 +43,9 @@ pub enum TfEffect {
     Quote(QuoteRequest),
     /// `addworld()` - define or update a world.
     WorldOp(PendingWorldOp),
+    /// `/load` of a muddler config file (`crate::muddler`): add the worlds of `source` that
+    /// Clay doesn't have. `quiet`: the load was (`-q`), so only what changed is said.
+    ImportWorlds { source: String, entries: Vec<crate::muddler::Entry>, quiet: bool },
     /// A command name that is neither a TF command, a macro, nor anything Clay knows.
     Unknown(String),
     /// `/connect`: open a world. The App checks the world exists when it gets here, after
@@ -236,6 +239,7 @@ mod tests {
             TfEffect::StartProcess(p) => format!("process:{}", p.command),
             TfEffect::Quote(_) => "quote".to_string(),
             TfEffect::WorldOp(op) => format!("worldop:{}", op.name),
+            TfEffect::ImportWorlds { entries, .. } => format!("importworlds:{}", entries.len()),
             TfEffect::Unknown(n) => format!("unknown:{}", n),
             TfEffect::Connect(req) => format!("connect:{:?}", req.world),
             TfEffect::Setting(name, _) => format!("setting:{}", name),

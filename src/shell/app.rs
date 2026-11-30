@@ -31,6 +31,33 @@ impl crate::App {
     pub(crate) fn shell_live_current(&self) -> bool {
         self.shell_live(self.current_world_index)
     }
+
+    /// True if world `idx` is a live shell world with Hide Input on
+    /// (`WorldSettings::hide_input`). The type is checked too, so the field left on by a
+    /// world later changed to another type does nothing. The native core's
+    /// `World::hides_input` and app.js `hidesInput` are its copies.
+    pub(crate) fn hides_input(&self, idx: usize) -> bool {
+        self.worlds
+            .get(idx)
+            .is_some_and(|w| w.settings.world_type == crate::WorldType::Shell && w.settings.hide_input)
+            && self.shell_live(idx)
+    }
+
+    /// True while the console (local, or the SSH remote console, which shares `ui()`)
+    /// draws no input area and no status bar: the world on screen hides its input and
+    /// the output is not split, since split, the bar and the input serve two panes.
+    /// Every reader of the console's layout asks this rather than the setting.
+    pub(crate) fn console_hides_chrome(&self) -> bool {
+        self.split.is_none() && self.hides_input(self.current_world_index)
+    }
+
+    /// The console's input area rows as laid out: `input_height`, or 0 while
+    /// `console_hides_chrome`. Only the layout takes 0 - `input_height` itself is the saved
+    /// setting every client is sent, and the input buffer is still fitted to it (a 0 there
+    /// underflows `InputArea::adjust_viewport`).
+    pub(crate) fn console_input_rows(&self) -> u16 {
+        if self.console_hides_chrome() { 0 } else { self.input_height }
+    }
 }
 
 // The server's half: only a build with the `shell-worlds` feature runs a shell.

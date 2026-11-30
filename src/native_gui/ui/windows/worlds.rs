@@ -90,6 +90,8 @@ struct Editor {
     mccp2: bool,
     /// The world's Status Panel switch; None from a server before it (no switch shown).
     status_panel: Option<bool>,
+    /// The world's Pueblo switch; None from a server before it (no switch shown).
+    pueblo: Option<bool>,
     /// The Gag Text checkbox.
     ka_gag: bool,
     /// The Login Command card's three lines (`WorldSettings::login_command`).
@@ -100,6 +102,9 @@ struct Editor {
     /// A shell world's Hide (`WorldSettingsMsg::hidden`); None from a server before it,
     /// which shows no Hide row.
     hidden: Option<bool>,
+    /// A shell world's Hide Input (`WorldSettingsMsg::hide_input`); None from a server
+    /// before it, which shows no Hide Input row.
+    hide_input: Option<bool>,
 }
 
 impl Editor {
@@ -262,6 +267,7 @@ impl WorldsView {
             mcp: s.mcp_enabled,
             mccp2: s.mccp2_enabled,
             status_panel: s.status_panel,
+            pueblo: s.pueblo_enabled,
             ka_gag: s.keep_alive_gag_enabled,
             login_command: {
                 let c = s.login_command.clone();
@@ -270,6 +276,7 @@ impl WorldsView {
             chat: ChatPicker::default(),
             error: None,
             hidden: s.hidden,
+            hide_input: s.hide_input,
             fields,
         };
         // The ##rand## warning follows the command as it is typed.
@@ -364,7 +371,9 @@ impl WorldsView {
             login_command: Some(ed.login_command.read(cx).value().to_string()),
             first_command: Some(t("first_command")),
             status_panel: ed.status_panel,
+            pueblo_enabled: ed.pueblo,
             hidden: ed.hidden,
+            hide_input: ed.hide_input,
             chat: Some(ChatSettingsUpdate {
                 discord_guild: t("discord_guild").trim().to_string(),
                 discord_channel: t("discord_channel").trim().to_string(),
@@ -729,6 +738,19 @@ impl WorldsView {
                     .into_any_element(),
                 ));
             }
+            // Hide Input: while the shell runs, no input bar and no status bar.
+            if let Some(hide_input) = ed.hide_input {
+                server = server.child(row(
+                    "Hide Input",
+                    k.toggle("world-hide-input", hide_input, cx.listener(|this, _, _w, cx| {
+                        if let Some(ed) = &mut this.editor {
+                            ed.hide_input = ed.hide_input.map(|h| !h);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ));
+            }
         }
         if is_mud {
             server = server.child(row("Hostname", input("hostname"))).child(row("Port", input("port"))).child(row(
@@ -830,6 +852,9 @@ impl WorldsView {
                 .child(toggle_cell("MCCP2", "world-mccp2", ed.mccp2, |e| e.mccp2 = !e.mccp2, cx));
             if let Some(on) = ed.status_panel {
                 toggles = toggles.child(toggle_cell("Status Panel", "world-status-panel", on, |e| e.status_panel = e.status_panel.map(|on| !on), cx));
+            }
+            if let Some(on) = ed.pueblo {
+                toggles = toggles.child(toggle_cell("Pueblo", "world-pueblo", on, |e| e.pueblo = e.pueblo.map(|on| !on), cx));
             }
         }
         options = options.child(toggles);

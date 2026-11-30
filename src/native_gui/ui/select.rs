@@ -19,7 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::ClayView;
 use super::chrome::{MONO_LH, SANS_LH, alpha};
 use super::output::Pos;
-use crate::native_gui::core::style::StyledLine;
+use crate::native_gui::core::style::{StyledLine, Target};
 
 /// How long the Debug Selection dialog's Copy button says "Copied!".
 const COPIED_FOR: Duration = Duration::from_millis(1500);
@@ -54,9 +54,10 @@ pub struct SelectState {
     press_link: Option<(u64, Range<usize>)>,
     /// The right-click menu, at this window point.
     pub menu: Option<Point<Pixels>>,
-    /// The link the right-click was on: the menu's Open Link goes there, and its Copy
-    /// copies it unless the click was on the selection.
-    menu_link: Option<String>,
+    /// The link the right-click was on, and the pane's world then: the menu's Open Link
+    /// goes there and its Copy copies it unless the click was on the selection; on one of
+    /// the game's command links, Send Command and Copy Command.
+    menu_link: Option<(Target, usize)>,
     /// The right-click was on the selection: Copy copies that.
     menu_on_selection: bool,
     /// The Debug Selection dialog's text.
@@ -87,23 +88,44 @@ pub fn word_at(text: &str, byte: usize) -> Range<usize> {
     text.len()..text.len()
 }
 
-/// The link containing `byte`: the run of link-styled text around it.
+/// The link containing `byte`: the run of link-styled text around it, as far as it goes
+/// to the same place - two of the game's links side by side are two links.
 pub fn link_at(line: &StyledLine, byte: usize) -> Option<Range<usize>> {
-    let mut spans: Vec<(Range<usize>, bool)> = Vec::new();
+    // (bytes, part of a link, the game's target for it)
+    let mut spans: Vec<(Range<usize>, bool, Option<u16>)> = Vec::new();
     let mut at = 0;
     for r in &line.runs {
-        spans.push((at..at + r.len, r.link));
+        spans.push((at..at + r.len, r.link || r.target.is_some(), r.target));
         at += r.len;
     }
-    let k = spans.iter().position(|(s, link)| *link && s.contains(&byte))?;
+    let k = spans.iter().position(|(s, link, _)| *link && s.contains(&byte))?;
+    let same = |i: usize| spans[i].1 && spans[i].2 == spans[k].2;
     let (mut a, mut b) = (k, k);
-    while a > 0 && spans[a - 1].1 {
+    while a > 0 && same(a - 1) {
         a -= 1;
     }
-    while b + 1 < spans.len() && spans[b + 1].1 {
+    while b + 1 < spans.len() && same(b + 1) {
         b += 1;
     }
     Some(spans[a].0.start..spans[b].0.end)
+}
+
+/// Where the link at `range` of `line` (`link_at`) goes: the target the game marked it
+/// with (src/linkmark.rs), else the address its own text is.
+pub fn link_to(line: &StyledLine, range: &Range<usize>) -> Target {
+    let mut at = 0;
+    for r in &line.runs {
+        if at >= range.end {
+            break;
+        }
+        if at >= range.start {
+            if let Some(t) = r.target.and_then(|t| line.targets.get(t as usize)) {
+                return t.clone();
+            }
+        }
+        at += r.len;
+    }
+    Target::Url(href(&line.text[range.clone()]))
 }
 
 /// Where a link goes: `www.` gets https:// (app.js `linkifyUrls`).
@@ -219,9 +241,10 @@ impl ClayView {
         if ev.button == MouseButton::Right {
             let on = self.scroll.borrow().byte_at(x, y);
             self.select.menu = Some(ev.position);
+            let world = self.session.core.current;
             self.select.menu_link = on.and_then(|p| {
                 let s = self.styled_text(p.id)?;
-                link_at(&s, p.byte).map(|r| href(&s.text[r]))
+                link_at(&s, p.byte).map(|r| (link_to(&s, &r), world))
             });
             self.select.menu_on_selection = on.is_some_and(|p| self.selection_ranges().get(&p.id).is_some_and(|r| r.contains(&p.byte)));
             cx.notify();
@@ -231,6 +254,8 @@ impl ClayView {
             return;
         }
         self.select.menu = None;
+        // The mouse takes over from link mode's keys.
+        self.leave_link_mode(cx);
         // The scroll bar: take the thumb where it was pressed, or, pressed beside it, by
         // its middle (the view jumps there, as GTK's scroll bars do).
         let bar = self.scroll.borrow().bar_at(x, y);
@@ -367,7 +392,7 @@ impl ClayView {
             if let (Some((id, r)), Some(p)) = (self.select.press_link.take(), on) {
                 if p.id == id && r.contains(&p.byte) {
                     if let Some(s) = self.styled_text(id) {
-                        cx.open_url(&href(&s.text[r]));
+                        self.follow_link(link_to(&s, &r), cx);
                         plain = false;
                     }
                 }
@@ -407,14 +432,26 @@ impl ClayView {
         cx.notify();
     }
 
+    /// The mouse left the output: no link is under it.
+    pub(super) fn output_unhover(&mut self, cx: &mut Context<Self>) {
+        if self.select.hover_link.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// The right-click menu: Open Link (on a link), Copy (the link, or the selection when
     /// the click was on it), Paste (into the input, as the input's own menu pastes), Debug
-    /// Selection.
+    /// Selection. On one of the game's command links: Send Command and Copy Command, and
+    /// Copy is the selection's alone.
     pub(super) fn context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let at = self.select.menu?;
         let t = &self.chrome.tokens;
         let selected = self.has_selection();
-        let link = self.select.menu_link.clone();
+        let (link, command) = match self.select.menu_link.clone() {
+            Some((Target::Command { command, .. }, world)) => (None, Some((command, world))),
+            Some((Target::Url(url) | Target::Picture { url, .. }, _)) => (Some(url), None),
+            None => (None, None),
+        };
         let copy_link = link.clone().filter(|_| !self.select.menu_on_selection);
         let item = |id: &'static str, label: &'static str, enabled: bool| {
             let (hover, fg) = (t.hover, t.fg);
@@ -451,9 +488,23 @@ impl ClayView {
         if let Some(url) = link {
             panel = panel.child(item("ctx-open", "Open Link", true).on_click(cx.listener(move |this, _, _w, cx| {
                 this.select.menu = None;
-                cx.open_url(&url);
+                super::links::open_web(&url, cx);
                 cx.notify();
             })));
+        }
+        if let Some((command, world)) = command {
+            let copy = command.clone();
+            panel = panel
+                .child(item("ctx-send", "Send Command", true).on_click(cx.listener(move |this, _, _w, cx| {
+                    this.select.menu = None;
+                    this.send_link(world, command.clone(), cx);
+                    cx.notify();
+                })))
+                .child(item("ctx-copy-command", "Copy Command", true).on_click(cx.listener(move |this, _, _w, cx| {
+                    this.select.menu = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    cx.notify();
+                })));
         }
         let can_copy = selected || copy_link.is_some();
         panel = panel
@@ -617,5 +668,51 @@ mod tests {
         assert_eq!(href(&line.text[r]), "https://www.example.org/x");
         assert_eq!(link_at(&line, 0), None);
         assert_eq!(href("https://a.b"), "https://a.b");
+        // A link found in the text goes where its text says.
+        let r = link_at(&line, at).unwrap();
+        assert_eq!(link_to(&line, &r), Target::Url("https://www.example.org/x".into()));
+    }
+
+    const KEY: u64 = 4_503_599_627_000_123;
+
+    fn marked(kind: crate::linkmark::Kind, target: &str, hint: &str, words: &str) -> String {
+        format!("{}{}{}", crate::linkmark::open(kind, KEY, target, hint).unwrap(), words, crate::linkmark::CLOSE)
+    }
+
+    /// The game's links: each goes where its mark says, not where its words do, and two
+    /// side by side are two - a click on one must never send the other's command.
+    #[test]
+    fn a_marked_link_ends_where_its_target_does_and_goes_where_its_mark_says() {
+        use crate::linkmark::Kind;
+        let theme = crate::theme::ThemeColors::dark_default();
+        let opts = StyleOptions { link_key: KEY, ..StyleOptions::default() };
+        let raw = format!(
+            "Exits: {}{} or {} see https://example.com/x",
+            marked(Kind::Command, "goto #4", "Go north", "North"),
+            marked(Kind::Command, "goto #5", "", "South"),
+            marked(Kind::Url, "https://example.com/help", "", "www.words.example"),
+        );
+        let line = style_line(&raw, &Palette::from_theme(&theme), &opts);
+        assert_eq!(line.text, "Exits: NorthSouth or www.words.example see https://example.com/x");
+        let at = |word: &str| line.text.find(word).unwrap();
+        let north = link_at(&line, at("North") + 2).expect("a link");
+        assert_eq!(&line.text[north.clone()], "North", "it stops where the next link begins");
+        assert_eq!(link_to(&line, &north), Target::Command { command: "goto #4".into(), hint: "Go north".into() });
+        let south = link_at(&line, at("South")).expect("a link");
+        assert_eq!(&line.text[south.clone()], "South");
+        assert_eq!(link_to(&line, &south), Target::Command { command: "goto #5".into(), hint: String::new() });
+        // Its words look like an address; the mark's is where it goes.
+        let web = link_at(&line, at("words")).expect("a link");
+        assert_eq!(&line.text[web.clone()], "www.words.example");
+        assert_eq!(link_to(&line, &web), Target::Url("https://example.com/help".into()));
+        // An address in the text itself is still its own link.
+        let plain = link_at(&line, at("example.com/x")).expect("a link");
+        assert_eq!(link_to(&line, &plain), Target::Url("https://example.com/x".into()));
+        assert_eq!(link_at(&line, at(" or ") + 1), None);
+        // A picture's link is its address, wherever on its text the mouse is.
+        let pic = style_line(&marked(Kind::Picture, "https://example.com/map.png", "The map", "The map"), &Palette::from_theme(&theme), &opts);
+        let r = link_at(&pic, 4).expect("a link");
+        assert_eq!(r, 0..pic.text.len());
+        assert_eq!(link_to(&pic, &r), Target::Picture { url: "https://example.com/map.png".into(), alt: "The map".into() });
     }
 }

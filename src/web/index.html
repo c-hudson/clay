@@ -668,6 +668,14 @@
                                     <div id="world-edit-hide-toggle" class="toggle"></div>
                                 </div>
                             </div>
+                            <!-- A shell world's Hide Input (WorldSettings::hide_input): shown for Shell
+                                 only, and only by a server that sends it. -->
+                            <div class="setting-row type-gated" id="world-edit-hide-input-field" title="While this shell is running, show no input area and no status bar: the terminal fills the window. The world-switching keys still switch worlds.">
+                                <span class="setting-label">Hide Input</span>
+                                <div class="setting-value">
+                                    <div id="world-edit-hide-input-toggle" class="toggle"></div>
+                                </div>
+                            </div>
                             <div class="setting-row type-gated" id="world-edit-port-field">
                                 <span class="setting-label">Port</span>
                                 <div class="setting-value">
@@ -874,6 +882,14 @@
                                     <span class="setting-label">Status Panel</span>
                                     <div class="setting-value">
                                         <div id="world-edit-status-panel-toggle" class="toggle"></div>
+                                    </div>
+                                </div>
+                                <!-- Pueblo (WorldSettings::pueblo_enabled): answer a MUSH's offer of it; its
+                                     links and pictures are then drawn. Shown only for a server that sends it. -->
+                                <div class="setting-row type-gated" id="world-edit-pueblo-field" title="Answer a MUSH that offers Pueblo: its text then carries links that send a command when clicked (or chosen with /links), and pictures.">
+                                    <span class="setting-label">Pueblo</span>
+                                    <div class="setting-value">
+                                        <div id="world-edit-pueblo-toggle" class="toggle"></div>
                                     </div>
                                 </div>
                             </div>
@@ -1700,6 +1716,9 @@
     <!-- The size popup (app.js noteWindowResize): the output's size in characters, shown
          in the middle of the window while it is resized. Decoration: never announced. -->
     <div id="size-popup" aria-hidden="true"></div>
+    <!-- What a command link sends (app.js fillLinkBox): beside the link under the mouse, or
+         link mode's chosen link. Text only; a press goes to what is under it. -->
+    <div id="link-box" aria-hidden="true"></div>
     <script src="app.js"></script>
 </body>
 </html>

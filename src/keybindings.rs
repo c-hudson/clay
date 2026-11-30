@@ -158,6 +158,9 @@ pub const ACTIONS: &[ActionInfo] = &[
     ActionInfo { id: "input_grow", name: "Grow Input Area", category: "Clay" },
     ActionInfo { id: "input_shrink", name: "Shrink Input Area", category: "Clay" },
     ActionInfo { id: "emoji_picker", name: "Emoji Picker (Esc-e)", category: "Clay" },
+    // Link mode (user ruling 2026-11-25): choose a command link on screen with the keyboard
+    // (src/linkmode.rs on the consoles; each GUI has its own).
+    ActionInfo { id: "link_mode", name: "Link Mode (Esc-k)", category: "Clay" },
 
     // TF-parity plan Job 20 (P2.4): overwrite/insert toggle (TF `Insert` key / `Esc-v`,
     // `/@test insert := !insert`). Default binding added in Job 22 (three-UI rule).
@@ -366,6 +369,7 @@ impl KeyBindings {
         b.insert("Alt-Up".into(), "input_grow".into());
         b.insert("Alt-Down".into(), "input_shrink".into());
         b.insert("Esc-e".into(), "emoji_picker".into());
+        b.insert("Esc-k".into(), "link_mode".into());
 
         // TF's `;; make meta_<namedkey> act like esc_<namedkey>` block (tf-lib/kbbind.tf)
         // defines every `key_meta_<x>` as an alias of `key_esc_<x>`. TF keeps its own
@@ -995,6 +999,7 @@ mod tests {
         ("Alt-Up", "input_grow"),
         ("Alt-Down", "input_shrink"),
         ("Esc-e", "emoji_picker"),
+        ("Esc-k", "link_mode"),
         // TF's meta_<namedkey> == esc_<namedkey> aliases, generated in `defaults()` from
         // every `Esc-<named>` binding above. Adding an `Esc-<named>` default therefore adds
         // its `Alt-` twin here too.

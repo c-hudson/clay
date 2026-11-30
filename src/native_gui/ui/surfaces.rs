@@ -295,6 +295,7 @@ impl ClayView {
         let held: usize = worlds.iter().map(|w| w.lines.len()).sum();
         own.row("Lines held", format!("{held} in {} worlds", worlds.len()));
         own.row("Emoji pictures", super::emoji::cached_count().to_string());
+        own.row("Game pictures", super::gamepic::cached_count().to_string());
         if let Some(started) = super::STARTED.get() {
             own.row("Open for", crate::info::fmt_duration(started.elapsed().as_secs()));
         }

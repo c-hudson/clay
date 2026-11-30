@@ -407,8 +407,9 @@ ICONFAIL    mud ::1 4000: Network is unreachable  one address of several failed
 ```
 
 `/dc` fires no DISCONNECT. A gagged hook (`/def -ag -hDISCONNECT ...`) hides
-Clay's own message ("Connection closed by server.", "Disconnected.",
-"Connection failed: ...").
+Clay's own message for its event: "Connected!" (CONNECT), "Connection closed
+by server." and "Disconnected." (DISCONNECT), "Connection failed: ..."
+(CONFAIL). The hook itself still runs.
 
 ## Key Bindings
 
@@ -465,6 +466,32 @@ blank. `~` is your home directory and `~user` another user's.
 ```
 /load scripts/my_triggers.tf
 ```
+
+#### Importing muddler's worlds
+
+`/load` also reads the config file of the muddler client, `~/.muddler`, for its
+worlds:
+
+```
+/load ~/.muddler
+% Loading worlds from /home/me/.muddler.
+% Added 3 worlds: rhost, disc, wp
+% Already defined, kept: Mush
+```
+
+- Every world Clay doesn't have is added and saved. It brings its address, SSL,
+  character and password, login type (`connect`, `prompt`, `MOO_prompt`), encoding,
+  keepalive command and logging. A world that names no keepalive gets Clay's default.
+- A world Clay already has under the same name (capitals ignored) is kept exactly as
+  it is, so loading the file again adds only what is new.
+- The file is muddler's journal: the last definition of a world is the one used, and
+  a world muddler deleted is not brought back.
+- muddler's own settings and key bindings are not imported, nor is a world with no
+  address. A name with spaces gets `_` in their place.
+- The file is known by its name, `.muddler`, or — under any other name — by its first
+  line being a muddler record. It is read on the machine Clay's server runs on, as
+  every `/load` is.
+- `-q` shows only what was added or could not be.
 
 ### /require
 Like `/load` (same search), but a file that's already registered a `/loaded`

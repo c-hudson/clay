@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use super::boxdraw::is_box_drawing;
+use crate::linkmark;
 
 pub type Rgb = [u8; 3];
 
@@ -64,6 +65,33 @@ pub struct DiscordEmoji {
 /// breaking treats as an inline object (UAX #14 class CB), as browsers treat an image.
 pub const EMOJI_PLACEHOLDER: char = '\u{FFFC}';
 
+/// Where a link the game marked goes (src/linkmark.rs): what a run's `target` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A web address: a click opens it in the browser.
+    Url(String),
+    /// A command: a click sends it to the line's world. `hint` is the game's word on it.
+    Command { command: String, hint: String },
+    /// A picture's address. Its run's text is what is shown when the picture can't be;
+    /// `alt` is the game's own name for it (empty when it gave none).
+    Picture { url: String, alt: String },
+}
+
+/// One marked link of a line: its bytes in [`StyledLine::text`] and its target's index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkSpan {
+    pub range: std::ops::Range<usize>,
+    pub target: usize,
+}
+
+/// A line that is a picture ([`StyledLine::picture`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureSpan<'a> {
+    /// Where the picture's own text starts: what is before it is the line's prefix.
+    pub start: usize,
+    pub url: &'a str,
+}
+
 /// A styled stretch of [`StyledLine::text`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
@@ -80,6 +108,8 @@ pub struct Run {
     pub cell: Option<Cell>,
     /// A Discord emoji: the run is its one [`EMOJI_PLACEHOLDER`].
     pub emoji: Option<std::sync::Arc<DiscordEmoji>>,
+    /// Part of a link the game marked: its place in [`StyledLine::targets`].
+    pub target: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -97,6 +127,70 @@ pub struct StyledLine {
     /// New Indicator's background style on a line this client owns: the output paints the
     /// green glow behind the first cells of each of its rows (src/newbg.rs).
     pub new_glow: bool,
+    /// Where the line's marked links go, in the order they open (`Run::target`).
+    pub targets: Vec<Target>,
+}
+
+impl StyledLine {
+    /// The marked links in order, each with the bytes its text takes. A link with no text
+    /// is not listed.
+    pub fn links(&self) -> Vec<LinkSpan> {
+        let mut out: Vec<LinkSpan> = Vec::new();
+        if self.targets.is_empty() {
+            return out;
+        }
+        let mut at = 0;
+        for r in &self.runs {
+            if let Some(t) = r.target {
+                match out.last_mut() {
+                    Some(last) if last.target == t as usize && last.range.end == at => last.range.end = at + r.len,
+                    _ => out.push(LinkSpan { range: at..at + r.len, target: t as usize }),
+                }
+            }
+            at += r.len;
+        }
+        out
+    }
+
+    /// The command links in order: bytes, command, hint. A link's number in its line -
+    /// what link mode knows it by - is its place here.
+    pub fn command_links(&self) -> Vec<(std::ops::Range<usize>, &str, &str)> {
+        self.links()
+            .into_iter()
+            .filter_map(|l| match self.targets.get(l.target) {
+                Some(Target::Command { command, hint }) => Some((l.range, command.as_str(), hint.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The line as a picture: it holds one picture and nothing after it (the server puts a
+    /// picture on a line of its own; a timestamp, a `▶` or a world's name may come before).
+    /// Any other line with a picture's mark shows it as a link.
+    pub fn picture(&self) -> Option<PictureSpan<'_>> {
+        if self.targets.is_empty() {
+            return None;
+        }
+        let mut pictures = self.targets.iter().enumerate().filter_map(|(i, t)| match t {
+            Target::Picture { url, .. } => Some((i, url.as_str())),
+            _ => None,
+        });
+        let (index, url) = pictures.next()?;
+        if pictures.next().is_some() {
+            return None;
+        }
+        let (mut at, mut start) = (0, None);
+        for r in &self.runs {
+            let its = r.target.is_some_and(|t| t as usize == index);
+            match start {
+                None if its => start = Some(at),
+                Some(_) if !its => return None,
+                _ => {}
+            }
+            at += r.len;
+        }
+        start.map(|start| PictureSpan { start, url })
+    }
 }
 
 /// Settings that change how a line is styled.
@@ -107,11 +201,14 @@ pub struct StyleOptions {
     pub color_offset_percent: u32,
     /// Turn Discord emoji tags into emoji (off while tags are shown, F2).
     pub discord_emoji: bool,
+    /// The server's `InitialState.link_key`: only a mark carrying it is a link
+    /// (src/linkmark.rs). 0: nothing is.
+    pub link_key: u64,
 }
 
 impl Default for StyleOptions {
     fn default() -> Self {
-        StyleOptions { color_offset_percent: 0, discord_emoji: true }
+        StyleOptions { color_offset_percent: 0, discord_emoji: true, link_key: 0 }
     }
 }
 
@@ -447,6 +544,45 @@ pub fn strip_mud_tag(line: &str) -> std::borrow::Cow<'_, str> {
 
 /// Style one line of output, as app.js does for the WebView.
 pub fn style_line(line: &str, palette: &Palette, opts: &StyleOptions) -> StyledLine {
+    let mut out = StyledLine::default();
+    let mut sgr = Sgr::RESET;
+    // The game's links come out first, from the line as it arrived (src/linkmark.rs): a
+    // mark is found before the printable text `\x1b` is made a real escape below, and only
+    // with the server's key, so nothing a game or a player writes can become a link. The
+    // colour state runs on across the pieces. A line with no mark takes the old path.
+    if opts.link_key != 0 && linkmark::may_have_mark(line) {
+        let mut target = None;
+        for piece in linkmark::pieces(line, opts.link_key) {
+            match piece {
+                linkmark::Piece::Text(text) => style_text(&mut out, text, &mut sgr, target, palette, opts),
+                linkmark::Piece::Open { mark, .. } => target = add_target(&mut out, mark),
+                linkmark::Piece::Close => target = None,
+            }
+        }
+    } else {
+        style_text(&mut out, line, &mut sgr, None, palette, opts);
+    }
+    out.breaks = word_breaks(&out.text);
+    out
+}
+
+/// Remember where a mark's link goes; its index is what the link's runs carry. An address
+/// that is not the web's is no link (the server writes none; this is the second lock).
+fn add_target(out: &mut StyledLine, mark: linkmark::Mark) -> Option<u16> {
+    let index = u16::try_from(out.targets.len()).ok()?;
+    let target = match mark.kind {
+        linkmark::Kind::Command => Target::Command { command: mark.target, hint: mark.hint },
+        linkmark::Kind::Url if linkmark::is_web_address(&mark.target) => Target::Url(mark.target),
+        linkmark::Kind::Picture if linkmark::is_web_address(&mark.target) => Target::Picture { url: mark.target, alt: mark.hint },
+        _ => return None,
+    };
+    out.targets.push(target);
+    Some(index)
+}
+
+/// One stretch of a line with no link mark in it: its escape sequences read, its text
+/// added under `target` (the link it is inside, if any).
+fn style_text(out: &mut StyledLine, line: &str, sgr: &mut Sgr, target: Option<u16>, palette: &Palette, opts: &StyleOptions) {
     // Some servers send the escape as literal text.
     let normalized;
     let line = if line.contains("\\x1b") || line.contains("\\u001b") || line.contains("\\X1B") {
@@ -457,22 +593,18 @@ pub fn style_line(line: &str, palette: &Palette, opts: &StyleOptions) -> StyledL
     } else {
         line
     };
-
-    let mut out = StyledLine::default();
-    let mut sgr = Sgr::RESET;
     for token in tokenize(line) {
         match token {
             Token::Sgr(params) => sgr.apply(params, palette),
-            Token::Text(chunk) => push_chunk(&mut out, chunk, &sgr, palette, opts),
+            Token::Text(chunk) => push_chunk(out, chunk, sgr, target, palette, opts),
         }
     }
-    out.breaks = word_breaks(&out.text);
-    out
 }
 
 /// One chunk of text under one SGR state: app.js emits each as its own span, which is
-/// also why a URL never continues across a colour change.
-fn push_chunk(out: &mut StyledLine, chunk: &str, sgr: &Sgr, palette: &Palette, opts: &StyleOptions) {
+/// also why a URL never continues across a colour change. Inside a marked link the text
+/// is the link's: drawn as a link, and never searched for an address of its own.
+fn push_chunk(out: &mut StyledLine, chunk: &str, sgr: &Sgr, target: Option<u16>, palette: &Palette, opts: &StyleOptions) {
     let eff = effective(sgr, palette);
     let text_fg = adjust_for_contrast(eff.fg, eff.bg, opts.color_offset_percent);
     let base = Run {
@@ -486,10 +618,11 @@ fn push_chunk(out: &mut StyledLine, chunk: &str, sgr: &Sgr, palette: &Palette, o
         link: false,
         cell: None,
         emoji: None,
+        target,
     };
     // Links are found first, on the text with its tags (app.js links before it converts
     // emoji; a URL can't contain `<` or `>`, so the two never overlap).
-    let links = link_ranges(chunk);
+    let links = if target.is_some() { Vec::new() } else { link_ranges(chunk) };
     let emoji = if opts.discord_emoji { discord_tags(chunk) } else { Vec::new() };
     let mut next_emoji = emoji.iter().peekable();
 
@@ -518,7 +651,7 @@ fn push_chunk(out: &mut StyledLine, chunk: &str, sgr: &Sgr, palette: &Palette, o
         out.text.push(c);
         let mut run = base.clone();
         run.len = c.len_utf8();
-        if links.iter().any(|r| r.contains(&i)) {
+        if target.is_some() || links.iter().any(|r| r.contains(&i)) {
             run.link = true;
             run.fg = palette.link;
             run.underline = true;
@@ -568,7 +701,8 @@ fn push_run(out: &mut StyledLine, run: Run) {
             && last.underline == run.underline
             && last.blink == run.blink
             && last.link == run.link
-            && last.cell == run.cell;
+            && last.cell == run.cell
+            && last.target == run.target;
         if same {
             last.len += run.len;
             return;
@@ -815,6 +949,182 @@ mod tests {
             .collect();
         assert_eq!(link, "https://example.com/x");
         assert_eq!(emoji_of(&l).len(), 1);
+    }
+
+    const KEY: u64 = 4_503_599_627_000_123;
+
+    fn linked(s: &str) -> StyledLine {
+        style_line(s, &palette(), &StyleOptions { link_key: KEY, ..StyleOptions::default() })
+    }
+
+    fn mark(kind: linkmark::Kind, target: &str, hint: &str, words: &str) -> String {
+        format!("{}{}{}", linkmark::open(kind, KEY, target, hint).unwrap(), words, linkmark::CLOSE)
+    }
+
+    /// The text of each run that carries a target, with the target's index.
+    fn targeted(l: &StyledLine) -> Vec<(String, u16)> {
+        let mut at = 0;
+        let mut out = Vec::new();
+        for r in &l.runs {
+            if let Some(t) = r.target {
+                out.push((l.text[at..at + r.len].to_string(), t));
+            }
+            at += r.len;
+        }
+        out
+    }
+
+    #[test]
+    fn a_mark_with_the_servers_key_is_a_link_and_takes_no_room() {
+        let p = palette();
+        let raw = format!(
+            "Exits: {} and {}.",
+            mark(linkmark::Kind::Command, "goto #4", "Go north", "North"),
+            mark(linkmark::Kind::Url, "https://example.com/a?b=1", "", "the map"),
+        );
+        let l = linked(&raw);
+        assert_eq!(l.text, "Exits: North and the map.");
+        assert_eq!(
+            l.targets,
+            vec![Target::Command { command: "goto #4".into(), hint: "Go north".into() }, Target::Url("https://example.com/a?b=1".into())]
+        );
+        assert_eq!(targeted(&l), vec![("North".to_string(), 0), ("the map".to_string(), 1)]);
+        // Drawn as a link is; the text around it as it was.
+        for r in &l.runs {
+            assert_eq!(r.link, r.target.is_some());
+            assert_eq!(r.underline, r.target.is_some());
+            assert_eq!(r.fg, if r.target.is_some() { p.link } else { p.fg });
+        }
+        assert_eq!(l.links(), vec![LinkSpan { range: 7..12, target: 0 }, LinkSpan { range: 17..24, target: 1 }]);
+        assert_eq!(l.command_links(), vec![(7..12, "goto #4", "Go north")]);
+        assert_eq!(l.picture(), None);
+    }
+
+    #[test]
+    fn a_mark_with_another_key_or_no_key_is_no_link() {
+        let raw = format!("see {} now", mark(linkmark::Kind::Command, "@destroy me", "", "free cookies"));
+        for opts in [
+            StyleOptions { link_key: KEY + 1, ..StyleOptions::default() },
+            // A server before links: nothing is one.
+            StyleOptions::default(),
+        ] {
+            let l = style_line(&raw, &palette(), &opts);
+            assert_eq!(l.text, "see free cookies now", "its words stay text, the mark is gone");
+            assert!(l.targets.is_empty());
+            assert!(l.runs.iter().all(|r| r.target.is_none() && !r.link), "{:?}", l.runs);
+            assert_eq!(l.runs.len(), 1);
+        }
+    }
+
+    /// Both GUIs turn the printable text `\x1b` into a real escape before they read a
+    /// line's codes. A player who writes a mark that way - the server's key and all - must
+    /// get no link: marks are taken from the line as it arrived.
+    #[test]
+    fn a_mark_written_as_printable_text_is_never_a_link() {
+        for (raw, shown) in [
+            (r"\x1b[2;123;1108zlook\x1b[0z".to_string(), "look"),
+            (format!(r"say \x1b[2;{KEY};1108;1111;1111;1107zclick me\x1b[0z ok"), "say click me ok"),
+            (format!(r"say \u001b[1;{KEY};1104;1116;1116;1112zhere\X1B[0z"), "say here"),
+        ] {
+            let l = linked(&raw);
+            assert_eq!(l.text, shown, "{raw}");
+            assert!(l.targets.is_empty(), "{raw}");
+            assert!(l.runs.iter().all(|r| r.target.is_none() && !r.link), "{raw}: {:?}", l.runs);
+        }
+        // Beside a real link, the written one is still nothing.
+        let raw = format!(r"{} \x1b[2;{KEY};1108zfake\x1b[0z", mark(linkmark::Kind::Command, "look", "", "real"));
+        let l = linked(&raw);
+        assert_eq!(l.text, "real fake");
+        assert_eq!(targeted(&l), vec![("real".to_string(), 0)]);
+        assert_eq!(l.targets.len(), 1);
+    }
+
+    #[test]
+    fn a_link_runs_across_a_colour_change_and_the_colours_run_across_links() {
+        let p = palette();
+        // Red before the link, bold switched on inside it, and the red still on after it.
+        let raw = format!(
+            "\x1b[31mred {}Na\x1b[1mme{}(#4R) still red",
+            linkmark::open(linkmark::Kind::Command, KEY, "look #4", "").unwrap(),
+            linkmark::CLOSE
+        );
+        let l = linked(&raw);
+        assert_eq!(l.text, "red Name(#4R) still red");
+        // One link, in two runs (the bold differs), both to the same place.
+        assert_eq!(targeted(&l), vec![("Na".to_string(), 0), ("me".to_string(), 0)]);
+        assert_eq!(l.links(), vec![LinkSpan { range: 4..8, target: 0 }]);
+        assert!(!l.runs[1].bold && l.runs[2].bold);
+        assert_eq!(l.runs[0].fg, p.ansi[1], "before the link: the game's red");
+        let after = l.runs.last().unwrap();
+        // SGR 1 after 31 makes the red bright (app.js); the point is it is still the red.
+        assert_eq!(after.fg, p.ansi[9], "after the link: the colour state went on through it");
+        assert!(after.bold && after.target.is_none() && !after.link);
+    }
+
+    #[test]
+    fn two_links_side_by_side_stay_two_and_an_address_in_a_link_is_not_another() {
+        let raw = format!(
+            "{}{} {}",
+            mark(linkmark::Kind::Command, "north", "", "N"),
+            mark(linkmark::Kind::Command, "north", "", "N"),
+            mark(linkmark::Kind::Command, "read sign", "", "see https://example.com/x"),
+        );
+        let l = linked(&raw);
+        assert_eq!(l.text, "NN see https://example.com/x");
+        // The same command twice is still two links: their runs don't merge.
+        assert_eq!(targeted(&l), vec![("N".to_string(), 0), ("N".to_string(), 1), ("see https://example.com/x".to_string(), 2)]);
+        assert_eq!(l.command_links().len(), 3);
+        // An address outside any mark is found as ever.
+        let l = linked(&format!("{} or https://example.com/y", mark(linkmark::Kind::Command, "look", "", "look")));
+        let auto: Vec<&Run> = l.runs.iter().filter(|r| r.link && r.target.is_none()).collect();
+        assert_eq!(auto.len(), 1);
+        assert_eq!(auto[0].len, "https://example.com/y".len());
+    }
+
+    #[test]
+    fn a_link_never_closed_ends_with_the_line_and_a_stray_close_is_nothing() {
+        let open = linkmark::open(linkmark::Kind::Command, KEY, "look", "").unwrap();
+        let l = linked(&format!("a {open}b c"));
+        assert_eq!(l.text, "a b c");
+        assert_eq!(targeted(&l), vec![("b c".to_string(), 0)]);
+        let l = linked(&format!("a{}b", linkmark::CLOSE));
+        assert_eq!(l.text, "ab");
+        assert!(l.targets.is_empty() && l.runs.len() == 1);
+        // Only the web's addresses are opened: anything else in a web or picture mark is
+        // text (the server writes none).
+        for kind in [linkmark::Kind::Url, linkmark::Kind::Picture] {
+            let l = linked(&mark(kind, "file:///etc/passwd", "", "words"));
+            assert_eq!(l.text, "words");
+            assert!(l.targets.is_empty() && !l.runs[0].link, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_picture_line_is_one_picture_and_nothing_after_it() {
+        let pic = |words: &str| mark(linkmark::Kind::Picture, "https://example.com/map.png", "The map", words);
+        let l = linked(&pic("The map"));
+        assert_eq!(l.text, "The map");
+        assert_eq!(l.targets, vec![Target::Picture { url: "https://example.com/map.png".into(), alt: "The map".into() }]);
+        assert_eq!(l.picture(), Some(PictureSpan { start: 0, url: "https://example.com/map.png" }));
+        // Text before it is the line's prefix.
+        let l = linked(&format!("Hall: {}", pic("[image]")));
+        assert_eq!(l.picture(), Some(PictureSpan { start: 6, url: "https://example.com/map.png" }));
+        // Its own text in two colours is still the one picture.
+        let l = linked(&format!("{}The \x1b[1mmap{}", linkmark::open(linkmark::Kind::Picture, KEY, "https://example.com/map.png", "").unwrap(), linkmark::CLOSE));
+        assert_eq!(l.picture().map(|p| p.start), Some(0));
+        // Text after it, or a second picture: a line of links, no picture.
+        assert_eq!(linked(&format!("{} and more", pic("The map"))).picture(), None);
+        assert_eq!(linked(&format!("{}{}", pic("a"), pic("b"))).picture(), None);
+        // A line with no link at all.
+        assert_eq!(linked("just text").picture(), None);
+    }
+
+    /// A line with no mark goes the way it always did, whatever the key.
+    #[test]
+    fn a_line_without_a_mark_is_styled_as_before() {
+        for raw in ["plain", "\x1b[1;32mgreen\x1b[0m https://example.com/z ok", "a\x1b[2Jb zebra", r"lit \x1b[31mred", "<:a:1> ░▒ ┌─┐"] {
+            assert_eq!(linked(raw), style(raw), "{raw:?}");
+        }
     }
 
     #[test]

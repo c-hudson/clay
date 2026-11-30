@@ -129,6 +129,7 @@ fn record_effect(transcript: &mut Transcript, effect: super::effects::TfEffect) 
             transcript.clay_cmds.push(format!("<repeat process {}>", process.id));
         }
         TfEffect::WorldOp(op) => transcript.clay_cmds.push(format!("<addworld {}>", op.name)),
+        TfEffect::ImportWorlds { source, .. } => transcript.clay_cmds.push(format!("<import worlds {}>", source)),
         TfEffect::Connect(req) => transcript.clay_cmds.push(format!("<connect {:?}>", req)),
         TfEffect::Setting(..) => {}
         TfEffect::Shell { command } => transcript.clay_cmds.push(format!("<sh {}>", command.unwrap_or_default())),

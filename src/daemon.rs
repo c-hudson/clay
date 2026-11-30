@@ -600,6 +600,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 Command::Tts { args } => app.tts_command(&args, Some((client_id, world_index)), event_tx),
                 Command::Menu => app.ws_menu_is_console_only(client_id, world_index),
                 Command::Split { .. } | Command::Unsplit => app.ws_split_is_the_clients(client_id, world_index, &command),
+                Command::Links => app.ws_links_is_the_clients(client_id, world_index),
                 Command::Map { args } => app.ws_map_command(client_id, world_index, &args, &command),
                 // UI popup commands - send back to client for local handling
                 Command::Font | Command::Setup | Command::Web | Command::Actions { .. } |
@@ -889,6 +890,11 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::ClientVisibility { visible } => app.handle_client_visibility(client_id, visible),
         // A paused client was used (a key, a click, a menu): it resumes.
         WsMessage::ResumeSession => app.ws_resume_session(client_id),
+        // An interface showed a world through a line (more-mode): every client lets go of
+        // its own held lines up to there.
+        WsMessage::ShownThrough { world_index, seq } => app.note_shown_through(world_index, seq),
+        // A command link's command: text for the world, never a command for Clay.
+        WsMessage::LinkSend { world_index, command } => app.ws_link_send(client_id, world_index, &command),
         WsMessage::RequestInfo { world_index } => {
             let current = app.ws_client_worlds.get(&client_id).map(|v| v.world_index).unwrap_or(app.current_world_index);
             app.ws_info_report(client_id, world_index, current);
@@ -1151,8 +1157,9 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::Ping => {
             app.ws_send_to_client(client_id, WsMessage::Pong);
         }
-        WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits } => {
+        WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits, links } => {
             app.note_client_splits(client_id, splits);
+            app.note_client_links(client_id, links);
             // Track client's view state for more-mode threshold calculation
             if world_index < app.worlds.len() {
                 let dimensions = app.ws_client_worlds.get(&client_id).and_then(|s| s.dimensions);
@@ -1258,7 +1265,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::DeleteWorld { world_index } => {
             app.delete_world(world_index);
         }
-        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden } => {
+        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input } => {
             // A refused rename (not one word, or Activity) keeps the old name: say why.
             if let Some(refusal) = app.update_world_settings(
                 world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -1267,6 +1274,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace,
                 discord_token, discord_guild, discord_channel, discord_dm_user, chat,
                 keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden,
+                pueblo_enabled, hide_input,
             ) {
                 app.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
             }
@@ -2159,6 +2167,20 @@ mod client_parity_tests {
         typed(&mut app, &tx, "/help send").await;
         assert_eq!(app.worlds[0].output_lines.len(), before, "help is not stored in the world");
         assert!(sent(&mut rx).iter().any(|m| matches!(m, WsMessage::ServerData { data, .. } if !data.is_empty())), "help to the asker");
+    }
+
+    /// A client's `ShownThrough` (more-mode: it showed a world through a line) moves the
+    /// world's mark here too, and every client is told.
+    #[tokio::test]
+    async fn the_daemon_takes_shown_through() {
+        let (mut app, mut rx, tx) = app_with_gui();
+        for seq in 0..4 {
+            app.worlds[0].output_lines.push(OutputLine::new(format!("line {seq}"), seq));
+        }
+        app.worlds[0].next_seq = 4;
+        handle_daemon_ws_message(&mut app, 0, WsMessage::ShownThrough { world_index: 0, seq: 3 }, &tx).await;
+        assert_eq!(app.worlds[0].shown_seq, Some(3));
+        assert!(sent(&mut rx).iter().any(|m| matches!(m, WsMessage::ShownThrough { world_index: 0, seq: 3 })));
     }
 
     /// A client's typed `/worlds` (deferred bug G1): the server has no console, so nothing

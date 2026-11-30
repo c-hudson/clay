@@ -15,8 +15,8 @@ to a Clay that has shell worlds. A world you already have named `shell` that isn
 world is left alone. (`/sh <command>` is still TinyFugue's: it runs that command.)
 
 To make one of your own, in the world editor choose **Type: Shell**. A shell world's
-editor has only its Server section (no Login or Options), with two fields, **Command**
-and **Hide**:
+editor has only its Server section (no Login or Options), with three fields,
+**Command**, **Hide** and **Hide Input**:
 
 - Leave Command blank to run your login shell (`$SHELL -l`; on Windows, the command
   interpreter in `%COMSPEC%`, usually `cmd.exe`).
@@ -38,6 +38,28 @@ Turn **Hide** on to keep a shell world out of the way:
 `/sh` and `/shell` still go to it. They go to the world named `shell`, or, when there is
 none, to a hidden shell world. Its name (`/world <name>`) and the World Selector still
 reach it too, and that is where you edit it to turn Hide off again.
+
+## Hide Input
+
+Turn **Hide Input** on to make the shell the whole window. While its shell is running and
+it is the world on screen, Clay draws no input area and no status bar. The terminal gets
+their rows, and Clay becomes one terminal window. The keys are the same as without it:
+everything goes to the terminal except the world-switching keys (see Keys below), which
+still switch worlds. Switch to another world and its status bar and input are back.
+
+- **When it applies:** only while the shell is running. When the program exits, the
+  status bar and the input come back so you can type `/connect` or any other command.
+  The last screen moves up so the exit note stays in view.
+- **Not while split:** with `/split`, the status bar and the input serve both panes, so
+  they stay.
+- **What stays:** the GUI's and the web page's tabs and icon bar. On a phone the nav bar
+  stays too, because its ▲/▼ buttons are the way to switch worlds without a keyboard.
+- **In the web page and the Android app:** typing still goes through the (now invisible)
+  input box. Click or tap the terminal if the keys stop reaching it, and on a phone a
+  tap brings the keyboard back.
+- **Size:** a shell's terminal is as big as the smallest window showing it. If another
+  window (the console, another browser) shows the same shell world with less room, the
+  shell keeps that smaller size.
 
 Then connect the world the way you connect any other — `/worlds <name>`, the Connect
 button, or switching to it. Disconnecting (`/dc`, the Disconnect button) ends the shell;

@@ -334,7 +334,7 @@ const MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 30;
 /// not caught here (DNS rebinding) — closing that fully means resolving in-process and
 /// pinning the connection to the vetted IP (see SECURITY-ROADMAP.md). The redirect path,
 /// which used to be wide open (`curl -L` followed a redirect to any host), is now closed.
-fn media_url_host_allowed(parsed: &url::Url) -> Result<(), &'static str> {
+pub(crate) fn media_url_host_allowed(parsed: &url::Url) -> Result<(), &'static str> {
     match parsed.scheme() {
         "http" | "https" => {}
         _ => return Err("only http/https URLs are allowed"),
@@ -362,6 +362,13 @@ fn media_url_host_allowed(parsed: &url::Url) -> Result<(), &'static str> {
         None => return Err("URL has no host"),
     }
     Ok(())
+}
+
+/// Whether a picture a Pueblo game names (`<img src>`) may become one: the same rule as
+/// its sounds. The clients fetch it themselves, so this is what keeps a game from
+/// pointing a browser at an address inside the user's own network.
+pub(crate) fn picture_url_allowed(url: &str) -> bool {
+    validate_media_url(url).is_ok()
 }
 
 /// B5 (security remediation): validate a MUD-supplied GMCP `Client.Media.*` / MSP URL

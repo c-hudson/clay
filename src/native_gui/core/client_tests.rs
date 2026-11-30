@@ -134,7 +134,9 @@ impl H {
             grep_archive: false,
             map: false,
             resume_session: true,
+            shown_through: true,
             info_report: true,
+            link_key: 0,
             shell_worlds: true,
             web_front: false,
             server_sound: true,
@@ -1616,7 +1618,9 @@ fn the_worlds_other_windows_show_are_told_once_per_change_and_again_after_a_logi
         grep_archive: false,
         map: false,
         resume_session: false,
+        shown_through: false,
         info_report: false,
+        link_key: 0,
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1659,7 +1663,9 @@ fn the_map_view_is_told_at_login_and_on_each_change_and_only_to_a_server_with_th
         grep_archive: false,
         map,
         resume_session: false,
+        shown_through: false,
         info_report: false,
+        link_key: 0,
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1727,7 +1733,9 @@ fn version_names_this_gui_and_the_server() {
         grep_archive: false,
         map: false,
         resume_session: false,
+        shown_through: false,
         info_report: false,
+        link_key: 0,
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1764,7 +1772,9 @@ fn version_names_this_gui_and_the_server() {
         grep_archive: false,
         map: false,
         resume_session: false,
+        shown_through: false,
         info_report: false,
+        link_key: 0,
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1953,7 +1963,9 @@ fn a_paused_session_asks_once_to_resume_and_a_login_takes_the_badge_down() {
         grep_archive: false,
         map: false,
         resume_session: false,
+        shown_through: false,
         info_report: false,
+        link_key: 0,
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -2124,4 +2136,132 @@ fn a_hidden_shell_world_is_passed_by_and_known_as_hidden() {
     let mut h = H::password();
     h.connect_and_login().initial(vec![older]);
     assert!(!h.core.worlds[0].is_hidden(), "a server before Hide hides nothing");
+}
+
+/// A shell world with Hide Input (main.rs `App::hides_input`): the native core reads it from
+/// the server's settings, and only while the shell is live - an exited one gives the input
+/// back so `/connect` can be typed. Not a MUD world's, and a server before it hides nothing.
+#[test]
+fn hide_input_is_a_live_shell_worlds_only() {
+    let mut worlds: Vec<WorldStateMsg> = ["alpha", "term"].iter().enumerate().map(|(i, n)| world_msg(i, n, 0..1, 1)).collect();
+    worlds[0].settings.hide_input = Some(true);
+    worlds[1].settings.world_type = "shell".into();
+    worlds[1].settings.hide_input = Some(true);
+    let mut h = H::password();
+    h.connect_and_login().initial(worlds);
+    assert!(!h.core.worlds[0].hides_input(), "Hide Input is a shell world's only");
+    assert!(!h.core.worlds[1].hides_input(), "no screen yet: not running, the input shows");
+    h.core.worlds[1].shell = Some(crate::shell::ShellScreen::new(80, 24));
+    assert!(h.core.worlds[1].hides_input());
+    h.core.current = 1;
+    assert!(h.core.current_hides_input());
+    h.core.current = 0;
+    assert!(!h.core.current_hides_input(), "only the world on screen counts");
+    h.core.current = 1;
+    h.core.worlds[1].shell.as_mut().unwrap().set_exited();
+    assert!(!h.core.current_hides_input(), "an exited shell gives the input back");
+
+    let mut older = world_msg(0, "term", 0..1, 1);
+    older.settings.world_type = "shell".into();
+    older.settings.hide_input = None;
+    let mut h = H::password();
+    h.connect_and_login().initial(vec![older]);
+    h.core.worlds[0].shell = Some(crate::shell::ShellScreen::new(80, 24));
+    assert!(!h.core.worlds[0].hides_input(), "a server before Hide Input hides nothing");
+}
+
+/// The game's links (src/linkmark.rs): the server's key is kept for the styling, a link's
+/// command goes as `LinkSend` only to a server that marks links (one that doesn't know the
+/// message closes the connection on it), and this client says it has a link mode of its
+/// own, so a `/links` the server runs comes back to it.
+#[test]
+fn a_links_command_goes_only_to_a_server_that_marks_links() {
+    let link_sends = |sent: Vec<WsMessage>| -> Vec<(usize, String)> {
+        sent.into_iter().filter_map(|m| if let WsMessage::LinkSend { world_index, command } = m { Some((world_index, command)) } else { None }).collect()
+    };
+    // A server before links: `link_key` 0.
+    let mut old = H::password();
+    old.connect_and_login().initial(vec![world_msg(0, "Mini", 0..2, 1)]);
+    assert_eq!(old.core.server_link_key, 0);
+    old.sent();
+    let e = old.core.link_send(0, "goto #4".into());
+    old.keep(e);
+    assert!(link_sends(old.sent()).is_empty(), "never to a server that would not know it");
+
+    // A real one: its InitialState carries the key its marks are written with.
+    let mut app = crate::App::new();
+    app.worlds = vec![crate::World::new("Mini")];
+    let state = app.build_initial_state(7);
+    let WsMessage::InitialState { link_key, .. } = &state else { panic!("InitialState") };
+    let key = *link_key;
+    assert_ne!(key, 0);
+    let mut h = H::password();
+    h.connect_and_login().msg(state);
+    assert_eq!(h.core.server_link_key, key);
+    let e = h.core.set_view(24, 80);
+    h.keep(e);
+    assert!(
+        h.sent().iter().any(|m| matches!(m, WsMessage::UpdateViewState { links: true, splits: true, .. })),
+        "it has a link mode of its own"
+    );
+    let e = h.core.link_send(0, "goto #4".into());
+    h.keep(e);
+    assert_eq!(link_sends(h.sent()), vec![(0, "goto #4".to_string())], "the command as the link has it");
+    // A follower (a /window) has the leader's key from the moment it opens.
+    assert_eq!(h.core.follower().server_link_key, key);
+}
+
+/// More-mode kept in step by position (user report 2026-11-29): another interface's
+/// `ShownThrough`, and a release's `through_seq`, reach the window; the window's own goes
+/// only to a server that takes it (an older one would answer an unknown message).
+#[test]
+fn shown_through_reaches_the_window_and_goes_only_to_a_server_that_takes_it() {
+    let mut h = H::password();
+    h.connect_and_login();
+    h.initial(vec![world_msg(0, "A", 0..2, 9)]);
+    h.drain();
+    h.msg(WsMessage::ShownThrough { world_index: 0, seq: 5 });
+    h.msg(WsMessage::PendingReleased { world_index: 0, count: 2, through_seq: Some(6) });
+    let events: Vec<WsMessage> = h.drain().into_iter().filter_map(|e| if let Effect::Event(m) = e { Some(*m) } else { None }).collect();
+    assert!(events.iter().any(|m| matches!(m, WsMessage::ShownThrough { world_index: 0, seq: 5 })), "{events:?}");
+    assert!(events.iter().any(|m| matches!(m, WsMessage::PendingReleased { world_index: 0, count: 2, through_seq: Some(6) })), "{events:?}");
+    let e = h.core.shown_through(0, 8);
+    h.keep(e);
+    assert!(matches!(h.sent().as_slice(), [WsMessage::ShownThrough { world_index: 0, seq: 8 }]));
+
+    let mut old = H::password();
+    old.connect_and_login();
+    old.msg(WsMessage::InitialState {
+        worlds: vec![world_msg(0, "A", 0..2, 9)],
+        settings: settings(),
+        current_world_index: 0,
+        actions: Vec::new(),
+        splash_lines: Vec::new(),
+        server_version: String::new(),
+        server_version_detail: String::new(),
+        android_app_version: String::new(),
+        your_display_id: 7,
+        scrollback_push: false,
+        other_views: true,
+        expand_line: true,
+        picture_upload: true,
+        history_on_demand: true,
+        grep_archive: false,
+        map: false,
+        resume_session: false,
+        shown_through: false,
+        info_report: false,
+        link_key: 0,
+        shell_worlds: true,
+        web_front: false,
+        server_sound: true,
+        change_password: true,
+        emoji_json: String::new(),
+        emoji_categories_json: String::new(),
+        tf_status: Vec::new(),
+    });
+    old.drain();
+    let e = old.core.shown_through(0, 8);
+    old.keep(e);
+    assert!(old.sent().is_empty(), "an older server is never sent one");
 }

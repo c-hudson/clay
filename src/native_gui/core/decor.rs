@@ -60,7 +60,7 @@ pub fn decorate(f: &LineFacts, palette: &Palette, style: &StyleOptions, opts: &D
         body = convert_temperatures(&body);
     }
     let mut line = style_line(&body, palette, style);
-    let plain = Run { len: 0, fg: palette.fg, bg: None, bold: false, italic: false, underline: false, blink: false, link: false, cell: None, emoji: None };
+    let plain = Run { len: 0, fg: palette.fg, bg: None, bold: false, italic: false, underline: false, blink: false, link: false, cell: None, emoji: None, target: None };
     let mut prefix: Vec<(String, Rgb)> = Vec::new();
     if opts.show_tags && f.ts > 0 {
         prefix.push((timestamp(f.ts), opts.accent));
@@ -139,7 +139,18 @@ impl ActionMatcher {
 /// Cut an over-long line as app.js does when it arrives (`truncateIfNeeded`).
 pub fn truncate(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().count() > MAX_LINE_CHARS {
-        let cut: String = text.chars().take(MAX_LINE_CHARS).collect();
+        let mut cut: String = text.chars().take(MAX_LINE_CHARS).collect();
+        // Never half an escape sequence: a link's mark (src/linkmark.rs) is long, and the
+        // rest of one cut in two would be drawn as the numbers it is made of.
+        if let Some(esc) = cut.rfind('\x1b') {
+            if cut[esc + 1..].bytes().all(|b| b == b'[' || b == b';' || b == b'?' || b.is_ascii_digit()) {
+                cut.truncate(esc);
+            }
+        }
+        // A link left open by the cut ends here, not after the marker's words.
+        if crate::linkmark::may_have_mark(&cut) {
+            cut.push_str(crate::linkmark::CLOSE);
+        }
         std::borrow::Cow::Owned(cut + TRUNCATED)
     } else {
         std::borrow::Cow::Borrowed(text)
@@ -346,6 +357,64 @@ mod tests {
         assert_eq!(convert_temperatures("-40F"), "-40F (-40C)");
         assert_eq!(convert_temperatures("go \x1b[5Chere"), "go \x1b[5Chere");
         assert_eq!(convert_temperatures("cold: 5C"), "cold: 5C (41F)");
+    }
+
+    const KEY: u64 = 4_503_599_627_000_123;
+
+    /// A picture's line keeps being one under whatever is put in front of it: the
+    /// timestamp, the marker, the archive's barrel, a client line's sparkles.
+    #[test]
+    fn a_picture_line_is_still_one_behind_its_prefixes() {
+        use crate::linkmark::{CLOSE, Kind, open};
+        use crate::native_gui::core::style::Target;
+        let p = palette();
+        let style = StyleOptions { link_key: KEY, ..StyleOptions::default() };
+        let raw = format!("{}The map{}", open(Kind::Picture, KEY, "https://example.com/map.png", "The map").unwrap(), CLOSE);
+        let bare = decorate(&facts(&raw), &p, &style, &opts());
+        assert_eq!(bare.text, "The map");
+        assert_eq!(bare.picture().map(|s| (s.start, s.url)), Some((0, "https://example.com/map.png")));
+        let mut f = facts(&raw);
+        f.is_new = true;
+        f.archive_sourced = true;
+        f.ts = 1_700_000_000;
+        let l = decorate(&f, &p, &style, &DecorOptions { show_tags: true, ..opts() });
+        assert!(l.text.ends_with("> ▶ 🛢️ The map"), "{:?}", l.text);
+        let span = l.picture().expect("still a picture line");
+        assert_eq!(&l.text[span.start..], "The map", "what is before it is the prefix");
+        assert_eq!(l.targets, vec![Target::Picture { url: "https://example.com/map.png".into(), alt: "The map".into() }]);
+        // The picture's runs still name their target after the prefix's runs went in front.
+        assert!(l.runs.iter().rev().take_while(|r| r.target.is_some()).all(|r| r.target == Some(0)));
+        assert_eq!(l.links().len(), 1);
+        // A line Clay wrote itself (the Activity world's copy is one): the sparkles too.
+        let mut own = facts(&raw);
+        own.from_server = false;
+        let l = decorate(&own, &p, &style, &opts());
+        assert_eq!(l.text, "✨ The map");
+        assert_eq!(l.picture().map(|s| s.start), Some("✨ ".len()));
+        // F8's highlight changes nothing about it.
+        let mut hit = facts(&raw);
+        hit.action_match = true;
+        assert!(decorate(&hit, &p, &style, &opts()).picture().is_some());
+    }
+
+    /// A long line is cut by characters, and a mark is long: the cut never leaves half of
+    /// one to be drawn as numbers, and a link the cut left open ends before the marker.
+    #[test]
+    fn a_cut_never_leaves_half_a_mark_or_an_open_link() {
+        use crate::linkmark::{Kind, open, strip};
+        let mark = open(Kind::Command, KEY, "look at the very long thing", "").unwrap();
+        for lead in [MAX_LINE_CHARS - 3, MAX_LINE_CHARS - mark.chars().count() + 1, MAX_LINE_CHARS - mark.chars().count() - 2] {
+            let long = format!("{}{}words{}", "x".repeat(lead), mark, "y".repeat(40));
+            let t = truncate(&long);
+            assert!(t.ends_with(TRUNCATED));
+            let plain = strip(&t);
+            assert!(!plain.contains(";1"), "half a mark left in {:?}", &plain[plain.len().saturating_sub(80)..]);
+            let l = style_line(&t, &palette(), &StyleOptions { link_key: KEY, ..StyleOptions::default() });
+            assert!(l.text.ends_with("... [truncated]"));
+            // The marker's words are never part of the link.
+            let tail = l.runs.last().unwrap();
+            assert!(tail.target.is_none() && !tail.link, "lead {lead}: {:?}", tail);
+        }
     }
 
     #[test]

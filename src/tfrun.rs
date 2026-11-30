@@ -551,6 +551,9 @@ impl App {
             TfEffect::WorldOp(op) => {
                 crate::commands::apply_world_definition(self, op, world_idx, ctx.daemon_mode);
             }
+            TfEffect::ImportWorlds { source, entries, quiet } => {
+                crate::commands::import_muddler_worlds(self, &source, &entries, quiet, world_idx, ctx.daemon_mode);
+            }
             TfEffect::Unknown(name) => {
                 self.report_unknown_tf_command(&name, None, ctx);
             }
@@ -671,8 +674,12 @@ impl App {
     }
 
     /// The rows between the output and the input area: TF's status area when a script has
-    /// it (%status_height of them), else Clay's one-row bar.
+    /// it (%status_height of them), else Clay's one-row bar - or none at all while a shell
+    /// world with Hide Input owns every row (`console_hides_chrome`).
     pub(crate) fn separator_rows(&self) -> u16 {
+        if self.console_hides_chrome() {
+            return 0;
+        }
         // The bar is the bottom pane's (`/split`), the only pane while not split.
         self.tf_status.get(&crate::rendering::console_bottom_world(self)).map_or(1, |view| view.rows.len() as u16)
     }
@@ -1997,5 +2004,180 @@ mod tests {
         assert!(has(&format!("% {}, line 2: Unknown command: /zzz_nothing", path)), "{t:?}");
         assert!(has("done"), "{t:?}");
         assert!(has("Error: Invalid more value \"bar\".  Valid values are: off (0), on (1)"), "{t:?}");
+    }
+
+    /// A Clay of its own in `dir` (its settings.dat there, as a clay_multi user's is), so a
+    /// test can read back what a command saved while other tests save theirs.
+    fn in_own_config_dir<R>(dir: &std::path::Path, f: impl FnOnce() -> R) -> R {
+        std::fs::create_dir_all(dir).unwrap();
+        crate::instance::with_scoped(crate::instance::InstanceCtx::user("muddler-test", dir.to_path_buf()), f)
+    }
+
+    fn load_line(app: &mut App, line: &str) {
+        let effects = app.run_tf_in_world(0, line);
+        app.apply_tf_effects_now(effects, TfEffectCtx::for_world(0, false));
+    }
+
+    fn worlds_added(app: &App) -> Vec<String> {
+        app.ws_broadcast_log.lock().unwrap().iter()
+            .filter_map(|m| match m {
+                WsMessage::WorldAdded { world } => Some(world.name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const MUDDLER_FILE: &str = "\
+rhost:{decode:UTF-8;name:rhost;pass:rhostpw;user:Adrick;port:4096;host:rhost.example.org;encode:utf8}
+p_web:\"1\"
+mush:{name:Mush;decode:iso-8859-1;pass:mushpw;user:adrick;port:4201;type:address;host:mush.example.org;keepalive:think}
+disc:{host:old.example.org;ssl:1;name:disc;port:4242}
+gone:{host:gone.example.org;port:1}
+muddler:{keepalive:idle}
+(unnamed_#1):{host:temp.example.org;port:23}
+my world:{host:spaced.example.org;port:5000;connect:MOO_prompt;log:1}
+gone:{%DELETE%}
+disc:{host:disc.example.org;name:disc;port:23}
+p_key_Alt Up/Down:\"InputHistory\"
+";
+
+    /// `/load` of muddler's config file adds the worlds Clay doesn't have, with the file's
+    /// settings, tells every interface and saves them; a world Clay already has under the
+    /// name - whatever its capitals - is left exactly as it was.
+    #[test]
+    fn test_load_adds_the_muddler_worlds_clay_does_not_have() {
+        let dir = std::env::temp_dir().join(format!("clay_muddler_add_{}", std::process::id()));
+        in_own_config_dir(&dir, || {
+            let file = dir.join(".muddler");
+            std::fs::write(&file, MUDDLER_FILE).unwrap();
+            let path = file.display().to_string();
+            let mut app = app_with_world();
+            let mut mine = World::new("MUSH");
+            mine.settings.hostname = "my.own.example.org".to_string();
+            mine.settings.port = "9999".to_string();
+            mine.settings.password = "my-own-password".to_string();
+            app.worlds.push(mine);
+
+            load_line(&mut app, &format!("/load {path}"));
+
+            let names: Vec<&str> = app.worlds.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(names, ["Test", "MUSH", "rhost", "disc", "my_world"], "in the file's order, after Clay's own");
+            let mush = &app.worlds[1].settings;
+            assert_eq!(
+                (mush.hostname.as_str(), mush.port.as_str(), mush.password.as_str(), mush.user.as_str()),
+                ("my.own.example.org", "9999", "my-own-password", ""),
+                "a world Clay has is kept as it is"
+            );
+            assert!(mush.encoding == crate::encoding::Encoding::Utf8 && mush.keep_alive_cmd.is_empty());
+            let rhost = &app.worlds[2].settings;
+            assert_eq!(
+                (rhost.hostname.as_str(), rhost.port.as_str(), rhost.user.as_str(), rhost.password.as_str()),
+                ("rhost.example.org", "4096", "Adrick", "rhostpw")
+            );
+            let disc = &app.worlds[3].settings;
+            assert_eq!((disc.hostname.as_str(), disc.port.as_str(), disc.use_ssl), ("disc.example.org", "23", false),
+                "the last record for a world is the world");
+            let spaced = &app.worlds[4].settings;
+            assert!(spaced.auto_connect_type == crate::telnet::AutoConnectType::MooPrompt && spaced.log_enabled);
+
+            assert_eq!(texts(&app), [
+                format!("% Loading worlds from {path}."),
+                "% Added 3 worlds: rhost, disc, my_world".to_string(),
+                "% Already defined, kept: MUSH".to_string(),
+            ]);
+            assert_eq!(worlds_added(&app), ["rhost", "disc", "my_world"], "every interface hears of each world");
+            assert_eq!(app.tf_engine.get_var("?").map(|v| v.to_string_value()), Some("1".to_string()));
+
+            // Saved, the passwords encrypted as any world's are.
+            let saved = std::fs::read_to_string(crate::get_settings_path()).expect("settings.dat was written");
+            assert!(crate::get_settings_path().starts_with(&dir), "this test's own settings.dat");
+            for section in ["[world:rhost]", "[world:disc]", "[world:my_world]", "[world:MUSH]"] {
+                assert!(saved.contains(section), "{section} in:\n{saved}");
+            }
+            assert!(saved.contains("hostname=rhost.example.org"), "{saved}");
+            assert!(!saved.contains("rhostpw") && saved.contains("password=ENC:"), "{saved}");
+            assert!(!saved.contains("gone.example.org") && !saved.contains("temp.example.org"), "{saved}");
+
+            // Again: everything is there, so nothing is added, said to anyone or changed.
+            let before = app.worlds.len();
+            load_line(&mut app, &format!("/load {path}"));
+            assert_eq!(app.worlds.len(), before);
+            assert_eq!(worlds_added(&app).len(), 3);
+            assert_eq!(texts(&app)[3..], [
+                format!("% Loading worlds from {path}."),
+                "% Already defined, kept: rhost, MUSH, disc, my_world".to_string(),
+            ]);
+            // Quietly, a load that changes nothing says nothing.
+            load_line(&mut app, &format!("/load -q {path}"));
+            assert_eq!(texts(&app).len(), 5, "{:?}", texts(&app));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A muddler file is known by its first line under any name, `~` is the home
+    /// directory as for any load, and a quiet load still says what it added.
+    #[test]
+    fn test_load_knows_a_muddler_file_by_its_first_line() {
+        let dir = std::env::temp_dir().join(format!("clay_muddler_named_{}", std::process::id()));
+        in_own_config_dir(&dir, || {
+            let home = crate::get_home_dir();
+            std::fs::create_dir_all(&home).unwrap();
+            let file = std::path::Path::new(&home).join("clay_muddler_worlds.txt");
+            std::fs::write(&file, "wp:{type:address;host:waterpoint.example.org;port:8301;name:wp}\n").unwrap();
+            let mut app = app_with_world();
+            load_line(&mut app, "/load -q ~/clay_muddler_worlds.txt");
+            let _ = std::fs::remove_file(&file);
+            assert_eq!(texts(&app), ["% Added 1 world: wp"]);
+            assert_eq!(app.worlds[1].settings.hostname, "waterpoint.example.org");
+
+            // A file with no world in it says so; a TinyFugue file is still a script.
+            let empty = dir.join(".muddler");
+            std::fs::write(&empty, "p_web:\"1\"\nmuddler:{keepalive:idle}\n").unwrap();
+            load_line(&mut app, &format!("/load {}", empty.display()));
+            assert_eq!(texts(&app)[1..], [
+                format!("% Loading worlds from {}.", empty.display()),
+                format!("% No worlds in {}.", empty.display()),
+            ]);
+            let script = dir.join("rc.tf");
+            std::fs::write(&script, "; name:{x}\n/echo from the script\n").unwrap();
+            load_line(&mut app, &format!("/load -q {}", script.display()));
+            assert_eq!(texts(&app).last().map(String::as_str), Some("from the script"));
+            assert_eq!(app.worlds.len(), 2);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What can't be a world of Clay's is named with its reason, quiet or not. A
+    /// restricted Clay adds none: `/restrict file` and above refuse the `/load`, and worlds
+    /// read before a `/restrict world` took hold are refused as `/addworld`'s are.
+    #[test]
+    fn test_load_of_a_muddler_file_refuses_what_addworld_would() {
+        let dir = std::env::temp_dir().join(format!("clay_muddler_refuse_{}", std::process::id()));
+        in_own_config_dir(&dir, || {
+            let file = dir.join(".muddler");
+            std::fs::write(&file, "activity:{host:a.example.org;port:1;name:Activity}\nok:{host:b.example.org;port:2}\n").unwrap();
+            let mut app = app_with_world();
+            app.ensure_activity_world();
+            assert!(app.activity_world().is_some());
+            load_line(&mut app, &format!("/load -q {}", file.display()));
+            assert_eq!(texts(&app), [
+                "% Added 1 world: ok".to_string(),
+                format!("% Not imported: Activity ({} is the Activity world's name; pick another.)", crate::util::ACTIVITY_WORLD_NAME),
+            ]);
+
+            let mut restricted = app_with_world();
+            restricted.tf_engine.restrict_level = crate::tf::RestrictLevel::File;
+            load_line(&mut restricted, &format!("/load -q {}", file.display()));
+            assert_eq!(restricted.worlds.len(), 1);
+            assert_eq!(texts(&restricted), ["Error: LOAD: restricted"]);
+
+            let entries = crate::muddler::parse(b"ok:{host:b.example.org;port:2}\n");
+            restricted.tf_engine.restrict_level = crate::tf::RestrictLevel::World;
+            crate::commands::import_muddler_worlds(&mut restricted, "x", &entries, false, 0, false);
+            assert_eq!(restricted.worlds.len(), 1);
+            assert_eq!(texts(&restricted).last().map(String::as_str), Some("addworld: restricted"));
+            assert!(worlds_added(&restricted).is_empty());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

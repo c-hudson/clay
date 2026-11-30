@@ -76,6 +76,10 @@ pub mod stats;
 pub mod map;
 pub mod protocol_state;
 pub mod info;
+pub mod muddler;
+pub mod linkmark;
+pub mod linkmode;
+pub mod pueblo;
 pub mod tfrun;
 mod tfstartup;
 #[cfg(feature = "webview-gui")]
@@ -92,6 +96,21 @@ pub mod native_gui;
 pub mod testserver;
 #[cfg(test)]
 pub mod testharness;
+#[cfg(test)]
+mod pueblo_tests;
+#[cfg(test)]
+mod web_pueblo_tests;
+
+/// A world's connect-time login, waiting for the Pueblo banner (`World::pueblo_login_hold`).
+#[derive(Debug, Clone)]
+pub(crate) struct PuebloLoginHold {
+    /// The login's lines, one per line.
+    pub lines: String,
+    /// When it goes out if nothing more comes.
+    pub until: std::time::Instant,
+    /// When it goes out whatever comes.
+    pub cap: std::time::Instant,
+}
 
 /// What a server message asks an attached console to draw (`App::remote_message_draw`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2688,11 +2707,22 @@ pub struct WorldSettings {
     /// hides it for every world; it shows only while both are on. `/stats hide|show` (the
     /// GUIs' × on the panel) sets it too. Default on.
     pub status_panel: bool,
+    /// Edit World's Pueblo: answer a game that announces the Pueblo protocol at connect
+    /// (src/pueblo.rs). Off, the banner is left unanswered and the game sends plain text;
+    /// a connection already switched stays so until it closes. Default on (user ruling
+    /// 2026-11-25).
+    pub pueblo_enabled: bool,
     /// Edit World's Hide, shown for a Shell world only (user request 2026-11-19): the world
     /// is left out of world cycling, every list of connected worlds and every activity
     /// count; `/sh` (and its name, and the World Selector) still reach it. Meaningful only
     /// for `WorldType::Shell` - ask `World::is_hidden`, never this field alone. Default off.
     pub hidden: bool,
+    /// Edit World's Hide Input, shown for a Shell world only (user request 2026-11-27):
+    /// while its shell runs and it is the one world on screen (not split), no interface
+    /// draws the input area or the status bar, and the terminal takes their rows - Clay
+    /// is one terminal window with only the world-switch keys still Clay's. Meaningful
+    /// only through `World::hides_input` (and `App::console_hides_chrome`); default off.
+    pub hide_input: bool,
     /// Only relevant for `WorldType::MudTimedPrompt`: how long
     /// (`App::promote_due_timed_prompts`) waits, after a partial line with no
     /// terminating newline is parked with nothing else arriving, before promoting it to
@@ -2744,7 +2774,9 @@ impl Default for WorldSettings {
             mcp_enabled: true,
             mccp2_enabled: true,
             status_panel: true,
+            pueblo_enabled: true,
             hidden: false,
+            hide_input: false,
             prompt_wait_ms: DEFAULT_PROMPT_WAIT_MS,
             tf_type: String::new(),
         }
@@ -3096,6 +3128,9 @@ pub enum Command {
     Split { args: String },
     /// /unsplit - close the split pane without the focus
     Unsplit,
+    /// /links - link mode: choose a command link on screen with the keyboard (the
+    /// `link_mode` action; each interface's own, as `/split` is).
+    Links,
     /// /map [...] - the auto-mapper (src/map): the pane forms are each interface's own,
     /// the rest (go, path, stop, find, here, forget) run where the connection is
     Map { args: String },
@@ -3330,6 +3365,7 @@ pub fn parse_command(input: &str) -> Command {
         // "/@map": TinyFugue's map.tf defines a /map macro, which wins when loaded.
         "/map" | "/@map" => Command::Map { args: args.join(" ") },
         "/unsplit" => Command::Unsplit,
+        "/links" => Command::Links,
         "/font" => Command::Font,
         "/send" => parse_send_command(args, trimmed),
         "/log" => parse_log_command(args, trimmed),
@@ -4533,6 +4569,9 @@ pub struct World {
     pub pending_lines: Vec<OutputLine>,
     pub pending_count: usize, // For remote client mode: daemon's pending line count (not in pending_lines)
     pub lines_since_pause: usize,
+    /// The newest line of this world some interface has shown (`App::note_shown_through`):
+    /// every client lets go of its own held lines up to here. Runtime only.
+    pub(crate) shown_seq: Option<u64>,
     pub settings: WorldSettings,
     /// Buffered (`flush_log`): a bare `File` cost several write syscalls per line from the
     /// event loop. Flushed once per event-loop turn (`App::flush_logs`), on close, on
@@ -4822,6 +4861,9 @@ pub struct World {
     pub watchdog_history: std::collections::VecDeque<String>,  // Rolling window of recent lines (stripped) for /watchdog
     pub watchname_history: std::collections::VecDeque<String>, // Rolling window of first-words for /watchname
     fansi_detect_until: Option<std::time::Instant>,  // FANSI client detection window (2s after connect)
+    /// A connect-time login held back until the game's Pueblo banner has been answered,
+    /// or it is clear there is none (`App::pueblo_login_after_text`, `pueblo::LOGIN_HOLD_*`).
+    pub(crate) pueblo_login_hold: Option<PuebloLoginHold>,
     fansi_login_pending: Option<String>,             // Deferred login command for FANSI worlds
     pub reconnect_at: Option<std::time::Instant>,   // When to auto-reconnect (None = no reconnect scheduled)
     /// MCP (plan Job 15) per-connection state: session auth key, negotiated packages,
@@ -4833,6 +4875,11 @@ pub struct World {
     /// session key was lost and MCP silently and permanently stopped working on that
     /// connection until the user reconnected by hand.
     pub mcp: mcp::McpState,
+    /// This connection's Pueblo state (src/pueblo.rs): whether the game's banner was
+    /// answered, whether it has switched to HTML, and what the tag filter carries between
+    /// reads. Reset with the connection, kept across a hot reload (`pueblo_json=`) for the
+    /// reason `mcp` is: the socket stays and the game will not announce again.
+    pub pueblo: pueblo::PuebloState,
 }
 
 impl World {
@@ -4932,6 +4979,7 @@ impl World {
             pending_lines: Vec::new(),
             pending_count: 0,
             lines_since_pause: 0,
+            shown_seq: None,
             settings: WorldSettings::default(),
             log_handle: None,
             log_date: None,
@@ -5008,9 +5056,11 @@ impl World {
             watchdog_history: std::collections::VecDeque::new(),
             watchname_history: std::collections::VecDeque::new(),
             fansi_detect_until: None,
+            pueblo_login_hold: None,
             fansi_login_pending: None,
             reconnect_at: None,
             mcp: mcp::McpState::default(),
+            pueblo: pueblo::PuebloState::default(),
         }
     }
 
@@ -5161,6 +5211,7 @@ impl World {
         // above, and the auth-key check makes trusting a stale key actively unsafe,
         // not just cosmetically wrong.
         self.mcp = mcp::McpState::default();
+        self.pueblo = pueblo::PuebloState::default();
         // MCCP2 hot-reload drain (job 2 of 2): a marker set for *this* connection must
         // never survive into a different one - see `mccp2_resume_after_reload`'s own doc
         // comment. Every path that gives up on a connection (an explicit /disconnect, the
@@ -5170,6 +5221,7 @@ impl World {
         // Reset skip_auto_login so next fresh connection triggers auto-login
         self.skip_auto_login = false;
         self.fansi_detect_until = None;
+        self.pueblo_login_hold = None;
         self.fansi_login_pending = None;
         self.quiet_login_lines = None;
         // Clear timing fields so /connections doesn't show stale times
@@ -5249,9 +5301,10 @@ impl World {
             if let Ok(mut file) = handle.lock() {
                 let lt = local_time_now();
 
-                // Format: [HH:MM:SS] line
+                // Format: [HH:MM:SS] line. A link mark (src/linkmark.rs) is Clay's own
+                // and carries this run's key: never written.
                 let _ = writeln!(file, "[{:02}:{:02}:{:02}] {}",
-                    lt.hour, lt.minute, lt.second, line);
+                    lt.hour, lt.minute, lt.second, crate::linkmark::strip(line));
             }
         }
     }
@@ -6525,6 +6578,17 @@ pub struct App {
     /// Clients that split their own output (`UpdateViewState.splits`): a `/split` the server
     /// runs for one is sent back to it to do.
     pub ws_client_splits: std::collections::HashSet<u64>,
+    /// Clients that have a link mode of their own (`UpdateViewState.links`): a `/links` the
+    /// server runs for one goes back to it, as a `/split` does.
+    pub ws_client_links: std::collections::HashSet<u64>,
+    /// The console's link mode (src/linkmode.rs): the command link the keyboard has chosen.
+    pub(crate) link_mode: Option<linkmode::LinkSel>,
+    /// Counts down the keys after one that left link mode, so the link-mode key pressed to
+    /// leave doesn't enter again (`linkmode::link_mode_key`, `App::toggle_link_mode`).
+    pub(crate) link_mode_esc: u8,
+    /// When that key was pressed: only a chord finished within the chord window is "the
+    /// same press" (an Esc that left, a pause, then Esc-k enters as ever).
+    pub(crate) link_mode_left_at: Option<std::time::Instant>,
     /// Connection id -> stable ▶ ownership id, seeded from `AuthRequest.client_uid`. See
     /// `App::display_owner_id`. Entries are dropped when the client's `ClientViewState` is
     /// reaped, so this stays bounded by the live client count.
@@ -6635,6 +6699,10 @@ pub struct App {
     pub server_shell_worlds: bool,
     /// Remote console only: the server takes `PictureUpload` (its `InitialState.picture_upload`).
     pub server_picture_upload: bool,
+    /// The key in this Clay's link marks (src/linkmark.rs): made at a cold start, kept by a
+    /// hot reload, sent to clients as `InitialState.link_key`. The remote console holds its
+    /// server's (0 from one before links: nothing is a link, and no `LinkSend` is sent).
+    pub link_key: u64,
     /// Remote console only: the server takes `RequestHistory` (its
     /// `InitialState.history_on_demand`): Page Up past the oldest line asks for older ones,
     /// from the server's memory and then its archive.
@@ -6642,6 +6710,9 @@ pub struct App {
     /// Remote console only: the server takes `OtherViews` (its `InitialState.other_views`),
     /// which is how it learns of this console's split pane (`/split`).
     pub server_takes_other_views: bool,
+    /// Remote console only: the server takes `ShownThrough` (its
+    /// `InitialState.shown_through`), sent with each switch (`send_remote_switch`).
+    pub server_shown_through: bool,
     /// Remote console only: the last `RequestHistory.request_id` sent.
     pub next_history_request_id: u64,
     /// Remote console only: the server's build for `/version`'s `Remote` line (its
@@ -6945,6 +7016,10 @@ impl App {
             console_showed_activity: false,
             ws_client_other_view_dims: std::collections::HashMap::new(),
             ws_client_splits: std::collections::HashSet::new(),
+            ws_client_links: std::collections::HashSet::new(),
+            link_mode: None,
+            link_mode_esc: 0,
+            link_mode_left_at: None,
             ws_client_owner_ids: std::collections::HashMap::new(),
             ws_client_interface: std::collections::HashMap::new(),
             ws_client_instance: std::collections::HashMap::new(),
@@ -6987,8 +7062,10 @@ impl App {
             server_info_report: false,
             server_shell_worlds: cfg!(feature = "shell-worlds"),
             server_picture_upload: false,
+            link_key: crate::linkmark::new_key(),
             server_history_on_demand: false,
             server_takes_other_views: false,
+            server_shown_through: false,
             next_history_request_id: 0,
             server_version_detail: None,
             picture_uploads: picture::IncomingUploads::default(),
@@ -8676,7 +8753,9 @@ impl App {
             mcp_enabled: world.settings.mcp_enabled,
             mccp2_enabled: world.settings.mccp2_enabled,
             status_panel: world.settings.status_panel,
+            pueblo_enabled: world.settings.pueblo_enabled,
             hidden: world.settings.hidden,
+            hide_input: world.settings.hide_input,
             prompt_wait_ms: world.settings.prompt_wait_ms,
             tf_type: world.settings.tf_type.clone(),
             slack_token: world.settings.slack_token.clone(),
@@ -9126,7 +9205,7 @@ impl App {
                     let previous = self.current_world_index;
                     self.current_world_index = new_index;
                     if let Some(ref tx) = self.ws_client_tx {
-                        let _ = tx.send(WsMessage::MarkWorldSeen { world_index: new_index, previous_world_index: Some(previous), other_views: None });
+                        self.send_remote_switch(tx, new_index, previous, None);
                     }
                 }
                 self.needs_output_redraw = true;
@@ -9195,7 +9274,7 @@ impl App {
                     }
                 }
             }
-            WsMessage::PendingReleased { world_index, count: _ } => {
+            WsMessage::PendingReleased { world_index, .. } => {
                 if let Some(world) = self.worlds.get_mut(world_index) {
                     // Pending lines released - daemon will send ServerData and PendingLinesUpdate
                     // Just ensure we scroll to bottom to show new content
@@ -9295,7 +9374,7 @@ impl App {
                     // leaving so it can clear that world's marked_new indicators even
                     // across a reconnect (see MarkWorldSeen's previous_world_index doc).
                     if let Some(ref tx) = self.ws_client_tx {
-                        let _ = tx.send(WsMessage::MarkWorldSeen { world_index: idx, previous_world_index: Some(previous_idx), other_views: None });
+                        self.send_remote_switch(tx, idx, previous_idx, None);
                     }
                 }
             }
@@ -9773,7 +9852,14 @@ impl App {
                         w.settings.status_panel = status_panel;
                         self.needs_output_redraw = true;
                     }
+                    w.settings.pueblo_enabled = settings.pueblo_enabled.unwrap_or(true);
                     w.settings.hidden = settings.hidden.unwrap_or(false);
+                    // Hide Input takes the console's input and status rows away.
+                    let hide_input = settings.hide_input.unwrap_or(false);
+                    if w.settings.hide_input != hide_input {
+                        w.settings.hide_input = hide_input;
+                        self.needs_output_redraw = true;
+                    }
                     // `WorldSettingsMsg::world_type` here is always the server's real
                     // post-apply value (update_world_settings reads it back from the
                     // world rather than echoing a possibly-empty incoming string), so
@@ -10127,8 +10213,12 @@ impl App {
             mccp2_enabled: w.settings.mccp2_enabled,
             // Absent from a server before the switch: shown.
             status_panel: w.settings.status_panel.unwrap_or(true),
+            // Absent from a server before Pueblo: on, its default.
+            pueblo_enabled: w.settings.pueblo_enabled.unwrap_or(true),
             // Absent from a server before Hide: not hidden.
             hidden: w.settings.hidden.unwrap_or(false),
+            // Absent from a server before Hide Input: the input shows.
+            hide_input: w.settings.hide_input.unwrap_or(false),
             // World type (and the Slack/Discord fields below) were never hydrated here
             // before — a plain `WorldStateMsg` (connect-time InitialState, not the
             // WorldSettingsUpdated broadcast above) always carries the server's real
@@ -10562,6 +10652,10 @@ impl App {
             // ...and claim whatever accumulated unviewed on the world we're arriving at.
             if console {
                 self.claim_world_for(index, CONSOLE_DISPLAY_ID, None);
+                // The console showed both to their last line: every other interface lets go
+                // of what it holds of them up to there (`note_shown_through`).
+                self.note_console_shown(old_index);
+                self.note_console_shown(index);
             }
             // Note: mark_seen() is NOT called here - lines are only marked seen when displayed
             // Mark output for redraw since we switched worlds
@@ -12106,8 +12200,9 @@ impl App {
         displayed
     }
 
-    /// Emit one line of auto-reconnect retry-timer chatter ("Connecting to …", "Connected!",
-    /// "Connection failed. Reconnecting in N seconds…") to `world_idx` WITHOUT marking
+    /// Emit one line of connection chatter - the auto-reconnect retry timer's ("Connecting
+    /// to …", "Connection failed. Reconnecting in N seconds…") and every connection's
+    /// `CONNECTED_LINE` (from `handle_connection_success` alone) - to `world_idx` WITHOUT marking
     /// activity. Routes through `push_and_broadcast_line` (append + broadcast, never bumps
     /// `unseen_lines`, never auto-pauses) instead of `add_output_to_world`/`emit_client_text`
     /// (which do both), so the activity indicator no longer lights up on every retry of a
@@ -12450,7 +12545,9 @@ impl App {
             mcp_enabled: world.settings.mcp_enabled,
             mccp2_enabled: world.settings.mccp2_enabled,
             status_panel: Some(world.settings.status_panel),
+            pueblo_enabled: Some(world.settings.pueblo_enabled),
             hidden: Some(world.settings.hidden),
+            hide_input: Some(world.settings.hide_input),
             world_type: world.settings.world_type.name().to_string(),
             prompt_wait_ms: world.settings.prompt_wait_ms,
             tf_type: world.settings.tf_type.clone(),
@@ -12487,6 +12584,10 @@ impl App {
     /// (`World::stats_line_shown`) while both switches leave it on, else 0. Every reader of
     /// the console's layout asks this, never the latch alone.
     pub(crate) fn status_line_rows(&self, idx: usize) -> u16 {
+        // A shell world with Hide Input owns every row (`console_hides_chrome`).
+        if self.console_hides_chrome() {
+            return 0;
+        }
         u16::from(self.worlds.get(idx).is_some_and(|w| w.stats_line_shown) && self.status_display_wanted(idx))
     }
 
@@ -12509,6 +12610,18 @@ impl App {
         self.broadcast_activity();
         // TF's copy of the worlds (`/listsockets`, `%nactive`) knows it too.
         self.sync_tf_world_info();
+    }
+
+    /// Edit World's Hide Input (`WorldSettings::hide_input`, a shell world's): the one way
+    /// it changes. The console lays itself out again on the next draw, which reports the
+    /// taller output and so resizes the shell; each client does the same from the
+    /// `WorldSettingsUpdated` the caller's save broadcasts. The caller saves.
+    pub(crate) fn set_world_hide_input(&mut self, idx: usize, on: bool) {
+        let Some(world) = self.worlds.get_mut(idx) else { return };
+        if world.settings.hide_input != on {
+            world.settings.hide_input = on;
+            self.needs_output_redraw = true;
+        }
     }
 
     pub(crate) fn set_world_status_panel(&mut self, idx: usize, on: bool) -> String {
@@ -12741,6 +12854,8 @@ impl App {
         login_command: Option<String>,
         first_command: Option<String>,
         hidden: Option<bool>,
+        pueblo_enabled: Option<bool>,
+        hide_input: Option<bool>,
     ) -> Option<String> {
         // The Activity world has no settings (every editor refuses to open it).
         if world_index >= self.worlds.len() || self.worlds[world_index].is_activity {
@@ -12797,6 +12912,11 @@ impl App {
         if let Some(command) = first_command {
             self.worlds[world_index].settings.first_command = command.replace("\r\n", "\n").replace('\r', "\n");
         }
+        // None: a client from before the Pueblo switch - leave it. It decides only whether
+        // the next banner is answered (`PuebloState::note_line`).
+        if let Some(on) = pueblo_enabled {
+            self.worlds[world_index].settings.pueblo_enabled = on;
+        }
         // None: a client from before the Status Panel switch - leave it.
         if let Some(on) = status_panel {
             if self.worlds[world_index].settings.status_panel != on {
@@ -12828,6 +12948,10 @@ impl App {
         // before it - leave it.
         if let Some(on) = hidden {
             self.set_world_hidden(world_index, on);
+        }
+        // Hide Input (a shell world's) likewise.
+        if let Some(on) = hide_input {
+            self.set_world_hide_input(world_index, on);
         }
         self.worlds[world_index].settings.prompt_wait_ms = prompt_wait_ms;
         // None: a client that predates the field - leave it.
@@ -12882,7 +13006,9 @@ impl App {
             mcp_enabled,
             mccp2_enabled,
             status_panel: Some(self.worlds[world_index].settings.status_panel),
+            pueblo_enabled: Some(self.worlds[world_index].settings.pueblo_enabled),
             hidden: Some(self.worlds[world_index].settings.hidden),
+            hide_input: Some(self.worlds[world_index].settings.hide_input),
             // Read back from the world's own settings rather than the raw incoming
             // params: world_type and the Slack/Discord fields may have been left
             // unchanged above (empty incoming value), so the broadcast must reflect
@@ -13219,7 +13345,8 @@ impl App {
             WsMessage::SendCommand { .. } | WsMessage::SwitchWorld { .. } |
             WsMessage::ReleasePending { .. } | WsMessage::SelectiveFlush { .. } |
             WsMessage::MarkWorldSeen { .. } | WsMessage::ConnectWorld { .. } |
-            WsMessage::DisconnectWorld { .. } | WsMessage::RunKeyBinding { .. }
+            WsMessage::DisconnectWorld { .. } | WsMessage::RunKeyBinding { .. } |
+            WsMessage::LinkSend { .. }
         );
         if is_user_action {
             self.resume_client_sessions(client_id);
@@ -13434,21 +13561,84 @@ impl App {
 
         let metrics = rendering::RowMetrics::new(&self.settings, self.show_tags, client_width.max(1));
         let released = self.worlds[world_index].release_pending(visual_budget, &metrics);
-        let to_release = released.len();
         // The requesting client claims the ▶ markers on whatever these lines are the first
         // display of - it is the one that pressed Tab/PgDn, so it is the one looking at them.
         self.broadcast_released_lines(world_index, &released, Some(client_id));
-
-        // Broadcast release event and updated pending count
-        self.ws_broadcast(WsMessage::PendingReleased { world_index, count: to_release });
-        let new_pending_count = self.worlds[world_index].pending_lines.len();
-        self.ws_broadcast(WsMessage::PendingLinesUpdate { world_index, count: new_pending_count });
-        self.broadcast_activity();
+        self.announce_release(world_index, &released);
 
         // Update console display (harmless no-op in headless/daemon mode - nothing reads this
         // flag there)
         if world_index == self.current_world_index {
             self.needs_output_redraw = true;
+        }
+    }
+
+    /// What every release of the server's held lines tells the clients, after the lines
+    /// themselves (`broadcast_released_lines`): how many went and the seq of the last
+    /// (`PendingReleased`), what is still held, and the activity count. That seq is the
+    /// world's shown mark too: every client lets go of its own held lines up to there
+    /// (`note_shown_through`), where a count let go of that many of its oldest - a client
+    /// whose window held more than the server's kept the rest (user report 2026-11-29).
+    pub(crate) fn announce_release(&mut self, world_idx: usize, released: &[OutputLine]) {
+        let through_seq = released.iter().map(|l| l.seq).max();
+        if let (Some(seq), Some(world)) = (through_seq, self.worlds.get_mut(world_idx)) {
+            world.shown_seq = Some(world.shown_seq.map_or(seq, |s| s.max(seq)));
+        }
+        self.ws_broadcast(WsMessage::PendingReleased { world_index: world_idx, count: released.len(), through_seq });
+        let pending = self.worlds.get(world_idx).map_or(0, |w| w.pending_lines.len());
+        self.ws_broadcast(WsMessage::PendingLinesUpdate { world_index: world_idx, count: pending });
+        self.broadcast_activity();
+    }
+
+    /// An interface showed `world_index` through `seq` (`WsMessage::ShownThrough`): it
+    /// released held lines, or switched to or away from the world. Every client then lets
+    /// go of its own held lines up to there, so output read on one interface is read on all
+    /// of them (user report 2026-11-29: a GUI kept a More of what the phone had paged
+    /// through). Clamped to what has been broadcast, so no mark reaches into
+    /// `pending_lines`, and told only when the mark moves. At the newest line with nothing
+    /// held, the server's own count - the console's page - starts afresh, as each client's
+    /// does once it holds nothing.
+    pub(crate) fn note_shown_through(&mut self, world_index: usize, seq: u64) {
+        let Some(world) = self.worlds.get_mut(world_index) else { return };
+        let Some(top) = world.deliverable_high_seq() else { return };
+        let seq = seq.min(top);
+        if world.shown_seq.is_some_and(|s| seq <= s) {
+            return;
+        }
+        world.shown_seq = Some(seq);
+        // A line the console shows only part of (`visual_line_offset`) keeps its pause:
+        // the rest of it is still to come on the console.
+        if seq == top && world.pending_lines.is_empty() && world.visual_line_offset == 0 {
+            world.lines_since_pause = 0;
+            world.paused = false;
+        }
+        if self.console_shows(world_index) {
+            self.needs_output_redraw = true;
+        }
+        self.ws_broadcast(WsMessage::ShownThrough { world_index, seq });
+    }
+
+    /// The SSH console's switch from `left` to `shown`, as its server hears it: the
+    /// `MarkWorldSeen`, then - to a server that takes it - a `ShownThrough` for each world
+    /// this console showed down to its newest line, so every other interface lets go of
+    /// what it holds of them (`note_shown_through`). It holds nothing itself.
+    pub(crate) fn send_remote_switch(&self, tx: &mpsc::UnboundedSender<WsMessage>, shown: usize, left: usize, other_views: Option<Vec<usize>>) {
+        let _ = tx.send(WsMessage::MarkWorldSeen { world_index: shown, previous_world_index: Some(left), other_views });
+        if !self.server_shown_through {
+            return;
+        }
+        for idx in [left, shown] {
+            if let Some(w) = self.worlds.get(idx).filter(|w| w.max_received_seq > 0 && w.is_at_bottom()) {
+                let _ = tx.send(WsMessage::ShownThrough { world_index: idx, seq: w.max_received_seq });
+            }
+        }
+    }
+
+    /// The console showed `world_index` down to its newest line (a switch to or away from
+    /// it, scrolled to the bottom): `note_shown_through` for that line.
+    fn note_console_shown(&mut self, world_index: usize) {
+        if self.worlds.get(world_index).is_some_and(|w| w.is_at_bottom()) {
+            self.note_shown_through(world_index, u64::MAX);
         }
     }
 
@@ -15137,6 +15327,27 @@ impl App {
         }
     }
 
+    /// Record whether `client_id` has a link mode of its own (`UpdateViewState.links`).
+    pub(crate) fn note_client_links(&mut self, client_id: u64, links: bool) {
+        if links {
+            self.ws_client_links.insert(client_id);
+        } else {
+            self.ws_client_links.remove(&client_id);
+        }
+    }
+
+    /// A `/links` the server runs for a client (an action, a macro, a TF key binding - a
+    /// typed one never leaves the client): link mode is the client's own, so it goes back
+    /// to it to do. A client that never said `links` would send it straight back, so it is
+    /// told instead.
+    pub(crate) fn ws_links_is_the_clients(&self, client_id: u64, world_index: usize) {
+        if self.ws_client_links.contains(&client_id) {
+            self.ws_send_to_client(client_id, WsMessage::ExecuteLocalCommand { command: "/links".to_string() });
+        } else {
+            self.ws_tell(client_id, world_index, "This interface is too old for link mode: update it (/update).");
+        }
+    }
+
     /// The world in the console's other pane, while split (`/split`).
     pub(crate) fn split_other(&self) -> Option<usize> {
         self.split.map(|s| s.other)
@@ -15240,7 +15451,10 @@ impl App {
             return;
         }
         let label = crate::newbg::activity_label(&self.settings.new_indicator, &self.worlds[world_idx].name);
-        let labelled = |t: &str| format!("{}{}", label, crate::util::strip_mud_tag(t));
+        // A command link is left behind: clicked under the Activity world it could only be
+        // sent to the wrong one. Web links and pictures stay.
+        let key = self.link_key;
+        let labelled = |t: &str| format!("{}{}", label, crate::util::strip_mud_tag(&crate::linkmark::strip_commands(t, key)));
         let texts: Vec<String> = lines.iter().map(|(t, _)| labelled(t)).collect();
         let originals: Vec<Option<String>> = lines.iter().map(|(_, o)| o.map(labelled)).collect();
         if self.console_showed_activity && !self.console_shows(world_idx) {
@@ -15456,6 +15670,7 @@ impl App {
             self.ws_client_other_views.remove(&client_id);
             self.ws_client_other_view_dims.remove(&client_id);
             self.ws_client_splits.remove(&client_id);
+            self.ws_client_links.remove(&client_id);
             self.map_forget_client(client_id);
             self.ws_client_owner_ids.remove(&client_id);
             self.ws_client_interface.remove(&client_id);
@@ -15860,6 +16075,17 @@ impl App {
             self.play_ansi_music_console(&all_notes);
         }
 
+        // Pueblo (src/pueblo.rs): once the game has switched this connection to HTML, its
+        // tags and entities become text, colour codes and link marks here - on the fresh
+        // read, before it is joined to the line the last read left unfinished, so no byte
+        // is filtered twice. Everything below (prompts, triggers, the log, the clients)
+        // sees the result.
+        let data = if is_mud && self.worlds[world_idx].pueblo.is_active() {
+            self.pueblo_filter(world_idx, data)
+        } else {
+            data
+        };
+
         let world_name_for_triggers = self.worlds[world_idx].name.clone();
 
         // A timed guess (`World::prompt_timed`) is over once the server sends anything more
@@ -15959,6 +16185,10 @@ impl App {
                 self.worlds[world_idx].trigger_partial_line = line.to_string();
                 has_partial = true;
             } else {
+                // The game's Pueblo banner, answered once per connection.
+                if is_mud && self.worlds[world_idx].pueblo.wants_lines(self.worlds[world_idx].settings.pueblo_enabled) {
+                    self.pueblo_note_line(world_idx, line);
+                }
                 // A quiet login (`/connect -q`, %quiet) gags what follows the login until the
                 // MUD sends "Use the WHO command" or "### end of messages ###", or for 25
                 // lines (TF's own rule, `/help quiet`). Gagged like /gag: F2 shows it.
@@ -16260,6 +16490,11 @@ impl App {
             self.apply_tf_effects_now(tf_effects, tfrun::TfEffectCtx::for_world(world_idx, is_daemon_mode));
         }
 
+        // A login held for the Pueblo banner: out now if this read answered it.
+        if self.worlds[world_idx].pueblo_login_hold.is_some() {
+            self.pueblo_login_after_text(world_idx);
+        }
+
         commands_to_execute
     }
 
@@ -16306,6 +16541,9 @@ impl App {
         // attached GUI keeps masking everything typed - `*` for every key - into the next
         // connection, until the MUD happens to negotiate ECHO again.
         let was_masked = self.worlds[world_idx].protocol.echo_masked;
+        // What the Pueblo filter was still waiting to finish (half a tag) is text now.
+        let unfinished = self.worlds[world_idx].pueblo.flush();
+        self.worlds[world_idx].trigger_partial_line.push_str(&unfinished);
         self.worlds[world_idx].clear_connection_state(true, true);
         if !gagged {
             // Show disconnection message
@@ -16918,9 +17156,6 @@ impl App {
                 if let Some(new_idx) = self.find_world_index(world_name) {
                     self.worlds[new_idx].proxy_pid = proxy_pid;
                     self.worlds[new_idx].proxy_socket_path = proxy_socket_path;
-                    if matches!(origin, ConnectOrigin::AutoReconnect) {
-                        self.emit_reconnect_status(new_idx, "Connected!");
-                    }
                 }
             }
             (ConnectOrigin::AutoReconnect, Err(failure)) => {
@@ -17250,6 +17485,79 @@ impl App {
     // ProtocolState::apply_charset_request, ported verbatim (see that method's doc
     // comment for the full priority-order rationale this used to carry here).
 
+    /// A command link was used (a click in a GUI, Enter in link mode): its command goes to
+    /// the world as text. The command is the game's, not the user's, so it is **never**
+    /// read as a line the user typed: no Clay `/command`, no TF, no action by its first
+    /// word, no SEND hook - whatever it starts with, the game gets it and nothing here runs
+    /// it. It is recorded as a sent line is (`/recall -i`). `Err` says why nothing was sent.
+    pub(crate) fn send_link_command(&mut self, world_index: usize, command: &str) -> Result<(), &'static str> {
+        let command: String = command.chars().filter(|c| !c.is_control()).collect();
+        if command.trim().is_empty() {
+            return Err("That link sends nothing.");
+        }
+        let usable = self.worlds.get(world_index)
+            .is_some_and(|w| !w.is_activity && w.settings.world_type.is_mud() && w.connected);
+        if !usable {
+            return Err("Not connected: the link's command was not sent.");
+        }
+        // As a typed line does: more-mode counts from here, and a pause with nothing held ends.
+        let world = &mut self.worlds[world_index];
+        world.lines_since_pause = 0;
+        world.last_user_command_time = Some(std::time::Instant::now());
+        if world.pending_lines.is_empty() {
+            world.paused = false;
+        }
+        if !self.send_to_world(world_index, command) {
+            return Err("Not connected: the link's command was not sent.");
+        }
+        self.worlds[world_index].last_send_time = Some(std::time::Instant::now());
+        // The line answers the prompt; nobody typed it, so no client cleared its own copy.
+        if !self.worlds[world_index].prompt.is_empty() {
+            self.worlds[world_index].clear_prompt_after_send();
+            self.set_world_prompt(world_index, String::new());
+        }
+        Ok(())
+    }
+
+    /// `LinkSend` from a client, for both handlers.
+    pub(crate) fn ws_link_send(&mut self, client_id: u64, world_index: usize, command: &str) {
+        if let Err(why) = self.send_link_command(world_index, command) {
+            let shown = world_index.min(self.worlds.len().saturating_sub(1));
+            self.ws_tell(client_id, shown, why);
+        }
+    }
+
+    /// What the Pueblo filter needs for one read of this world.
+    fn pueblo_ctx(&self, world_idx: usize) -> pueblo::Ctx<'static> {
+        // An <hr> is as wide as the screen the game was told about (NAWS), less a column.
+        let rule_width = self.worlds[world_idx].protocol.naws_sent_size
+            .map_or(40, |(width, _)| (width as usize).saturating_sub(1));
+        pueblo::Ctx { key: self.link_key, rule_width, picture_allowed: &crate::audio::picture_url_allowed }
+    }
+
+    /// One freshly decoded read of a world that speaks Pueblo, as the text Clay keeps.
+    fn pueblo_filter(&mut self, world_idx: usize, data: String) -> String {
+        let ctx = self.pueblo_ctx(world_idx);
+        self.worlds[world_idx].pueblo.filter(data, &ctx)
+    }
+
+    /// A complete line of a world that has not agreed on Pueblo yet: the game's banner is
+    /// answered (`PUEBLOCLIENT ...`), once, sent as the FANSI answer is - straight to the
+    /// connection, not through the user's send path.
+    fn pueblo_note_line(&mut self, world_idx: usize, line: &str) {
+        let plain = crate::util::strip_ansi_codes(line);
+        let enabled = self.worlds[world_idx].settings.pueblo_enabled;
+        if self.worlds[world_idx].pueblo.note_line(&plain, enabled).is_none() {
+            return;
+        }
+        let mut session = [0u8; 16];
+        let _ = getrandom::getrandom(&mut session);
+        let reply = pueblo::client_reply(u128::from_le_bytes(session));
+        if let Some(tx) = &self.worlds[world_idx].command_tx {
+            let _ = tx.try_send(WriteCommand::Text(reply));
+        }
+    }
+
     /// Handle a Prompt event's raw bytes: decode with this world's effective encoding,
     /// then delegate to `handle_prompt_text` for everything that follows. Split this way
     /// so `App::promote_due_timed_prompts` (which already has a decoded `String` sitting
@@ -17258,6 +17566,12 @@ impl App {
     fn handle_prompt(&mut self, world_idx: usize, prompt_bytes: &[u8], source: PromptSource) {
         let encoding = self.worlds[world_idx].effective_encoding();
         let mut prompt_text = encoding.decode(prompt_bytes);
+        // A Pueblo game escapes its prompt too. Filtered apart from the stream: a prompt
+        // reaches here before the text that was read with it (`PuebloState::filter_detached`).
+        if self.worlds[world_idx].pueblo.phase == pueblo::Phase::Html {
+            let ctx = self.pueblo_ctx(world_idx);
+            prompt_text = self.worlds[world_idx].pueblo.filter_detached(&prompt_text, &ctx);
+        }
         // A GA/EOR with nothing in front of it in its own read: the line it marks went out
         // as text earlier (longer than the telnet layer holds back, or the marker came in a
         // packet of its own - thechattingzone.uk's EOR does) and is parked here waiting for
@@ -17275,6 +17589,8 @@ impl App {
     /// Handle a Prompt event's decoded text, regardless of where the prompt boundary
     /// came from (`source`).
     fn handle_prompt_text(&mut self, world_idx: usize, prompt_text: &str, source: PromptSource) {
+        // A prompt is drawn in the input area, where nothing reads a link mark.
+        let prompt_text = &*crate::linkmark::strip(prompt_text);
         // A real telnet marker (GA/EOR) delimited this prompt —
         // `TelnetEvent::Prompt` is converted straight to `AppEvent::Prompt` by
         // `to_app_event` and never passes through `ProtocolState`, so this is the only
@@ -17460,12 +17776,47 @@ impl App {
         self.run_login_commands(world_idx);
     }
 
-    /// `finish_fansi_login` for every world whose FANSI detection window has run out.
+    /// `finish_fansi_login` for every world whose FANSI detection window has run out, and
+    /// `finish_pueblo_login` for every login that has waited long enough for a banner.
     pub(crate) fn finish_due_fansi_logins(&mut self, now: std::time::Instant) {
         let due: Vec<usize> = (0..self.worlds.len()).filter(|&i| self.worlds[i].fansi_detect_until.is_some_and(|d| now >= d)).collect();
         for world_idx in due {
             self.finish_fansi_login(world_idx);
         }
+        let due: Vec<usize> = (0..self.worlds.len())
+            .filter(|&i| self.worlds[i].pueblo_login_hold.as_ref().is_some_and(|h| now >= h.until))
+            .collect();
+        for world_idx in due {
+            self.finish_pueblo_login(world_idx);
+        }
+    }
+
+    /// A read has been taken in while a connect-time login waits for the Pueblo banner
+    /// (`World::pueblo_login_hold`). The banner answered: the login goes out now, behind
+    /// the answer already on the wire. No banner yet: it waits a little longer for the
+    /// rest of the welcome text, up to its cap.
+    fn pueblo_login_after_text(&mut self, world_idx: usize) {
+        if self.worlds[world_idx].pueblo.phase != pueblo::Phase::Idle {
+            self.finish_pueblo_login(world_idx);
+            return;
+        }
+        if let Some(hold) = &mut self.worlds[world_idx].pueblo_login_hold {
+            hold.until = (std::time::Instant::now() + pueblo::LOGIN_HOLD_QUIET).min(hold.cap);
+        }
+    }
+
+    /// Sends a login that was held for the Pueblo banner, and does what follows a login:
+    /// TF's LOGIN hook and the world's Login Command.
+    fn finish_pueblo_login(&mut self, world_idx: usize) {
+        let Some(hold) = self.worlds.get_mut(world_idx).and_then(|w| w.pueblo_login_hold.take()) else { return };
+        if let Some(tx) = &self.worlds[world_idx].command_tx {
+            for line in hold.lines.split('\n') {
+                let _ = tx.try_send(WriteCommand::Text(line.to_string()));
+            }
+        }
+        let name = self.worlds[world_idx].name.clone();
+        self.fire_tf_hook(Some(world_idx), tf::TfHookEvent::Login, &name, false);
+        self.run_login_commands(world_idx);
     }
 
     /// Take the parked partial of every world that guesses prompts (`timed_prompt_wait_for`)
@@ -17507,15 +17858,17 @@ impl App {
     /// `prompt_check_sleep` timer to. `None` means no world is currently waiting.
     fn next_timed_prompt_deadline(&self) -> Option<std::time::Instant> {
         let lp_wait = self.tf_lp_wait();
-        self.worlds.iter()
+        let prompts = self.worlds.iter()
             .filter(|w| w.connected
                 && !w.protocol.seen_prompt_marker
                 && !w.trigger_partial_line.is_empty())
             .filter_map(|w| {
                 let wait = timed_prompt_wait_for(w, lp_wait)?;
                 w.timed_prompt_since.map(|since| since + wait)
-            })
-            .min()
+            });
+        // The same timer sends a login held for the Pueblo banner (`finish_due_fansi_logins`).
+        let logins = self.worlds.iter().filter_map(|w| w.pueblo_login_hold.as_ref().map(|h| h.until));
+        prompts.chain(logins).min()
     }
 
     /// TF's %lp: while on, every MUD world infers prompts from silence the way a Timed
@@ -18875,7 +19228,12 @@ impl App {
         }
     }
 
-    /// Handle ConnectionSuccess event (used in headless and console modes).
+    /// A world's connection is made: the one function every connect path ends in (the
+    /// console's `ConnectionSuccess` event in both copies of its arm, the headless loop's,
+    /// `handle_world_connect_result` for the auto-reconnect, the TLS proxy and a client's
+    /// connect, and a chat world's `Ready`). What a connection always does - the log, TF's
+    /// CONNECT hook, the First Command, the login, `WorldConnected` and `CONNECTED_LINE` -
+    /// belongs here, never in a caller.
     fn handle_connection_success(&mut self, world_name: &str, cmd_tx: mpsc::Sender<WriteCommand>, socket_fd: Option<SocketFd>, is_tls: bool) {
         if let Some(world_idx) = self.find_world_index(world_name) {
             self.worlds[world_idx].connected = true;
@@ -18927,6 +19285,10 @@ impl App {
                 Some(cipher) => format!("{} {}", world_name_for_hook, cipher),
                 None => world_name_for_hook.clone(),
             };
+            // A gagged CONNECT hook hides Clay's "Connected!" below, as TF's hides its own
+            // message for the event. Asked before the hook runs: a one-shot hook is gone
+            // once it has.
+            let connect_gagged = self.tf_hook_gagged_for(Some(world_idx), tf::TfHookEvent::Connect, &connect_args);
             self.fire_tf_hook(Some(world_idx), tf::TfHookEvent::Connect, &connect_args, false);
 
             // Auto-login and FANSI detection are MUD things. A chat world's User/Password
@@ -18974,6 +19336,18 @@ impl App {
                 if !skip_login && !login_lines.is_empty() {
                     self.worlds[world_idx].fansi_login_pending = Some(login_lines.join("\n"));
                 }
+            } else if !skip_login && !login_lines.is_empty() && self.worlds[world_idx].settings.pueblo_enabled {
+                // The game may announce Pueblo in its welcome text, and its answer has to
+                // go before the login: a MOO takes PUEBLOCLIENT only at its login screen
+                // (found on a live MOO, 2026-11-26: logged in first, Pueblo never came on).
+                // So the login waits for the banner, briefly (`pueblo_login_after_text`,
+                // `finish_due_fansi_logins`).
+                let now = std::time::Instant::now();
+                self.worlds[world_idx].pueblo_login_hold = Some(PuebloLoginHold {
+                    lines: login_lines.join("\n"),
+                    until: now + pueblo::LOGIN_HOLD_SILENT,
+                    cap: now + pueblo::LOGIN_HOLD_MAX,
+                });
             } else if !skip_login && !login_lines.is_empty() {
                 for line in login_lines {
                     let _ = cmd_tx.try_send(WriteCommand::Text(line));
@@ -18982,7 +19356,8 @@ impl App {
             }
             // TF's LOGIN hook: a script's own login for a world with a character - after
             // Clay's, which stands in for the library hooks TF ships for the world types.
-            if !skip_login && !user.is_empty() {
+            // (After a held login it fires where that login goes out, `finish_pueblo_login`.)
+            if !skip_login && !user.is_empty() && self.worlds[world_idx].pueblo_login_hold.is_none() {
                 self.fire_tf_hook(Some(world_idx), tf::TfHookEvent::Login, &world_name_for_hook, false);
             }
             // The world's Login Command, after Clay's login and a script's LOGIN hook.
@@ -18992,6 +19367,17 @@ impl App {
 
             // Broadcast connection status
             self.ws_broadcast(WsMessage::WorldConnected { world_index: world_idx, name: self.worlds[world_idx].name.clone() });
+            // Clay's one line for a connection made, said here and nowhere else (user
+            // ruling 2026-11-23): every path that connects a MUD world ends in this
+            // function, so each says it once. It used to be said by two of the callers -
+            // the auto-reconnect and one of the console loop's two copies of the event's
+            // arm - so a typed connect showed it or not by the order events arrived in.
+            // Quiet, like the "Connecting to..." before it: the MUD's own text is the
+            // activity. A chat world says its own "Connected to ..." line instead. Hidden
+            // by a gagged TF CONNECT hook (user ruling 2026-11-23, as tf hides its own).
+            if !connect_gagged {
+                self.emit_reconnect_status(world_idx, CONNECTED_LINE);
+            }
         }
     }
 
@@ -19398,6 +19784,7 @@ impl App {
             }
             Command::Menu => self.ws_menu_is_console_only(client_id, world_index),
             Command::Split { .. } | Command::Unsplit => self.ws_split_is_the_clients(client_id, world_index, command),
+            Command::Links => self.ws_links_is_the_clients(client_id, world_index),
             Command::Map { args } => self.ws_map_command(client_id, world_index, &args, command),
             // UI popup commands - send back to client for local handling
             Command::Font | Command::Setup | Command::Web | Command::Actions { .. } |
@@ -19683,6 +20070,8 @@ impl App {
                 self.handle_client_visibility(client_id, visible);
             }
             WsMessage::ResumeSession => self.ws_resume_session(client_id),
+            WsMessage::ShownThrough { world_index, seq } => self.note_shown_through(world_index, seq),
+            WsMessage::LinkSend { world_index, command } => self.ws_link_send(client_id, world_index, &command),
             WsMessage::RequestInfo { world_index } => {
                 let current = self.ws_client_worlds.get(&client_id).map(|v| v.world_index).unwrap_or(self.current_world_index);
                 self.ws_info_report(client_id, world_index, current);
@@ -19853,8 +20242,9 @@ impl App {
             WsMessage::OtherViews { worlds, dims } => {
                 self.handle_other_views(client_id, worlds, dims);
             }
-            WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits } => {
+            WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits, links } => {
                 self.note_client_splits(client_id, splits);
+                self.note_client_links(client_id, links);
                 // A remote client is reporting its view state (for more-mode threshold calculation)
                 if world_index < self.worlds.len() {
                     // Preserve existing dimensions and paused state when updating view state
@@ -19898,7 +20288,7 @@ impl App {
             WsMessage::SelectiveFlush { world_index } => {
                 self.selective_flush(world_index);
             }
-            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden } => {
+            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input } => {
                 // A refused rename (not one word, or Activity) keeps the old name: say why.
                 if let Some(refusal) = self.update_world_settings(
                     world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -19907,6 +20297,7 @@ impl App {
                     world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace,
                     discord_token, discord_guild, discord_channel, discord_dm_user, chat,
                     keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden,
+                    pueblo_enabled, hide_input,
                 ) {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
@@ -20631,7 +21022,9 @@ impl App {
                     mcp_enabled: world.settings.mcp_enabled,
                     mccp2_enabled: world.settings.mccp2_enabled,
                     status_panel: Some(world.settings.status_panel),
+                    pueblo_enabled: Some(world.settings.pueblo_enabled),
                     hidden: Some(world.settings.hidden),
+                    hide_input: Some(world.settings.hide_input),
                     world_type: world.settings.world_type.name().to_string(),
                     prompt_wait_ms: world.settings.prompt_wait_ms,
                     tf_type: world.settings.tf_type.clone(),
@@ -20728,7 +21121,9 @@ impl App {
             grep_archive: self.policy.user_paths,
             map: self.policy.user_paths,
             resume_session: true,
+            shown_through: true,
             info_report: true,
+            link_key: self.link_key,
             web_front: !self.policy.parse_commands,
             server_sound: self.policy.sound_here,
             change_password: self.policy.change_password,
@@ -21462,7 +21857,6 @@ impl App {
         let metrics = rendering::RowMetrics::new(&self.settings, self.show_tags, output_width.max(1));
         let world_idx_rp = self.current_world_index;
         let released_lines = self.worlds[world_idx_rp].release_pending(visual_budget, &metrics);
-        let released = released_lines.len();
         self.broadcast_released_lines(world_idx, &released_lines, None); // console Tab
 
         // Mark output for redraw so released lines are rendered
@@ -21470,11 +21864,7 @@ impl App {
         self.needs_terminal_clear = true;
 
         // Broadcast release event so other clients sync
-        self.ws_broadcast(WsMessage::PendingReleased { world_index: world_idx, count: released });
-        let pending = self.worlds[world_idx].pending_lines.len();
-        self.ws_broadcast(WsMessage::PendingLinesUpdate { world_index: world_idx, count: pending });
-        // Broadcast activity count since pending lines changed
-        self.broadcast_activity();
+        self.announce_release(world_idx, &released_lines);
         self.needs_output_redraw = true;
     }
 
@@ -21504,13 +21894,15 @@ impl App {
         // clients (e.g. a remote Android session on this exact world) never received the
         // content and never learned pending_count dropped to 0.
         self.broadcast_released_lines(world_idx, &released_lines, None); // server-side drain
-        self.ws_broadcast(WsMessage::PendingReleased { world_index: world_idx, count: released_lines.len() });
-        self.ws_broadcast(WsMessage::PendingLinesUpdate { world_index: world_idx, count: 0 });
-        self.broadcast_activity();
+        self.announce_release(world_idx, &released_lines);
         self.needs_output_redraw = true;
         true
     }
 }
+
+/// What Clay says in a MUD world when its connection is made: once per connection, from
+/// `App::handle_connection_success` and nowhere else.
+pub(crate) const CONNECTED_LINE: &str = "Connected!";
 
 /// Who started a background world connect (`App::spawn_world_connect`) - decides what
 /// `App::handle_world_connect_result` does with the outcome.
@@ -21954,8 +22346,11 @@ pub(crate) struct WorldEditorSettings {
     pub(crate) mcp_enabled: bool,
     pub(crate) mccp2_enabled: bool,
     pub(crate) status_panel: bool,
+    /// Pueblo (`WorldSettings::pueblo_enabled`).
+    pub(crate) pueblo_enabled: bool,
     /// A shell world's Hide (`WorldSettings::hidden`).
     pub(crate) hidden: bool,
+    pub(crate) hide_input: bool,
     /// Only meaningful for `world_type == "mud_timed_prompt"` - see
     /// `WorldSettings::prompt_wait_ms`'s doc comment.
     pub(crate) prompt_wait_ms: u64,
@@ -22054,7 +22449,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         WORLD_FIELD_KEEP_ALIVE_GAG, WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,
         WORLD_FIELD_GMCP_PACKAGES, WORLD_FIELD_AUTO_RECONNECT, WORLD_FIELD_PROMPT_WAIT_MS,
         WORLD_FIELD_MSP_ENABLED, WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_TF_TYPE,
-        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_HIDE,
+        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT,
         WORLD_FIELD_SLACK_TOKEN, WORLD_FIELD_SLACK_CHANNEL, WORLD_FIELD_SLACK_WORKSPACE,
         WORLD_FIELD_DISCORD_TOKEN, WORLD_FIELD_DISCORD_GUILD, WORLD_FIELD_DISCORD_CHANNEL, WORLD_FIELD_DISCORD_DM_USER,
         WORLD_FIELD_DISCORD_CHANNELS, WORLD_FIELD_SLACK_APP_TOKEN, WORLD_FIELD_SLACK_CHANNELS,
@@ -23967,7 +24362,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     mcp_enabled: state.get_bool(WORLD_FIELD_MCP_ENABLED).unwrap_or(true),
                     mccp2_enabled: state.get_bool(WORLD_FIELD_MCCP2_ENABLED).unwrap_or(true),
                     status_panel: state.get_bool(WORLD_FIELD_STATUS_LINE).unwrap_or(true),
+                    pueblo_enabled: state.get_bool(WORLD_FIELD_PUEBLO).unwrap_or(true),
                     hidden: state.get_bool(WORLD_FIELD_HIDE).unwrap_or(false),
+                    hide_input: state.get_bool(WORLD_FIELD_HIDE_INPUT).unwrap_or(false),
                     // Text field parsed on save (same convention as port/auto-reconnect);
                     // anything unparsable falls back to the default rather than 0.
                     prompt_wait_ms: state.get_text(WORLD_FIELD_PROMPT_WAIT_MS)
@@ -27266,10 +27663,6 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 }
                 AppEvent::ConnectionSuccess(world_name, cmd_tx, socket_fd, is_tls) => {
                     app.handle_connection_success(&world_name, cmd_tx, socket_fd, is_tls);
-                    // Batch drain shows "Connected!" message (primary select loop doesn't)
-                    if let Some(world_idx) = app.find_world_index(&world_name) {
-                        app.emit_reconnect_status(world_idx, "Connected!");
-                    }
                 }
                 // Background connection failed
                 AppEvent::ConnectionFailed(world_name, conn_id, failure) => {

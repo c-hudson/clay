@@ -39,6 +39,8 @@ pub const WORLD_FIELD_KEEP_ALIVE_WARNING: FieldId = FieldId(27);
 pub const WORLD_FIELD_KEEP_ALIVE_GAG: FieldId = FieldId(28);
 /// Status Line: the world's own Status Panel switch (`WorldSettings::status_panel`).
 pub const WORLD_FIELD_STATUS_LINE: FieldId = FieldId(29);
+/// Pueblo: answer a game's Pueblo banner (`WorldSettings::pueblo_enabled`).
+pub const WORLD_FIELD_PUEBLO: FieldId = FieldId(36);
 // Field IDs - Slack
 pub const WORLD_FIELD_SLACK_TOKEN: FieldId = FieldId(30);
 pub const WORLD_FIELD_SLACK_CHANNEL: FieldId = FieldId(31);
@@ -64,6 +66,9 @@ pub const WORLD_FIELD_FIRST_COMMAND: FieldId = FieldId(49);
 /// Hide: a shell world's (`WorldSettings::hidden`) - out of cycling, the connected-world
 /// lists and activity; shown for a Shell world only.
 pub const WORLD_FIELD_HIDE: FieldId = FieldId(50);
+/// Hide Input: a shell world's (`WorldSettings::hide_input`) - no input area or status
+/// bar while its shell runs; shown for a Shell world only.
+pub const WORLD_FIELD_HIDE_INPUT: FieldId = FieldId(51);
 
 // Button IDs
 pub const WORLD_BTN_SAVE: ButtonId = ButtonId(1);
@@ -193,8 +198,11 @@ pub struct WorldSettings {
     pub mccp2_enabled: bool,
     /// The world's Status Panel switch, "Status Line" here.
     pub status_panel: bool,
+    pub pueblo_enabled: bool,
     /// A shell world's Hide (`WorldSettings::hidden`).
     pub hidden: bool,
+    /// A shell world's Hide Input (`WorldSettings::hide_input`).
+    pub hide_input: bool,
     /// Only meaningful for `world_type == "mud_timed_prompt"` - see the matching
     /// `WorldSettings::prompt_wait_ms` (main.rs) doc comment.
     pub prompt_wait_ms: u64,
@@ -267,11 +275,16 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             "Hostname",
             FieldKind::text(&settings.hostname),
         ))
-        // A shell world's only other setting (update_field_visibility shows it there).
+        // A shell world's only other settings (update_field_visibility shows them there).
         .with_field(Field::new(
             WORLD_FIELD_HIDE,
             "Hide",
             FieldKind::toggle(settings.hidden),
+        ))
+        .with_field(Field::new(
+            WORLD_FIELD_HIDE_INPUT,
+            "Hide Input",
+            FieldKind::toggle(settings.hide_input),
         ))
         .with_field(Field::new(
             WORLD_FIELD_PORT,
@@ -371,6 +384,11 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             WORLD_FIELD_STATUS_LINE,
             "Status Line",
             FieldKind::toggle(settings.status_panel),
+        ))
+        .with_field(Field::new(
+            WORLD_FIELD_PUEBLO,
+            "Pueblo",
+            FieldKind::toggle(settings.pueblo_enabled),
         ))
         .with_field(Field::new(
             WORLD_FIELD_LOGIN_COMMAND,
@@ -508,6 +526,10 @@ fn world_editor_help_text() -> Vec<String> {
         "tabs, the world menu, /connections and Recent Worlds, and its text is never",
         "activity. /sh, its name and the World Selector still reach it.",
         "",
+        "Hide Input (a Shell world's): while its shell runs, no input area and no",
+        "status bar - the terminal fills the window. The world-switch keys still",
+        "switch; when the shell exits the input comes back.",
+        "",
         "--- Slack / Discord ---",
         "",
         "A Discord world is one server; a Slack world is one",
@@ -621,6 +643,12 @@ fn world_editor_help_text() -> Vec<String> {
         "  (the GUIs call it the Status Panel). /stats lists them",
         "  either way; Status Line in /setup hides it everywhere.",
         "",
+        "Pueblo: Answer a MUSH that offers Pueblo. Its text then",
+        "  carries links that send a command - choose one with",
+        "  /links (Esc-k) - and pictures, which are links here.",
+        "  Off: its text stays plain. Takes effect at the next",
+        "  connect. /help links has more.",
+        "",
         "Login Cmd: Commands run once Clay has logged in (sent",
         "  the connect line, or answered the login prompts):",
         "  one per line, and ; between commands on one line",
@@ -639,7 +667,7 @@ pub fn update_field_visibility(def: &mut PopupDefinition, world_type: WorldType,
         WORLD_FIELD_USE_SSL, WORLD_FIELD_LOG_ENABLED, WORLD_FIELD_ENCODING,
         WORLD_FIELD_AUTO_CONNECT, WORLD_FIELD_TF_TYPE, WORLD_FIELD_KEEP_ALIVE, WORLD_FIELD_GMCP_PACKAGES,
         WORLD_FIELD_MSP_ENABLED,
-        WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_STATUS_LINE,
+        WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO,
         WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,
     ];
 
@@ -664,15 +692,18 @@ pub fn update_field_visibility(def: &mut PopupDefinition, world_type: WorldType,
     }
 
     // A shell world (src/shell) shows only the Hostname row, relabelled "Command" (blank
-    // runs the login shell), and its Hide. Every other MUD field stays hidden.
+    // runs the login shell), its Hide and its Hide Input. Every other MUD field stays
+    // hidden.
     if let Some(field) = def.get_field_mut(WORLD_FIELD_HOSTNAME) {
         field.label = if world_type.is_shell() { "Command".to_string() } else { "Hostname".to_string() };
         if world_type.is_shell() {
             field.visible = true;
         }
     }
-    if let Some(field) = def.get_field_mut(WORLD_FIELD_HIDE) {
-        field.visible = world_type.is_shell();
+    for id in [WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT] {
+        if let Some(field) = def.get_field_mut(id) {
+            field.visible = world_type.is_shell();
+        }
     }
 
     // Keep-alive command and gag only visible for MUD with custom keep-alive

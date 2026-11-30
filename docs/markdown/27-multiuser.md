@@ -7,8 +7,9 @@ log in with a username and password, from the web page, the Android app, an SSH 
 (`clay --console=host:port`) or the native GUI (`clay --gui=host:port`), and from then on
 have Clay as the operator does - with the few exceptions below.
 
-It is a build of its own, made by `build.sh` beside `clay` (`./clay_multi`, or
-`./build.sh --only multi`), never a release download, and it contains no shell worlds.
+It is a build of its own, made by `./build.sh --all` beside `clay` (`./clay_multi`), or
+alone by `./build.sh --only multi`. It is never a release download, a plain `./build.sh`
+does not build it, and it contains no shell worlds.
 
 ## Accounts: password.dat
 

@@ -287,7 +287,15 @@ section = "output"
 phase = 2
 status = "done"
 feature = "handle PendingReleased"
-note = "local more-mode releases as many; counts afresh"
+note = "local more-mode lets go of its held lines up to through_seq (a count only from an older server); counts afresh"
+
+[[item]]
+id = "msg:ShownThrough"
+section = "output"
+phase = 2
+status = "done"
+feature = "handle ShownThrough"
+note = "another interface showed the world through a line: local more-mode lets go of its held lines up to it (ui/more.rs release_through)"
 
 [[item]]
 id = "msg:PingCheck"
@@ -688,6 +696,14 @@ phase = 3
 status = "done"
 feature = "action delete_word_forward"
 note = "ui/actions.rs"
+
+[[item]]
+id = "action:link_mode"
+section = "dialogs"
+phase = 4
+status = "done"
+feature = "action link_mode"
+note = "Esc-k and /links: choose a command link on screen with the keyboard (ui/links.rs)"
 
 [[item]]
 id = "action:emoji_picker"
@@ -1514,6 +1530,14 @@ feature = "wire ResumeSession"
 note = "a key, mouse press, wheel turn or menu choice in any window while PAUSED shows (ui/activity.rs, core `user_active`), once per pause, only when InitialState.resume_session"
 
 [[item]]
+id = "wire:ShownThrough"
+section = "wire"
+phase = 2
+status = "done"
+feature = "wire ShownThrough"
+note = "sent when this window releases its own held lines or switches worlds (the world left and arrived at, to their newest line drawn), only when InitialState.shown_through; received: see msg:ShownThrough"
+
+[[item]]
 id = "wire:ShowTagsChanged"
 section = "wire"
 phase = 1
@@ -1952,6 +1976,14 @@ phase = 4
 status = "see"
 feature = "wire ConnectionsListResponse"
 note = "handled: see msg:ConnectionsListResponse"
+
+[[item]]
+id = "wire:LinkSend"
+section = "wire"
+phase = 0
+status = "done"
+feature = "wire LinkSend"
+note = "sent for a click on a command link or Enter in link mode, only when InitialState.link_key is not 0"
 
 [[item]]
 id = "wire:RequestInfo"
@@ -2960,7 +2992,7 @@ id = "ui:dialog.world_editor"
 section = "dialogs"
 phase = 4
 status = "done"
-feature = "the world editor: Server/Login(Channels)/Options sections with a side bar (both columns from 900x640), rows gated by type, toggles, selects, Fetch picker, Save/Connect, Delete asks; a Shell world: the Server section alone, with Command and Hide"
+feature = "the world editor: Server/Login(Channels)/Options sections with a side bar (both columns from 900x640), rows gated by type, toggles, selects, Fetch picker, Save/Connect, Delete asks; a Shell world: the Server section alone, with Command, Hide and Hide Input"
 note = "app.js openWorldEditorPopup"
 
 [[item]]

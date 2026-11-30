@@ -220,7 +220,22 @@ fn option_value(opt: u8, sides: Option<OptionSides>, offered: bool) -> (String, 
 }
 
 /// The two sections every telnet connection has: its options and the negotiation log.
-fn telnet_sections(protocol: &ProtocolState, record: Option<&DiagRecord>, mcp: Option<&crate::mcp::McpState>, settings: &crate::WorldSettings) -> Vec<InfoSection> {
+/// The Pueblo row (src/pueblo.rs): where this connection stands, and the version in the
+/// game's banner once it has sent one.
+fn pueblo_row(pueblo: &crate::pueblo::PuebloState, enabled: bool) -> String {
+    use crate::pueblo::Phase;
+    let announced = || format!("the game announced {}", pueblo.version);
+    match pueblo.phase {
+        Phase::Html => format!("on ({})", announced()),
+        Phase::Offered => format!("answered, not switched on yet ({})", announced()),
+        Phase::Declined if pueblo.version.is_empty() => "not announced by the game".to_string(),
+        Phase::Declined => format!("plain text ({})", announced()),
+        Phase::Idle if enabled => "not announced by the game".to_string(),
+        Phase::Idle => "off (Edit World)".to_string(),
+    }
+}
+
+fn telnet_sections(protocol: &ProtocolState, record: Option<&DiagRecord>, mcp: Option<&crate::mcp::McpState>, pueblo: Option<&crate::pueblo::PuebloState>, settings: &crate::WorldSettings) -> Vec<InfoSection> {
     let empty = DiagRecord::default();
     let record = record.unwrap_or(&empty);
     let mut options = InfoSection::new("Telnet options");
@@ -302,6 +317,9 @@ fn telnet_sections(protocol: &ProtocolState, record: Option<&DiagRecord>, mcp: O
     }
     if let Some(mcp) = mcp {
         options.row("MCP", if mcp.has_key() { "negotiated (out of band)" } else { "not in use" });
+    }
+    if let Some(pueblo) = pueblo {
+        options.row("Pueblo", pueblo_row(pueblo, settings.pueblo_enabled));
     }
     if !protocol.gmcp_received.is_empty() {
         let mut counts: Vec<(&String, &u64)> = protocol.gmcp_received.iter().collect();
@@ -432,7 +450,7 @@ impl App {
         report.sections.push(self.world_section(world));
         let record = world.protocol.diag.as_ref().map(|d| d.snapshot());
         if world.settings.world_type.is_mud() && !world.is_activity {
-            report.sections.extend(telnet_sections(&world.protocol, record.as_ref(), Some(&world.mcp), &world.settings));
+            report.sections.extend(telnet_sections(&world.protocol, record.as_ref(), Some(&world.mcp), Some(&world.pueblo), &world.settings));
             report.sections.push(prompt_section(&world.protocol, &world.prompt, world.prompt_timed, world.prompt_count, &world.settings));
         }
         report.sections.push(buffer_section(world));
@@ -778,7 +796,7 @@ mod tests {
         diag.note(0, NoteDir::Clay, "SB NAWS 80x24".into(), String::new(), None);
         let record = diag.snapshot();
         let protocol = ProtocolState { gmcp_enabled: true, naws_enabled: true, naws_sent_size: Some((80, 24)), ..ProtocolState::default() };
-        let sections = telnet_sections(&protocol, Some(&record), None, &crate::WorldSettings::default());
+        let sections = telnet_sections(&protocol, Some(&record), None, None, &crate::WorldSettings::default());
         let options = &sections[0];
         let row = |key: &str| options.rows.iter().find(|r| r.key.starts_with(key)).map(|r| r.value.clone()).unwrap_or_default();
         assert!(row("GMCP").starts_with("on (the server does it)"), "{}", row("GMCP"));

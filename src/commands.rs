@@ -869,6 +869,8 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                 app.add_output(&msg);
             }
         }
+        // Link mode (src/linkmode.rs): the console's own.
+        Command::Links => app.toggle_link_mode(),
         // The map (src/map): its pane is this console's, the rest the world's.
         Command::Map { args } => app.console_map_command(&args),
         Command::Font => {
@@ -2732,6 +2734,87 @@ pub(crate) fn apply_world_definition(
         let action = if added { "Added" } else { "Updated" };
         let text = format!("{} world '{}'{}.", action, app.worlds[idx].name, host_info);
         app.emit_client_text(message_world_idx, &text, is_daemon_mode);
+    }
+}
+
+/// Add the worlds of a muddler config file that Clay doesn't have (`/load ~/.muddler`,
+/// `crate::muddler`; user request 2026-11-24). A world already defined under the name,
+/// case ignored, is kept exactly as it is; a new one gets the file's settings. One save
+/// for the lot, and every interface is told of each world.
+pub(crate) fn import_muddler_worlds(
+    app: &mut App,
+    source: &str,
+    entries: &[crate::muddler::Entry],
+    quiet: bool,
+    message_world_idx: usize,
+    is_daemon_mode: bool,
+) {
+    // Defining worlds is what /restrict WORLD takes away, by whatever command.
+    if app.tf_engine.restrict_level >= tf::RestrictLevel::World {
+        app.emit_client_text(message_world_idx, "addworld: restricted", is_daemon_mode);
+        return;
+    }
+    let mut added: Vec<usize> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for entry in entries {
+        // No address: not a world (muddler's own "muddler" entry). No name: a temporary one.
+        if entry.host().is_empty() {
+            continue;
+        }
+        let Some(name) = entry.world_name() else { continue };
+        // Clay's names are one word; muddler's may hold spaces, as Clay's own once did.
+        let name = if name.chars().any(char::is_whitespace) { crate::util::one_word_world_name(&name) } else { name };
+        let problem = if name.chars().any(char::is_control) {
+            Some("a control character in the name".to_string())
+        } else {
+            app.world_name_refusal(&name)
+        };
+        if let Some(problem) = problem {
+            let shown: String = name.chars().filter(|c| !c.is_control()).collect();
+            refused.push(format!("{shown} ({problem})"));
+            continue;
+        }
+        if let Some(idx) = app.find_world_index(&name) {
+            // Clay's own world stays as it is. One this file added a moment ago (two of
+            // its names made the same word) is no news.
+            if !added.contains(&idx) {
+                kept.push(app.worlds[idx].name.clone());
+            }
+            continue;
+        }
+        let mut world = World::new(&name);
+        world.scrollback_tx = app.scrollback.as_ref().map(|db| db.sender());
+        entry.apply_to(&mut world.settings);
+        app.worlds.push(world);
+        added.push(app.worlds.len() - 1);
+    }
+    if !added.is_empty() {
+        let _ = persistence::save_settings(app);
+        // Triggers and hooks match -T against the engine's copy of the worlds.
+        app.sync_tf_world_info();
+        for &idx in &added {
+            app.broadcast_world_added(idx);
+        }
+    }
+    let mut report: Vec<String> = Vec::new();
+    if !added.is_empty() {
+        let names: Vec<&str> = added.iter().map(|&idx| app.worlds[idx].name.as_str()).collect();
+        let worlds = if names.len() == 1 { "world" } else { "worlds" };
+        report.push(format!("% Added {} {}: {}", names.len(), worlds, names.join(", ")));
+    }
+    // A quiet load says only what it changed or couldn't do.
+    if !kept.is_empty() && !quiet {
+        report.push(format!("% Already defined, kept: {}", kept.join(", ")));
+    }
+    if !refused.is_empty() {
+        report.push(format!("% Not imported: {}", refused.join(", ")));
+    }
+    if report.is_empty() && !quiet {
+        report.push(format!("% No worlds in {}.", source));
+    }
+    for line in &report {
+        app.emit_client_text(message_world_idx, line, is_daemon_mode);
     }
 }
 

@@ -292,7 +292,9 @@ pub(crate) fn split_pane_rows(area_rows: u16, top_rows: Option<usize>) -> (u16, 
 }
 
 pub(crate) fn ui(f: &mut Frame, app: &mut App) {
-    let total_height = f.size().height.max(3);  // Minimum 3 lines for output + separator + input
+    // Minimum 3 lines for output + separator + input. A shell world with Hide Input has
+    // neither of the last two (`console_hides_chrome`), and its terminal takes every row.
+    let total_height = f.size().height.max(3);
 
     // A world switch, however it happened: TF's %textdiv for the world now shown.
     let console_switched = app.track_console_world();
@@ -319,7 +321,7 @@ pub(crate) fn ui(f: &mut Frame, app: &mut App) {
     // Layout: output area, status line (0 or 1), separator bar (1 line - or TF's status
     // area, when a script has it), input area
     let separator_height = app.separator_rows();
-    let input_total_height = app.input_height;
+    let input_total_height = app.console_input_rows();
     let output_height = total_height.saturating_sub(separator_height + input_total_height + stats_line_height);
 
     // Split (`/split`): the output area is the top pane, the bar between the panes (one
@@ -480,11 +482,20 @@ pub(crate) fn ui(f: &mut Frame, app: &mut App) {
     // zero height, i.e. this world's latch hasn't fired (see the height computation above).
     render_stats_line(f, app, stats_line_area);
 
-    // Render separator bar
-    render_separator_bar(f, app, separator_area);
+    if app.console_hides_chrome() {
+        // A shell world with Hide Input: no bar and no input, only the terminal. Its
+        // cursor is still set here, as render_input_area would: ratatui hides the cursor
+        // at the end of any draw that sets none.
+        if let Some((x, y)) = shell_grid_cursor(app) {
+            f.set_cursor(x, y);
+        }
+    } else {
+        // Render separator bar
+        render_separator_bar(f, app, separator_area);
 
-    // Render input area
-    render_input_area(f, app, input_area);
+        // Render input area
+        render_input_area(f, app, input_area);
+    }
 
     // Render popups if visible (confirm dialog last so it's on top)
     render_confirm_dialog(f, app);
@@ -601,8 +612,9 @@ pub(crate) fn expand_for_display(
     if expanded.is_empty() {
         return Some(String::new());
     }
-    // Wrap URLs with OSC 8 hyperlink sequences for terminal clickability.
-    let with_links = wrap_urls_with_osc8(&expanded);
+    // Wrap URLs with OSC 8 hyperlink sequences for terminal clickability - outside the
+    // links the game marked itself (src/linkmark.rs), which are drawn from their marks.
+    let with_links = auto_link(&expanded);
     // Convert Discord custom emojis to clickable :name: links (after URL wrapping to avoid
     // conflicts). Skipped when show_tags is on so users can see the original text.
     let converted = if show_tags {
@@ -617,6 +629,208 @@ pub(crate) fn expand_for_display(
     // the `Print` sites keeps `visible_width`/`display_rows` measuring the same string the
     // renderer emits.
     Some(crate::encoding::strip_c1_controls(converted))
+}
+
+/// `wrap_urls_with_osc8` for the text outside link marks: a URL the game wrapped in a link
+/// of its own (a mark, whoever's key it carries) is that link's, not also a second one
+/// nested inside it.
+pub(crate) fn auto_link(text: &str) -> String {
+    let marks = crate::linkmark::mark_ranges(text);
+    if marks.is_empty() {
+        return wrap_urls_with_osc8(text);
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut at = 0;
+    let mut inside = false;
+    for mark in marks {
+        let between = &text[at..mark.start];
+        if inside {
+            out.push_str(between);
+        } else {
+            out.push_str(&wrap_urls_with_osc8(between));
+        }
+        let raw = &text[mark.clone()];
+        out.push_str(raw);
+        inside = raw != crate::linkmark::CLOSE;
+        at = mark.end;
+    }
+    if inside {
+        out.push_str(&text[at..]);
+    } else {
+        out.push_str(&wrap_urls_with_osc8(&text[at..]));
+    }
+    out
+}
+
+/// Makes each of a line's rows carry its own links, for the painter, which sees a row at a
+/// time (and not always every row of a line): a link open at a row's end is closed there
+/// and opened again on the next, and a row with a link begins with a tag only this file
+/// reads, `ESC [ seq ; links-before ; continues y`, which tells the painter which link of
+/// the line each one is. Rows are the console's own strings: neither the tag nor these
+/// marks is ever stored or sent, and `render_row` takes both out before anything is printed.
+pub(crate) fn link_rows(rows: &mut [String], key: u64, seq: u64) {
+    use crate::linkmark::{self, Kind, Piece};
+    if key == 0 || !rows.iter().any(|r| linkmark::may_have_mark(r)) {
+        return;
+    }
+    // The link open at the end of the row before, as its mark, and whether it is a command.
+    let mut open: Option<(String, bool)> = None;
+    // Command links begun so far in the line.
+    let mut commands = 0usize;
+    for row in rows.iter_mut() {
+        let begins_in = open.clone();
+        let before = commands;
+        let mut any = begins_in.is_some();
+        for piece in linkmark::pieces(row, key) {
+            match piece {
+                Piece::Open { mark, raw } => {
+                    any = true;
+                    let is_command = mark.kind == Kind::Command;
+                    if is_command {
+                        commands += 1;
+                    }
+                    open = Some((raw.to_string(), is_command));
+                }
+                Piece::Close => open = None,
+                Piece::Text(_) => {}
+            }
+        }
+        if !any {
+            continue;
+        }
+        let continues = begins_in.as_ref().is_some_and(|(_, is_command)| *is_command);
+        let mut tagged = format!("\x1b[{};{};{}y", seq, before, u8::from(continues));
+        if let Some((raw, _)) = &begins_in {
+            tagged.push_str(raw);
+        }
+        tagged.push_str(row);
+        if open.is_some() {
+            tagged.push_str(linkmark::CLOSE);
+        }
+        *row = tagged;
+    }
+}
+
+/// The tag `link_rows` puts in front of a row: (line seq, command links before this row,
+/// whether the row begins inside one), and the row after it.
+fn row_tag(row: &str) -> Option<(u64, usize, bool, &str)> {
+    let rest = row.strip_prefix("\x1b[")?;
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == ';'))?;
+    if rest.as_bytes()[end] != b'y' {
+        return None;
+    }
+    let mut numbers = rest[..end].split(';');
+    let seq = numbers.next()?.parse().ok()?;
+    let before = numbers.next()?.parse().ok()?;
+    let continues = numbers.next()? == "1";
+    Some((seq, before, continues, &rest[end + 1..]))
+}
+
+/// A command link's stretch of one row: its line and number in the line, and the columns
+/// of the row's own text it covers (`end` is one past the last).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RowLink {
+    pub seq: u64,
+    pub ord: usize,
+    pub start: usize,
+    pub end: usize,
+    pub command: String,
+    pub hint: String,
+}
+
+/// One composed row as the terminal gets it: no link mark and no row tag (a terminal has
+/// no use for either, and some would print them), a web link or a picture as an OSC 8
+/// hyperlink around its words, a command link underlined, and the one link mode has chosen
+/// (`selected`: line seq and number) in reverse. `found` collects the row's command links.
+pub(crate) fn render_row<'a>(
+    row: &'a str,
+    key: u64,
+    selected: Option<(u64, usize)>,
+    mut found: Option<&mut Vec<RowLink>>,
+) -> std::borrow::Cow<'a, str> {
+    use crate::linkmark::{self, Kind, Piece};
+    let Some((seq, before, continues, rest)) = row_tag(row) else {
+        // No link of ours in it; a mark anyway is someone else's and goes.
+        return linkmark::strip(row);
+    };
+    let mut out = String::with_capacity(rest.len() + 16);
+    let mut column = 0usize;
+    let mut next_ord = before;
+    let mut first_open = true;
+    // The link that is open: its mark, its number when it is a command, where it began.
+    let mut open: Option<(linkmark::Mark, Option<usize>, usize)> = None;
+    // What draws a command link, written again after every colour code inside it (a reset
+    // in the link's own words would otherwise end the underline).
+    let decoration = |ord: Option<usize>| -> &'static str {
+        match ord {
+            Some(ord) if selected == Some((seq, ord)) => "\x1b[4m\x1b[7m",
+            Some(_) => "\x1b[4m",
+            None => "",
+        }
+    };
+    let close = |out: &mut String, open: &mut Option<(linkmark::Mark, Option<usize>, usize)>, column: usize, found: &mut Option<&mut Vec<RowLink>>| {
+        let Some((mark, ord, start)) = open.take() else { return };
+        match ord {
+            Some(ord) => {
+                out.push_str("\x1b[24m\x1b[27m");
+                if let Some(found) = found.as_deref_mut() {
+                    found.push(RowLink { seq, ord, start, end: column, command: mark.target, hint: mark.hint });
+                }
+            }
+            None if linkmark::is_web_address(&mark.target) => out.push_str("\x1b]8;;\x07"),
+            None => {}
+        }
+    };
+    for piece in linkmark::pieces(rest, key) {
+        match piece {
+            Piece::Open { mark, .. } => {
+                close(&mut out, &mut open, column, &mut found);
+                let ord = if mark.kind != Kind::Command {
+                    None
+                } else if first_open && continues {
+                    Some(before.saturating_sub(1))
+                } else {
+                    next_ord += 1;
+                    Some(next_ord - 1)
+                };
+                first_open = false;
+                match ord {
+                    Some(_) => out.push_str(decoration(ord)),
+                    None if linkmark::is_web_address(&mark.target) => {
+                        out.push_str("\x1b]8;;");
+                        out.push_str(&mark.target);
+                        out.push('\x07');
+                    }
+                    None => {}
+                }
+                open = Some((mark, ord, column));
+            }
+            Piece::Close => close(&mut out, &mut open, column, &mut found),
+            Piece::Text(text) => {
+                column += crossterm_visible_width(text);
+                match open.as_ref().and_then(|(_, ord, _)| *ord) {
+                    Some(ord) => {
+                        // After each colour code in the link's words, its look again.
+                        let mut at = 0;
+                        while let Some(off) = text[at..].find("\x1b[") {
+                            let from = at + off;
+                            let Some(len) = text[from + 2..].find(|c: char| !(c.is_ascii_digit() || c == ';')) else { break };
+                            let end = from + 2 + len + 1;
+                            out.push_str(&text[at..end.min(text.len())]);
+                            if text.as_bytes()[end - 1] == b'm' {
+                                out.push_str(decoration(Some(ord)));
+                            }
+                            at = end.min(text.len());
+                        }
+                        out.push_str(&text[at..]);
+                    }
+                    None => out.push_str(text),
+                }
+            }
+        }
+    }
+    close(&mut out, &mut open, column, &mut found);
+    std::borrow::Cow::Owned(out)
 }
 
 /// The wrapped rows of one line, exactly as the console renderer will draw them.
@@ -1204,7 +1418,7 @@ pub(crate) fn console_bottom_world(app: &App) -> usize {
 
 /// One output row as composed for drawing: (text, F8 highlight, /highlight colour, ▶ new,
 /// from the archive).
-type PaneRow = (String, bool, Option<String>, bool, bool);
+pub(crate) type PaneRow = (String, bool, Option<String>, bool, bool);
 
 /// Calculate visible width of a string (excluding ANSI escape sequences including OSC 8)
 fn crossterm_visible_width(s: &str) -> usize {
@@ -1388,8 +1602,14 @@ pub(crate) fn render_output_crossterm(app: &App) -> Option<std::time::Duration> 
 
     for (pane, rows) in &composed {
         let pane = *pane;
+        // Link mode's choice, drawn in the focused pane's own world.
+        let selected = app.link_mode.as_ref().filter(|s| pane.focused && s.world == pane.world).map(|s| (s.seq, s.ord));
     for (row_idx, (wrapped, highlight_f8, hl_color, marked_new, from_archive)) in rows.iter().enumerate() {
         let row_y = pane.y + row_idx as u16;
+        // The row as a terminal reads it: link marks out, links drawn (`render_row`).
+        // Zero-width in, zero-width out, so every width below is the same as before.
+        let rendered = render_row(wrapped, app.link_key, selected, None);
+        let wrapped: &str = &rendered;
 
         let _ = stdout.queue(cursor::MoveTo(0, row_y));
 
@@ -1480,6 +1700,14 @@ pub(crate) fn render_output_crossterm(app: &App) -> Option<std::time::Duration> 
         let _ = stdout.queue(Print("\x1b[0m\x1b[K"));
     }
 
+    // Link mode's box (src/linkmode.rs): which link is chosen and what it sends.
+    if let Some(sel) = &app.link_mode {
+        if let Some((pane, rows)) = composed.iter().find(|(p, _)| p.focused && p.world == sel.world) {
+            let links = crate::linkmode::links_in_rows(app, *pane, rows);
+            crate::linkmode::draw_box(&mut stdout, *pane, &links, sel, term_width);
+        }
+    }
+
     // The Find and History popups sit at the top of the focused pane.
     let focus_y = panes.iter().find(|p| p.focused).map_or(0, |p| p.y);
     // Render filter popup if visible (must be after output so it's on top)
@@ -1558,7 +1786,7 @@ pub(crate) fn render_output_crossterm(app: &App) -> Option<std::time::Duration> 
 /// One pane's rows, as drawn: the world's lines at its scroll position (the newest for a
 /// `live_end` pane), wrapped, revealed and ▶-composed to fill `pane.rows`. Also the delay to
 /// the text-reveal effect's next frame while a line on it is still revealing.
-fn compose_pane(app: &App, pane: ConsolePane, reveal: Option<&crate::reveal::Reveal>, cached_now: &CachedNow) -> (Vec<PaneRow>, Option<std::time::Duration>) {
+pub(crate) fn compose_pane(app: &App, pane: ConsolePane, reveal: Option<&crate::reveal::Reveal>, cached_now: &CachedNow) -> (Vec<PaneRow>, Option<std::time::Duration>) {
     let world = &app.worlds[pane.world];
     let visible_height = (pane.rows as usize).max(1);
     let term_width = (app.output_width as usize).max(1);
@@ -1604,6 +1832,9 @@ fn compose_pane(app: &App, pane: ConsolePane, reveal: Option<&crate::reveal::Rev
                 frame = Some(frame.map_or(due, |d| d.min(due)));
             }
         }
+        // Each row told which of the line's links it holds (src/linkmark.rs), after the
+        // wrap and the reveal: no width changes, and `render_row` reads it at the print.
+        link_rows(&mut rows, app.link_key, line.seq);
         let hl_color = line.highlight_color.clone();
         let mn = line_is_new(line);
         let fa = line.shows_archive_prefix();
@@ -1907,9 +2138,10 @@ fn render_shell_pane(app: &App, pane: ConsolePane, stdout: &mut std::io::Stdout)
     let Some(screen) = app.worlds[pane.world].shell_screen.as_ref() else { return };
     // Hidden while the rows are written, so it doesn't sweep across them.
     let _ = stdout.queue(Hide);
+    let first = screen.first_shown_row(pane.rows) as usize;
     for y in 0..pane.rows {
         let _ = stdout.queue(MoveTo(0, pane.y + y));
-        if let Some(line) = screen.lines.get(y as usize) {
+        if let Some(line) = screen.lines.get(first + y as usize) {
             // The row carries its own SGR; reset + clear to end so nothing bleeds.
             let _ = stdout.queue(Print("\x1b[0m"));
             let _ = stdout.queue(Print(line));
@@ -2120,7 +2352,8 @@ pub(crate) fn render_output_area(f: &mut Frame, app: &App, area: Rect, world: us
     if world.shell_screen.is_some() && (app.confirm_dialog.visible || app.has_new_popup()) {
         f.render_widget(ratatui::widgets::Clear, area);
         if let Some(screen) = world.shell_screen.as_ref() {
-            for (y, line) in screen.lines.iter().enumerate().take(visible_height) {
+            let first = screen.first_shown_row(visible_height as u16) as usize;
+            for (y, line) in screen.lines.iter().skip(first).enumerate().take(visible_height) {
                 ansi_string_to_buffer(f.buffer_mut(), area.x, area.y + y as u16, line, area.width);
             }
         }

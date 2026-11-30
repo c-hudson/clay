@@ -147,6 +147,7 @@ impl ClayView {
             "input_grow" => self.set_input_rows(self.input.rows + 1, cx),
             "input_shrink" => self.set_input_rows(self.input.rows.saturating_sub(1), cx),
             "reload" => self.relaunch(None, cx),
+            "link_mode" => self.toggle_link_mode(cx),
             "help" | "emoji_picker" | "spell_check" | "recent_worlds" => self.open_surface(action, window, cx),
             a if self.edit_action(a, cx) => {}
             "kbnum_negative" => {
@@ -361,6 +362,9 @@ impl ClayView {
         let released = self.more_mut().take_released();
         self.reveal_stamp(released);
         self.more_mut().caught_up();
+        // Shown here: every other interface lets go of its own held lines up to there.
+        let popped = self.more_mut().take_popped_seq();
+        self.report_shown(self.session.core.current, popped);
         let left = rows.saturating_sub(used);
         let world = self.session.core.current;
         if self.held_here() == 0 && left > 0 && self.session.core.current_world().is_some_and(|w| w.pending_count > 0) {
@@ -379,6 +383,8 @@ impl ClayView {
         self.more_mut().release_all();
         let released = self.more_mut().take_released();
         self.reveal_stamp(released);
+        let popped = self.more_mut().take_popped_seq();
+        self.report_shown(self.session.core.current, popped);
         let world = self.session.core.current;
         let fx = self.session.core.release_pending(world, 0);
         let rest = self.session.apply(fx);

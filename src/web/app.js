@@ -667,8 +667,12 @@
         worldEditMccp2EnabledToggle: document.getElementById('world-edit-mccp2-enabled-toggle'),
         worldEditStatusPanelField: document.getElementById('world-edit-status-panel-field'),
         worldEditStatusPanelToggle: document.getElementById('world-edit-status-panel-toggle'),
+        worldEditPuebloField: document.getElementById('world-edit-pueblo-field'),
+        worldEditPuebloToggle: document.getElementById('world-edit-pueblo-toggle'),
         worldEditHideField: document.getElementById('world-edit-hide-field'),
         worldEditHideToggle: document.getElementById('world-edit-hide-toggle'),
+        worldEditHideInputField: document.getElementById('world-edit-hide-input-field'),
+        worldEditHideInputToggle: document.getElementById('world-edit-hide-input-toggle'),
         worldEditSlackTokenField: document.getElementById('world-edit-slack-token-field'),
         worldEditSlackToken: document.getElementById('world-edit-slack-token'),
         worldEditSlackChannelField: document.getElementById('world-edit-slack-channel-field'),
@@ -990,6 +994,12 @@
     var resumeAsked = false;
     // The server answers RequestInfo (InitialState.info_report): /info opens a window.
     var serverInfoReport = false;
+    // The server's link key (InitialState.link_key; 0 from a server before links): a link
+    // mark in a line's text is a link only with this number in it (linkMarkPieces), and
+    // LinkSend goes only to a server that gave one. picturePrefix: how a picture's mark
+    // begins (linePicture's test).
+    var linkKey = 0;
+    var picturePrefix = '';
     // The server can run a shell world (InitialState.shell_worlds; absent from an older
     // server, which always could). A build without the shell-worlds feature says false.
     var serverShellWorlds = true;
@@ -1356,6 +1366,71 @@
     }
     function resetAllMore() {
         for (let i = 0; i < worlds.length; i++) resetMore(i);
+    }
+
+    // Output read on one interface is read on all of them (user report 2026-11-29: a GUI
+    // kept a More of what the phone had paged through - each hold is sized to its own
+    // window, and a release used to say only how many lines went). A world's
+    // `more.shownSeq` is the newest line some interface has shown: the server's
+    // ShownThrough, or the seq a release ended at (PendingReleased.through_seq). This page
+    // lets go of its own held lines up to there, and holds none at or below it. It tells the
+    // server (ShownThrough, to a server whose InitialState.shown_through says it takes it)
+    // when it shows a world through a line: a release of its own held lines, and a switch -
+    // the world left (if the view was at its bottom) and the world arrived at, each down to
+    // its newest line drawn. The native GUI does the same (ui/more.rs).
+    let serverShownThrough = false;
+    function realSeq(lineObj) {
+        return lineObj && lineObj._has_real_seq && typeof lineObj.seq === 'number' ? lineObj.seq : null;
+    }
+    function shownThroughLine(m, lineObj) {
+        const seq = realSeq(lineObj);
+        return seq !== null && typeof m.shownSeq === 'number' && seq <= m.shownSeq;
+    }
+    // Some interface showed `worldIndex` through `seq`: let go of every held line up to the
+    // last one at or below it (drawn now if the world is on screen), and count afresh if
+    // that leaves nothing newer than the mark.
+    function releaseShownThrough(worldIndex, seq) {
+        if (typeof seq !== 'number' || !worlds[worldIndex]) return;
+        const m = moreOf(worldIndex);
+        if (typeof m.shownSeq !== 'number' || seq > m.shownSeq) m.shownSeq = seq;
+        let n = 0;
+        for (let i = 0; i < m.held.length; i++) {
+            if (shownThroughLine(m, m.held[i].obj)) n = i + 1;
+        }
+        if (n > 0) showHeldLines(worldIndex, n);
+        const newest = newestSeq(worldIndex, false);
+        if (newest === null || newest <= m.shownSeq) m.rowsSincePause = 0;
+    }
+    // The newest real seq of a world's buffer - only up to its first held line when
+    // `drawnOnly` (what this page shows of it). null: none, or the held line isn't found.
+    function newestSeq(worldIndex, drawnOnly) {
+        const w = worlds[worldIndex];
+        if (!w || !w.output_lines) return null;
+        let end = w.output_lines.length;
+        const held = moreOf(worldIndex).held;
+        if (drawnOnly && held.length > 0) {
+            end = held[0].obj ? w.output_lines.indexOf(held[0].obj) : -1;
+            if (end < 0) return null;
+        }
+        for (let i = end - 1; i >= 0; i--) {
+            const seq = realSeq(w.output_lines[i]);
+            if (seq !== null) return seq;
+        }
+        return null;
+    }
+    // This page showed `worldIndex` through `seq`: tell the server, if that moves the mark.
+    function reportShown(worldIndex, seq) {
+        if (!serverShownThrough || typeof seq !== 'number' || !worlds[worldIndex]) return;
+        const m = moreOf(worldIndex);
+        if (typeof m.shownSeq === 'number' && seq <= m.shownSeq) return;
+        m.shownSeq = seq;
+        send({ type: 'ShownThrough', world_index: worldIndex, seq: seq });
+    }
+    // A switch from `left` (its view at its bottom or not) to `shown`: both were shown down
+    // to their newest line drawn.
+    function reportSwitchShown(left, leftAtBottom, shown) {
+        if (left !== shown && leftAtBottom) reportShown(left, newestSeq(left, true));
+        reportShown(shown, newestSeq(shown, true));
     }
 
     // Synchronized more-mode: track last sent view state to avoid redundant messages
@@ -2245,6 +2320,9 @@
     // several hundred lines and stays there" report, three rounds of it
     // (project_keyboard_scroll_jump_fix).
     let followBottom = true;
+    // The observer that keeps a following view pinned through every layout change (made in
+    // setupEventListeners); a split's other pane joins it (splitBuild).
+    let repinObserver = null;
     // When the user last did something that scrolls the output (touch, wheel, scrollbar
     // drag, a scroll key/action). A scroll event within USER_SCROLL_WINDOW_MS of that is
     // the user's; any other scroll event is code-caused and never un-pins the view.
@@ -2652,7 +2730,7 @@
     const INTERNAL_COMMANDS = [
         'help', 'version', 'quit', 'reload', 'update', 'setup', 'web', 'reach', 'actions',
         'worlds', 'world', 'shell', 'connections', 'l', 'disconnect', 'dc', 'connect', 'server', 'import',
-        'flush', 'menu', 'split', 'unsplit', 'send', 'remote', 'pause', 'ban', 'unban',
+        'flush', 'menu', 'split', 'unsplit', 'links', 'send', 'remote', 'pause', 'ban', 'unban',
         'testmusic', 'dump', 'mssp', 'msdp', 'stats', 'info', 'notify', 'addworld', 'note', 'tag', 'tags',
         'dict', 'urban', 'translate', 'tr', 'font', 'window', 'url', 'say', 'tts',
         'log', 'unworld', 'chat', 'discord', 'slack',
@@ -3430,7 +3508,9 @@
             m = {
                 at: now,
                 lines: Math.max(1, Math.floor((c.clientHeight - pad) / lineHeightPx())),
-                cols: Math.max(1, Math.floor(c.clientWidth / measuredCharWidth()))
+                cols: Math.max(1, Math.floor(c.clientWidth / measuredCharWidth())),
+                // A line's width in px (the content box): what a picture is fitted to.
+                width: Math.max(0, c.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0))
             };
             viewMetrics.set(c, m);
         }
@@ -3485,7 +3565,9 @@
                 visible_lines: visibleLines,
                 visible_columns: visibleColumns,
                 // This page splits its own output (/split): a server-run /split comes back.
-                splits: true
+                splits: true,
+                // And has its own link mode (/links): a server-run /links comes back too.
+                links: true
             })) {
                 lastSentViewState = newState;
             }
@@ -4578,8 +4660,15 @@
                 // reconnect (a server's reload) and nothing ever took it down.
                 serverResumesSession = !!msg.resume_session;
                 setSessionPaused(false);
+                // The server takes ShownThrough (more-mode's holds kept in step by position).
+                serverShownThrough = !!msg.shown_through;
                 // The server answers RequestInfo: /info shows its report in a window.
                 serverInfoReport = !!msg.info_report;
+                // The key the server's link marks carry (the game's links, Pueblo); with
+                // one, it takes LinkSend. A new key makes the old marks plain text.
+                linkKey = (typeof msg.link_key === 'number' && msg.link_key > 0) ? msg.link_key : 0;
+                picturePrefix = '\x1b[' + LINK_PICTURE + ';' + linkKey + ';';
+                leaveLinkMode();
                 serverShellWorlds = msg.shell_worlds !== false;
                 serverWebFront = !!msg.web_front;
                 serverSound = msg.server_sound !== false;
@@ -5812,6 +5901,8 @@
                     if (msg.name) w.name = msg.name;
                     if (msg.settings) w.settings = Object.assign(w.settings || {}, msg.settings);
                     updateStatusBar();
+                    // Hide Input takes the status bar and the input away (or gives them back).
+                    applyShellFull();
                     if (worldSelectorPopupOpen) renderWorldSelectorList();
                 }
                 break;
@@ -6457,9 +6548,15 @@
                 // Server/another client released pending lines - sync our state
                 // Reset linesSincePause because released lines are broadcast as ServerData
                 // and would otherwise inflate the counter, causing premature more-mode trigger
-                moreOf(msg.world_index).rowsSincePause = 0;
-                if (msg.count > 0) {
-                    doReleasePending(msg.world_index, msg.count);
+                // By position when the server says where the release ended: this page's
+                // hold is its own window's, so a count let go of the wrong lines.
+                if (typeof msg.through_seq === 'number') {
+                    releaseShownThrough(msg.world_index, msg.through_seq);
+                } else {
+                    moreOf(msg.world_index).rowsSincePause = 0;
+                    if (msg.count > 0) {
+                        doReleasePending(msg.world_index, msg.count);
+                    }
                 }
                 // A gap-fill can come back short because the server clamped it against this
                 // world's pending backlog - more was owed, just not deliverable yet. The
@@ -6470,6 +6567,12 @@
                     worlds[msg.world_index]._gapFillPending = false;
                     requestGapFill(msg.world_index);
                 }
+                break;
+
+            case 'ShownThrough':
+                // Another interface showed this world through a line: let go of what is
+                // held here up to it.
+                releaseShownThrough(msg.world_index, msg.seq);
                 break;
 
             case 'ExecuteLocalCommand':
@@ -6654,6 +6757,7 @@
                 // Response to CycleWorld - update local world index and state
                 if (msg.world_index !== undefined) {
                     const previousWorldIndex = currentWorldIndex;
+                    const leftAtBottom = followBottom;
                     // Clear new line indicators on the world we're LEAVING - previously only
                     // switchWorldLocal did this, so cycling worlds (Escape+w/Alt+w, which
                     // reply with WorldSwitchResult rather than going through
@@ -6684,6 +6788,7 @@
                         world_index: currentWorldIndex,
                         previous_world_index: previousWorldIndex
                     });
+                    reportSwitchShown(previousWorldIndex, leftAtBottom, currentWorldIndex);
                 }
                 break;
 
@@ -7080,7 +7185,8 @@
         const onScreen = worldIndex === currentWorldIndex;
         // The Activity world never pauses: it is there to watch everything go by.
         const pages = moreModeEnabled && !(heldWorld && heldWorld.is_activity);
-        const rows = (m.paused || !pages) ? 0 : lineRows(obj ? shownText(obj) : text, !!(obj && obj.gagged));
+        // A line some interface has already shown (shownSeq) is never held or counted.
+        const rows = (m.paused || !pages || shownThroughLine(m, obj)) ? 0 : lineRows(obj ? shownText(obj) : text, !!(obj && obj.gagged));
 
         if (m.paused) {
             // Already paused, queue the line info
@@ -7138,6 +7244,15 @@
     function lineRows(text, gagged) {
         const clean = String(text == null ? '' : text).replace(/[\r\n]+/g, '');
         if (!lineIsDrawn(clean, gagged)) return 0;
+        // A picture's line takes the picture's rows (linkTags draws it by the same table):
+        // PICTURE_MAX_ROWS until its size is known; one that failed is its one row of text.
+        const picture = linePicture(clean);
+        if (picture) {
+            const size = pictureSizes.get(picture.target);
+            if (size === undefined) return PICTURE_MAX_ROWS;
+            const box = size ? pictureBox(size.w, size.h, pictureAvailWidth(0), lineHeightPx()) : null;
+            if (box) return box.rows;
+        }
         let shown = stripAnsi(clean);
         if (!showTags) shown = stripMudTag(shown);
         let cells = 0;
@@ -7201,7 +7316,7 @@
 
         // Release local pending lines
         if (moreNow().held.length > 0) {
-            doReleasePending(currentWorldIndex, 0);
+            doReleasePending(currentWorldIndex, 0, true);
         }
 
         // Also request server to release all pending lines
@@ -7215,10 +7330,10 @@
 
     // Show `count` held lines, oldest first (0: all of them). A LINE count: what the
     // server's PendingReleased reports, and releaseAll's "everything".
-    function doReleasePending(worldIndex, count) {
+    function doReleasePending(worldIndex, count, report) {
         const held = moreOf(worldIndex).held;
         if (held.length === 0) return;
-        showHeldLines(worldIndex, count === 0 ? held.length : Math.min(count, held.length));
+        showHeldLines(worldIndex, count === 0 ? held.length : Math.min(count, held.length), report);
     }
 
     // Show held lines, oldest first, as many as fit in `budget` rows - at least one, so a
@@ -7234,16 +7349,26 @@
             used += rows;
             n++;
         }
-        showHeldLines(currentWorldIndex, n);
+        showHeldLines(currentWorldIndex, n, true);
         return used;
     }
 
     // Let go of the oldest `n` lines a world holds; once none are held, output flows
     // again. The shown world's are drawn now (a line claimed ▶ since it was held - a switch
     // to its world - takes its marker); another world's wait in its buffer for a switch.
-    function showHeldLines(worldIndex, n) {
+    // `report`: the user released them here - every other interface lets go of its own
+    // held lines up to the newest of them (reportShown).
+    function showHeldLines(worldIndex, n, report) {
         const m = moreOf(worldIndex);
         const released = m.held.splice(0, n);
+        if (report) {
+            let newest = null;
+            released.forEach(item => {
+                const seq = realSeq(item.obj);
+                if (seq !== null && (newest === null || seq > newest)) newest = seq;
+            });
+            reportShown(worldIndex, newest);
+        }
 
         if (worldIndex === currentWorldIndex) {
             released.forEach(item => {
@@ -8308,6 +8433,13 @@
             return;
         }
 
+        // /links: link mode, on this page's own screen (the link_mode key's command).
+        if (/^\/links(\s|$)/i.test(cmdTrimmed)) {
+            elements.input.value = '';
+            toggleLinkMode();
+            return;
+        }
+
         // /map's pane forms are this page's own (its map pane); the rest go to the server.
         if (/^\/@?map(\s|$)/i.test(cmdTrimmed) && mapPaneCommand(cmdTrimmed)) {
             elements.input.value = '';
@@ -8964,6 +9096,12 @@
                 splitCommand(trimmed);
                 break;
 
+            // A /links the server ran (an action, a macro, a key bound there): this page's
+            // own screen, so its own link mode (UpdateViewState.links asks for it back).
+            case '/links':
+                toggleLinkMode();
+                break;
+
             // A /map pane form the server sent back (typed or run there): this page's pane.
             case '/map':
             case '/@map':
@@ -9266,6 +9404,7 @@
         if (index >= 0 && index < worlds.length && index !== currentWorldIndex) {
             mcmpStopAll();
             const previousWorldIndex = currentWorldIndex;
+            const leftAtBottom = followBottom;
             // Clear new line indicators on the world we're LEAVING (matches console behavior),
             // unless a split's other pane still shows it.
             if (!splitShows(previousWorldIndex)) clearLeavingWorldState(previousWorldIndex);
@@ -9307,6 +9446,9 @@
             // own per-client "current world" tracking (keyed by an ephemeral client id) has
             // been lost - see MarkWorldSeen's doc comment in websocket.rs.
             send({ type: 'MarkWorldSeen', world_index: index, previous_world_index: previousWorldIndex });
+            // Both worlds were shown down to their newest line drawn: the other interfaces
+            // let go of what they hold of them up to there.
+            reportSwitchShown(previousWorldIndex, leftAtBottom, index);
             // Request current state for this world (more indicator, prompt, etc)
             send({ type: 'RequestWorldState', world_index: index });
             // Update view state for synchronized more-mode
@@ -9697,6 +9839,61 @@
         return !!(w && w.settings && w.settings.world_type === 'shell' && w.settings.hidden === true);
     }
 
+    // A live shell world with Hide Input on (main.rs App::hides_input; an older server
+    // sends no `hide_input`: the input shows).
+    function hidesInput(w) {
+        return !!(w && w.settings && w.settings.world_type === 'shell' && w.settings.hide_input === true
+            && w.shell && w.shell.live);
+    }
+
+    // Hide Input (main.rs App::console_hides_chrome): while the world shown is a live shell
+    // world with it on and the output is not split, the page draws no status bar and no
+    // input, and the terminal takes their space (body.shell-full, style.css). The textarea
+    // is still there, invisible at the shell's cursor and focused (focusShellInput): typed
+    // letters, an IME and paste reach the shell only through it, and the Android app's
+    // soft keyboard types into it. The rows freed reach the PTY through the repin
+    // ResizeObserver's sendViewStateIfChanged, as any resize does.
+    function applyShellFull() {
+        const on = !splitPane && hidesInput(worlds[currentWorldIndex]);
+        if (on === document.body.classList.contains('shell-full')) return;
+        document.body.classList.toggle('shell-full', on);
+        // The output area just changed size: what it holds is measured afresh (the grid
+        // drawn next asks, and a frozen one is placed by it), not read from the cache.
+        invalidateViewMetrics();
+        if (on) {
+            // Not from a field or popup that has the focus (the world editor that just
+            // turned it on, say): only from nowhere, the terminal, or the input itself.
+            const a = document.activeElement;
+            if (!a || a === document.body || a === elements.input || (elements.outputContainer && elements.outputContainer.contains(a))) {
+                focusShellInput();
+            }
+        }
+    }
+
+    function focusShellInput() {
+        if (!elements.input) return;
+        try { elements.input.focus({ preventScroll: true }); } catch (e) { elements.input.focus(); }
+    }
+
+    // The invisible textarea sits on the shell's cursor, so an IME's candidate window and a
+    // phone's selection handles appear where the text is going.
+    function placeShellInput() {
+        if (!document.body.classList.contains('shell-full')) return;
+        const cursor = document.getElementById('shell-cursor');
+        const box = (cursor || elements.output).getBoundingClientRect();
+        document.body.style.setProperty('--shell-input-x', Math.round(box.left) + 'px');
+        document.body.style.setProperty('--shell-input-y', Math.round(box.top) + 'px');
+    }
+
+    // The first of a shell screen's rows a view `rows` tall shows (shell/screen.rs
+    // ShellScreen::first_shown_row): a live screen is the view's own size; a frozen one
+    // can be taller once Hide Input gives its rows back, and is shown as far down as its
+    // cursor, under the exit note.
+    function shellFirstShownRow(s, rows) {
+        if (s.live || !s.cursor || !(rows > 0)) return 0;
+        return Math.max(0, s.cursor.row + 1 - rows);
+    }
+
     function splitNextWorld(current) {
         const order = [];
         // The Activity world and a hidden shell world are only ever named, never the next one
@@ -10007,9 +10204,15 @@
                 if (splitPane !== pane) return;
                 if (pane.followBottom) pane.container.scrollTop = pane.container.scrollHeight;
                 sendOtherViews();
+                refitPictures();
             });
             pane.observer.observe(container);
+            // Its lines' own heights (a picture loading): the main panes' observer.
+            if (repinObserver) repinObserver.observe(output);
         }
+        // Its images and its links, as the focused pane's.
+        watchOutputImages(output);
+        watchOutputLinks(container);
         return pane;
     }
 
@@ -10086,6 +10289,8 @@
             return '';
         }
         splitPane = Object.assign(splitBuild(), { name: worldName, onTop: true });
+        // Split, the status bar and the input serve two panes: Hide Input stops applying.
+        applyShellFull();
         splitPlace();
         applyPaneGrey();
         renderSplitPane();
@@ -10105,9 +10310,11 @@
         const pane = splitPane;
         const i = splitWorldIndex();
         if (pane.observer) pane.observer.disconnect();
+        if (repinObserver) repinObserver.unobserve(pane.output);
         pane.container.remove();
         pane.bar.remove();
         splitPane = null;
+        applyShellFull();
         applySplitSize();
         // The world closed counts afresh if it holds nothing, as a world left does.
         if (i >= 0 && i !== currentWorldIndex) {
@@ -11091,11 +11298,15 @@
             'Password: Your password. Used for auto-login.', '',
             'Use SSL: Enable TLS/SSL encryption for the connection.', '',
             'Type Shell: a terminal on the machine Clay runs on; its',
-            '  only settings are Command and Hide.', '',
+            '  only settings are Command, Hide and Hide Input.', '',
             'Hide (a Shell world\'s): leaves the world out of world',
             '  switching, the tabs, the world menu, /connections and',
             '  Recent Worlds, and its text is never activity. /sh, its',
             '  name and the World Selector still reach it.', '',
+            'Hide Input (a Shell world\'s): while its shell runs, no',
+            '  input area and no status bar - the terminal fills the',
+            '  window. The world-switch keys still switch; when the',
+            '  shell exits the input comes back.', '',
             'Auto Login: How to send credentials on connect.',
             '  Connect: Send "connect user password".',
             '  Prompt: Wait for prompts, send user then password.',
@@ -11120,6 +11331,11 @@
             '  still works, just uncompressed. Toggling this on',
             '  a live connection asks the server to start/stop',
             '  compressing immediately.', '',
+            'Pueblo: Answer a MUSH that offers Pueblo. Its text',
+            '  then carries links that send a command - click',
+            '  one, or choose one by key with /links (Esc-k) -',
+            '  and pictures. Off: its text stays plain. Takes',
+            '  effect at the next connect.', '',
             'Login Command: Commands run once Clay has logged in',
             '  (sent the connect line, or answered the login',
             '  prompts): one per line, and ; between commands on',
@@ -12299,17 +12515,24 @@
         // so every frame lays out the same); revealFrameNext tells the caller to redraw.
         let ansiText = insertWordBreaks(displayText);
         revealFrameNext = null;
-        if (o.reveal) {
+        // A picture's line is never typed on: the effect draws a line anew thirty times a
+        // second, and each time would be a new <img>.
+        if (o.reveal && !linePicture(ansiText)) {
             const frame = revealApply(ansiText, o.reveal.seed, o.reveal.elapsed, getVisibleColumnCount());
             if (frame) { ansiText = frame.text; revealFrameNext = frame.next; }
         }
-        // Skip Discord emoji conversion when showTags is enabled so users can see original text
-        const processed = linkifyUrls(parseAnsi(ansiText));
         // The character style; the background style is the .new-glow class on the line's
         // element (lineSpanHtml), so it adds no text and changes no wrapping.
         const newLinePrefix = (newIndicator === 'character' && nliDrawn() && o.markedNew) ? '<span style="color:#00ff00;">▶</span> ' : '';
         // Mirrors OutputLine::shows_archive_prefix(): both flags mean "text from scrollback.db".
         const archivePrefix = (o.fromArchive || o.archiveSourced) ? '🛢️ ' : '';
+        // The game's links and pictures (link marks): only a line that holds a mark is
+        // read for them - a coloured line with a "z" in it is not one. `pre`: the cells the
+        // prefixes take in front of a picture.
+        const links = (linkKey && mayHaveLinkMark(ansiText) && LINK_MARK_ANY.test(ansiText))
+            ? { pre: (tsPrefix ? TIMESTAMP_CELLS : 0) + (newLinePrefix ? 2 : 0) + (archivePrefix ? 3 : 0) } : null;
+        // Skip Discord emoji conversion when showTags is enabled so users can see original text
+        const processed = linkifyUrls(parseAnsi(ansiText, links));
         let html = tsPrefix + newLinePrefix + archivePrefix + wrapEmoji(showTags ? processed : convertDiscordEmojis(processed));
         const lang = cjkLang(cleanLine);
         if (lang) html = '<span lang="' + lang + '">' + html + '</span>';
@@ -12466,7 +12689,11 @@
         const s = world.shell;
         const lh = lineHeightPx();
         let html = '<div class="shell-screen" style="position:relative;--shell-line-h:' + lh + 'px;">';
-        for (let i = 0; i < s.lines.length; i++) {
+        const fits = getVisibleLineCount();
+        const first = shellFirstShownRow(s, fits);
+        // A frozen screen: the rows that fit, down to its cursor. A live one is the view's size.
+        const end = s.live ? s.lines.length : Math.min(s.lines.length, first + Math.max(1, fits));
+        for (let i = first; i < end; i++) {
             const inner = parseAnsi(s.lines[i] || '');
             html += '<div class="shell-row">' + (inner || '&#8203;') + '</div>';
         }
@@ -12476,6 +12703,7 @@
         }
         html += '</div>';
         elements.output.innerHTML = sanitizeHtml(html);
+        if (!drawingSplit) placeShellInput();
     }
 
     // A ShellKey {key,ctrl,alt,shift} for a non-text key (arrows, Enter, Tab, function keys,
@@ -12588,6 +12816,8 @@
         const preserveScroll = !!(opts && opts.preserveScroll);
         noteScrollCause(preserveScroll ? 'render-keep' : 'render');
         const world = worlds[currentWorldIndex];
+        // The focused pane's world decides (and no split at all, see applyShellFull).
+        if (!drawingSplit) applyShellFull();
 
         // If no world selected (multiuser mode before connecting), show splash
         if (!world) {
@@ -12892,8 +13122,241 @@
         }
     }
 
-    // Parse ANSI escape codes (supports 16, 256, and true color)
-    function parseAnsi(text) {
+    // ===== Link marks (src/linkmark.rs; a test pins these to it) =====
+    // A link the game sent (Pueblo, src/pueblo.rs) travels inside its line's text as a
+    // private CSI sequence around the link's words:
+    //     open   ESC [ kind ; KEY ; t1 ; t2 ... [ ; 0 ; h1 ; h2 ... ] z      close   ESC [ 0 z
+    // kind 1 a web address, 2 a command to send, 3 a picture's address; t and h are the
+    // target's and the hint's code points, each plus LINK_MARK_OFFSET; KEY is the server's
+    // InitialState.link_key. A mark with another key is never a link: a game or a player
+    // can write the sequence, but not the key.
+    const LINK_MARK_OFFSET = 1000;
+    const LINK_MARK_MAX_TARGET = 512;
+    const PICTURE_MAX_ROWS = 16;
+    const LINK_URL = 1, LINK_COMMAND = 2, LINK_PICTURE = 3;
+    // linkMarkPieces' piece for a close mark.
+    const LINK_MARK_CLOSE = Object.freeze({ close: true });
+    // A mark of any kind and key, somewhere in a line (nextLinkMark's rule, as one test).
+    const LINK_MARK_ANY = /\x1b\[[0-9;]*z/;
+
+    // Whether `text` can hold a mark at all: the cheap test in front of every walk
+    // (linkmark::may_have_mark).
+    function mayHaveLinkMark(text) {
+        return text.indexOf('\x1b[') !== -1 && text.indexOf('z') !== -1;
+    }
+
+    // The next `ESC [ digits-and-semicolons z` at or after `from` as [start, end], or null.
+    function nextLinkMark(text, from) {
+        const n = text.length;
+        let i = from;
+        while ((i = text.indexOf('\x1b[', i)) !== -1 && i + 2 < n) {
+            let j = i + 2;
+            for (; j < n; j++) {
+                const c = text.charCodeAt(j);
+                if (!((c >= 48 && c <= 57) || c === 59)) break;
+            }
+            if (j < n && text.charCodeAt(j) === 122) return [i, j + 1];
+            i += 2;
+        }
+        return null;
+    }
+
+    // What the parameters between `ESC [` and `z` say: LINK_MARK_CLOSE, an open mark
+    // {kind, target, hint}, or null for a sequence that is neither - someone else's, or one
+    // with another key.
+    function parseLinkMark(params, key) {
+        if (params === '0') return LINK_MARK_CLOSE;
+        const parts = params.split(';');
+        if (parts.length < 2 || parts[0] === '' || parts[1] === '') return null;
+        const kind = Number(parts[0]);
+        if (kind !== LINK_URL && kind !== LINK_COMMAND && kind !== LINK_PICTURE) return null;
+        if (!key || Number(parts[1]) !== key) return null;
+        let target = '', hint = '', targetChars = 0, inHint = false;
+        for (let k = 2; k < parts.length; k++) {
+            if (parts[k] === '') return null;
+            const n = Number(parts[k]);
+            if (n === 0 && !inHint) { inHint = true; continue; }
+            const c = n - LINK_MARK_OFFSET;
+            // A character, and no control character.
+            if (!(c >= 0 && c <= 0x10FFFF) || (c >= 0xD800 && c <= 0xDFFF)) return null;
+            if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) return null;
+            if (inHint) {
+                hint += String.fromCodePoint(c);
+            } else {
+                target += String.fromCodePoint(c);
+                targetChars++;
+            }
+        }
+        if (targetChars === 0 || targetChars > LINK_MARK_MAX_TARGET) return null;
+        return { kind: kind, target: target, hint: hint };
+    }
+
+    // `text` split at its marks (linkmark::pieces): a string for text as it was (other
+    // escape codes included), {kind, target, hint, raw} where a link begins,
+    // LINK_MARK_CLOSE where it ends. A mark with another key, or one that says nothing, is
+    // left out and the words around it stay text. Balance is the reader's: a link never
+    // closed ends with the line, and a close with nothing open means nothing.
+    function linkMarkPieces(text, key) {
+        const out = [];
+        if (!mayHaveLinkMark(text)) {
+            if (text.length > 0) out.push(text);
+            return out;
+        }
+        let at = 0, m;
+        while ((m = nextLinkMark(text, at)) !== null) {
+            if (m[0] > at) out.push(text.slice(at, m[0]));
+            const mark = parseLinkMark(text.slice(m[0] + 2, m[1] - 1), key);
+            if (mark === LINK_MARK_CLOSE) {
+                out.push(mark);
+            } else if (mark !== null) {
+                mark.raw = text.slice(m[0], m[1]);
+                out.push(mark);
+            }
+            at = m[1];
+        }
+        if (at < text.length) out.push(text.slice(at));
+        return out;
+    }
+
+    // `text` without any mark, whatever its key (linkmark::strip).
+    function stripLinkMarks(text) {
+        if (!mayHaveLinkMark(text)) return text;
+        let out = '', at = 0, m;
+        while ((m = nextLinkMark(text, at)) !== null) {
+            out += text.slice(at, m[0]);
+            at = m[1];
+        }
+        return at === 0 ? text : out + text.slice(at);
+    }
+
+    // Whether `target` is an address a browser is sent to: http or https, nothing else
+    // (linkmark::is_web_address).
+    function isWebAddress(target) {
+        return /^https?:\/\/[\s\S]/i.test(target);
+    }
+
+    // The one size rule for a picture (linkmark::picture_box): never enlarged, reduced to
+    // fit `availWidth` and PICTURE_MAX_ROWS rows of `rowHeight`, and given whole rows. null
+    // for a picture with no size (it is then drawn as its link).
+    function pictureBox(naturalW, naturalH, availWidth, rowHeight) {
+        if (!(naturalW > 0 && naturalH > 0 && availWidth > 0 && rowHeight > 0)) return null;
+        const maxHeight = PICTURE_MAX_ROWS * rowHeight;
+        const scale = Math.min(1, availWidth / naturalW, maxHeight / naturalH);
+        const width = naturalW * scale, height = naturalH * scale;
+        // A hair under a whole row is that row, not one more.
+        const rows = Math.max(1, Math.ceil(height / rowHeight - 0.001));
+        return { width: width, height: height, rows: Math.min(rows, PICTURE_MAX_ROWS) };
+    }
+
+    // ----- Links and pictures in a drawn line (lineHtml -> parseAnsi) -----
+    // Where a mark stood in the text parseAnsi works on: two characters no text holds (they
+    // are taken out of the line's own text first), so only a mark with the server's key
+    // puts one there.
+    const LINK_OPEN_CH = '\uFDD0', LINK_CLOSE_CH = '\uFDD1';
+    const LINK_SENTINELS = /[\uFDD0\uFDD1]/g;
+    const LINK_NO_TAGS = Object.freeze({ open: '', close: '' });
+
+    // The line's text with each of this server's marks replaced by its sentinel, the open
+    // marks collected in `marks` in order.
+    function linkSentinelText(text, marks) {
+        const pieces = linkMarkPieces(text, linkKey);
+        let out = '';
+        for (const p of pieces) {
+            if (typeof p === 'string') {
+                out += p.replace(LINK_SENTINELS, '');
+            } else if (p === LINK_MARK_CLOSE) {
+                out += LINK_CLOSE_CH;
+            } else {
+                marks.push(p);
+                out += LINK_OPEN_CH;
+            }
+        }
+        return out;
+    }
+
+    // A value for an attribute of a tag built here: escapeHtml's, and then every character
+    // a later pass over the line's HTML could take for something of its own (an orphaned
+    // "[0m", an address to link, a box-drawing cell, a Discord emoji) as a numeric
+    // reference. So a command or an address reaches the DOM exactly as the game wrote it.
+    function attrText(text) {
+        return escapeHtml(text).replace(/[^A-Za-z0-9 &;#]/gu, (c) => '&#' + c.codePointAt(0) + ';');
+    }
+
+    // A game's pictures by address: {w, h} once one has loaded, false for one that failed
+    // (drawn as its link from then on). The oldest go past PICTURE_TABLE_MAX.
+    const pictureSizes = new Map();
+    const PICTURE_TABLE_MAX = 512;
+    // Whether this page has drawn a picture at all (nothing looks for one before).
+    let picturesDrawn = false;
+    function notePictureSize(url, size) {
+        pictureSizes.delete(url);
+        pictureSizes.set(url, size);
+        if (pictureSizes.size > PICTURE_TABLE_MAX) pictureSizes.delete(pictureSizes.keys().next().value);
+    }
+
+    // The width a picture has in the pane being drawn: the line's, less `pre` cells of
+    // prefix (timestamp, ▶, 🛢️) in front of it.
+    function pictureAvailWidth(pre) {
+        return viewMetricsFor(elements.outputContainer).width - pre * measuredCharWidth();
+    }
+
+    // The picture the line is, if it is one (the server puts a picture on a line of its
+    // own): its mark, when its address is one a browser fetches. The test in front is the
+    // mark as linkmark::open writes it.
+    function linePicture(text) {
+        if (!linkKey || text.indexOf(picturePrefix) === -1) return null;
+        for (const p of linkMarkPieces(text, linkKey)) {
+            if (typeof p !== 'string' && p.kind === LINK_PICTURE && isWebAddress(p.target)) return p;
+        }
+        return null;
+    }
+
+    // The tags a link is drawn with, {open, close}: both empty for a mark that makes no
+    // link here (an address that is not http or https; its words stay text). `state`:
+    // `commands`, the line's command links so far, and `pre` (pictureAvailWidth).
+    function linkTags(mark, state) {
+        if (mark.kind === LINK_COMMAND) {
+            // No href: a click sends (watchOutputLinks) and never navigates. data-ln is its
+            // number among the line's command links - with the line's data-lid, how link
+            // mode finds it again in a line drawn anew.
+            return {
+                open: '<a class="output-link cmd-link" role="link" data-ln="' + (state.commands++) + '" data-cmd="' + attrText(mark.target) + '"'
+                    + (mark.hint ? ' data-hint="' + attrText(mark.hint) + '"' : '') + '>',
+                close: '</a>',
+            };
+        }
+        if (!isWebAddress(mark.target)) return LINK_NO_TAGS;
+        const href = attrText(mark.target);
+        const anchor = '<a href="' + href + '" target="_blank" rel="noopener" class="output-link';
+        const size = mark.kind === LINK_PICTURE ? pictureSizes.get(mark.target) : false;
+        const box = size ? pictureBox(size.w, size.h, pictureAvailWidth(state.pre), lineHeightPx()) : null;
+        // A web link; or a picture that failed, or has no room: its words as the link.
+        if (size === false || (size && !box)) return { open: anchor + '">', close: '</a>' };
+        // A picture (style.css .game-pic): PICTURE_MAX_ROWS rows are kept for it while it
+        // loads, the rows its size needs once that is known (watchOutputImages). Its words
+        // stay in the link, unseen, so a copy of the lines around it has them.
+        picturesDrawn = true;
+        return {
+            open: anchor + ' game-pic' + (box ? ' loaded' : '') + '" data-pre="' + state.pre + '" style="height:' + (box ? box.rows : PICTURE_MAX_ROWS) + 'em">'
+                + '<img src="' + href + '" alt="' + attrText(mark.hint || '[image]') + '" referrerpolicy="no-referrer"'
+                + (box ? ' style="width:' + box.width.toFixed(2) + 'px"' : '') + '><span class="pic-alt" aria-hidden="true">',
+            close: '</span></a>',
+        };
+    }
+
+    // Parse ANSI escape codes (supports 16, 256, and true color). `links` ({pre}, from
+    // lineHtml): the line's link marks become links and pictures; without it they are
+    // dropped like any other CSI sequence (a prompt, a shell world's row).
+    function parseAnsi(text, links) {
+        // Link marks are read here, from the real ESC characters the server sent and with
+        // its key, BEFORE the printable text "\x1b" below is made into an ESC: after it, a
+        // mark could be one a player typed.
+        let marks = null;
+        if (links) {
+            marks = [];
+            text = linkSentinelText(text, marks);
+        }
+
         // Handle various escape character representations
         // Some systems send \x1b or \u001b as literal text (double-encoded)
         // Real ESC characters (0x1B) are already correct from JSON parsing
@@ -13182,46 +13645,72 @@
             return applyReverseVideo(currentClasses, currentFgStyle, currentBgStyle);
         }
 
-        let match;
-        while ((match = ansiRegex.exec(text)) !== null) {
-            // Add text before this escape sequence
-            if (match.index > lastIndex) {
-                const rawText = text.substring(lastIndex, match.index);
+        // One stretch of text in the style that is current, as HTML. `shade`: blend shade
+        // characters over a background (the text between two codes; never the line's tail).
+        function styledRun(rawText, shade) {
+            // Resolve reverse-video (swaps fg/bg) before anything else uses the
+            // style state - contrast adjustment and shade blending below then run
+            // on top of the already-swapped colors, same as for any other color.
+            const { classes: effClasses, fgStyle: effFgStyle, bgStyle: effBgStyle } = currentEffectiveStyle();
 
-                // Resolve reverse-video (swaps fg/bg) before anything else uses the
-                // style state - contrast adjustment and shade blending below then run
-                // on top of the already-swapped colors, same as for any other color.
-                const { classes: effClasses, fgStyle: effFgStyle, bgStyle: effBgStyle } = currentEffectiveStyle();
-
-                // Apply color contrast adjustment if enabled
-                let adjustedFgStyle = effFgStyle;
-                if (colorOffsetPercent > 0) {
-                    const fgRgb = getFgRgb(effClasses, effFgStyle);
-                    const bgRgb = getBgRgb(effClasses, effBgStyle);
-                    const adjustedFg = adjustFgForContrast(fgRgb, bgRgb, colorOffsetPercent);
-                    // Check if color was actually adjusted
-                    if (adjustedFg[0] !== fgRgb[0] || adjustedFg[1] !== fgRgb[1] || adjustedFg[2] !== fgRgb[2]) {
-                        adjustedFgStyle = `color:rgb(${adjustedFg[0]},${adjustedFg[1]},${adjustedFg[2]});`;
-                    }
+            // Apply color contrast adjustment if enabled
+            let adjustedFgStyle = effFgStyle;
+            if (colorOffsetPercent > 0) {
+                const fgRgb = getFgRgb(effClasses, effFgStyle);
+                const bgRgb = getBgRgb(effClasses, effBgStyle);
+                const adjustedFg = adjustFgForContrast(fgRgb, bgRgb, colorOffsetPercent);
+                // Check if color was actually adjusted
+                if (adjustedFg[0] !== fgRgb[0] || adjustedFg[1] !== fgRgb[1] || adjustedFg[2] !== fgRgb[2]) {
+                    adjustedFgStyle = `color:rgb(${adjustedFg[0]},${adjustedFg[1]},${adjustedFg[2]});`;
                 }
+            }
 
-                const classes = effClasses.length > 0 ? ` class="${effClasses.join(' ')}"` : '';
-                const styles = (adjustedFgStyle || effBgStyle) ? ` style="${adjustedFgStyle}${effBgStyle}"` : '';
+            const classes = effClasses.length > 0 ? ` class="${effClasses.join(' ')}"` : '';
+            const styles = (adjustedFgStyle || effBgStyle) ? ` style="${adjustedFgStyle}${effBgStyle}"` : '';
 
+            if (shade) {
                 // Check for shade characters that need blending
                 const shadeResult = processShadeChars(rawText, effClasses, effFgStyle, effBgStyle);
                 if (shadeResult.wasProcessed) {
                     // Shade chars were processed, use the pre-built HTML
-                    result += `<span${classes}${styles}>${shadeResult.processedHtml}</span>`;
-                } else {
-                    const textBefore = escapeHtml(rawText);
-                    if (classes || styles) {
-                        result += `<span${classes}${styles}>${textBefore}</span>`;
-                    } else {
-                        result += textBefore;
-                    }
+                    return `<span${classes}${styles}>${shadeResult.processedHtml}</span>`;
                 }
             }
+            const escaped = escapeHtml(rawText);
+            return (classes || styles) ? `<span${classes}${styles}>${escaped}</span>` : escaped;
+        }
+
+        // A link is one <a> around every span of its words (its text may change colour
+        // inside it): opened and closed between the spans, where its sentinels stand. A
+        // link still open when another begins, or at the line's end, is closed there; a
+        // close with nothing open is nothing.
+        const linkState = marks !== null ? { commands: 0, pre: links.pre || 0, at: 0, close: '' } : null;
+        function emitRun(rawText, shade) {
+            if (linkState === null) {
+                result += styledRun(rawText, shade);
+                return;
+            }
+            let from = 0;
+            for (let k = 0; k < rawText.length; k++) {
+                const c = rawText.charCodeAt(k);
+                if (c !== 0xFDD0 && c !== 0xFDD1) continue;
+                if (k > from) result += styledRun(rawText.substring(from, k), shade);
+                from = k + 1;
+                result += linkState.close;
+                linkState.close = '';
+                if (c === 0xFDD0) {
+                    const tags = linkTags(marks[linkState.at++], linkState);
+                    result += tags.open;
+                    linkState.close = tags.close;
+                }
+            }
+            if (from < rawText.length) result += styledRun(rawText.substring(from), shade);
+        }
+
+        let match;
+        while ((match = ansiRegex.exec(text)) !== null) {
+            // Add text before this escape sequence
+            if (match.index > lastIndex) emitRun(text.substring(lastIndex, match.index), true);
 
             // Parse the codes
             const codes = match[1].split(';').map(c => parseInt(c, 10) || 0);
@@ -13352,32 +13841,12 @@
             lastIndex = match.index + match[0].length;
         }
 
-        // Add remaining text
-        if (lastIndex < text.length) {
-            const remaining = escapeHtml(text.substring(lastIndex));
-
-            // Resolve reverse-video first, same as the mid-text emission site above.
-            const { classes: effClasses, fgStyle: effFgStyle, bgStyle: effBgStyle } = currentEffectiveStyle();
-
-            // Apply color contrast adjustment if enabled
-            let adjustedFgStyle = effFgStyle;
-            if (colorOffsetPercent > 0) {
-                const fgRgb = getFgRgb(effClasses, effFgStyle);
-                const bgRgb = getBgRgb(effClasses, effBgStyle);
-                const adjustedFg = adjustFgForContrast(fgRgb, bgRgb, colorOffsetPercent);
-                // Check if color was actually adjusted
-                if (adjustedFg[0] !== fgRgb[0] || adjustedFg[1] !== fgRgb[1] || adjustedFg[2] !== fgRgb[2]) {
-                    adjustedFgStyle = `color:rgb(${adjustedFg[0]},${adjustedFg[1]},${adjustedFg[2]});`;
-                }
-            }
-
-            const classes = effClasses.length > 0 ? ` class="${effClasses.join(' ')}"` : '';
-            const styles = (adjustedFgStyle || effBgStyle) ? ` style="${adjustedFgStyle}${effBgStyle}"` : '';
-            if (classes || styles) {
-                result += `<span${classes}${styles}>${remaining}</span>`;
-            } else {
-                result += remaining;
-            }
+        // Add remaining text (resolved as the text between codes is, in styledRun)
+        if (lastIndex < text.length) emitRun(text.substring(lastIndex), false);
+        if (linkState !== null) {
+            // A link never closed ends with the line.
+            result += linkState.close;
+            if (!result) text = text.replace(LINK_SENTINELS, '');
         }
 
         result = result || escapeHtml(text);
@@ -13710,15 +14179,376 @@
     // Discord emoji images that failed to load (see convertDiscordEmojis).
     const failedDiscordEmoji = new Set();
 
-    // An emoji image that fails to load becomes its name, and is drawn as its name from then
-    // on. 'error' doesn't bubble, so this listens in the capture phase.
-    function watchDiscordEmojiErrors(container) {
-        container.addEventListener('error', function(e) {
+    // The images in an output pane (`out`: #output, or a split's #split-output), as they
+    // load or fail; neither event bubbles, so this listens in the capture phase. An emoji
+    // image that fails to load becomes its name, and is drawn as its name from then on. A
+    // game's picture (linkTags) takes the rows its size needs once it has loaded, and
+    // becomes its link if it fails (settlePicture).
+    function watchOutputImages(out) {
+        out.addEventListener('error', function(e) {
             const img = e.target;
-            if (!img || img.tagName !== 'IMG' || !img.classList.contains('discord-emoji')) return;
-            failedDiscordEmoji.add(img.src);
-            img.replaceWith(document.createTextNode(img.alt));
+            if (!img || img.tagName !== 'IMG') return;
+            if (img.classList.contains('discord-emoji')) {
+                failedDiscordEmoji.add(img.src);
+                img.replaceWith(document.createTextNode(img.alt));
+            } else if (img.parentNode.classList.contains('game-pic')) {
+                settlePicture(out, img.parentNode, img, false);
+            }
         }, true);
+        out.addEventListener('load', function(e) {
+            const img = e.target;
+            if (!img || img.tagName !== 'IMG' || !img.parentNode.classList.contains('game-pic')) return;
+            // A picture with no size of its own (an SVG without one) is its link too.
+            const sized = img.naturalWidth > 0 && img.naturalHeight > 0;
+            settlePicture(out, img.parentNode, img, sized ? { w: img.naturalWidth, h: img.naturalHeight } : false);
+        }, true);
+    }
+
+    // A picture's box: the rows its size needs and its width (pictureBox), or null when it
+    // has no size or no room.
+    function pictureBoxFor(a) {
+        const size = pictureSizes.get(a.getAttribute('href'));
+        return size ? pictureBox(size.w, size.h, pictureAvailWidth(Number(a.dataset.pre) || 0), lineHeightPx()) : null;
+    }
+
+    // A picture has loaded (`size`) or failed (false): remembered for every later drawing
+    // of its line and for lineRows, and its line takes its real height now. That is never
+    // more than the PICTURE_MAX_ROWS kept for it, so a view following the bottom stays
+    // there (the re-pin observer); a reader scrolled back keeps the line at the top of
+    // their view where it was.
+    function settlePicture(out, a, img, size) {
+        notePictureSize(a.getAttribute('href'), size);
+        const settle = function() {
+            const anchor = followBottom ? null : viewAnchor();
+            const box = pictureBoxFor(a);
+            if (box) {
+                a.style.height = box.rows + 'em';
+                img.style.width = box.width.toFixed(2) + 'px';
+                a.classList.add('loaded');
+            } else {
+                // Its link, as linkTags draws a picture that failed: the words alone.
+                const alt = a.querySelector('.pic-alt');
+                img.remove();
+                if (alt) alt.replaceWith(...alt.childNodes);
+                a.classList.remove('game-pic', 'loaded');
+                a.removeAttribute('style');
+                a.removeAttribute('data-pre');
+            }
+            if (anchor) restoreViewAnchor(anchor);
+        };
+        if (out === elements.output) settle();
+        else if (splitPane && out === splitPane.output) withSplitPane(settle);
+    }
+
+    // A pane's width or the text's size changed: every picture drawn is fitted again.
+    // Asked from the layout observers, which fire for every line appended - so nothing is
+    // looked for until a picture has been drawn, and only when one of the two changed.
+    let picturesFitKey = '';
+    function refitPictures() {
+        if (!picturesDrawn) return;
+        const key = elements.outputContainer.clientWidth + ':' + (splitPane ? splitPane.container.clientWidth : 0) + ':' + lineHeightPx();
+        if (key === picturesFitKey) return;
+        picturesFitKey = key;
+        const fit = function() {
+            elements.output.querySelectorAll('a.game-pic.loaded').forEach(function(a) {
+                const box = pictureBoxFor(a);
+                if (!box) return;
+                a.style.height = box.rows + 'em';
+                a.firstElementChild.style.width = box.width.toFixed(2) + 'px';
+            });
+        };
+        fit();
+        withSplitPane(fit);
+    }
+
+    // ===== The game's command links: a click, the box, link mode =====
+    // A link that sends a command (Pueblo's <a xch_cmd>, linkTags' a.cmd-link) is used
+    // with the mouse or a tap, or with the keyboard in link mode - the console's way
+    // (src/linkmode.rs), here too.
+
+    // A click or Enter on a command link: its command goes to the world its pane shows,
+    // as the game wrote it (LinkSend: the server sends it raw, never as a typed line).
+    // Only a server that gave a link key takes the message.
+    function sendLinkCommand(worldIndex, command) {
+        if (!linkKey || !command || !worlds[worldIndex]) return false;
+        // As a line sent does: held output comes out and the page counts afresh (in the
+        // other pane of a split, whose held lines its own bar releases, only the count).
+        if (worldIndex !== currentWorldIndex) {
+            if (!moreOf(worldIndex).paused) moreOf(worldIndex).rowsSincePause = 0;
+        } else if (isAtBottom()) {
+            if (moreNow().paused) releaseAll();
+            moreNow().rowsSincePause = 0;
+        }
+        if (!send({ type: 'LinkSend', world_index: worldIndex, command: command })) {
+            appendClientLine("Not connected: the link's command was not sent.");
+            return false;
+        }
+        noteWorldActivity(worldIndex);
+        return true;
+    }
+
+    // The box that says what a command link sends before it is used (and Pueblo's hint for
+    // it): beside the link under the mouse, or - in link mode - in a corner of the focused
+    // pane, with the chosen link's place among those on screen. Filled as text.
+    let linkHover = null;
+    function fillLinkBox(title, command, hint) {
+        const box = document.getElementById('link-box');
+        if (!box) return null;
+        box.textContent = '';
+        [['link-box-title', title], ['link-box-cmd', command], ['link-box-hint', hint]].forEach(function(row) {
+            if (!row[1]) return;
+            const el = document.createElement('div');
+            el.className = row[0];
+            el.textContent = row[1];
+            box.appendChild(el);
+        });
+        box.classList.add('visible');
+        return box;
+    }
+    function hideLinkBox() {
+        const box = document.getElementById('link-box');
+        if (box) box.classList.remove('visible');
+    }
+    // The mouse is on a command link: the box under the row it is on (above it at the
+    // window's bottom edge).
+    function hoverLink(a, e) {
+        linkHover = a;
+        const box = fillLinkBox('', a.dataset.cmd, a.dataset.hint || '');
+        if (!box) return;
+        let r = a.getBoundingClientRect();
+        for (const row of a.getClientRects()) {
+            if (e.clientY >= row.top && e.clientY <= row.bottom) { r = row; break; }
+        }
+        const w = box.offsetWidth, h = box.offsetHeight;
+        box.style.left = Math.max(4, Math.min(r.left, window.innerWidth - w - 4)) + 'px';
+        box.style.top = (r.bottom + 4 + h <= window.innerHeight ? r.bottom + 4 : Math.max(4, r.top - 4 - h)) + 'px';
+    }
+    function unhoverLink() {
+        if (!linkHover) return;
+        linkHover = null;
+        if (linkMode) showLinkModeBox(); else hideLinkBox();
+    }
+
+    // An output pane's command links (`container`: #output-container, or a split's pane):
+    // a press and its release on one link, in one place, send the link's command to the
+    // world that pane shows. A drag across a link selects its text, as anywhere else, and
+    // a finger held down is the browser's long press, not a tap. A touch has no hover.
+    const LINK_DRAG_PX = 4;
+    const LINK_TAP_MS = 700;
+    function watchOutputLinks(container) {
+        const link = function(e) { return e.target && e.target.closest ? e.target.closest('a.cmd-link') : null; };
+        const use = function(a) {
+            const inSplit = !!(splitPane && container === splitPane.container);
+            leaveLinkMode();
+            sendLinkCommand(inSplit ? splitWorldIndex() : currentWorldIndex, a.dataset.cmd);
+        };
+        // Where and when the press began, and the command of the link there.
+        let down = null;
+        container.addEventListener('pointerdown', function(e) {
+            const a = link(e);
+            down = (a && e.button === 0) ? { x: e.clientX, y: e.clientY, at: performance.now(), cmd: a.dataset.cmd } : null;
+        }, { passive: true });
+        // On the release, not the click: text reveal draws a line anew thirty times a
+        // second, so the element pressed is often gone by the release and no click comes.
+        // The link is the one under the release, and must send what the one pressed did.
+        container.addEventListener('pointerup', guard('linkPress', function(e) {
+            const press = down;
+            down = null;
+            if (!press || e.button !== 0) return;
+            const at = document.elementFromPoint(e.clientX, e.clientY);
+            const a = at && at.closest ? at.closest('a.cmd-link') : null;
+            if (!a || !container.contains(a) || a.dataset.cmd !== press.cmd) return;
+            if (Math.abs(e.clientX - press.x) > LINK_DRAG_PX || Math.abs(e.clientY - press.y) > LINK_DRAG_PX) return;
+            if (e.pointerType !== 'mouse' && performance.now() - press.at > LINK_TAP_MS) return;
+            const sel = window.getSelection();
+            if (sel && sel.toString().length > 0) return;
+            use(a);
+        }));
+        container.addEventListener('pointercancel', function() { down = null; }, { passive: true });
+        container.addEventListener('click', guard('linkClick', function(e) {
+            const a = link(e);
+            if (!a) return;
+            // It has no href: there is nowhere to go, only a command to send. A click with
+            // no press before it (detail 0: a script's, a screen reader's) sends it here.
+            e.preventDefault();
+            if (e.detail === 0) use(a);
+        }));
+        container.addEventListener('pointerover', function(e) {
+            if (e.pointerType !== 'mouse') return;
+            const a = link(e);
+            if (a) hoverLink(a, e);
+            else unhoverLink();
+        }, { passive: true });
+        container.addEventListener('pointerleave', unhoverLink, { passive: true });
+        // The links move with the text: the box follows the chosen one, and leaves a
+        // link that slid out from under the mouse.
+        container.addEventListener('scroll', function() {
+            unhoverLink();
+            linkModeBoxSoon();
+        }, { passive: true });
+    }
+
+    // ----- Link mode (the link_mode key, /links) -----
+    // The chosen link, {world, lid, ord, cmd, hint}: named by its line's id (data-lid) and
+    // its number among that line's command links (data-ln), so it is found again in lines
+    // drawn anew - renderOutput rebuilds them all, text reveal one of them thirty times a
+    // second. It is drawn reversed by a rule in #link-chosen-style naming those two, so no
+    // drawing path has to know about it.
+    let linkMode = null;
+    // linkmode.rs's link_mode_esc: the key that leaves link mode must not enter it again.
+    // 1 after a key that left and went on to act (it may be the link_mode key itself); 2
+    // after Esc, which goes on as the key prefix it is - Esc-k pressed to leave ends in
+    // the link_mode action one key later. Counted down by each key that follows, and only
+    // within the chord window of the leaving: after a pause, the key is a new press.
+    let linkModeEsc = 0, linkModeLeftAt = 0;
+
+    // A dialog or menu is up: the keys and the screen are its, not link mode's.
+    function linkModeBlocked() {
+        if (menuOpen || worldMenuOpen || filterPopupOpen || searchPopupOpen || emojiPopupOpen || noteMode) return true;
+        return Array.prototype.some.call(document.querySelectorAll('.modal'), dialogShown);
+    }
+
+    // The command links the focused pane shows now, in reading order.
+    function screenLinks() {
+        const found = [];
+        if (!linkKey || linkModeBlocked()) return found;
+        const view = elements.outputContainer.getBoundingClientRect();
+        const all = elements.output.querySelectorAll('.line[data-lid] a.cmd-link');
+        // From the last one up, as far as the first that is above the view.
+        for (let i = all.length - 1; i >= 0; i--) {
+            const a = all[i];
+            const r = a.getBoundingClientRect();
+            if (r.bottom <= view.top + 1) break;
+            if (r.top >= view.bottom - 1 || r.width === 0) continue;
+            found.push({ a: a, lid: a.closest('.line').dataset.lid, ord: a.dataset.ln, cmd: a.dataset.cmd, hint: a.dataset.hint || '' });
+        }
+        return found.reverse();
+    }
+
+    function chooseLink(link) {
+        linkMode = { world: currentWorldIndex, lid: link.lid, ord: link.ord, cmd: link.cmd, hint: link.hint };
+        let style = document.getElementById('link-chosen-style');
+        if (!style) {
+            style = document.createElement('style');
+            style.id = 'link-chosen-style';
+            document.head.appendChild(style);
+        }
+        // Reversed: the text's colour behind it, the background's on it, whatever colours
+        // its spans have. (Both ids are numbers this page wrote.)
+        const chosen = '#output .line[data-lid="' + Number(link.lid) + '"] a.cmd-link[data-ln="' + Number(link.ord) + '"]';
+        style.textContent = chosen + ', ' + chosen + ' span:not(.blk) { background-color: var(--theme-fg, #e8e4ec) !important; '
+            + 'color: var(--theme-bg, #131926) !important; }';
+        // The box is the choice's now, wherever the mouse was left; it shows a link the
+        // mouse moves onto again.
+        linkHover = null;
+        showLinkModeBox();
+        // Screen Reader mode: the choice is read out.
+        if (screenReader) announceLine('Link: ' + link.cmd + (link.hint ? ' (' + link.hint + ')' : ''));
+    }
+
+    function leaveLinkMode() {
+        if (!linkMode) return;
+        linkMode = null;
+        const style = document.getElementById('link-chosen-style');
+        if (style) style.textContent = '';
+        if (!linkHover) hideLinkBox();
+    }
+
+    // Link mode's box: in the focused pane's top right corner, or its bottom right when
+    // the chosen link is under that. Drawn again as the screen moves (linkModeBoxSoon),
+    // so "2/5" counts the links on screen now.
+    function showLinkModeBox() {
+        if (!linkMode || linkHover) return;
+        if (linkMode.world !== currentWorldIndex) { leaveLinkMode(); return; }
+        const links = screenLinks();
+        const at = links.findIndex(function(l) { return l.lid === linkMode.lid && l.ord === linkMode.ord; });
+        const box = fillLinkBox(at >= 0 ? 'Link ' + (at + 1) + '/' + links.length : 'Link', linkMode.cmd, linkMode.hint);
+        if (!box) return;
+        const view = elements.outputContainer.getBoundingClientRect();
+        const w = box.offsetWidth, h = box.offsetHeight;
+        const left = Math.max(4, view.right - w - 16);
+        const under = at >= 0 && Array.prototype.some.call(links[at].a.getClientRects(), function(r) {
+            return r.top < view.top + h + 8 && r.right > left;
+        });
+        box.style.left = left + 'px';
+        box.style.top = (under ? Math.max(view.top + 4, view.bottom - h - 4) : view.top + 4) + 'px';
+    }
+    let linkModeBoxPending = false;
+    function linkModeBoxSoon() {
+        if (!linkMode || linkModeBoxPending) return;
+        linkModeBoxPending = true;
+        requestAnimationFrame(guard('linkModeBox', function() {
+            linkModeBoxPending = false;
+            showLinkModeBox();
+        }));
+    }
+
+    // The link_mode action and /links: into link mode on the bottom-most command link on
+    // screen, or out of it.
+    function toggleLinkMode() {
+        const left = linkModeEsc;
+        linkModeEsc = 0;
+        if (left === 1 && performance.now() - linkModeLeftAt < CHORD_WINDOW_MS) return;
+        if (linkMode) {
+            leaveLinkMode();
+            return;
+        }
+        const links = screenLinks();
+        if (links.length === 0) {
+            appendClientLine('No links on screen.');
+            return;
+        }
+        chooseLink(links[links.length - 1]);
+    }
+
+    // The next link on screen, or the one before, around the ends.
+    function stepLinkMode(forward) {
+        const links = screenLinks();
+        if (links.length === 0) {
+            leaveLinkMode();
+            return;
+        }
+        const at = links.findIndex(function(l) { return l.lid === linkMode.lid && l.ord === linkMode.ord; });
+        // The chosen link scrolled away: start again from the bottom.
+        const next = at < 0 ? links.length - 1 : (at + (forward ? 1 : links.length - 1)) % links.length;
+        chooseLink(links[next]);
+    }
+
+    // Every key, before the input's own handlers (a capture listener on the document).
+    // In link mode: Tab, Right and Down choose the next link, Shift+Tab, Left and Up the
+    // one before, Enter sends the chosen one and leaves; any other key leaves and then
+    // does what it always does.
+    function linkModeKey(e) {
+        if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return;
+        if (!linkMode) {
+            if (linkModeEsc > 0) linkModeEsc--;
+            return;
+        }
+        const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
+        const at = document.activeElement;
+        const ours = (!at || at === document.body || at === elements.input) && !e.isComposing
+            && linkMode.world === currentWorldIndex && !linkModeBlocked();
+        let step = 0;
+        if (ours && plain && e.key === 'Tab') step = e.shiftKey ? -1 : 1;
+        else if (ours && plain && !e.shiftKey && (e.key === 'ArrowRight' || e.key === 'ArrowDown')) step = 1;
+        else if (ours && plain && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowUp')) step = -1;
+        if (step !== 0) {
+            stepLinkMode(step > 0);
+        } else if (ours && plain && !e.shiftKey && e.key === 'Enter') {
+            const sel = linkMode;
+            leaveLinkMode();
+            // Only what is still there is sent: the screen may have moved on.
+            const still = screenLinks().some(function(l) { return l.lid === sel.lid && l.ord === sel.ord && l.cmd === sel.cmd; });
+            if (still) sendLinkCommand(sel.world, sel.cmd);
+            else appendClientLine('That link is no longer on screen.');
+        } else {
+            leaveLinkMode();
+            linkModeEsc = (plain && !e.shiftKey && e.key === 'Escape') ? 2 : 1;
+            linkModeLeftAt = performance.now();
+            return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
     }
 
     // Escape HTML
@@ -13729,9 +14559,64 @@
             .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
-    // Defense-in-depth: strip any event handler attributes from parsed HTML
+    // Defense-in-depth: no event handler attribute reaches the DOM from parsed HTML. Only an
+    // attribute's NAME inside a tag is renamed, read as the browser reads the tag (a quoted
+    // value is skipped whole; what follows its closing quote is the next name, so a value
+    // broken out of with a quote is caught). Text between tags and the values themselves
+    // are left alone: this used to rewrite "on...=" anywhere, so a line reading `one=1` was
+    // shown as `data-blocked=1` and a link to `...?online=1` opened `...?data-blocked=1`.
+    // It runs on every line and every text-reveal frame: nearly all of them stop at the test.
+    const SANITIZE_QUICK = /\bon\w+\s*=/i;
+    const SANITIZE_ALL = /\bon\w+\s*=/gi;
+    // Where the browser stops reading tags as this walk does: the elements whose contents
+    // are text to it, and SVG and MathML, which have rules of their own.
+    const SANITIZE_OTHER_RULES = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext', 'svg', 'math']);
     function sanitizeHtml(html) {
-        return html.replace(/\bon\w+\s*=/gi, 'data-blocked=');
+        if (!SANITIZE_QUICK.test(html)) return html;
+        const n = html.length;
+        const space = (c) => c === 32 || c === 10 || c === 9 || c === 13 || c === 12;
+        let out = '', from = 0, i = 0;
+        while ((i = html.indexOf('<', i)) !== -1) {
+            // A tag starts with a letter, an end tag with "</" and one; any other "<" is text.
+            const end = html.charCodeAt(i + 1) === 47 ? 1 : 0;
+            const first = html.charCodeAt(i + 1 + end);
+            if (!((first | 32) >= 97 && (first | 32) <= 122)) {
+                // Except "<!", "<?" and a "</" before anything else: a comment, which ends
+                // by rules this walk does not follow. Nothing this page builds has one, so
+                // such HTML is not this page's: every "on...=" in it goes, as it used to.
+                if (end || first === 33 || first === 63) return html.replace(SANITIZE_ALL, 'data-blocked=');
+                i++;
+                continue;
+            }
+            const tagAt = i + 1 + end;
+            i = tagAt;
+            let c;
+            while (i < n && !space(c = html.charCodeAt(i)) && c !== 47 && c !== 62) i++;
+            if (SANITIZE_OTHER_RULES.has(html.slice(tagAt, i).toLowerCase())) return html.replace(SANITIZE_ALL, 'data-blocked=');
+            for (;;) {
+                while (i < n && (space(c = html.charCodeAt(i)) || c === 47)) i++;
+                if (i >= n || html.charCodeAt(i) === 62) break;
+                const nameAt = i++;
+                while (i < n && !space(c = html.charCodeAt(i)) && c !== 47 && c !== 62 && c !== 61) i++;
+                if (i - nameAt > 2 && (html.charCodeAt(nameAt) | 32) === 111 && (html.charCodeAt(nameAt + 1) | 32) === 110) {
+                    out += html.slice(from, nameAt) + 'data-blocked';
+                    from = i;
+                }
+                while (i < n && space(html.charCodeAt(i))) i++;
+                if (html.charCodeAt(i) !== 61) continue;
+                i++;
+                while (i < n && space(html.charCodeAt(i))) i++;
+                const quote = html.charCodeAt(i);
+                if (quote === 34 || quote === 39) {
+                    const close = html.indexOf(quote === 34 ? '"' : "'", i + 1);
+                    i = close === -1 ? n : close + 1;
+                } else {
+                    while (i < n && !space(c = html.charCodeAt(i)) && c !== 62) i++;
+                }
+            }
+            i++;
+        }
+        return from === 0 ? html : out + html.slice(from);
     }
 
     // Insert zero-width spaces after break characters in long words (>15 chars)
@@ -14066,18 +14951,24 @@
         // Inside the URL they stay (they're dropped from the href below).
         const urlPattern = /(\b(?:https?:\/\/|www\.)[^\s<>"'\u201C\u201D\u2018\u2019]*[^\s<>"'\u201C\u201D\u2018\u2019.,;:!?\)\]}>\u200B])/gi;
 
-        return html.replace(urlPattern, function(url) {
-            // Strip trailing HTML entities (complete like &quot; or partial like &quot
-            // that got included because escapeHtml converts " to &quot; before this runs).
-            // The regex stops at ; so we get partial entities like &quot or &amp at the end.
-            let trimmed = url.replace(/&[a-zA-Z#0-9]*$/, '');
-            const suffix = url.substring(trimmed.length);
-            // Strip zero-width spaces from href (inserted by insertWordBreaks)
-            const cleanUrl = trimmed.replace(/\u200B/g, '');
-            // Add protocol if missing (for www. URLs)
-            const href = cleanUrl.startsWith('www.') ? 'https://' + cleanUrl : cleanUrl;
-            return `<a href="${href}" target="_blank" rel="noopener" class="output-link">${trimmed}</a>${suffix}`;
-        });
+        // A link the game sent (parseAnsi's link marks) is a link already: an address in
+        // its words is not linked again inside it, nor anything in its tag.
+        if (html.indexOf('<a ') !== -1) {
+            return html.split(/(<a [^>]*>[\s\S]*?<\/a>)/).map((part, i) => i % 2 === 1 ? part : part.replace(urlPattern, linkifyUrl)).join('');
+        }
+        return html.replace(urlPattern, linkifyUrl);
+    }
+    function linkifyUrl(url) {
+        // Strip trailing HTML entities (complete like &quot; or partial like &quot
+        // that got included because escapeHtml converts " to &quot; before this runs).
+        // The regex stops at ; so we get partial entities like &quot or &amp at the end.
+        let trimmed = url.replace(/&[a-zA-Z#0-9]*$/, '');
+        const suffix = url.substring(trimmed.length);
+        // Strip zero-width spaces from href (inserted by insertWordBreaks)
+        const cleanUrl = trimmed.replace(/\u200B/g, '');
+        // Add protocol if missing (for www. URLs)
+        const href = cleanUrl.startsWith('www.') ? 'https://' + cleanUrl : cleanUrl;
+        return `<a href="${href}" target="_blank" rel="noopener" class="output-link">${trimmed}</a>${suffix}`;
     }
 
     // Format a timestamp for display
@@ -14096,6 +14987,8 @@
         // Always show month/day with time
         return `${month}/${day} ${hours}:${minutes}> `;
     }
+    // The cells that prefix takes.
+    const TIMESTAMP_CELLS = 13;
 
     // Convert a color name to CSS color value (for /highlight command)
     // Supports named colors, RGB values, and xterm 256-color codes
@@ -18464,9 +19357,16 @@
         // Hide (a shell world's): only a server that sends it shows the row.
         worldEditHideKnown = typeof world.settings?.hidden === 'boolean';
         elements.worldEditHideToggle.classList.toggle('active', world.settings?.hidden === true);
+        worldEditHideInputKnown = typeof world.settings?.hide_input === 'boolean';
+        elements.worldEditHideInputToggle?.classList.toggle('active', world.settings?.hide_input === true);
         const statusPanelKnown = typeof world.settings?.status_panel === 'boolean';
         elements.worldEditStatusPanelToggle.classList.toggle('active', world.settings?.status_panel !== false);
         elements.worldEditStatusPanelField.style.display = statusPanelKnown ? '' : 'none';
+        // The world's Pueblo: default on, and the same rule - a server from before it sends
+        // none, the row stays hidden and Save sends none back.
+        const puebloKnown = typeof world.settings?.pueblo_enabled === 'boolean';
+        elements.worldEditPuebloToggle.classList.toggle('active', world.settings?.pueblo_enabled !== false);
+        elements.worldEditPuebloField.style.display = puebloKnown ? '' : 'none';
         elements.worldEditKeepAliveCmd.value = world.settings?.keep_alive_cmd || '';
         elements.worldEditKeepAliveGagEnabled.checked = !!world.settings?.keep_alive_gag_enabled;
         elements.worldEditKeepAliveGag.value = world.settings?.keep_alive_gag || '';
@@ -18579,6 +19479,7 @@
         'worldEditKeepAliveField', 'worldEditEncodingField', 'worldEditGmcpField',
         'worldEditMspEnabledField',
         'worldEditMcpEnabledField', 'worldEditMccp2EnabledField', 'worldEditStatusPanelField',
+        'worldEditPuebloField',
         'worldEditLoginCommandField', 'worldEditFirstCommandField'
     ];
     const WORLD_EDIT_SLACK_FIELD_IDS = [
@@ -18594,6 +19495,8 @@
     // Whether the edited world's server sends Hide (WorldSettingsMsg.hidden), so the row
     // shows and Save sends it; set by openWorldEditorPopup.
     let worldEditHideKnown = false;
+    // The same for Hide Input (WorldSettingsMsg.hide_input).
+    let worldEditHideInputKnown = false;
 
     // Show/hide World Editor rows for the currently selected Type - called on editor
     // open and on every Type/Keep Alive change (the console equivalent re-runs
@@ -18615,6 +19518,7 @@
             elements.worldEditHostnameField?.classList.add('visible');
         }
         elements.worldEditHideField?.classList.toggle('visible', isShell && worldEditHideKnown);
+        elements.worldEditHideInputField?.classList.toggle('visible', isShell && worldEditHideInputKnown);
         worldEditorContent().classList.toggle('we-shell', isShell);
         if (isShell && worldEditorContent().dataset.weActive !== 'server') {
             setWorldEditorSection('server');
@@ -18712,7 +19616,9 @@
             mccp2_enabled: elements.worldEditMccp2EnabledToggle.classList.contains('active'),
             // null = unchanged: the server has no such switch (the row was hidden).
             status_panel: elements.worldEditStatusPanelField.style.display === 'none' ? null : elements.worldEditStatusPanelToggle.classList.contains('active'),
+            pueblo_enabled: elements.worldEditPuebloField.style.display === 'none' ? null : elements.worldEditPuebloToggle.classList.contains('active'),
             hidden: worldEditHideKnown ? elements.worldEditHideToggle.classList.contains('active') : null,
+            hide_input: worldEditHideInputKnown ? elements.worldEditHideInputToggle.classList.contains('active') : null,
             world_type: worldType,
             prompt_wait_ms: promptWaitMs,
             tf_type: tfType,
@@ -18766,8 +19672,14 @@
         if (worldEditHideKnown) {
             world.settings.hidden = elements.worldEditHideToggle.classList.contains('active');
         }
+        if (worldEditHideInputKnown) {
+            world.settings.hide_input = elements.worldEditHideInputToggle.classList.contains('active');
+        }
         if (elements.worldEditStatusPanelField.style.display !== 'none') {
             world.settings.status_panel = elements.worldEditStatusPanelToggle.classList.contains('active');
+        }
+        if (elements.worldEditPuebloField.style.display !== 'none') {
+            world.settings.pueblo_enabled = elements.worldEditPuebloToggle.classList.contains('active');
         }
         world.settings.world_type = worldType;
         world.settings.prompt_wait_ms = promptWaitMs;
@@ -18784,6 +19696,9 @@
         if (slackAppToken) world.settings.slack_app_token = slackAppToken;
 
         closeWorldEditorPopup();
+        // Hide Input, saved here for the world on screen, applies now (after the editor has
+        // let go of the focus, so the invisible input can take it).
+        applyShellFull();
         return true;
     }
 
@@ -20200,6 +21115,9 @@
             case 'emoji_picker':
                 if (emojiPopupOpen) closeEmojiPopup(); else openEmojiPopup();
                 return true;
+            case 'link_mode':
+                toggleLinkMode();
+                return true;
             case 'toggle_action_highlight':
                 highlightActions = !highlightActions;
                 renderOutput();
@@ -21278,8 +22196,16 @@
         // applyWrapspace, the font settings, applyTabsMode, renderIconBar) could leave a
         // following view thousands of lines up after a reflow.
         if (window.ResizeObserver) {
-            const repinObserver = new ResizeObserver(function() {
+            repinObserver = new ResizeObserver(function(entries) {
+                // A split's other pane (splitBuild adds its #split-output): following, it
+                // stays at its bottom when a line in it changes height (a picture loading).
+                if (splitPane && entries.some(function(e) { return e.target === splitPane.output; })) {
+                    if (splitPane.followBottom) splitPane.container.scrollTop = splitPane.container.scrollHeight;
+                    if (entries.length === 1) return;
+                }
                 invalidateViewMetrics();
+                refitPictures();
+                linkModeBoxSoon();
                 // The size popup follows the layout while it is up (only then: this
                 // fires for every line appended).
                 if (sizePopupShown) refreshSizePopup();
@@ -21393,8 +22319,16 @@
             send({ type: 'ShellMouse', world_index: currentWorldIndex, kind: 'up', button: e.button, col: c.col, row: c.row, ctrl: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey });
         });
 
+        watchOutputImages(elements.output);
+        // The game's command links: a click on one, and link mode's keys ahead of the
+        // input's own (capture phase). A press anywhere but on a link leaves link mode.
+        watchOutputLinks(elements.outputContainer);
+        document.addEventListener('keydown', guard('linkModeKey', linkModeKey), true);
+        document.addEventListener('pointerdown', function(e) {
+            if (linkMode && !(e.target && e.target.closest && e.target.closest('a.cmd-link'))) leaveLinkMode();
+        }, true);
+
         // Strip zero-width spaces from copied text (inserted by insertWordBreaks for wrapping)
-        watchDiscordEmojiErrors(elements.output);
 
         document.addEventListener('copy', function(e) {
             const selection = window.getSelection();
@@ -21456,8 +22390,10 @@
             if (selection && selection.toString().length > 0) {
                 return;
             }
-            // Don't steal focus from output area (allows text selection with mouse)
-            if (e.target.closest('#output-container')) {
+            // Don't steal focus from output area (allows text selection with mouse) - except
+            // a shell world's with Hide Input, where the terminal is the only thing to click
+            // and the invisible input is the only way to type into it.
+            if (e.target.closest('#output-container') && !document.body.classList.contains('shell-full')) {
                 return;
             }
             // Don't steal focus from modals, status/nav bars, or form elements
@@ -22586,7 +23522,13 @@
         elements.worldEditStatusPanelToggle.onclick = function() {
             this.classList.toggle('active');
         };
+        elements.worldEditPuebloToggle.onclick = function() {
+            this.classList.toggle('active');
+        };
         elements.worldEditHideToggle.onclick = function() {
+            this.classList.toggle('active');
+        };
+        elements.worldEditHideInputToggle.onclick = function() {
             this.classList.toggle('active');
         };
         elements.worldEditKeepAliveSelect.onchange = function() {

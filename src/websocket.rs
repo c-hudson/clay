@@ -99,6 +99,7 @@ pub(crate) fn message_world_index(msg: &WsMessage) -> Option<usize> {
         | WsMessage::PromptUpdate { world_index, .. }
         | WsMessage::PendingLinesUpdate { world_index, .. }
         | WsMessage::PendingReleased { world_index, .. }
+        | WsMessage::ShownThrough { world_index, .. }
         | WsMessage::UnseenCleared { world_index, .. }
         | WsMessage::UnseenUpdate { world_index, .. }
         | WsMessage::ClaimedNew { world_index, .. }
@@ -487,10 +488,19 @@ pub enum WsMessage {
         /// has no `/pause`, says false. `serde(default)` = false.
         #[serde(default)]
         resume_session: bool,
+        /// `true` = this server takes `ShownThrough` (and sends it, and
+        /// `PendingReleased.through_seq`). `serde(default)` = false (an older server).
+        #[serde(default)]
+        shown_through: bool,
         /// `true` = this server takes `RequestInfo` (`/info`'s report in a window). Gated
         /// as `other_views` is. `serde(default)` = false.
         #[serde(default)]
         info_report: bool,
+        /// The key in this server's link marks (src/linkmark.rs): a mark with any other
+        /// key is not a link. Also the gate for `LinkSend`: 0 - a server before links, or
+        /// one whose random source failed - means there are none and it must not be sent.
+        #[serde(default)]
+        link_key: u64,
         /// This server is a clay_web page: no commands, one world, a Reconnect overlay.
         /// `serde(default)` = false (any other server).
         #[serde(default)]
@@ -586,8 +596,24 @@ pub enum WsMessage {
         view: Option<crate::tf::status::StatusView>,
     },
     PendingLinesUpdate { world_index: usize, count: usize },
-    /// Broadcast when pending lines are released (by any interface)
-    PendingReleased { world_index: usize, count: usize },
+    /// Broadcast when pending lines are released (by any interface). `through_seq`: the
+    /// seq of the last line released - a client lets go of its own held lines up to there
+    /// (`ShownThrough`'s rule). `None` from an older server, or when nothing was released:
+    /// the client then releases `count` of its oldest held lines, as it always did.
+    PendingReleased {
+        world_index: usize,
+        count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        through_seq: Option<u64>,
+    },
+    /// The newest line of `world_index` an interface has shown (more-mode). Client ->
+    /// server, only to a server whose `InitialState.shown_through` is true: this client
+    /// showed the world through `seq` - it released held lines, or switched to or away
+    /// from it. Server -> every client: some interface has; let go of your own held lines
+    /// up to there. A client's hold is sized to its own window, so a count (all that
+    /// `PendingReleased` had) let held lines outlive their being read elsewhere (user
+    /// report 2026-11-29).
+    ShownThrough { world_index: usize, seq: u64 },
     UnseenCleared { world_index: usize },
     UnseenUpdate { world_index: usize, count: usize },
     /// This client now owns the ▶ new-text marker for exactly these seqs in `world_index`.
@@ -629,6 +655,11 @@ pub enum WsMessage {
     },
     /// The answer to `RequestInfo`, to the asking client only (server -> client).
     InfoReport { world_index: usize, report: crate::info::InfoReport },
+    /// A command link (src/linkmark.rs) was clicked or chosen (client -> server; only to
+    /// a server whose `InitialState.link_key` is not 0). `command` is the link's own and
+    /// goes to the world as text: never a Clay command, whatever it starts with
+    /// (`App::send_link_command`).
+    LinkSend { world_index: usize, command: String },
     /// Broadcast when show_tags setting changes (F2 or /tag command)
     ShowTagsChanged { show_tags: bool },
     /// Server is about to reload - clients should auto-reconnect
@@ -802,7 +833,9 @@ pub enum WsMessage {
     /// `splits`: this client splits its own output (`/split`), so a `/split` the server runs
     /// for it (an action, a macro, a TF key binding) is sent back to it to do
     /// (`ExecuteLocalCommand`); an older client sends false.
-    UpdateViewState { world_index: usize, visible_lines: usize, #[serde(default)] visible_columns: Option<usize>, #[serde(default)] splits: bool },
+    /// `links`: this client has a link mode of its own (`/links`), so a `/links` the server
+    /// runs for it is sent back for it to do (`App::ws_links_is_the_clients`).
+    UpdateViewState { world_index: usize, visible_lines: usize, #[serde(default)] visible_columns: Option<usize>, #[serde(default)] splits: bool, #[serde(default)] links: bool },
     /// Update client's output dimensions (for NAWS - report smallest across all instances)
     UpdateDimensions { width: u16, height: u16 },
     RequestState,  // Request full state resync
@@ -928,10 +961,19 @@ pub enum WsMessage {
         /// client, or an editor with no such switch - leaves it.
         #[serde(default)]
         status_panel: Option<bool>,
+        /// Edit World's Pueblo (`WorldSettings::pueblo_enabled`). None - an older client, or
+        /// an editor with no such switch - leaves it (never a plain bool: an older client's
+        /// Save would then switch it back on).
+        #[serde(default)]
+        pueblo_enabled: Option<bool>,
         /// Edit World's Hide for a shell world (`WorldSettings::hidden`). None - an older
         /// client, or an editor without the row - leaves it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hidden: Option<bool>,
+        /// Edit World's Hide Input for a shell world (`WorldSettings::hide_input`). None -
+        /// an older client, or an editor without the row - leaves it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hide_input: Option<bool>,
     },
     /// World editor "Fetch": look up a chat world's servers/channels with the given
     /// (possibly unsaved) tokens. Empty token = use the stored one. Reply:
@@ -2111,11 +2153,20 @@ pub struct WorldSettingsMsg {
     /// server before the switch: the status display shows, and the editors have no switch.
     #[serde(default)]
     pub status_panel: Option<bool>,
+    /// Mirrors `WorldSettings::pueblo_enabled` (Edit World's Pueblo). `None` from a server
+    /// before Pueblo: the editors have no switch.
+    #[serde(default)]
+    pub pueblo_enabled: Option<bool>,
     /// Mirrors `WorldSettings::hidden` (Edit World's Hide, a shell world's; ask the
     /// clients' `is_hidden`, which reads it with the type). `None` from a server before it:
     /// not hidden, and the editors have no Hide row.
     #[serde(default)]
     pub hidden: Option<bool>,
+    /// Mirrors `WorldSettings::hide_input` (Edit World's Hide Input, a shell world's; the
+    /// clients ask `hides_input`, which reads it with the type and the shell's liveness).
+    /// `None` from a server before it: the input shows, and the editors have no row.
+    #[serde(default)]
+    pub hide_input: Option<bool>,
     /// Mirrors `WorldSettings::world_type` (`WorldType::name()`) so the web/GUI
     /// editor can show/select MUD, MUD - Timed Prompt, Slack, or Discord - closing
     /// the pre-existing three-interface-rule gap where world type was console-only.

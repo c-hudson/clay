@@ -207,13 +207,62 @@ process's memory and is gone afterward. MCP silently stops working for that worl
 reconnects; there is no automatic re-handshake, because the server has no reason to resend
 its one-time invite mid-session. This is a known, deliberate scope limit, not a bug.
 
+### Pueblo
+
+Pueblo is the link protocol of the MUSH family (PennMUSH, TinyMUX, TinyMUSH). It is not a
+telnet option: the game announces it with a line when you connect
+(`This world is Pueblo 1.10 Enhanced.`), Clay answers (`PUEBLOCLIENT 2.50 md5="..."`), and
+from then on the game marks up its text. Clay turns the markup into what you see:
+
+| The game sends | You get |
+|---|---|
+| A command link (an exit, an object: `xch_cmd`) | A link that sends the game that command |
+| A web link (`href`) | A link that opens in your browser |
+| A picture (`img src`) | The picture, in the GUI, the web client and the Android app; a link on the console |
+| Bold, italic, underline, colours, headings | The same, as ordinary colour codes |
+| Line breaks, rules, lists | Lines, a row of dashes, `*` items |
+
+**Using a command link.** In the GUI, the web client and the Android app, click or tap it;
+with a mouse, the pointer over it shows the command and the game's hint first. On the
+console, and in every other interface too, there is link mode: `/links` or `Esc-k` (see
+**/links** in the Commands chapter). A link's command goes to the game exactly as the game
+wrote it. It is the game's text, not yours, so Clay never reads it as one of its own
+commands: a link whose command is `/quit` sends the game the text `/quit`.
+
+**Pictures.** A picture is on a line of its own, never enlarged, and at most 16 rows high
+and as wide as the output; click it to open the whole picture in the browser. Each program
+fetches a picture itself, from the address the game gave, when its line is first shown, so
+that host sees your address as any web site would. An `http://` picture cannot be drawn by
+a page loaded over `https://` or by the Android app (the browser and Android refuse it);
+there, and when a picture cannot be loaded, it is a link. Addresses inside your own network
+are never fetched.
+
+**Logging in.** A game takes Clay's answer at its login screen (a MOO takes it nowhere
+else), so a world that logs in by itself waits a moment for the game's first words before
+it sends the login: a fraction of a second. PennMUSH says nothing until spoken to, so
+there the login goes first and the room you arrive in is plain; links start with the next
+thing the game sends.
+
+**The switch.** Edit World has a **Pueblo** switch for MUD worlds, on by default. Off, the
+game's announcement is left unanswered, the login is sent at once as it always was, and
+the game sends plain text; a connection that
+has already switched stays as it is until it closes. `/info` has a Pueblo row saying where
+the connection stands. The web front (`clay_web`) does not offer Pueblo to its visitors.
+
+**Triggers, the log and the archive** see the text, not the markup: an action matching
+`^Obvious exits:` works the same with Pueblo on. Links in scrollback stop being links when
+Clay starts cold (a hot `/reload` keeps them).
+
+**Not done:** Pueblo's sound, panes, forms and image maps, and switching old links off
+when the game clears its page (an old link stays usable and the game answers it).
+
 ## Not Supported
 
 Clay does not implement MXP (MUD eXtension Protocol) or MSLP (MUD Simple Link Protocol).
-Both were evaluated and deliberately not built — MSLP's "click a link to send a command"
-model would require new click-to-send interaction machinery Clay's console and web/GUI
-clients don't have today, and reinterpreting plain underline styling as a clickable command
-by convention alone risks misfiring on any MUD that underlines ordinary text for emphasis.
+Links that send a command exist in Clay now, for Pueblo (above), which says outright where
+a link begins and ends. MSLP was not built because it reinterprets plain underline styling
+as a clickable command by convention alone, which risks misfiring on any MUD that underlines
+ordinary text for emphasis.
 
 ## Prompt Detection
 

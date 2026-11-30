@@ -419,6 +419,7 @@ you change a default, update both.
 | `Esc-f` | `cursor_word_right` |
 | `Esc-h` | `scroll_half_page` |
 | `Esc-j` | `flush_output` |
+| `Esc-k` | `link_mode` |
 | `Esc-l` | `lowercase_word` |
 | `Esc-m` | `scramble_words` |
 | `Esc-n` | `history_search_forward` |

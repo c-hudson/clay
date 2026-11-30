@@ -16,8 +16,139 @@ use crate::native_gui::core::session::Session;
 /// How long the output must be quiet, after the initial state, before the snapshot.
 const SETTLE: Duration = Duration::from_millis(1500);
 const TIMEOUT: Duration = Duration::from_secs(20);
-/// How long to wait for Discord emoji images.
+/// How long to wait for Discord emoji images and the game's pictures.
 const EMOJI_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The frame just drawn asked for the pictures it shows (Discord emoji, a game's
+/// pictures: gamepic.rs): wait for them and draw again, and again while the new frame
+/// asks for more or a picture's look changed under it (one that failed at once is laid
+/// out again as its link).
+fn await_pictures(cx: &mut HeadlessAppContext, window: gpui::AnyWindowHandle, view: &gpui::Entity<ClayView>) {
+    // `pictures:nowait` (a step): the steps after it report and photograph things as they
+    // are, a picture still on its way included.
+    if !WAIT_FOR_PICTURES.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let pending = || super::emoji::pending() + super::gamepic::pending();
+    let mut drawn_at = None;
+    for _ in 0..6 {
+        let now = (super::emoji::generation(), super::gamepic::generation());
+        if pending() == 0 && drawn_at == Some(now) {
+            break;
+        }
+        let start = Instant::now();
+        while pending() > 0 && start.elapsed() < EMOJI_TIMEOUT {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drawn_at = Some((super::emoji::generation(), super::gamepic::generation()));
+        cx.update(|app| view.update(app, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        let _ = cx.update_window(window, |_, window, app| {
+            let _ = window.draw(app);
+        });
+    }
+}
+
+static WAIT_FOR_PICTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A point on the pane's `n`th command link (as `links:` numbers them), to press.
+fn link_point(v: &ClayView, n: usize) -> Option<(f32, f32)> {
+    let scroll = v.scroll.borrow();
+    let link = v.screen_links().into_iter().nth(n)?;
+    scroll.spans_of(link.id, &link.range).first().map(|&(x0, x1, top)| ((x0 + x1) / 2.0, top + scroll.row_h / 2.0))
+}
+
+/// A point on the first painted occurrence of `needle` in the pane's text (its first
+/// character), to press: any link, a picture by its text.
+fn text_point(v: &ClayView, needle: &str) -> Option<(f32, f32)> {
+    let scroll = v.scroll.borrow();
+    scroll.hits.iter().find_map(|row| {
+        let at = v.styled.get(&row.id)?.1.text.find(needle)?;
+        let k = row.stops.iter().position(|s| s.0 == at)?;
+        let next = row.stops.get(k + 1)?;
+        Some(((row.stops[k].1 + next.1) / 2.0, row.top + scroll.row_h / 2.0))
+    })
+}
+
+/// What a link goes to, for the `link:`/`olink:` steps: its kind and target, then the
+/// text it is drawn as.
+fn describe_link(to: &crate::native_gui::core::style::Target, text: &str) -> String {
+    use crate::native_gui::core::style::Target;
+    match to {
+        Target::Url(url) => format!("url {url:?} text {text:?}"),
+        Target::Command { command, hint } => format!("command {command:?} hint {hint:?} text {text:?}"),
+        Target::Picture { url, alt } => format!("picture {url:?} alt {alt:?} text {text:?}"),
+    }
+}
+
+/// The focused pane's command links as link mode sees them (`links:`), each with a point
+/// on it to press, and link mode's state.
+fn describe_links(v: &ClayView) -> String {
+    let scroll = v.scroll.borrow();
+    let links = v.screen_links();
+    let mut out = format!("count={}", links.len());
+    for (i, l) in links.iter().enumerate() {
+        let at = scroll.spans_of(l.id, &l.range).first().map_or("off".to_string(), |&(x0, x1, top)| format!("{:.0},{:.0}", (x0 + x1) / 2.0, top + scroll.row_h / 2.0));
+        out.push_str(&format!(" [{i}] ord={} command={:?} hint={:?} at={at}", l.ord, l.command, l.hint));
+    }
+    // The panel beside a link: link mode's, or the one under the mouse.
+    out.push_str(&format!(" panel={}", v.link_panel().is_some()));
+    match &v.links.mode {
+        None => out.push_str(" mode=off"),
+        Some(c) => {
+            let place = links.iter().position(|l| l.id == c.id && l.ord == c.ord).map_or("gone".to_string(), |at| format!("{}/{}", at + 1, links.len()));
+            let drawn = v.chosen_link().and_then(|(id, r)| v.styled.get(&id).map(|(_, s)| s.text[r].to_string()));
+            out.push_str(&format!(" mode=on link={place} command={:?} hint={:?} reversed={drawn:?}", c.command, c.hint));
+        }
+    }
+    out
+}
+
+/// The picture lines of the pane (`pics:`): each one's address, how its picture stands,
+/// the rows its line takes, how many of them are painted and where the first is.
+fn describe_pictures(v: &ClayView) -> String {
+    let scroll = v.scroll.borrow();
+    let Some(world) = v.session.core.current_world() else { return "no world".into() };
+    let mut out = String::new();
+    for line in &world.lines {
+        let Some(styled) = v.styled.get(&line.id).map(|(_, s)| s) else { continue };
+        let Some(span) = styled.picture() else { continue };
+        let look = match super::gamepic::peek(span.url) {
+            None => "unasked".to_string(),
+            Some(super::gamepic::Look::Loading) => "loading".to_string(),
+            Some(super::gamepic::Look::Failed) => "failed".to_string(),
+            Some(super::gamepic::Look::Ready(l)) => format!("ready {}x{} kept {:?}", l.natural.0, l.natural.1, l.image.size(0)),
+        };
+        let painted: Vec<&super::output::HitRow> = scroll.hits.iter().filter(|h| h.id == line.id).collect();
+        // Where its first painted row is, and what the mouse finds in the middle of its
+        // first and last painted rows (a picture is its link on every row of it).
+        let found = |h: &super::output::HitRow| {
+            let (x0, x1) = (h.stops.iter().find(|s| s.0 >= span.start).map_or(0.0, |s| s.1), h.stops.last().map_or(0.0, |s| s.1));
+            let link = v.link_at_point((x0 + x1) / 2.0, h.top + scroll.row_h / 2.0);
+            (x0, x1, link.map(|(_, r)| describe_link(&super::select::link_to(styled, &r), &styled.text[r])))
+        };
+        let first = match (painted.first(), painted.last()) {
+            (Some(a), Some(b)) => {
+                let ((x0, x1, on_first), (.., on_last)) = (found(a), found(b));
+                format!("top={:.0} x={x0:.0}..{x1:.0} on_first_row={on_first:?} on_last_row={on_last:?}", a.top)
+            }
+            _ => "none".to_string(),
+        };
+        out.push_str(&format!(
+            " [seq={} url={:?} look={look} text={:?} rows={} painted_rows={} {first}]",
+            line.seq.map_or("-".to_string(), |s| s.to_string()),
+            span.url,
+            &styled.text[span.start..],
+            scroll.rows_counted(line.id).map_or("?".to_string(), |r| r.to_string()),
+            painted.len(),
+        ));
+    }
+    if out.is_empty() {
+        out.push_str(" none");
+    }
+    // (All the pictures kept, whatever world drew them.)
+    format!("{out} kept={}", super::gamepic::cached_count())
+}
 
 pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out: &str, width: f32, height: f32) {
     // CLAY_SNAPSHOT_CACHE=1: a cold start as the real window makes one, from the world
@@ -111,19 +242,9 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
         let _ = window.draw(app);
     })
     .expect("draw the frame");
-    // That frame asked for any Discord emoji it shows: wait for them, then draw again.
-    if super::emoji::pending() > 0 {
-        let start = Instant::now();
-        while super::emoji::pending() > 0 && start.elapsed() < EMOJI_TIMEOUT {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        cx.update(|app| view.update(app, |_, cx| cx.notify()));
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, app| {
-            let _ = window.draw(app);
-        })
-        .expect("draw the frame again");
-    }
+    // That frame asked for any Discord emoji and any of the game's pictures it shows:
+    // wait for them, then draw again.
+    await_pictures(&mut cx, window.into(), &view);
     let window_kind = |kind: &str| match kind {
         "settings" => super::windows::Kind::Settings,
         "help" => super::windows::Kind::Help,
@@ -161,20 +282,130 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     pressed_button: (verb == "move" && left_down).then_some(gpui::MouseButton::Left),
                     modifiers: mods,
                 })],
-                // The link a press at x,y would follow, as text: in the focused pane
-                // (`link`), or in a split's other pane (`olink`).
+                // The link a press at x,y would follow - where it goes (a web address, a
+                // command with its hint, a picture's address) and the text it is drawn as:
+                // in the focused pane (`link`), or in a split's other pane (`olink`).
                 "link" | "olink" => {
                     cx.run_until_parked();
                     let _ = cx.update_window(window.into(), |_, w, app| {
                         let _ = w.draw(app);
                     });
+                    await_pictures(&mut cx, window.into(), &view);
                     let (x, y) = (nums.first().copied().unwrap_or(0.0), nums.get(1).copied().unwrap_or(0.0));
                     let other = verb == "olink";
                     cx.update(|app| {
                         view.update(app, |v, _| {
-                            let find = |v: &mut ClayView| v.link_at_point(x, y).and_then(|(id, r)| v.styled.get(&id).map(|(_, s)| s.text[r].to_string()));
+                            let find = |v: &mut ClayView| {
+                                let (id, r) = v.link_at_point(x, y)?;
+                                let s = v.styled.get(&id).map(|(_, s)| s.clone())?;
+                                Some(describe_link(&super::select::link_to(&s, &r), &s.text[r]))
+                            };
                             let link = if other { v.in_other_pane(find).flatten() } else { find(v) };
-                            println!("snapshot-{verb}: {x},{y} {link:?}");
+                            println!("snapshot-{verb}: {x},{y} {}", link.unwrap_or_else(|| "none".to_string()));
+                        })
+                    });
+                    Vec::new()
+                }
+                // The command links link mode sees, each with a point to press, and link
+                // mode's own state (the choice, its place, what is drawn reversed): the
+                // focused pane's (`links`), or the other pane's links (`olinks`).
+                "links" | "olinks" => {
+                    cx.run_until_parked();
+                    let _ = cx.update_window(window.into(), |_, w, app| {
+                        let _ = w.draw(app);
+                    });
+                    await_pictures(&mut cx, window.into(), &view);
+                    let other = verb == "olinks";
+                    cx.update(|app| {
+                        view.update(app, |v, _| {
+                            let text = if other { v.in_other_pane(|v| describe_links(v)).unwrap_or_else(|| "not split".into()) } else { describe_links(v) };
+                            println!("snapshot-{verb}: {arg} {text}");
+                        })
+                    });
+                    Vec::new()
+                }
+                // `pictures:nowait` / `pictures:wait`: whether the steps that report or
+                // photograph wait for pictures still on their way (they do, to start with).
+                "pictures" => {
+                    WAIT_FOR_PICTURES.store(arg != "nowait", std::sync::atomic::Ordering::Relaxed);
+                    Vec::new()
+                }
+                // The mouse on the pane's Nth command link (`links:` numbers them): over it
+                // (`hoverlink`), a click (`presslink`), a right-click (`rpresslink`); with
+                // `o`, in a split's other pane.
+                "hoverlink" | "presslink" | "rpresslink" | "ohoverlink" | "opresslink" => {
+                    cx.run_until_parked();
+                    let _ = cx.update_window(window.into(), |_, w, app| {
+                        let _ = w.draw(app);
+                    });
+                    let n = nums.first().copied().unwrap_or(0.0) as usize;
+                    let other = verb.starts_with('o');
+                    let at = cx.update(|app| view.update(app, |v, _| if other { v.in_other_pane(|v| link_point(v, n)).flatten() } else { link_point(v, n) }));
+                    let Some((x, y)) = at else { fail(&format!("{verb}: no link {n} on screen")) };
+                    let position = gpui::point(px(x), px(y));
+                    println!("snapshot-{verb}: {n} at {x:.0},{y:.0}");
+                    let mut events = vec![gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, pressed_button: None, modifiers: mods })];
+                    match verb.trim_start_matches('o') {
+                        "presslink" => events.extend([
+                            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, modifiers: mods, click_count: 1, first_mouse: false }),
+                            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, modifiers: mods, click_count: 1 }),
+                        ]),
+                        "rpresslink" => events.push(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Right, position, modifiers: mods, click_count: 1, first_mouse: false })),
+                        _ => {}
+                    }
+                    events
+                }
+                // A click on the first place the pane shows `text` (`opresstext`: the other
+                // pane): a web link, or a picture by its text. The address a click hands to
+                // the browser is reported as `snapshot-opened:` (nothing is opened here).
+                "presstext" | "opresstext" => {
+                    cx.run_until_parked();
+                    let _ = cx.update_window(window.into(), |_, w, app| {
+                        let _ = w.draw(app);
+                    });
+                    await_pictures(&mut cx, window.into(), &view);
+                    let other = verb.starts_with('o');
+                    let at = cx.update(|app| view.update(app, |v, _| if other { v.in_other_pane(|v| text_point(v, arg)).flatten() } else { text_point(v, arg) }));
+                    let Some((x, y)) = at else { fail(&format!("{verb}: {arg:?} is not on screen")) };
+                    let position = gpui::point(px(x), px(y));
+                    println!("snapshot-{verb}: {arg:?} at {x:.0},{y:.0}");
+                    vec![
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, pressed_button: None, modifiers: mods }),
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, modifiers: mods, click_count: 1, first_mouse: false }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, modifiers: mods, click_count: 1 }),
+                    ]
+                }
+                // A click on the output's right-click menu, its Nth item from the top (the
+                // menu opens with its corner at the press).
+                "menupress" => {
+                    let n = nums.first().copied().unwrap_or(0.0);
+                    let at = cx.update(|app| view.read(app).select.menu);
+                    let Some(at) = at else { fail("menupress: no menu is open") };
+                    // The panel's padding, then items of 12.5px text at 1.364 with 6px above and below.
+                    let item = 12.5 * super::chrome::SANS_LH + 12.0;
+                    let position = gpui::point(at.x + px(40.0), at.y + px(5.0 + 1.0 + item * (n + 0.5)));
+                    vec![
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, pressed_button: None, modifiers: mods }),
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position, modifiers: mods, click_count: 1, first_mouse: false }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position, modifiers: mods, click_count: 1 }),
+                    ]
+                }
+                // The game's pictures in the pane (`opics`: the other pane): how each
+                // stands and the rows it takes.
+                "pics" | "opics" => {
+                    cx.run_until_parked();
+                    let _ = cx.update_window(window.into(), |_, w, app| {
+                        let _ = w.draw(app);
+                    });
+                    // `pics:now` reports before waiting for any picture (the room kept for it).
+                    if arg != "now" {
+                        await_pictures(&mut cx, window.into(), &view);
+                    }
+                    let other = verb == "opics";
+                    cx.update(|app| {
+                        view.update(app, |v, _| {
+                            let text = if other { v.in_other_pane(|v| describe_pictures(v)).unwrap_or_else(|| " not split".into()) } else { describe_pictures(v) };
+                            println!("snapshot-{verb}: {arg}{text}");
                         })
                     });
                     Vec::new()
@@ -336,6 +567,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     let _ = cx.update_window(target, |_, w, app| {
                         let _ = w.draw(app);
                     });
+                    await_pictures(&mut cx, window.into(), &view);
                     Vec::new()
                 }
                 // The main window's output as last drawn, as text: more-mode's counts, the
@@ -434,6 +666,10 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     let _ = cx.update_window(target, |_, w, app| {
                         let _ = w.draw(app);
                     });
+                    await_pictures(&mut cx, window.into(), &view);
+                    let _ = cx.update_window(target, |_, w, app| {
+                        let _ = w.draw(app);
+                    });
                     match cx.capture_screenshot(target) {
                         Ok(image) => match image.save(arg) {
                             Ok(()) => println!("snapshot: {arg} ({}x{})", image.width(), image.height()),
@@ -529,6 +765,10 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     let _ = window.dispatch_event(ev, app);
                 })
                 .expect("dispatch an event");
+                // What the event had a browser open (a web link, a picture), if anything.
+                if let Some(url) = super::links::take_opened() {
+                    println!("snapshot-opened: {url}");
+                }
                 cx.run_until_parked();
                 // A click can close the window it was in (Close, Ok): that's fine.
                 let _ = cx.update_window(target, |_, window, app| {
@@ -573,6 +813,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                 let _ = w.draw(app);
             })
             .expect("draw the main window");
+            await_pictures(&mut cx, window.into(), &view);
             window.into()
         }
     };

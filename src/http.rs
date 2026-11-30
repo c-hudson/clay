@@ -304,7 +304,7 @@ fn build_http_response(status: u16, status_text: &str, content_type: &str, body:
          X-Frame-Options: DENY\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.discordapp.com; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\n\
+         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\n\
          Connection: close\r\n",
         status, status_text, content_type, body.len()
     );

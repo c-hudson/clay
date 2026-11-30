@@ -142,7 +142,7 @@ fn drawn(text: &str, masked: bool) -> (String, Vec<Unit>) {
 }
 
 fn plain_run(len: usize, fg: Rgb) -> Run {
-    Run { len, fg, bg: None, bold: false, italic: false, underline: false, blink: false, link: false, cell: None, emoji: None }
+    Run { len, fg, bg: None, bold: false, italic: false, underline: false, blink: false, link: false, cell: None, emoji: None, target: None }
 }
 
 /// Text runs for a row of the drawn string, the composing text underlined, misspelled
@@ -574,7 +574,7 @@ impl ClayView {
         // The prompt sits on the field's first row, at its height (the web centres it in
         // the whole input area, so a multi-row input showed it beside the second row).
         if !prompt.is_empty() {
-            let styled = style_line(&prompt, &self.palette, &self.style);
+            let styled = style_line(&prompt, &self.palette, &self.unlinked_style());
             let top = if sent_rows > 0 { 0.0 } else { PAD };
             let prompt = div().flex_shrink_0().whitespace_nowrap().mt(px(top)).line_height(px(row_h));
             line = line.child(prompt.child(super::chrome::styled_text(&styled, &mono)));
@@ -957,6 +957,14 @@ impl ClayView {
             self.split_command(&trimmed, cx);
             return;
         }
+        // `/links`: this window's own link mode (links.rs).
+        if first.eq_ignore_ascii_case("/links") {
+            self.editor.remember(&trimmed, false);
+            self.editor.clear();
+            self.links_command(cx);
+            self.input_touched(cx);
+            return;
+        }
         // `/map`'s pane forms are this window's own (map.rs); the rest go to the server.
         if (first.eq_ignore_ascii_case("/map") || first.eq_ignore_ascii_case("/@map")) && self.map_pane_command(&trimmed, cx) {
             self.editor.remember(&trimmed, false);
@@ -1116,6 +1124,8 @@ impl ClayView {
             "/menu" => self.client_line("/menu is the console's menu; here, use the menu button (\u{2630}).", cx),
             // A /split an action or macro ran on the server: this window's own.
             "/split" | "/unsplit" => self.split_command(command, cx),
+            // A /links one ran: this window's own link mode.
+            "/links" => self.links_command(cx),
             // A /map pane form an action or macro ran on the server.
             "/map" | "/@map" => {
                 if !self.map_pane_command(command, cx) {
@@ -1160,6 +1170,30 @@ impl ClayView {
     }
 }
 
+impl ClayView {
+    /// The input handler while Hide Input leaves no input field painted
+    /// (`ClayView::hides_chrome`): a one-pixel canvas that only registers it, so an input
+    /// method still works there, its text reaching the shell (`replace_text_in_range`) and
+    /// its window put at the shell's cursor (`bounds_for_range`).
+    pub(super) fn ime_without_input(&self, cx: &mut Context<Self>) -> AnyElement {
+        let focus = self.focus.clone();
+        let view = cx.entity();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(1.0))
+            .h(px(1.0))
+            .child(
+                canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    }
+}
+
 impl EntityInputHandler for ClayView {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _w: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
         let e = &self.editor;
@@ -1188,8 +1222,16 @@ impl EntityInputHandler for ClayView {
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _w: &mut Window, cx: &mut Context<Self>) {
         // A live shell world (src/shell): committed/IME text goes to the PTY, not the input
-        // box. (This is how CJK/IME input reaches a shell program.)
-        if self.session.core.current_is_live_shell() && range.is_none() && self.editor.marked.is_none() {
+        // box. (This is how CJK/IME input reaches a shell program.) A composition being
+        // committed (marked text in the box, what it replaces) goes too, and its marked text
+        // comes back out of the box: it used to be left there and the shell sent nothing -
+        // and with Hide Input the box isn't even on screen.
+        if self.session.core.current_is_live_shell() && range.is_none() {
+            if let Some(m) = self.editor.marked.take() {
+                self.editor.text.replace_range(m.clone(), "");
+                self.editor.cursor = m.start;
+                self.editor.anchor = None;
+            }
             let fx = self.session.core.shell_text(text.to_string());
             self.after(fx, cx);
             return;
@@ -1226,6 +1268,11 @@ impl EntityInputHandler for ClayView {
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, _element: Bounds<Pixels>, _w: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        // Hide Input: no input field to put the input method's window by - the shell's
+        // cursor, where the text is going, as the output last painted it.
+        if self.hides_chrome() {
+            return self.scroll.borrow().shell_cursor_cell;
+        }
         let at = self.editor.from_utf16(range.start);
         let end = self.editor.from_utf16(range.end);
         let l = self.input.layout.borrow();
@@ -1235,6 +1282,9 @@ impl EntityInputHandler for ClayView {
     }
 
     fn character_index_for_point(&mut self, p: Point<Pixels>, _w: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        if self.hides_chrome() {
+            return None;
+        }
         let at = self.input.layout.borrow().hit(f32::from(p.x), f32::from(p.y))?;
         Some(self.editor.to_utf16(at))
     }
