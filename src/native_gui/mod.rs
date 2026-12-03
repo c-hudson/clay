@@ -249,7 +249,7 @@ fn ssh_target(spec: Option<&str>, runtime: &tokio::runtime::Handle) -> core::net
         };
         let name = format!("ssh:{}@{}:{}", t.user, t.host, t.clay_port);
         match tokio::task::block_in_place(|| runtime.block_on(core::tunnel::start(t))) {
-            Ok(port) => core::net::Target::tunnel(port, name),
+            Ok(link) => core::net::Target::ssh(link, name),
             Err(e) => {
                 eprintln!("clay: {e}");
                 crate::crashlog::exit_process(1, "ssh tunnel failed");

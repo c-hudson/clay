@@ -90,6 +90,7 @@ pub mod zoom;
 pub mod sizepopup;
 pub mod keptwindow;
 pub mod contrast;
+pub mod sshpipe;
 pub mod shade;
 pub mod clientconf;
 pub mod selfupdate;
@@ -2381,6 +2382,11 @@ pub struct Settings {
     /// every interface's General settings; an attached client applies the server's to its
     /// own half too. Default off.
     pub update_newest: bool,
+    /// Web Settings' SSH Pipe (user request 2026-12-03, default off; src/sshpipe.rs): a way
+    /// in that only the account running this Clay can open, so an SSH login as that
+    /// account needs no Clay password. One setting for the instance, beside the web
+    /// server's Port in every interface's Web Settings; it acts as soon as it is saved.
+    pub ssh_pipe: bool,
     /// The shared Icon Bar setting (web/GUI/Android only, see IconBarMode): what an older
     /// peer reads and writes, and where an interface without its own place takes it from.
     pub icon_bar: IconBarMode,
@@ -2577,6 +2583,7 @@ impl Default for Settings {
             announce_screen_reader: false,
             status_panel: true,
             update_newest: false,
+            ssh_pipe: false,
             icon_bar: IconBarMode::AppTablet,
             icon_bar_profiles: std::collections::BTreeMap::new(),
             picture_host: picture::PictureService::default(),
@@ -6957,6 +6964,13 @@ pub struct App {
     /// that may not update it), so `/setup` shows no row for it and a save sends none.
     /// Always true in a Clay of its own.
     pub update_newest_known: bool,
+    /// Remote client mode: the server sent no SSH Pipe (`GlobalSettingsMsg.ssh_pipe`
+    /// `None`: one from before it, or one that can't have it), so Web Settings shows no row
+    /// for it and a save sends none. Always true in a Clay of its own.
+    pub ssh_pipe_known: bool,
+    /// The SSH Pipe while it runs (src/sshpipe.rs; `App::apply_ssh_pipe`). Dropping it
+    /// stops it and removes its files.
+    pub ssh_pipe_server: Option<sshpipe::SshPipe>,
     /// Remote client mode: pending /reload request (re-exec local binary)
     pub pending_reload: bool,
     /// Remote console: the server ran `/quit` for this console (an action, a macro): the
@@ -7246,6 +7260,8 @@ impl App {
             pending_update: None,
             update_flow: None,
             update_newest_known: true,
+            ssh_pipe_known: true,
+            ssh_pipe_server: None,
             pending_note_open: None,
             pending_note_list: None,
             update_server_reloading: false,
@@ -7472,6 +7488,7 @@ impl App {
             announce_screen_reader: self.settings.announce_screen_reader,
             status_panel: Some(self.settings.status_panel),
             update_newest: self.update_newest_shown(),
+            ssh_pipe: self.ssh_pipe_shown(),
             theme_colors_json: self.gui_theme_colors().to_json(),
             keybindings_json: self.keybindings.to_json(),
             tf_bound_keys_json: self.tf_bound_keys_json(),
@@ -7597,6 +7614,9 @@ impl App {
         // /update takes the stable release).
         self.update_newest_known = settings.update_newest.is_some();
         self.settings.update_newest = settings.update_newest.unwrap_or(false);
+        // Web Settings' SSH Pipe (absent: a server that can't have it - no row).
+        self.ssh_pipe_known = settings.ssh_pipe.is_some();
+        self.settings.ssh_pipe = settings.ssh_pipe.unwrap_or(false);
         let old_tts_mode = self.settings.tts_mode;
         match &settings.tts_profiles {
             // This attached console's own text-to-speech, kept by the server under its key
@@ -8849,6 +8869,7 @@ impl App {
             &self.settings.websocket_key_file,
             &auth_key_str,
             self.settings.remote_initial_lines as i64,
+            self.ssh_pipe_shown(),
         );
         // A remote console is never sent the master's password: a blank field keeps it.
         if !self.is_master && self.settings.websocket_password.is_empty() && self.remote_ws_password_set {
@@ -8859,7 +8880,7 @@ impl App {
         let key_only = !self.is_master && self.remote_multiuser;
         if key_only {
             use popup::definitions::web::*;
-            for id in [WEB_FIELD_PORT, WEB_FIELD_CUSTOM_PORT, WEB_FIELD_CUSTOM_CERT, WEB_FIELD_WS_PASSWORD, WEB_FIELD_WS_ALLOW_LIST,
+            for id in [WEB_FIELD_PORT, WEB_FIELD_CUSTOM_PORT, WEB_FIELD_SSH_PIPE, WEB_FIELD_CUSTOM_CERT, WEB_FIELD_WS_PASSWORD, WEB_FIELD_WS_ALLOW_LIST,
                        WEB_FIELD_WS_CERT_FILE, WEB_FIELD_WS_KEY_FILE, WEB_FIELD_WEB_PATH, WEB_FIELD_REMOTE_LINES, WEB_FIELD_VALIDATION_MSG] {
                 if let Some(field) = def.get_field_mut(id) {
                     field.visible = false;
@@ -12812,6 +12833,85 @@ impl App {
         (self.policy.server_wide && self.update_newest_known).then_some(self.settings.update_newest)
     }
 
+    /// Whether this Clay can have the SSH Pipe at all (src/sshpipe.rs): never an instance
+    /// of clay_multi/clay_web (`Policy::ssh_pipe`: one account for every user) nor the
+    /// Android app's own server, and only where there are sockets or named pipes.
+    pub(crate) fn ssh_pipe_possible(&self) -> bool {
+        self.policy.ssh_pipe && self.policy.web_fields
+            && !LOCAL_SERVER_LOOPBACK_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+            && cfg!(any(unix, windows))
+    }
+
+    /// Web Settings' SSH Pipe as an interface shows it, or `None` for no row: a Clay that
+    /// can't have it, and an attached console whose server sent none.
+    pub(crate) fn ssh_pipe_shown(&self) -> Option<bool> {
+        (self.ssh_pipe_possible() && self.ssh_pipe_known).then_some(self.settings.ssh_pipe)
+    }
+
+    /// Web Settings' SSH Pipe, saved from any interface (both server handlers, the
+    /// console's Web Settings): the setting, then the pipe started or stopped at once. The
+    /// caller saves settings.dat and tells the clients, as for the rest of the save.
+    pub(crate) fn set_ssh_pipe(&mut self, on: bool) {
+        if !self.ssh_pipe_possible() || self.settings.ssh_pipe == on {
+            return;
+        }
+        self.settings.ssh_pipe = on;
+        self.apply_ssh_pipe(true);
+    }
+
+    /// Run the SSH Pipe when the setting says so and stop it when not (at start, and after
+    /// a change). It reaches this Clay's clients through its WebSocket server, made here if
+    /// there is none (no password or auth key is needed for the pipe; the web server's own
+    /// listener still serves no WebSocket without one, `web_ws_state`). `announce`: say so
+    /// in the output (a change; a start says only what went wrong).
+    pub(crate) fn apply_ssh_pipe(&mut self, announce: bool) {
+        let want = self.settings.ssh_pipe && self.ssh_pipe_possible();
+        if !want {
+            if self.ssh_pipe_server.take().is_some() && announce {
+                self.add_output("SSH Pipe off: an SSH login needs the Clay password again.");
+            }
+            return;
+        }
+        if self.ssh_pipe_server.is_some() {
+            return;
+        }
+        let Some(event_tx) = self.event_tx.clone() else { return };
+        if self.ws_server.is_none() {
+            self.ws_server = Some(WebSocketServer::new(
+                &self.settings.websocket_password,
+                self.settings.http_port,
+                &self.settings.websocket_allow_list,
+                self.settings.websocket_whitelisted_host.clone(),
+                false,
+                self.ban_list.clone(),
+            ));
+        }
+        let Some(server) = self.ws_server.as_ref() else { return };
+        let state = std::sync::Arc::new(server.connection_state(event_tx));
+        match sshpipe::start(state) {
+            Ok(pipe) => {
+                self.ssh_pipe_server = Some(pipe);
+                if announce {
+                    self.add_output("SSH Pipe on: an SSH login as this account reaches Clay without the Clay password.");
+                }
+            }
+            Err(e) => {
+                crate::http::log_remote_event("PEER-SOCKET", "ssh-pipe", &e);
+                self.add_output(&format!("SSH Pipe not started: {e}"));
+            }
+        }
+    }
+
+    /// The web server's WebSocket hand-off: only when a login is possible over it (a
+    /// password or an auth key), as before the SSH Pipe, which may have made the
+    /// `WebSocketServer` without either.
+    pub(crate) fn web_ws_state(&self, event_tx: &mpsc::Sender<AppEvent>) -> Option<std::sync::Arc<crate::http::WsConnectionState>> {
+        let login_possible = !self.settings.websocket_password.is_empty() || self.settings.websocket_auth_key.is_some();
+        self.ws_server.as_ref()
+            .filter(|_| login_possible)
+            .map(|server| std::sync::Arc::new(server.connection_state(event_tx.clone())))
+    }
+
     pub(crate) fn status_display_wanted(&self, idx: usize) -> bool {
         self.settings.status_panel && self.worlds.get(idx).is_some_and(|w| w.settings.status_panel)
     }
@@ -13467,7 +13567,7 @@ impl App {
         taskbar_alert: Option<bool>,
         more: websocket::SettingsAdditions,
     ) {
-        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile } = more;
+        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe } = more;
         self.settings.more_mode_enabled = more_mode_enabled;
         self.settings.spell_check_enabled = spell_check_enabled;
         self.settings.temp_convert_enabled = temp_convert_enabled;
@@ -13609,6 +13709,11 @@ impl App {
             if self.policy.server_wide {
                 self.settings.update_newest = on;
             }
+        }
+        // Web Settings' SSH Pipe: started or stopped at once (`set_ssh_pipe` asks whether
+        // this Clay may have one at all).
+        if let Some(on) = ssh_pipe {
+            self.set_ssh_pipe(on);
         }
         self.settings.icon_bar = IconBarMode::from_name(&icon_bar);
         // One interface's own icon bar place (user request 2026-11-04); a client that knows
@@ -19456,6 +19561,8 @@ impl App {
 
     pub async fn quit_cleanup(&mut self) {
         self.flush_logs();
+        // The SSH Pipe's socket (or pipe name) and launcher go with it.
+        self.ssh_pipe_server = None;
         // Drain the archive writer before tearing anything down, so the last
         // batch of output reaches disk rather than dying with the process.
         self.flush_scrollback();
@@ -20920,7 +21027,7 @@ impl App {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
             }
-            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile } => {
+            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe } => {
                 self.update_global_settings(
                     client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                     world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -20931,7 +21038,7 @@ impl App {
                     ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                     zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                     log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile },
+                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe },
                 );
             }
             WsMessage::UpdateActions { actions } => {
@@ -23028,6 +23135,8 @@ pub(crate) struct WebSettings {
     pub(crate) ws_cert_file: String,
     pub(crate) ws_key_file: String,
     pub(crate) remote_initial_lines: i64,
+    /// The SSH Pipe's row; `None` where it wasn't shown (unchanged).
+    pub(crate) ssh_pipe: Option<bool>,
 }
 
 /// Apply web settings to app and save to disk
@@ -23055,6 +23164,10 @@ pub(crate) fn apply_web_settings(app: &mut App, settings: &WebSettings) {
     app.settings.websocket_cert_file = new_cert_file;
     app.settings.websocket_key_file = new_key_file;
     app.settings.remote_initial_lines = settings.remote_initial_lines.clamp(10, 5000) as u16;
+    // The SSH Pipe acts at once (started or stopped, and said so).
+    if let Some(on) = settings.ssh_pipe {
+        app.set_ssh_pipe(on);
+    }
 
     // Update the running server's allow list and password immediately (no reload needed)
     if let Some(ref server) = app.ws_server {
@@ -23088,6 +23201,7 @@ pub(crate) fn web_settings_from_custom_data(data: &std::collections::HashMap<Str
         remote_initial_lines: data.get("remote_initial_lines")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(100),
+        ssh_pipe: data.get("ssh_pipe").map(|v| v == "true"),
     }
 }
 
@@ -23947,6 +24061,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     remote_initial_lines: state.get_text(WEB_FIELD_REMOTE_LINES)
                         .and_then(|s| s.trim().parse::<i64>().ok())
                         .unwrap_or(100),
+                    ssh_pipe: state.definition.get_field(popup::definitions::web::WEB_FIELD_SSH_PIPE)
+                        .filter(|f| f.visible)
+                        .map(|_| state.get_selected(popup::definitions::web::WEB_FIELD_SSH_PIPE) == Some("on")),
                 }
             };
 
@@ -25523,6 +25640,11 @@ async fn main() -> io::Result<()> {
     // What any ending leaves in debug.log, in every mode (src/crashlog.rs): the panic hook,
     // the fatal-signal / unhandled-exception handler, the start time for the banner.
     crashlog::install();
+    // `clay --ssh-bridge` (src/sshpipe.rs): an SSH login's way into the SSH Pipe, run by the
+    // launcher the pipe writes. Nothing else of a start - no files, no settings, no terminal.
+    if std::env::args().nth(1).as_deref() == Some("--ssh-bridge") {
+        sshpipe::run_bridge().await;
+    }
     // A GUI's window handed over by the process this one replaces (src/keptwindow.rs),
     // out of the environment before anything is started that would inherit it.
     keptwindow::take_from_env();
@@ -26395,9 +26517,7 @@ pub async fn restart_http_server(app: &mut App, event_tx: mpsc::Sender<AppEvent>
     let (http_port, bind_retry) = if held { (wanted, true) } else { (http::free_web_port(wanted).unwrap_or(wanted), false) };
     let ban_list = app.ban_list.clone();
     let theme_css = app.gui_theme_colors().to_css_vars();
-    let ws_state = app.ws_server.as_ref().map(|server| {
-        std::sync::Arc::new(server.connection_state(event_tx.clone()))
-    });
+    let ws_state = app.web_ws_state(&event_tx);
     let gate = if let Some(server) = app.ws_server.as_ref() {
         SecurityGate {
             allow_list: server.allow_list.clone(),
@@ -27128,6 +27248,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
 
     // The web server, if enabled: one function for both loops.
     start_web_server_at_startup(&mut app, ws_state.clone(), gate.clone()).await;
+    // The SSH Pipe, if switched on (src/sshpipe.rs).
+    app.apply_ssh_pipe(false);
 
     // Keepalive: send NOP every 5 minutes if telnet mode and idle
     const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);

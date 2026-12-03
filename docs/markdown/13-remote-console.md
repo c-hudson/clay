@@ -263,6 +263,24 @@ SSH channel (SSH already provides confidentiality/integrity end to end; no TLS c
 needed or presented). See `SECURITY-NOTES.md` and `src/ssh.rs` for the full security
 model, and the Android app's SSH tunnel feature for the mobile equivalent.
 
+### No Clay password: the SSH Pipe
+
+On the server, turn on **SSH Pipe** in `/web` (Web Settings, under Port; off by default).
+From then on an SSH login as the account running that Clay is all it takes: `--ssh` asks
+for no Clay password, and the Clay port doesn't matter (nor does the web server - it can
+stay Disabled):
+
+```bash
+./clay --console=your-server.com --ssh     # "Connecting to Clay through its SSH Pipe..."
+./clay --gui=your-server.com --ssh
+```
+
+It works by running `~/.clay/sock/bridge` on the server over your SSH login (on a Windows
+server, `clay\sock\bridge.cmd`), which opens a socket (a named pipe on Windows) that only
+your own account can reach. Another account on the server is refused; `clay_multi` and
+`clay_web` never offer it. With the SSH Pipe off, or a server older than this, `--ssh`
+falls back to the Clay port and the password as before. See `SECURITY-NOTES.md`, "SSH Pipe".
+
 ## Tips
 
 ### Manual SSH Forwarding

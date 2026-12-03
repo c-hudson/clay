@@ -140,6 +140,9 @@ pub enum WorldRequest {
 pub enum Input {
     /// A connection is open (TLS and WebSocket handshakes done).
     Opened,
+    /// A connection is open through the server's SSH Pipe (src/sshpipe.rs): its hello may
+    /// offer a login with no credential (`ServerHello.peer_login`), honoured only here.
+    OpenedOnPipe,
     /// The connection closed, or the attempt failed.
     Closed(String),
     /// The attempt failed on a changed certificate.
@@ -383,6 +386,10 @@ pub struct ClientCore {
     challenge: String,
     multiuser: bool,
     key_failed: bool,
+    /// This connection runs through the server's SSH Pipe (`Input::OpenedOnPipe`).
+    on_pipe: bool,
+    /// The SSH Pipe's hello offered a login with no credential, not yet refused.
+    peer_offered: bool,
     failures: u32,
     reconnect_at: Option<Instant>,
     reload_retries: Option<u32>,
@@ -513,6 +520,8 @@ impl ClientCore {
             challenge: String::new(),
             multiuser: false,
             key_failed: false,
+            on_pipe: false,
+            peer_offered: false,
             failures: 0,
             reconnect_at: None,
             reload_retries: None,
@@ -1264,8 +1273,11 @@ impl ClientCore {
     }
 
     pub fn handle(&mut self, input: Input, now: Instant) -> Vec<Effect> {
+        let on_pipe = matches!(input, Input::OpenedOnPipe);
         match input {
-            Input::Opened => {
+            Input::Opened | Input::OpenedOnPipe => {
+                self.on_pipe = on_pipe;
+                self.peer_offered = false;
                 self.phase = Phase::AwaitHello;
                 self.challenge.clear();
                 self.last_rx = now;
@@ -1387,9 +1399,11 @@ impl ClientCore {
 
     fn on_message(&mut self, msg: WsMessage, now: Instant) {
         match msg {
-            WsMessage::ServerHello { multiuser_mode, challenge } => {
+            WsMessage::ServerHello { multiuser_mode, challenge, peer_login } => {
                 self.hello_deadline = None;
                 self.multiuser = multiuser_mode;
+                // Only on a channel this client opened as the pipe, whatever a hello says.
+                self.peer_offered = peer_login && self.on_pipe;
                 if challenge.is_empty() {
                     // Never answer without a challenge: a bare hash replays (CLAUDE.md).
                     self.held = true;
@@ -1809,6 +1823,13 @@ impl ClientCore {
             // This GUI's text-to-speech is kept under its key (its program on its OS).
             interface_key: crate::font_profile::native_key().to_string(),
         };
+        // Through the SSH Pipe: no credential at all (src/sshpipe.rs).
+        if self.peer_offered {
+            let msg = base(String::new(), None, None);
+            self.phase = Phase::AwaitAuth { with_key: false };
+            self.send(msg);
+            return;
+        }
         let key = self.creds.auth_key.clone().filter(|k| !k.is_empty());
         // A key logs in on a clay_multi server too: the server names the user by it.
         if let (Some(key), false) = (key, self.key_failed) {
@@ -1848,6 +1869,13 @@ impl ClientCore {
             return;
         }
         self.multiuser |= multiuser_mode || error.as_deref() == Some("Username required");
+        if self.peer_offered {
+            // The SSH Pipe's login refused (it was switched off just then): the key or the
+            // password on the same connection, as for any other.
+            self.peer_offered = false;
+            self.authenticate();
+            return;
+        }
         if with_key {
             // A stale key: fall back to the password on the same connection.
             self.key_failed = true;
@@ -2680,6 +2708,8 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         tts_profile: s.tts_profile_update(crate::font_profile::native_key()),
         tabs_profile: s.tabs_profile_update(crate::font_profile::native_key()),
         screen_reader_profile: s.screen_reader_profile_update(crate::font_profile::native_key()),
+        // As it was sent (`None`: a server that can't have one), or as Web Settings set it.
+        ssh_pipe: s.ssh_pipe,
         announce_screen_reader: Some(s.announce_screen_reader),
         // None from a server before Status Panel: nothing to send back.
         status_panel: s.status_panel,

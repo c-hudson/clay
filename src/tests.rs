@@ -1138,6 +1138,7 @@
                 client_addr,
                 ban_list,
                 false,
+                false,
             ).await.ok();
         });
 
@@ -1211,6 +1212,7 @@
                 whitelisted,
                 client_addr,
                 ban_list,
+                false,
                 false,
             ).await.ok();
         });
@@ -1293,7 +1295,7 @@
             let (allow_list, whitelisted) = (allow_list.clone(), whitelisted.clone());
             let task = tokio::spawn(async move {
                 let _ = crate::websocket::handle_ws_client(server, id, backend, hash_password("pw"), true,
-                    allow_list, whitelisted, loopback, BanList::new(), false).await;
+                    allow_list, whitelisted, loopback, BanList::new(), false, false).await;
             });
             (client, task)
         };
@@ -1372,6 +1374,7 @@
                 whitelisted,
                 client_addr,
                 ban_list,
+                false,
                 false,
             ).await.ok();
         });
@@ -1487,6 +1490,7 @@
                 Arc::new(std::sync::RwLock::new(None)),
                 client_addr, BanList::new(),
                 false,
+                false,
             ).await.ok();
         });
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -1495,7 +1499,7 @@
         let (mut sink, mut source) = ws.split();
         let challenge = match source.next().await {
             Some(Ok(WsRawMessage::Text(t))) => match serde_json::from_str::<WsMessage>(&t).unwrap() {
-                WsMessage::ServerHello { challenge, multiuser_mode } => {
+                WsMessage::ServerHello { challenge, multiuser_mode, .. } => {
                     assert!(multiuser_mode, "the client is asked for a username");
                     challenge
                 }
@@ -1567,6 +1571,7 @@
                 Arc::new(std::sync::RwLock::new(None)),
                 client_addr, ban_list,
                 false, // knocked: not exercised by this test
+                false,
             ).await.ok();
         });
 
@@ -1579,6 +1584,7 @@
                 Arc::new(std::sync::RwLock::new(None)),
                 client_addr, ban_list2,
                 false, // knocked: not exercised by this test
+                false,
             ).await.ok();
         });
 
@@ -1671,6 +1677,7 @@
                 Arc::new(std::sync::RwLock::new(Vec::new())),
                 Arc::new(std::sync::RwLock::new(None)),
                 client_addr, ban_list,
+                false,
                 false,
             ).await.ok();
         });
@@ -1870,6 +1877,7 @@
                 client_addr,
                 ban_list,
                 false,
+                false,
             ).await.ok();
         });
 
@@ -2009,6 +2017,7 @@
                 whitelisted,
                 client_addr,
                 ban_list,
+                false,
                 false,
             ).await.ok();
         });
@@ -11524,6 +11533,39 @@ third
             "off".to_string(), "off".to_string(), String::new(), false, false, None, true,
             shared_tabs.to_string(), "app_tablet".to_string(), None, None, None, None, None, None, more,
         );
+    }
+
+    /// Web Settings' SSH Pipe (src/sshpipe.rs, user request 2026-12-03): off by default; a
+    /// save that turns it on starts the pipe at once (no password or web server needed) and
+    /// one that turns it off stops it and takes its files away. A clay_multi user or a
+    /// clay_web visitor is shown no row and can't turn it on: every user of a server shares
+    /// its one account.
+    #[tokio::test]
+    async fn the_ssh_pipe_follows_web_settings() {
+        let sock = crate::sshpipe::sock_dir().join("clay.sock");
+        let mut app = App::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        app.event_tx = Some(tx.clone());
+        assert!(!app.settings.ssh_pipe && app.ssh_pipe_server.is_none(), "off by default");
+        assert_eq!(app.build_global_settings_msg().ssh_pipe, Some(false), "a row, set off");
+        save_tabs_from(&mut app, "none", crate::websocket::SettingsAdditions { ssh_pipe: Some(true), ..Default::default() });
+        assert!(app.settings.ssh_pipe && app.ssh_pipe_server.is_some());
+        assert!(sock.exists(), "the socket is there");
+        assert!(app.ws_server.is_some(), "a WebSocket server made for it, though no password is set");
+        save_tabs_from(&mut app, "none", crate::websocket::SettingsAdditions::default());
+        assert!(app.ssh_pipe_server.is_some(), "a save without the row changes nothing");
+        save_tabs_from(&mut app, "none", crate::websocket::SettingsAdditions { ssh_pipe: Some(false), ..Default::default() });
+        assert!(!app.settings.ssh_pipe && app.ssh_pipe_server.is_none());
+        assert!(!sock.exists(), "stopping takes the socket away");
+
+        for policy in [crate::instance::Policy::user(), crate::instance::Policy::visitor()] {
+            let mut instance = App::new();
+            instance.policy = policy;
+            instance.event_tx = Some(tx.clone());
+            assert_eq!(instance.build_global_settings_msg().ssh_pipe, None, "no row");
+            instance.set_ssh_pipe(true);
+            assert!(!instance.settings.ssh_pipe && instance.ssh_pipe_server.is_none());
+        }
     }
 
     /// A settings save that changes nothing about the web server doesn't restart it, whatever
@@ -26565,6 +26607,7 @@ fn the_web_port_is_the_bound_one_until_the_setting_changes() {
         ws_cert_file: String::new(),
         ws_key_file: String::new(),
         remote_initial_lines: app.settings.remote_initial_lines as i64,
+        ssh_pipe: None,
     };
     apply_web_settings(&mut app, &same_port);
     assert_eq!(app.web_port(), 9001, "a save that leaves the port alone keeps the one bound");

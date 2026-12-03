@@ -1323,6 +1323,7 @@ dependencies = [
  "webpki-roots 0.26.11",
  "wgpu",
  "windows 0.62.2",
+ "windows-sys 0.61.2",
  "winres",
  "wry",
  "x11rb 0.14.0",

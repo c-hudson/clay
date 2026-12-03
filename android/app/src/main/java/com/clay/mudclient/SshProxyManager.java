@@ -43,6 +43,13 @@ public class SshProxyManager {
     private final int instanceId = INSTANCE_COUNTER.incrementAndGet();
     private Process process;
     private int localPort = -1;
+    /**
+     * This start's token (32 random bytes), which the proxy wants before every local
+     * connection's own bytes (src/ssh.rs run_ssh_proxy_mode): any app on the phone can
+     * reach a 127.0.0.1 port, and through the server's SSH Pipe the login needs no Clay
+     * password. Given to the proxy in its environment, never on its command line.
+     */
+    private byte[] token;
     // Set by cancel() to bail out of an in-progress start() early - e.g. when this instance
     // lost a MainActivity.raceSshProxyStart() race against another candidate host. Deliberately
     // NOT synchronized: start()/stop() share this instance's intrinsic lock and start() holds it
@@ -70,6 +77,11 @@ public class SshProxyManager {
 
     public synchronized int getLocalPort() {
         return localPort;
+    }
+
+    /** The running proxy's token (null before a start). */
+    public synchronized byte[] getToken() {
+        return token == null ? null : token.clone();
     }
 
     /**
@@ -116,6 +128,8 @@ public class SshProxyManager {
         int resolvedSshPort = sshPort > 0 ? sshPort : 22;
         int resolvedClayPort = clayPort > 0 ? clayPort : 9000;
         localPort = pickPort();
+        token = new byte[32];
+        new java.security.SecureRandom().nextBytes(token);
 
         String target = sshUser + "@" + sshHost + ":" + resolvedClayPort + ":" + resolvedSshPort;
 
@@ -126,6 +140,11 @@ public class SshProxyManager {
             ProcessBuilder pb = new ProcessBuilder(binPath, "--ssh-proxy",
                 "--target=" + target, "--listen-port=" + localPort);
             pb.environment().put("HOME", home.getAbsolutePath());
+            StringBuilder hex = new StringBuilder();
+            for (byte b : token) {
+                hex.append(String.format("%02x", b & 0xff));
+            }
+            pb.environment().put("CLAY_SSH_PROXY_TOKEN", hex.toString());
             if (hasKey) {
                 pb.environment().put("CLAY_SSH_KEY", privateKeyPem);
                 if (keyPassphrase != null && !keyPassphrase.isEmpty()) {

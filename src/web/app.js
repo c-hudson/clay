@@ -706,6 +706,8 @@
         worldEditConnectBtn: document.getElementById('world-edit-connect-btn'),
         // Web settings fields (inside combined settings modal)
         webPortSelect: document.getElementById('web-port-select'),
+        webSshPipeRow: document.getElementById('web-ssh-pipe-row'),
+        webSshPipeSelect: document.getElementById('web-ssh-pipe-select'),
         webCustomPortField: document.getElementById('web-custom-port-field'),
         webCustomPort: document.getElementById('web-custom-port'),
         webPath: document.getElementById('web-path'),
@@ -1052,6 +1054,10 @@
     // instance: every update command takes the newest release, alpha or stable. null
     // from a server before it, or one this login may not update: no switch.
     let updateNewestSetting = null;
+    // Web Settings' SSH Pipe (Settings::ssh_pipe, src/sshpipe.rs): an SSH login as the
+    // account running the server needs no Clay password. null from a server before it, or
+    // one that can't have it (clay_multi, clay_web, the phone's own server): no row.
+    let sshPipeSetting = null;
     let reloadReconnectAttempts = 0;
     let inputHeight = 1;
     let splashLines = [];  // Splash screen lines for multiuser mode
@@ -1706,6 +1712,7 @@
     let settingsSynced = false;
     // Temporary editing state for web popup (only saved on Save button)
     let editPortMode = 'disabled';  // 'disabled' | '9000' | 'custom'
+    let editSshPipe = false;
     let editCustomCert = false;
     let editWsEnabled = false;
     let selectedWorldIndex = -1;
@@ -3856,6 +3863,8 @@
         }
         const hosts = (remote && remote !== local) ? [local, remote] : [local];
         const paths = wsPathCandidates();
+        // The WebView GUI's --ssh proxy lets in only its own page (webview_gui.rs).
+        const tokenQuery = window.WS_TOKEN ? ('?t=' + encodeURIComponent(window.WS_TOKEN)) : '';
         const result = [];
         hosts.forEach(function(h) {
             // Plain ws:// only to this machine (the local GUI/on-device server, an SSH
@@ -3870,7 +3879,7 @@
             if (hostProtos.length === 0) hostProtos = ['wss'];
             hostProtos.forEach(function(p) {
                 paths.forEach(function(wsPath) {
-                    result.push({ proto: p, host: h, url: p + '://' + h + ':' + port + wsPath });
+                    result.push({ proto: p, host: h, url: p + '://' + h + ':' + port + wsPath + tokenQuery });
                 });
             });
         });
@@ -4529,7 +4538,10 @@
         candidates.forEach(function(candidate) {
             const id = nextAttemptId++;
             addConnectionAttempt(candidate.url, id);
-            if (candidate.proto === 'wss' && hasNativeWebSocket()) {
+            // Through the Android app's SSH tunnel the native socket carries ws:// too: only
+            // it can send the tunnel's token first (NativeWebSocket.connectThroughSshProxy),
+            // without which the app's --ssh-proxy drops the connection.
+            if ((candidate.proto === 'wss' || window.SSH_MODE === true) && hasNativeWebSocket()) {
                 connectWithNativeWebSocket(id, candidate.url);
             } else {
                 connectWithBrowserWebSocket(id, candidate.url);
@@ -4571,6 +4583,16 @@
                     break;
                 }
                 if (WEB_FRONT) {
+                    authenticateAnonymously();
+                    break;
+                }
+                // Through the server's SSH Pipe (src/sshpipe.rs) the login is the request
+                // alone - only where this page's host reaches its server through SSH. A
+                // real server offers it only through its pipe; anything else that offered
+                // it would get a login carrying no credential at all.
+                if (msg.peer_login && reachesServerBySsh()) {
+                    deferredAutoLoginPassword = null;
+                    deferredAutoLoginUsername = null;
                     authenticateAnonymously();
                     break;
                 }
@@ -8239,6 +8261,14 @@
     // clay_web: every visitor is logged in without a password; the server attaches the
     // page to a Clay of its own and connects its one world. Nothing of an earlier visit
     // is resumed: a new Clay has a sequence space of its own (seq_epoch tells the page).
+    // Whether this page's host reaches its server through an SSH client: the WebView GUI's
+    // --ssh (window.CLAY_SSH_TUNNEL), or the Android app's SSH mode (window.SSH_MODE). A
+    // browser never does.
+    function reachesServerBySsh() {
+        return window.CLAY_SSH_TUNNEL === true || window.SSH_MODE === true;
+    }
+
+    // A login with no credential: a clay_web visitor's, and one through the SSH Pipe.
     function authenticateAnonymously() {
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
         ws.send(JSON.stringify({ type: 'AuthRequest', password_hash: '', username: null, request_key: false, challenge_response: true,
@@ -15659,6 +15689,8 @@
         updateStatsPanel();
         // Settings' "/update to newest", from the same message (null: no switch).
         updateNewestSetting = (settings.update_newest === undefined || settings.update_newest === null) ? null : !!settings.update_newest;
+        // Web Settings' SSH Pipe (null: no row).
+        sshPipeSetting = (settings.ssh_pipe === undefined || settings.ssh_pipe === null) ? null : !!settings.ssh_pipe;
     }
 
     function updateStatsPanel() {
@@ -18029,6 +18061,7 @@
         setupTransparency = guiTransparency;
         // Load web edit state
         editPortMode = !httpEnabled ? 'disabled' : (httpPort === 9000 ? '9000' : 'custom');
+        editSshPipe = sshPipeSetting === true;
         editCustomCert = tlsConfigured;
         if (elements.setupRemoteLinesInput) {
             elements.setupRemoteLinesInput.value = remoteInitialLines;
@@ -18350,6 +18383,8 @@
             status_panel: statusPanelSetting,
             // Settings' "/update to newest"; null = unchanged (no switch shown here).
             update_newest: updateNewestSetting,
+            // Web Settings' SSH Pipe; null = unchanged (no row shown here).
+            ssh_pipe: sshPipeSetting,
             // The shared Icon Bar goes back as the server sent it (or as an older server's
             // one setting); this page's own place goes as icon_bar_profile (null = it has
             // none of its own, or the server keeps none).
@@ -18573,6 +18608,7 @@
             wsAllowList = elements.webAllowList.value;
             wsPassword = elements.webWsPassword ? elements.webWsPassword.value : wsPassword;
             tlsConfigured = editCustomCert;
+            if (sshPipeSetting !== null) sshPipeSetting = editSshPipe;
             wsCertFile = editCustomCert ? elements.webCertFile.value : '';
             wsKeyFile = editCustomCert ? elements.webKeyFile.value : '';
 
@@ -18606,6 +18642,10 @@
         // Update Port select (use edit state)
         elements.webPortSelect.value = editPortMode;
         elements.webCustomPortField.style.display = editPortMode === 'custom' ? 'flex' : 'none';
+        if (elements.webSshPipeRow) {
+            elements.webSshPipeRow.style.display = sshPipeSetting === null ? 'none' : 'flex';
+            elements.webSshPipeSelect.value = editSshPipe ? 'on' : 'off';
+        }
         elements.webCustomPort.value = httpPort;
 
         if (elements.webPath) elements.webPath.value = webPath;
@@ -24105,6 +24145,11 @@
             editPortMode = this.value;
             updateWebPopupUI();
         };
+        if (elements.webSshPipeSelect) {
+            elements.webSshPipeSelect.onchange = function() {
+                editSshPipe = this.value === 'on';
+            };
+        }
         elements.webCustomCertSelect.onchange = function() {
             editCustomCert = this.value === 'yes';
             updateWebPopupUI();

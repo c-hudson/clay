@@ -25,6 +25,9 @@ pub const WEB_FIELD_REMOTE_LINES: FieldId = FieldId(12);
 /// before Auth Key (the last field) and above the button row. Hidden when there
 /// is nothing to say. See `validate_web_settings` below.
 pub const WEB_FIELD_VALIDATION_MSG: FieldId = FieldId(13);
+/// The SSH Pipe (src/sshpipe.rs): Off/On, after Port. Hidden where the server can't have
+/// one (`App::ssh_pipe_shown` is `None`).
+pub const WEB_FIELD_SSH_PIPE: FieldId = FieldId(14);
 
 // Button IDs
 pub const WEB_BTN_SAVE: ButtonId = ButtonId(1);
@@ -40,6 +43,14 @@ pub fn port_options() -> Vec<SelectOption> {
         SelectOption::new("disabled", "Disabled"),
         SelectOption::new("9000", "9000"),
         SelectOption::new("custom", "Custom"),
+    ]
+}
+
+/// SSH Pipe options.
+pub fn ssh_pipe_options() -> Vec<SelectOption> {
+    vec![
+        SelectOption::new("off", "Off"),
+        SelectOption::new("on", "On"),
     ]
 }
 
@@ -64,6 +75,7 @@ pub fn create_web_popup(
     ws_key_file: &str,
     auth_key: &str,
     remote_initial_lines: i64,
+    ssh_pipe: Option<bool>,
 ) -> PopupDefinition {
     let port_selected = if !http_enabled {
         "disabled"
@@ -87,6 +99,15 @@ pub fn create_web_popup(
             "Custom Port",
             FieldKind::text(http_port.to_string()),
         ))
+        .with_field({
+            let mut field = Field::new(
+                WEB_FIELD_SSH_PIPE,
+                "SSH Pipe",
+                FieldKind::select(ssh_pipe_options(), usize::from(ssh_pipe == Some(true))),
+            );
+            field.visible = ssh_pipe.is_some();
+            field
+        })
         .with_field(Field::new(
             WEB_FIELD_WEB_PATH,
             "Web Path",
@@ -186,6 +207,13 @@ fn web_help_text() -> Vec<String> {
         "Port: Disabled turns the web server off. 9000 is",
         "  the default port. Custom lets you pick your own",
         "  (shown in the Custom Port field below).",
+        "",
+        "SSH Pipe: On lets anyone logged in to this machine",
+        "  as this account (for example over SSH) use Clay",
+        "  without the Clay password: `clay --console --ssh`",
+        "  and `--gui --ssh` then just connect. Other",
+        "  accounts are refused. It works with the web server",
+        "  disabled, and is off by default.",
         "",
         "Web Path: Stealth path prefix for the web UI (default",
         "  \"clay\" — UI served only at /clay/, everything else",
@@ -456,20 +484,37 @@ mod tests {
             true, 9000, "clay",
             "secret", "",
             "/path/to/cert", "/path/to/key",
-            "testkey123", 100,
+            "testkey123", 100, None,
         );
         let state = PopupState::new(def);
 
         assert_eq!(state.definition.id, PopupId("web"));
         assert_eq!(state.definition.title, "Web Settings");
-        assert_eq!(state.definition.fields.len(), 11);
+        assert_eq!(state.definition.fields.len(), 12);
         assert!(state.definition.buttons.iter().any(|b| b.id == WEB_BTN_REMOTE_ACCESS));
+    }
+
+    /// The SSH Pipe's row: shown only where the server can have one (`Some`), selected
+    /// as it is, right after Port and its Custom Port.
+    #[test]
+    fn the_ssh_pipe_row_shows_only_where_it_can_be() {
+        let hidden = create_web_popup(true, 9000, "clay", "pw", "", "", "", "", 100, None);
+        assert!(!hidden.get_field(WEB_FIELD_SSH_PIPE).unwrap().visible);
+        for (on, value) in [(false, "off"), (true, "on")] {
+            let def = create_web_popup(false, 9000, "clay", "", "", "", "", "", 100, Some(on));
+            let field = def.get_field(WEB_FIELD_SSH_PIPE).unwrap();
+            assert!(field.visible, "shown with the web server off too");
+            assert_eq!(field.kind.get_selected(), Some(value));
+            let ids: Vec<FieldId> = def.fields.iter().map(|f| f.id).collect();
+            let at = ids.iter().position(|&id| id == WEB_FIELD_SSH_PIPE).unwrap();
+            assert_eq!(ids[at - 2..at], [WEB_FIELD_PORT, WEB_FIELD_CUSTOM_PORT]);
+        }
     }
 
     #[test]
     fn test_web_popup_port_selection() {
         // Disabled
-        let def = create_web_popup(false, 9000, "clay", "", "", "", "", "", 100);
+        let def = create_web_popup(false, 9000, "clay", "", "", "", "", "", 100, None);
         assert_eq!(
             def.get_field(WEB_FIELD_PORT).and_then(|f| if let FieldKind::Select { options, selected_index } = &f.kind {
                 Some(options[*selected_index].value.clone())
@@ -479,24 +524,24 @@ mod tests {
         assert!(!def.get_field(WEB_FIELD_CUSTOM_PORT).unwrap().visible);
 
         // Default port
-        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "", 100);
+        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "", 100, None);
         assert!(!def.get_field(WEB_FIELD_CUSTOM_PORT).unwrap().visible);
 
         // Custom port
-        let def = create_web_popup(true, 1234, "clay", "", "", "", "", "", 100);
+        let def = create_web_popup(true, 1234, "clay", "", "", "", "", "", 100, None);
         assert!(def.get_field(WEB_FIELD_CUSTOM_PORT).unwrap().visible);
     }
 
     #[test]
     fn test_web_popup_cert_visibility() {
         // No custom cert configured — fields hidden
-        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "", 100);
+        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "", 100, None);
         let state = PopupState::new(def);
         assert!(!state.field(WEB_FIELD_WS_CERT_FILE).unwrap().visible);
         assert!(!state.field(WEB_FIELD_WS_KEY_FILE).unwrap().visible);
 
         // Custom cert configured — fields visible
-        let def = create_web_popup(true, 9000, "clay", "secret", "", "/c", "/k", "", 100);
+        let def = create_web_popup(true, 9000, "clay", "secret", "", "/c", "/k", "", 100, None);
         let state = PopupState::new(def);
         assert!(state.field(WEB_FIELD_WS_CERT_FILE).unwrap().visible);
         assert!(state.field(WEB_FIELD_WS_KEY_FILE).unwrap().visible);
@@ -504,14 +549,14 @@ mod tests {
 
     #[test]
     fn test_web_popup_remote_lines() {
-        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "", 250);
+        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "", 250, None);
         let state = PopupState::new(def);
         assert_eq!(state.get_text(WEB_FIELD_REMOTE_LINES), Some("250"));
     }
 
     #[test]
     fn test_web_popup_auth_key_readonly() {
-        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "testkey", 100);
+        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "testkey", 100, None);
         let field = def.get_field(WEB_FIELD_AUTH_KEY).unwrap();
         assert!(!field.is_focusable(), "Auth Key must be read-only (not focusable)");
     }
@@ -519,20 +564,20 @@ mod tests {
     #[test]
     fn test_validation_field_not_focusable() {
         // The message line is display-only, never a stop on the tab cycle.
-        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "testkey", 100);
+        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "testkey", 100, None);
         let field = def.get_field(WEB_FIELD_VALIDATION_MSG).unwrap();
         assert!(!field.is_focusable());
     }
 
     #[test]
     fn test_validation_field_hidden_when_clean() {
-        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "testkey", 100);
+        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "testkey", 100, None);
         assert!(!def.get_field(WEB_FIELD_VALIDATION_MSG).unwrap().visible);
     }
 
     #[test]
     fn test_validation_field_visible_when_password_empty() {
-        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "testkey", 100);
+        let def = create_web_popup(true, 9000, "clay", "", "", "", "", "testkey", 100, None);
         let field = def.get_field(WEB_FIELD_VALIDATION_MSG).unwrap();
         assert!(field.visible);
         assert_eq!(field.kind.get_text(), Some("A password is required for web access."));
@@ -541,13 +586,13 @@ mod tests {
     #[test]
     fn test_validation_field_hidden_when_disabled_even_with_bad_data() {
         // Port disabled: garbage everywhere else must not surface a message.
-        let def = create_web_popup(false, 65535, "clay", "", "notanumber", "", "/only-cert", "", -5);
+        let def = create_web_popup(false, 65535, "clay", "", "notanumber", "", "/only-cert", "", -5, None);
         assert!(!def.get_field(WEB_FIELD_VALIDATION_MSG).unwrap().visible);
     }
 
     #[test]
     fn test_blank_password_allowed_when_set_on_server() {
-        let mut def = create_web_popup(true, 9000, "clay", "", "", "", "", "", 100);
+        let mut def = create_web_popup(true, 9000, "clay", "", "", "", "", "", 100, None);
         assert!(def.get_field(WEB_FIELD_VALIDATION_MSG).unwrap().visible);
         mark_password_set_elsewhere(&mut def);
         assert!(!def.get_field(WEB_FIELD_VALIDATION_MSG).unwrap().visible);
@@ -559,7 +604,7 @@ mod tests {
 
     #[test]
     fn test_update_web_visibility_recomputes_message_and_blocks() {
-        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "testkey", 100);
+        let def = create_web_popup(true, 9000, "clay", "secret", "", "", "", "testkey", 100, None);
         let mut state = PopupState::new(def);
         assert!(!state.field(WEB_FIELD_VALIDATION_MSG).unwrap().visible);
 

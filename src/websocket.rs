@@ -271,6 +271,12 @@ pub enum WsMessage {
         multiuser_mode: bool,  // True if server requires username + password
         #[serde(default)]
         challenge: String,     // Random challenge for challenge-response auth
+        /// This connection came through the SSH Pipe (`src/sshpipe.rs`), so the operating
+        /// system has said it is the account running this Clay: an `AuthRequest` with no
+        /// credential logs it in. Only ever set there, and a client honours it only on a
+        /// channel it opened to the pipe itself (`ssh::SshSession::open_pipe`).
+        #[serde(default)]
+        peer_login: bool,
     },
 
     // Authentication
@@ -1189,6 +1195,10 @@ pub enum WsMessage {
         /// instance. `None` (an older client, or one shown no switch) = unchanged.
         #[serde(default)]
         update_newest: Option<bool>,
+        /// Web Settings' SSH Pipe (`Settings::ssh_pipe`, src/sshpipe.rs), one setting for the
+        /// instance. `None` (an older client, or one shown no switch) = unchanged.
+        #[serde(default)]
+        ssh_pipe: Option<bool>,
         /// This client's own icon bar place (`IconBarPlace` name), under its interface key
         /// (user request 2026-11-04). `None` (an older client, one with none of its own, or
         /// a server before the split) = unchanged; such a client edits the shared `icon_bar`.
@@ -2329,6 +2339,7 @@ pub struct SettingsAdditions {
     pub icon_bar_profile: Option<InterfaceChoice>,
     pub update_newest: Option<bool>,
     pub color_offset_profile: Option<InterfaceChoice>,
+    pub ssh_pipe: Option<bool>,
 }
 
 /// One interface's own choice of a per-interface setting, by name: its key
@@ -2681,6 +2692,11 @@ pub struct GlobalSettingsMsg {
     /// switch, and the client's own `/update` takes the stable release.
     #[serde(default)]
     pub update_newest: Option<bool>,
+    /// Web Settings' SSH Pipe (`Settings::ssh_pipe`, src/sshpipe.rs). `None` from a server
+    /// before it and from one that can't have it (a clay_multi or clay_web instance, the
+    /// Android app's own server): Web Settings shows no switch.
+    #[serde(default)]
+    pub ssh_pipe: Option<bool>,
     /// Theme colors from ~/.clay/theme.dat (serialized as hex strings)
     #[serde(default)]
     pub theme_colors_json: String,
@@ -3918,6 +3934,10 @@ pub async fn handle_ws_client<S>(
     // currently-valid auth key (a revoked key fails the knock) — see the "not in allow
     // list" rejection below for why that matters here.
     knocked: bool,
+    // True when the connection came through the SSH Pipe (`src/sshpipe.rs`): the operating
+    // system said the peer is the account running this Clay. Its login needs no credential
+    // (on a single Clay only: the many Clays of clay_multi/clay_web share one account).
+    peer_verified: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -4012,7 +4032,8 @@ where
     };
 
     // Send ServerHello immediately to tell client about multiuser mode
-    try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::ServerHello { multiuser_mode, challenge: challenge.clone() });
+    let peer_login = peer_verified && is_single;
+    try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::ServerHello { multiuser_mode, challenge: challenge.clone(), peer_login });
 
     // Add client to clients map (auto-authenticated if whitelisted)
     {
@@ -4184,6 +4205,32 @@ where
                             let has_pw = !client_hash.is_empty();
                             crate::http::log_remote_event("WS-AUTH", &client_ip,
                                 &format!("has_key={}, has_password={}, challenge={}", has_key, has_pw, uses_challenge));
+
+                            // The SSH Pipe: the operating system vouched for the peer being
+                            // the account running this Clay, which can read the password's
+                            // key in ~/.clay anyway - no credential asked for, no address
+                            // trusted for later, nothing for the ban list.
+                            if peer_login {
+                                crate::http::log_remote_event("PEER-LOGIN", &client_ip,
+                                    if client_version.is_empty() { "-" } else { client_version.as_str() });
+                                if let Some(client) = clients.write().unwrap().get_mut(&client_id) {
+                                    client.authenticated = true;
+                                }
+                                try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::AuthResponse {
+                                    success: true,
+                                    error: None,
+                                    username: None,
+                                    multiuser_mode,
+                                });
+                                let wants_key = *request_key;
+                                if let Some(etx) = &event_tx {
+                                    let _ = etx.send(AppEvent::WsClientMessage(client_id, Box::new(ws_msg))).await;
+                                    if wants_key {
+                                        let _ = etx.send(AppEvent::WsKeyRequest(client_id)).await;
+                                    }
+                                }
+                                continue;
+                            }
 
                             // Without challenge-response the client sent the bare password
                             // hash or the raw auth key: replayable credentials, so anyone who

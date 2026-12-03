@@ -190,6 +190,9 @@ tao = { version = "0.34", optional = true }
 # window menu (ui/appmenu.rs: SetWindowSubclass), and both GUIs' taskbar badge and toasts
 # (src/desktop.rs: ITaskbarList3, ToastNotificationManager, the AppUserModelID's key).
 windows = { version = "0.62", optional = true, features = ["Win32_Globalization", "Win32_System_Com", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "UI_Notifications", "Data_Xml_Dom"] }
+# The SSH Pipe's named pipe in every Windows build (src/sshpipe.rs): its access list and
+# the account checks of both ends (already in the dependency tree, through tokio and others).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }
 # Audio playback (uses WASAPI on Windows automatically)
 rodio = { version = "0.17", optional = true, default-features = false, features = ["wav", "mp3", "vorbis", "flac"] }
 # WebView GUI (native WebView window using system browser engine)

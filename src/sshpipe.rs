@@ -1,0 +1,763 @@
+//! The SSH Pipe (user request 2026-12-03: "a better solution for connections coming in via
+//! the sshd port that doesn't require a password to connect with clay but still be
+//! secure"; the switch, off by default, beside the web server's in Web Settings).
+//!
+//! A private way into this Clay that only the account running it can open, so an SSH
+//! login as that account needs no Clay password:
+//!
+//! - **Unix**: a socket, `~/.clay/sock/clay.sock`, in a directory only this account may
+//!   enter (checked, never loosened, never followed through a symlink); every connection's
+//!   account is asked of the kernel (`peer_cred`) and must be this process's.
+//! - **Windows**: a named pipe whose name is random and kept in `~/clay/sock/pipe-name`,
+//!   whose access list admits this account's SID alone, which refuses remote clients, and
+//!   whose every client's process token must carry this account's SID.
+//!
+//! The SSH client reaches it by running the launcher written here (`sock/bridge`,
+//! `sock\bridge.cmd`), which runs `clay --ssh-bridge` as the logged-in user: the bridge
+//! opens the pipe, checks the other end is this account too, says [`BRIDGE_HELLO`] and then
+//! carries the bytes both ways. A connection is a WebSocket like any other, handed to
+//! `websocket::handle_ws_client` with `peer_verified`, so its `ServerHello` says
+//! `peer_login` and an `AuthRequest` with no credential logs it in.
+//!
+//! Why that is safe: the account that can open the pipe can already read `~/.clay`'s key
+//! file and decrypt the Clay password, so nobody gets anything they didn't have. Never for
+//! the many Clays of `clay_multi`/`clay_web` (`Policy::ssh_pipe`): they share one account,
+//! which says nothing about which of their users connected. Not for the Android app's own
+//! server either. Design record: SECURITY-ROADMAP.md D9; rules: `.claude/rules/security.md`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// The line `clay --ssh-bridge` writes before the pipe's bytes: what tells the SSH client
+/// that the launcher ran and the pipe opened (and where a shell's own chatter ends).
+pub const BRIDGE_HELLO: &str = "CLAY-BRIDGE 1";
+
+/// What an SSH client runs, in the order tried, relative to the home directory an SSH exec
+/// starts in (OpenSSH, and OpenSSH for Windows): the launchers [`start`] writes.
+pub const LAUNCHERS: [&str; 2] = [".clay/sock/bridge", "clay\\sock\\bridge.cmd"];
+
+/// Connections served at once (all of them this account's own).
+const MAX_CONNECTIONS: usize = 32;
+
+/// The pipe's directory: `~/.clay/sock` (`~/clay/sock` on Windows). The root's, never an
+/// instance's: only the main Clay has a pipe.
+pub fn sock_dir() -> PathBuf {
+    crate::clay_root_config_path("sock")
+}
+
+/// The running pipe, kept by the App. Dropping it stops the accept loop and removes the
+/// socket (or the pipe's name) and the launcher; connections already open carry on.
+pub struct SshPipe {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    files: Vec<PathBuf>,
+    #[cfg(unix)]
+    _lock: std::fs::File,
+}
+
+impl Drop for SshPipe {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// Counts a served connection while it lasts.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One connection the operating system vouched for, as a WebSocket client of this Clay.
+async fn serve<S>(stream: S, state: Arc<crate::http::WsConnectionState>, live: Live)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let _live = live;
+    let client_id = state.next_client_id();
+    let pw_hash = state.password_hash.read().unwrap().clone();
+    let pw_enabled = *state.password_enabled.read().unwrap();
+    let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let _ = crate::websocket::handle_ws_client(
+        stream,
+        client_id,
+        state.backend.clone(),
+        pw_hash,
+        pw_enabled,
+        state.allow_list.clone(),
+        state.whitelisted_host.clone(),
+        local,
+        state.ban_list.clone(),
+        false,
+        true,
+    ).await;
+}
+
+/// Take a connection, or say why not: over the cap. `None` = serve it.
+fn over_cap(live: &Arc<AtomicUsize>) -> Option<Live> {
+    if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+        live.fetch_sub(1, Ordering::SeqCst);
+        None
+    } else {
+        Some(Live(live.clone()))
+    }
+}
+
+/// The path of the running executable for the launcher. Linux names a replaced file
+/// `<path> (deleted)`; the file at `<path>` is then the one to run.
+fn exe_for_launcher() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
+    let shown = exe.to_string_lossy();
+    if let Some(live) = shown.strip_suffix(" (deleted)") {
+        if !exe.exists() {
+            return Ok(PathBuf::from(live));
+        }
+    }
+    Ok(exe)
+}
+
+// ============================================================================
+// Unix: a socket in ~/.clay/sock, the kernel's word on who connected
+// ============================================================================
+
+/// Whether a peer the kernel says is `peer` may come in to a Clay run by `own`.
+#[cfg(unix)]
+pub(crate) fn uid_allowed(peer: u32, own: u32) -> bool {
+    peer == own
+}
+
+/// What is wrong with the pipe's directory, if anything: it must be a real directory (not
+/// a symlink), this account's, and closed to everyone else.
+#[cfg(unix)]
+pub(crate) fn dir_problem(is_symlink: bool, is_dir: bool, owner: u32, own: u32, mode: u32) -> Option<&'static str> {
+    if is_symlink {
+        Some("is a symbolic link")
+    } else if !is_dir {
+        Some("is not a directory")
+    } else if owner != own {
+        Some("belongs to another account")
+    } else if mode & 0o077 != 0 {
+        Some("is open to other accounts")
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn own_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn prepare_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Err(e) = std::fs::symlink_metadata(dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("{}: {e}", dir.display()));
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+            .map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match dir_problem(meta.file_type().is_symlink(), meta.is_dir(), meta.uid(), own_uid(), meta.mode()) {
+        Some(problem) => Err(format!("{} {problem}", dir.display())),
+        None => Ok(()),
+    }
+}
+
+/// The lock that makes one Clay the pipe's: held for as long as the pipe runs, let go by
+/// the kernel when the process ends (or execs: the file is close-on-exec).
+#[cfg(unix)]
+fn take_lock(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true).write(true).create(true).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("another Clay is already serving it".to_string());
+    }
+    Ok(file)
+}
+
+/// Clear the way for a new socket: an old socket (a Clay that ended without tidying up;
+/// the lock says none is running) goes, anything else is left alone and refused.
+#[cfg(unix)]
+fn clear_old_socket(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        Ok(_) => Err(format!("{} is not a socket; leaving it alone", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// `'...'` for a POSIX shell.
+#[cfg(unix)]
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+fn write_launcher(path: &Path, exe: &Path) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let text = format!(
+        "#!/bin/sh\n# Clay's SSH Pipe: an SSH login as this account runs this to reach Clay.\nexec {} --ssh-bridge\n",
+        sh_quote(&exe.to_string_lossy()),
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .write(true).create(true).truncate(true)
+        .mode(0o700).custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Start the pipe for the Clay whose clients `state` reaches.
+#[cfg(unix)]
+pub fn start(state: Arc<crate::http::WsConnectionState>) -> Result<SshPipe, String> {
+    start_in(&sock_dir(), state)
+}
+
+#[cfg(unix)]
+pub(crate) fn start_in(dir: &Path, state: Arc<crate::http::WsConnectionState>) -> Result<SshPipe, String> {
+    use std::os::unix::fs::PermissionsExt;
+    prepare_dir(dir)?;
+    let lock = take_lock(&dir.join("lock"))?;
+    let sock = dir.join("clay.sock");
+    clear_old_socket(&sock)?;
+    let listener = std::os::unix::net::UnixListener::bind(&sock)
+        .map_err(|e| format!("can't listen on {}: {e}", sock.display()))?;
+    let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
+    let launcher = dir.join("bridge");
+    write_launcher(&launcher, &exe_for_launcher()?)?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(accept_loop(listener, state, stop_rx));
+    Ok(SshPipe { stop: Some(stop_tx), files: vec![sock, launcher], _lock: lock })
+}
+
+#[cfg(unix)]
+async fn accept_loop(
+    listener: tokio::net::UnixListener,
+    state: Arc<crate::http::WsConnectionState>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let live = Arc::new(AtomicUsize::new(0));
+    let own = own_uid();
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut stop => break,
+            accepted = listener.accept() => accepted,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // Out of descriptors or the like: don't spin.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let peer = stream.peer_cred().ok().map(|c| c.uid());
+        if !peer.is_some_and(|uid| uid_allowed(uid, own)) {
+            crate::http::log_remote_event("PEER-REJECT", "ssh-pipe",
+                &format!("uid {} is not this account's ({own})", peer.map_or("?".to_string(), |u| u.to_string())));
+            continue;
+        }
+        let Some(counted) = over_cap(&live) else {
+            crate::http::log_remote_event("PEER-LIMIT", "ssh-pipe", "too many connections");
+            continue;
+        };
+        tokio::spawn(serve(stream, state.clone(), counted));
+    }
+}
+
+/// The bridge's side: open this account's socket and check the Clay behind it runs as
+/// this account too.
+#[cfg(unix)]
+async fn open_own_pipe() -> Result<tokio::net::UnixStream, String> {
+    let sock = sock_dir().join("clay.sock");
+    let stream = tokio::net::UnixStream::connect(&sock).await
+        .map_err(|_| "the SSH Pipe is off, or Clay isn't running".to_string())?;
+    match stream.peer_cred() {
+        Ok(cred) if uid_allowed(cred.uid(), own_uid()) => Ok(stream),
+        _ => Err(format!("{} is not served by this account's Clay", sock.display())),
+    }
+}
+
+// ============================================================================
+// Windows: a named pipe for this account's SID alone
+// ============================================================================
+
+#[cfg(windows)]
+mod win {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    /// A process token's user SID, as bytes (a SID is self-relative, so the bytes are it).
+    fn token_sid(process: HANDLE) -> Option<Vec<u8>> {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut len = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+            let mut buf = vec![0u8; len as usize];
+            let ok = len > 0 && GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) != 0;
+            CloseHandle(token);
+            if !ok {
+                return None;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let sid = user.User.Sid as *const u8;
+            // A SID's size: 8 bytes, then 4 per sub-authority (the count at byte 1).
+            let count = *sid.add(1) as usize;
+            Some(std::slice::from_raw_parts(sid, 8 + 4 * count).to_vec())
+        }
+    }
+
+    /// This process's account.
+    pub fn own_sid() -> Option<Vec<u8>> {
+        unsafe { token_sid(GetCurrentProcess()) }
+    }
+
+    /// The account a process (by id) runs as.
+    pub fn process_sid(pid: u32) -> Option<Vec<u8>> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let sid = token_sid(process);
+            CloseHandle(process);
+            sid
+        }
+    }
+
+    pub fn same_sid(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len() && unsafe { EqualSid(a.as_ptr() as *mut _, b.as_ptr() as *mut _) != 0 }
+    }
+
+    /// A security descriptor granting `sid` alone full access, and nobody else anything
+    /// (`D:P` - protected, no inherited entries).
+    pub struct UserOnly(PSECURITY_DESCRIPTOR);
+
+    // The descriptor is only read once made, and freed once.
+    unsafe impl Send for UserOnly {}
+    unsafe impl Sync for UserOnly {}
+
+    impl UserOnly {
+        pub fn new(sid: &[u8]) -> Option<UserOnly> {
+            unsafe {
+                let mut text: *mut u16 = std::ptr::null_mut();
+                if ConvertSidToStringSidW(sid.as_ptr() as *mut _, &mut text) == 0 {
+                    return None;
+                }
+                let mut len = 0;
+                while *text.add(len) != 0 {
+                    len += 1;
+                }
+                let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                LocalFree(text.cast());
+                let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid_text})").encode_utf16().chain(std::iter::once(0)).collect();
+                let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+                    return None;
+                }
+                Some(UserOnly(sd))
+            }
+        }
+
+        pub fn descriptor(&self) -> PSECURITY_DESCRIPTOR {
+            self.0
+        }
+    }
+
+    impl Drop for UserOnly {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    /// The process at the other end of a pipe: the client's (`server_side`) or the server's.
+    pub fn pipe_peer_pid(handle: HANDLE, server_side: bool) -> Option<u32> {
+        use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
+        let mut pid = 0u32;
+        let ok = unsafe {
+            if server_side { GetNamedPipeClientProcessId(handle, &mut pid) } else { GetNamedPipeServerProcessId(handle, &mut pid) }
+        };
+        (ok != 0).then_some(pid)
+    }
+}
+
+#[cfg(windows)]
+fn random_name() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("no random numbers: {e}"))?;
+    Ok(format!(r"\\.\pipe\clay-ssh-{}", hex::encode(bytes)))
+}
+
+#[cfg(windows)]
+fn create_instance(name: &str, sd: &win::UserOnly, first: bool) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.descriptor(),
+        bInheritHandle: 0,
+    };
+    let mut opts = ServerOptions::new();
+    opts.pipe_mode(PipeMode::Byte).reject_remote_clients(true).first_pipe_instance(first);
+    unsafe { opts.create_with_security_attributes_raw(name, (&mut attrs as *mut SECURITY_ATTRIBUTES).cast()) }
+}
+
+#[cfg(windows)]
+fn write_launcher(path: &Path, exe: &Path) -> Result<(), String> {
+    // `%` would be expanded in a .cmd file; a path can't hold `"`.
+    let exe = exe.to_string_lossy().replace('%', "%%");
+    let text = format!("@rem Clay's SSH Pipe: an SSH login as this account runs this to reach Clay.\r\n@\"{exe}\" --ssh-bridge\r\n");
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(windows)]
+pub fn start(state: Arc<crate::http::WsConnectionState>) -> Result<SshPipe, String> {
+    let dir = sock_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    let own = win::own_sid().ok_or("can't read this account's SID")?;
+    let sd = win::UserOnly::new(&own).ok_or("can't make the pipe's access list")?;
+    let name = random_name()?;
+    let first = create_instance(&name, &sd, true).map_err(|e| format!("can't make the pipe: {e}"))?;
+    let name_file = dir.join("pipe-name");
+    crate::util::write_secret_file(&name_file, name.as_bytes()).map_err(|e| format!("{}: {e}", name_file.display()))?;
+    let launcher = dir.join("bridge.cmd");
+    write_launcher(&launcher, &exe_for_launcher()?)?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(accept_loop(first, name, sd, own, state, stop_rx));
+    Ok(SshPipe { stop: Some(stop_tx), files: vec![name_file, launcher] })
+}
+
+#[cfg(windows)]
+async fn accept_loop(
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+    name: String,
+    sd: win::UserOnly,
+    own: Vec<u8>,
+    state: Arc<crate::http::WsConnectionState>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    use std::os::windows::io::AsRawHandle;
+    let live = Arc::new(AtomicUsize::new(0));
+    loop {
+        let connected = tokio::select! {
+            _ = &mut stop => break,
+            connected = server.connect() => connected,
+        };
+        // The next instance first, so the next client finds one.
+        let next = match create_instance(&name, &sd, false) {
+            Ok(next) => next,
+            Err(e) => {
+                crate::http::log_remote_event("PEER-SOCKET", "ssh-pipe", &format!("can't make another pipe instance: {e}"));
+                break;
+            }
+        };
+        let client = std::mem::replace(&mut server, next);
+        if connected.is_err() {
+            continue;
+        }
+        let peer = win::pipe_peer_pid(client.as_raw_handle() as _, true).and_then(win::process_sid);
+        if !peer.as_deref().is_some_and(|sid| win::same_sid(sid, &own)) {
+            crate::http::log_remote_event("PEER-REJECT", "ssh-pipe", "a client of another account");
+            continue;
+        }
+        let Some(counted) = over_cap(&live) else {
+            crate::http::log_remote_event("PEER-LIMIT", "ssh-pipe", "too many connections");
+            continue;
+        };
+        tokio::spawn(serve(client, state.clone(), counted));
+    }
+}
+
+/// The bridge's side: the pipe named in this account's `sock\pipe-name`, served by a
+/// process of this account.
+#[cfg(windows)]
+async fn open_own_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, String> {
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let off = || "the SSH Pipe is off, or Clay isn't running".to_string();
+    let name = std::fs::read_to_string(sock_dir().join("pipe-name")).map_err(|_| off())?;
+    let name = name.trim();
+    if !name.starts_with(r"\\.\pipe\clay-ssh-") {
+        return Err(off());
+    }
+    let client = loop {
+        match ClientOptions::new().open(name) {
+            Ok(client) => break client,
+            // ERROR_PIPE_BUSY: every instance taken this moment.
+            Err(e) if e.raw_os_error() == Some(231) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            Err(_) => return Err(off()),
+        }
+    };
+    let own = win::own_sid().ok_or("can't read this account's SID")?;
+    let server = win::pipe_peer_pid(client.as_raw_handle() as _, false).and_then(win::process_sid);
+    if !server.as_deref().is_some_and(|sid| win::same_sid(sid, &own)) {
+        return Err(format!("{name} is not served by this account's Clay"));
+    }
+    Ok(client)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn start(_state: Arc<crate::http::WsConnectionState>) -> Result<SshPipe, String> {
+    Err("not on this system".to_string())
+}
+
+// ============================================================================
+// clay --ssh-bridge
+// ============================================================================
+
+/// `clay --ssh-bridge`, as an SSH login runs it through the launcher: open the pipe, say
+/// [`BRIDGE_HELLO`], then carry stdin to the pipe and the pipe to stdout until either
+/// side ends. Nothing else of a start - no settings, no files, no terminal.
+pub async fn run_bridge() -> ! {
+    use tokio::io::AsyncWriteExt;
+    #[cfg(any(unix, windows))]
+    let opened = open_own_pipe().await;
+    #[cfg(not(any(unix, windows)))]
+    let opened: Result<tokio::io::DuplexStream, String> = Err("not on this system".to_string());
+    let pipe = match opened {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            eprintln!("clay: {e}");
+            crate::crashlog::exit_process(1, "ssh bridge: no pipe");
+        }
+    };
+    let mut stdout = tokio::io::stdout();
+    if stdout.write_all(format!("{BRIDGE_HELLO}\n").as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+        crate::crashlog::exit_process(1, "ssh bridge: no stdout");
+    }
+    let (mut from_pipe, mut to_pipe) = tokio::io::split(pipe);
+    let up = async move {
+        let mut stdin = tokio::io::stdin();
+        let _ = tokio::io::copy(&mut stdin, &mut to_pipe).await;
+        let _ = to_pipe.shutdown().await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut from_pipe, &mut stdout).await;
+        let _ = stdout.flush().await;
+    };
+    tokio::pin!(down);
+    tokio::select! {
+        // The SSH client is gone. A Unix socket's half-close ends the server's side and so
+        // `down`; a Windows named pipe can't be half-closed, so the server would only notice
+        // at its next keepalive: a moment for its last bytes, then this bridge ends.
+        _ = up => {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut down).await;
+        }
+        _ = &mut down => {}
+    }
+    crate::crashlog::exit_process(0, "ssh bridge closed")
+}
+
+/// Where the bridge's hello stands in what an SSH client has read (`after_hello`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Hello<'a> {
+    /// Found: the bytes after it, already the pipe's.
+    Found(&'a [u8]),
+    /// Not yet.
+    Waiting,
+    /// Not coming: too much else came first.
+    NotClay,
+}
+
+/// What the SSH client reads before the pipe's bytes: anything a login shell printed, then
+/// the bridge's hello line.
+pub fn after_hello(received: &[u8]) -> Hello<'_> {
+    const MAX_CHATTER: usize = 4096;
+    let mut start = 0;
+    while let Some(end) = received[start..].iter().position(|&b| b == b'\n') {
+        let line = &received[start..start + end];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line == BRIDGE_HELLO.as_bytes() {
+            return Hello::Found(&received[start + end + 1..]);
+        }
+        start += end + 1;
+    }
+    if received.len() > MAX_CHATTER {
+        Hello::NotClay
+    } else {
+        Hello::Waiting
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hello_is_found_after_any_chatter() {
+        assert_eq!(after_hello(b"CLAY-BRIDGE 1\nGET /"), Hello::Found(b"GET /"));
+        assert_eq!(after_hello(b"Welcome!\r\nlast login\nCLAY-BRIDGE 1\r\nxy"), Hello::Found(b"xy"));
+        assert_eq!(after_hello(b"CLAY-BRIDGE 1\n"), Hello::Found(b""));
+        assert_eq!(after_hello(b"CLAY-BRIDGE"), Hello::Waiting, "not a whole line yet");
+        assert_eq!(after_hello(b"motd\nCLAY-BRIDGE 2\n"), Hello::Waiting, "another version is not ours");
+        assert_eq!(after_hello(b"sh: .clay/sock/bridge: not found\n"), Hello::Waiting);
+        assert_eq!(after_hello(&[b'x'; 5000]), Hello::NotClay, "chatter has a limit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_this_account_and_a_closed_directory_pass() {
+        assert!(uid_allowed(1000, 1000));
+        assert!(!uid_allowed(0, 1000), "not even root's peer: only this account");
+        assert!(!uid_allowed(1001, 1000));
+        assert_eq!(dir_problem(false, true, 1000, 1000, 0o40700), None);
+        assert!(dir_problem(true, false, 1000, 1000, 0o120777).is_some(), "a symlink");
+        assert!(dir_problem(false, false, 1000, 1000, 0o100600).is_some(), "a file");
+        assert!(dir_problem(false, true, 1001, 1000, 0o40700).is_some(), "another account's");
+        assert!(dir_problem(false, true, 1000, 1000, 0o40750).is_some(), "group may enter");
+        assert!(dir_problem(false, true, 1000, 1000, 0o40701).is_some(), "others may enter");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_quotes_its_path_for_the_shell() {
+        assert_eq!(sh_quote("/opt/clay/clay"), "'/opt/clay/clay'");
+        assert_eq!(sh_quote("/home/o'brien/clay"), "'/home/o'\\''brien/clay'");
+    }
+
+    #[cfg(unix)]
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clay-sshpipe-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The directory's checks on real files: made 0700 when missing; refused when it is a
+    /// symlink or open to others; an old socket replaced, never a plain file.
+    #[cfg(unix)]
+    #[test]
+    fn the_pipe_directory_is_made_closed_and_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("dir");
+        let sock = base.join("sock");
+        prepare_dir(&sock).unwrap();
+        assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_dir(&open).unwrap_err().contains("open to other accounts"));
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert!(prepare_dir(&link).unwrap_err().contains("symbolic link"));
+
+        let file = sock.join("clay.sock");
+        std::fs::write(&file, "not a socket").unwrap();
+        assert!(clear_old_socket(&file).is_err());
+        assert!(file.exists(), "a file that isn't a socket is never removed");
+        std::fs::remove_file(&file).unwrap();
+        let old = std::os::unix::net::UnixListener::bind(&file).unwrap();
+        drop(old);
+        clear_old_socket(&file).unwrap();
+        assert!(!file.exists(), "an old socket goes");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One Clay holds the pipe's lock; a second is refused until the first lets go.
+    #[cfg(unix)]
+    #[test]
+    fn one_clay_holds_the_pipe() {
+        let base = scratch("lock");
+        let first = take_lock(&base.join("lock")).unwrap();
+        assert!(take_lock(&base.join("lock")).is_err());
+        drop(first);
+        assert!(take_lock(&base.join("lock")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The whole way in: a connection to the socket is this account's, its hello says
+    /// `peer_login`, and a login with no credential succeeds - with no password set at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_through_the_socket_logs_in_without_a_password() {
+        use crate::websocket::{WsClientInfo, WsMessage};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Raw;
+        let base = scratch("socket");
+        let dir = base.join("sock");
+        let clients: Arc<std::sync::RwLock<std::collections::HashMap<u64, WsClientInfo>>> = Default::default();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+        let state = Arc::new(crate::http::WsConnectionState {
+            backend: crate::http::Backend::Single { clients: clients.clone(), event_tx },
+            next_client_id: Arc::new(std::sync::Mutex::new(1)),
+            password_hash: Arc::new(std::sync::RwLock::new(String::new())),
+            password_enabled: Arc::new(std::sync::RwLock::new(false)),
+            allow_list: Default::default(),
+            whitelisted_host: Default::default(),
+            ban_list: crate::http::BanList::new(),
+        });
+        let pipe = start_in(&dir, state).unwrap();
+        assert!(dir.join("bridge").exists(), "the launcher is written");
+
+        let stream = tokio::net::UnixStream::connect(dir.join("clay.sock")).await.unwrap();
+        let (ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream).await.unwrap();
+        let (mut sink, mut source) = ws.split();
+        let read = |m: Option<Result<Raw, _>>| match m {
+            Some(Ok(Raw::Text(t))) => serde_json::from_str::<WsMessage>(&t).ok(),
+            _ => None,
+        };
+        let hello = read(source.next().await);
+        assert!(matches!(hello, Some(WsMessage::ServerHello { peer_login: true, .. })), "{hello:?}");
+        let login = WsMessage::AuthRequest {
+            username: None, password_hash: String::new(), current_world: None, auth_key: None,
+            request_key: false, challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(),
+            client_version: String::new(), client_uid: String::new(), instance_id: String::new(),
+            interface_key: String::new(),
+        };
+        sink.send(Raw::Text(serde_json::to_string(&login).unwrap())).await.unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(WsMessage::AuthResponse { success, .. }) = read(source.next().await) {
+                    return success;
+                }
+            }
+        }).await.unwrap();
+        assert!(answer, "this account's own connection needs no password");
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(crate::AppEvent::WsClientMessage(_, msg)) = event_rx.recv().await {
+                    return matches!(*msg, WsMessage::AuthRequest { .. });
+                }
+            }
+        }).await.unwrap();
+        assert!(forwarded, "the login goes on to the App for its InitialState");
+
+        drop(pipe);
+        assert!(!dir.join("clay.sock").exists() && !dir.join("bridge").exists(), "stopping tidies up");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

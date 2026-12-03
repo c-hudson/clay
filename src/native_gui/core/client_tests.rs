@@ -111,7 +111,7 @@ impl H {
         let e = self.core.start(self.now);
         self.keep(e);
         self.input(Input::Opened);
-        self.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+        self.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
         self.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false })
     }
 
@@ -178,7 +178,7 @@ fn logs_in_with_the_password_answering_the_challenge() {
     let e = h.core.start(h.now);
     assert!(e.iter().any(|e| matches!(e, Effect::Connect)));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     let sent = h.sent();
     let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, client_uid, client_version, interface_key, .. } = auth_request(&sent) else {
         unreachable!()
@@ -199,7 +199,7 @@ fn a_stored_key_goes_first_and_a_refused_key_falls_back_to_the_password() {
     let mut h = H::new(Credentials { password: Some("pw".into()), auth_key: Some("k3y".into()), ..Default::default() });
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     let sent = h.sent();
     let WsMessage::AuthRequest { password_hash, auth_key, .. } = auth_request(&sent) else { unreachable!() };
     assert!(password_hash.is_empty());
@@ -216,7 +216,7 @@ fn without_credentials_it_asks_and_then_logs_in_on_the_same_connection() {
     let mut h = H::new(Credentials::default());
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     assert!(h.sent().is_empty());
     assert!(matches!(h.core.status(), Status::NeedLogin { multiuser: false, error: None }));
     let e = h.core.login(Credentials { password: Some("pw".into()), ..Default::default() }, h.now);
@@ -229,7 +229,7 @@ fn a_refused_password_asks_again_and_the_login_screen_is_not_reconnected_under_t
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: false, error: Some("Invalid password".into()), username: None, multiuser_mode: false });
     assert!(matches!(h.core.status(), Status::NeedLogin { error: Some(_), .. }));
     // The server closes the unauthenticated socket; nothing reconnects by itself.
@@ -242,12 +242,48 @@ fn a_refused_password_asks_again_and_the_login_screen_is_not_reconnected_under_t
     assert!(e.iter().any(|e| matches!(e, Effect::Connect)));
 }
 
+/// Through the server's SSH Pipe (src/sshpipe.rs) the login is the request alone - no
+/// password even when one is kept, no key - and it is honoured only on a channel opened
+/// as the pipe: the same hello over the Clay port gets the password, as always.
+#[test]
+fn through_the_ssh_pipe_it_logs_in_with_no_credential() {
+    let mut h = H::new(Credentials { password: Some("pw".into()), auth_key: Some("k3y".into()), ..Default::default() });
+    h.core.start(h.now);
+    h.input(Input::OpenedOnPipe);
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true });
+    let sent = h.sent();
+    let WsMessage::AuthRequest { password_hash, auth_key, .. } = auth_request(&sent) else { unreachable!() };
+    assert!(password_hash.is_empty() && auth_key.is_none());
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    assert_eq!(h.core.status(), &Status::Online);
+
+    // A peer_login hello on a channel that isn't the pipe is not believed.
+    let mut h = H::password();
+    h.core.start(h.now);
+    h.input(Input::Opened);
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true });
+    let sent = h.sent();
+    let WsMessage::AuthRequest { password_hash, .. } = auth_request(&sent) else { unreachable!() };
+    assert_eq!(password_hash, &hash_with_challenge(&hash_password("pw"), CHALLENGE));
+
+    // Refused (the pipe switched off just then): the password on the same connection.
+    let mut h = H::password();
+    h.core.start(h.now);
+    h.input(Input::OpenedOnPipe);
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true });
+    h.sent();
+    h.msg(WsMessage::AuthResponse { success: false, error: Some("no".into()), username: None, multiuser_mode: false });
+    let sent = h.sent();
+    let WsMessage::AuthRequest { password_hash, .. } = auth_request(&sent) else { unreachable!() };
+    assert_eq!(password_hash, &hash_with_challenge(&hash_password("pw"), CHALLENGE));
+}
+
 #[test]
 fn no_challenge_means_no_credentials_on_the_wire() {
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: String::new() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: String::new(), peer_login: false });
     let effects = h.drain();
     assert!(!effects.iter().any(|e| matches!(e, Effect::Send(m) if matches!(**m, WsMessage::AuthRequest { .. }))));
     assert!(effects.iter().any(|e| matches!(e, Effect::Disconnect)));
@@ -538,7 +574,7 @@ fn a_reconnect_resumes_from_the_frontier_and_keeps_the_buffer() {
     h.advance(Duration::from_secs(2));
     assert!(h.drain().iter().any(|e| matches!(e, Effect::Connect)));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
     let sent = h.sent();
     let WsMessage::AuthRequest { resume, resume_epochs, .. } = auth_request(&sent) else { unreachable!() };
     assert_eq!(resume, &vec![(0, 5)]);
@@ -560,7 +596,7 @@ fn a_resumed_world_whose_replay_never_comes_asks_for_it() {
     h.input(Input::Closed("network".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     h.initial(vec![world_msg(0, "A", 0..5, 9)]);
     h.sent();
@@ -575,7 +611,7 @@ fn a_new_epoch_throws_the_old_buffer_away() {
     h.input(Input::Closed("server restarted".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     h.initial(vec![world_msg(0, "A", 0..2, 10)]);
     assert_eq!(h.texts(0), vec!["line 0", "line 1"]);
@@ -654,7 +690,7 @@ fn update_waits_for_the_reconnect_when_the_server_reloads() {
     h.drain();
     h.advance(Duration::from_secs(2));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     h.drain();
     h.initial(vec![world_msg(0, "A", 0..1, 9)]);
@@ -1149,7 +1185,7 @@ fn a_multiuser_logout_returns_to_the_login_screen_on_the_same_connection() {
     let e = t.core.start(t.now);
     t.keep(e);
     t.input(Input::Opened);
-    t.msg(WsMessage::ServerHello { multiuser_mode: true, challenge: CHALLENGE.into() });
+    t.msg(WsMessage::ServerHello { multiuser_mode: true, challenge: CHALLENGE.into(), peer_login: false });
     t.msg(WsMessage::AuthResponse { success: true, error: None, username: Some("ann".into()), multiuser_mode: true });
     t.initial(vec![world_msg(0, "w", 0..3, 7)]);
     t.sent();
@@ -1179,7 +1215,7 @@ fn restarting_reconnects_at_once_and_fetches_everything_again() {
     t.input(Input::Closed("closed by the client".into()));
     assert!(t.drain().iter().any(|e| matches!(e, Effect::Connect)), "no backoff");
     t.input(Input::Opened);
-    t.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    t.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     let sent = t.sent();
     assert!(matches!(auth_request(&sent), WsMessage::AuthRequest { resume, .. } if resume.is_empty()), "nothing to resume");
 }
@@ -1362,7 +1398,7 @@ fn a_resumed_worlds_replay_is_marked_as_history() {
     h.input(Input::Closed("network".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     h.initial(vec![world_msg(0, "A", 0..5, 9)]);
     h.msg(WsMessage::ScrollbackLines { world_index: 0, lines: vec![tl(5, "five"), tl(6, "six")], backfill_complete: true, clamped_by_pending: false, request_id: Some(0) });
@@ -1465,7 +1501,7 @@ fn reconnect_now_skips_the_countdown_and_only_when_closed() {
     let e = h.core.reconnect_now();
     assert!(!e.iter().any(|e| matches!(e, Effect::Connect)));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     h.initial(vec![world_msg(0, "A", 0..2, 1)]);
     assert_eq!(h.core.initial_states, 2, "a held command waits for this");
@@ -1532,7 +1568,7 @@ fn a_connection_given_up_on_is_reported_once_there_is_one_again() {
     h.advance(Duration::from_secs(5));
     h.sent();
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     let sent = h.sent();
     assert!(
@@ -1543,7 +1579,7 @@ fn a_connection_given_up_on_is_reported_once_there_is_one_again() {
     h.input(Input::Closed("again".into()));
     h.advance(Duration::from_secs(5));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     assert!(!h.sent().iter().any(|m| matches!(m, WsMessage::ReportClientLifecycle { .. })));
 }
@@ -1710,7 +1746,7 @@ fn the_worlds_other_windows_show_are_told_once_per_change_and_again_after_a_logi
     assert!(other_views(&h.sent()).is_empty(), "nothing goes out while offline");
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     h.drain();
     h.initial(vec![world_msg(0, "A", 0..2, 9), world_msg(1, "B", 0..2, 9), world_msg(2, "C", 0..2, 9)]);
@@ -2044,7 +2080,7 @@ fn archive_lines_survive_a_reconnect_and_stay_out_of_the_cache() {
     h.input(Input::Closed("blip".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into() });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
     h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
     h.initial(vec![world_msg(0, "A", 108..112, 9)]);
     assert_eq!(h.texts(0)[..4], ["old 0", "old 1", "old 2", "line 100"]);

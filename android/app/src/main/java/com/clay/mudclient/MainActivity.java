@@ -274,6 +274,21 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // JavaScript interface for communication between web and Android
+    /** Whether a WebSocket URL is this machine's `port` (the SSH proxy's local end). */
+    static boolean urlTargetsLocalPort(String url, int port) {
+        if (url == null || port <= 0) {
+            return false;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String host = uri.getHost();
+            boolean local = "127.0.0.1".equals(host) || "localhost".equals(host) || "[::1]".equals(host) || "::1".equals(host);
+            return local && uri.getPort() == port;
+        } catch (java.net.URISyntaxException e) {
+            return false;
+        }
+    }
+
     public class AndroidInterface {
         /**
          * Screen Reader mode (app.js receiveScreenReader): a screen reader is running, so an
@@ -954,6 +969,8 @@ public class MainActivity extends AppCompatActivity {
                                 .setPositiveButton("Trust New Certificate", (dialog, which) -> {
                                     CertPinning.trustNewFingerprint(MainActivity.this, hostPort, newFingerprint);
                                     NativeWebSocket retryWs = nativeWebSockets.get(id);
+                                    // A certificate is never asked about through the SSH tunnel
+                                    // (plain ws:// to its local end), so this is a direct connection.
                                     if (retryWs != null) {
                                         String retryAuthKey = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                                             .getString(KEY_AUTH_KEY, "");
@@ -967,7 +984,15 @@ public class MainActivity extends AppCompatActivity {
 
                 nativeWebSockets.put(id, ws);
                 String authKey = prefs.getString(KEY_AUTH_KEY, "");
-                ws.connect(url, authKey);
+                // Through this app's SSH tunnel: the proxy's token first (no knock).
+                SshProxyManager proxy = sshProxyManager();
+                byte[] proxyToken = proxy != null && proxy.isRunning() && urlTargetsLocalPort(url, proxy.getLocalPort())
+                    ? proxy.getToken() : null;
+                if (proxyToken != null) {
+                    ws.connectThroughSshProxy(url, proxyToken);
+                } else {
+                    ws.connect(url, authKey);
+                }
                 android.util.Log.i("Clay", "connectWebSocket [" + id + "] " + url);
             });
         }
@@ -2440,9 +2465,10 @@ public class MainActivity extends AppCompatActivity {
             // directly — identical shape to local mode (loopback, unencrypted locally, since SSH
             // already encrypts everything up to that point; no remote candidate to race
             // against). Unlike local mode, NO auto-password: Clay's own WS password/auth-key is
-            // still required over the tunnel (nothing about that authentication changes), so the
-            // normal saved-password/auth-key flow in connectWebSocket() applies exactly as it
-            // would for a direct remote connection.
+            // still asked for over the tunnel, unless the server has its SSH Pipe on (then its
+            // hello offers peer_login and app.js, seeing SSH_MODE, logs in with no credential);
+            // otherwise the normal saved-password/auth-key flow in connectWebSocket() applies
+            // exactly as it would for a direct remote connection.
             localHost = jsStr("127.0.0.1");
             remoteHost = jsStr("");
             port = sshProxyManager().getLocalPort();

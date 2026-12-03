@@ -343,6 +343,8 @@ pub(crate) async fn prepare_app(opts: SetupOptions) -> io::Result<Prepared> {
         }
         WebServer::None => {}
     }
+    // The SSH Pipe, if switched on (src/sshpipe.rs; never for an instance, by its policy).
+    app.apply_ssh_pipe(false);
 
     // Re-set gui_tx and repaint callback after potential reload state load (reload clears them)
     app.gui_tx = gui_tx;

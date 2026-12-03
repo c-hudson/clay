@@ -107,7 +107,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, sec
     loop {
         match events.try_recv() {
             Ok(ev) => {
-                if matches!(ev, Input::Opened) {
+                if matches!(ev, Input::Opened | Input::OpenedOnPipe) {
                     tally.connections += 1;
                 }
                 if let Input::Message(m) = &ev {

@@ -2,6 +2,10 @@
 //! it has an auth key, then TLS pinned trust-on-first-use (`TofuVerifier`, shared
 //! `~/.clay/known_hosts.dat` with `--console` and `--web-gui`), then the WebSocket.
 //!
+//! `--ssh`: the WebSocket runs over the SSH channel itself (src/ssh.rs `SshLink`) - no
+//! listener on this machine that another account here could use - and through the
+//! server's SSH Pipe, when it has one on, the login needs no password.
+//!
 //! Plaintext `ws://` only ever goes to this machine (CLAUDE.md "Connection Security":
 //! the server serves loopback plain and everything else TLS). Policy — when to connect,
 //! what to send — is the client core's; this module only carries it out, one connection
@@ -39,6 +43,32 @@ pub struct Target {
     /// The server's name when it's reached some other way (an SSH tunnel's loopback
     /// end): what its key, last world and cache are kept under, and what's shown.
     pub name: Option<String>,
+    /// `--ssh`: the SSH link each connection opens a channel of.
+    #[cfg(feature = "ssh-transport")]
+    pub ssh: Option<SshVia>,
+}
+
+/// The SSH link a [`Target`] is reached through, shared by every connection it makes.
+#[cfg(feature = "ssh-transport")]
+#[derive(Clone)]
+pub struct SshVia(pub Arc<crate::ssh::SshLink>);
+
+#[cfg(feature = "ssh-transport")]
+impl PartialEq for SshVia {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "ssh-transport")]
+impl Eq for SshVia {}
+
+#[cfg(feature = "ssh-transport")]
+impl std::fmt::Debug for SshVia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let t = self.0.target();
+        write!(f, "SshVia({}@{}:{})", t.user, t.host, t.ssh_port)
+    }
 }
 
 impl Target {
@@ -82,7 +112,11 @@ impl Target {
             Some(_) => true,
             None => !loopback,
         };
-        Ok(Target { host, port, secure, path: path.filter(|p| !p.is_empty()), name: None })
+        Ok(Target {
+            host, port, secure, path: path.filter(|p| !p.is_empty()), name: None,
+            #[cfg(feature = "ssh-transport")]
+            ssh: None,
+        })
     }
 
     pub fn is_loopback(&self) -> bool {
@@ -101,9 +135,12 @@ impl Target {
         }
     }
 
-    /// The loopback end of a tunnel to the server called `name` (`--ssh`).
-    pub fn tunnel(port: u16, name: String) -> Target {
-        Target { host: "127.0.0.1".into(), port, secure: false, path: None, name: Some(name) }
+    /// The server called `name`, reached over `link` (`--ssh`): its loopback, plain - SSH
+    /// encrypts - or its SSH Pipe.
+    #[cfg(feature = "ssh-transport")]
+    pub fn ssh(link: crate::ssh::SshLink, name: String) -> Target {
+        let port = link.target().clay_port;
+        Target { host: "127.0.0.1".into(), port, secure: false, path: None, name: Some(name), ssh: Some(SshVia(Arc::new(link))) }
     }
 
     pub fn url(&self, web_path: &str) -> String {
@@ -164,8 +201,8 @@ pub fn spawn(
             let key = key.lock().ok().and_then(|k| k.clone());
             let web_path = path.lock().map(|p| p.clone()).unwrap_or_default();
             match open(&target, key.as_deref(), &web_path, &knock_off).await {
-                Ok(ws) => {
-                    if events.unbounded_send(Input::Opened).is_err() {
+                Ok((ws, pipe)) => {
+                    if events.unbounded_send(if pipe { Input::OpenedOnPipe } else { Input::Opened }).is_err() {
                         return;
                     }
                     let reason = pump(ws, &mut rx, &events).await;
@@ -185,7 +222,11 @@ pub fn spawn(
     transport
 }
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// What a connection runs over: a TCP socket, or an SSH channel.
+trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Duplex for T {}
+
+type Ws = WebSocketStream<MaybeTlsStream<Box<dyn Duplex>>>;
 
 enum Failure {
     Mismatch(CertMismatch),
@@ -204,7 +245,16 @@ async fn tcp(target: &Target) -> Result<TcpStream, Failure> {
     }
 }
 
-async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &AtomicBool) -> Result<Ws, Failure> {
+/// The WebSocket, and whether it runs through the server's SSH Pipe.
+async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &AtomicBool) -> Result<(Ws, bool), Failure> {
+    // A new channel of the SSH login (made again if it has died): the SSH Pipe, or the
+    // server's loopback port.
+    #[cfg(feature = "ssh-transport")]
+    if let Some(via) = &target.ssh {
+        let tunnel = via.0.open(true).await.map_err(|e| Failure::Other(crate::ssh::render_ssh_error(&e)))?;
+        let pipe = tunnel.is_pipe();
+        return handshake(target, Box::new(tunnel), web_path).await.map(|ws| (ws, pipe));
+    }
     let mut stream = tcp(target).await?;
     if let Some(key) = key.filter(|k| !k.is_empty()) {
         if !target.is_loopback() && !knock_off.load(Ordering::Relaxed) {
@@ -215,6 +265,11 @@ async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &At
             }
         }
     }
+    handshake(target, Box::new(stream), web_path).await.map(|ws| (ws, false))
+}
+
+/// TLS when the target wants it, then the WebSocket.
+async fn handshake(target: &Target, stream: Box<dyn Duplex>, web_path: &str) -> Result<Ws, Failure> {
     let url = target.url(target.path.as_deref().unwrap_or(web_path));
     let connector = if target.secure { Connector::Rustls(Arc::new(tls_config(&target.key()))) } else { Connector::Plain };
     let handshake = tokio_tungstenite::client_async_tls_with_config(url.as_str(), stream, None, Some(connector));

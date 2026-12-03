@@ -24,6 +24,11 @@ Set up either secure (recommended) or non-secure WebSocket:
 - Enable "WS Nonsecure"
 - Set "WS NS port" (default: 9003)
 
+**SSH Pipe** (under Port, off by default): On lets anyone logged in to this machine as
+the account running Clay - for example over SSH - use Clay without the Clay password
+(`--console --ssh`, `--gui --ssh`, the Android app's SSH mode). It works with the web
+server disabled. See the Remote Console chapter, "No Clay password: the SSH Pipe".
+
 ### 2. Enable HTTP Server
 
 Still in `/web`:

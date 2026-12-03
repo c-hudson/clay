@@ -1020,6 +1020,7 @@ async fn route_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 client_addr,
                 ws_state.ban_list.clone(),
                 knocked,
+                false,
             ).await;
         } else {
             // WebSocket not configured (no password set)

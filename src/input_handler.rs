@@ -899,6 +899,9 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     def.custom_data.insert("ws_cert_file".to_string(), settings.ws_cert_file);
                     def.custom_data.insert("ws_key_file".to_string(), settings.ws_key_file);
                     def.custom_data.insert("remote_initial_lines".to_string(), settings.remote_initial_lines.to_string());
+                    if let Some(on) = settings.ssh_pipe {
+                        def.custom_data.insert("ssh_pipe".to_string(), on.to_string());
+                    }
                     app.popup_manager.open(def);
                 } else {
                     apply_web_settings(app, &settings);

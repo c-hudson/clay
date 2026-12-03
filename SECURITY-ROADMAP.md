@@ -445,6 +445,51 @@ inherits this older limitation, unrelated to D8.
 
 ---
 
+### D9. The SSH Pipe: SSH logins without the Clay password (added 2026-12-03)
+
+**Goal** (user request: "a better solution for connections coming in via the sshd port
+that doesn't require a password to connect with clay but still be secure. Would a named
+pipe or something work?"): an SSH login as the account running Clay is enough.
+
+**Why not a password-free loopback.** A `direct-tcpip` channel lands on 127.0.0.1, where
+every account on the machine can connect too; nothing there says who connected. (The same
+fact made a whitelisted loopback address an open door: fixed first, `earns_whitelist`.)
+
+**What instead.** A channel the operating system can vouch for:
+- Unix (`src/sshpipe.rs`): `~/.clay/sock/clay.sock` in a directory that must be a real,
+  0700, own-account directory (never followed through a symlink, never loosened); an
+  `flock` on `sock/lock` makes one Clay its owner; an old socket is replaced only when
+  `lstat` says it is a socket. Every connection's `peer_cred().uid()` must equal
+  `geteuid()` (root's peer too is refused).
+- Windows: a named pipe `\\.\pipe\clay-ssh-<random>` with `first_pipe_instance`,
+  `reject_remote_clients` and a DACL for the user's SID alone (`D:P(A;;GA;;;<SID>)`); its
+  name in `~/clay/sock/pipe-name`; every client's process token must carry the same SID.
+- SSH reaches it by an exec of the launcher the pipe writes (`~/.clay/sock/bridge`,
+  `clay\sock\bridge.cmd`: `clay --ssh-bridge`), which checks the other end is the same
+  account too, says `CLAY-BRIDGE 1` and copies stdio. One mechanism for every server OS;
+  no `AllowStreamLocalForwarding`, no `$HOME` discovery, no `sun_path` from the client.
+- A pipe connection goes to `handle_ws_client` with `peer_verified`; on a single Clay its
+  `ServerHello.peer_login` is true and an `AuthRequest` with no credential logs it in (no
+  whitelist, no ban bookkeeping). Never on `Backend::Multi` (`Policy::ssh_pipe`).
+
+**The argument:** the account that can open the pipe can read `~/.clay/secure.key` and
+`settings.dat`, so it can already decrypt the Clay password. Same model as ssh-agent.
+
+**Clients** (`ssh::SshLink`): the first connection tries the pipe, then the Clay port and
+password; the route is kept for the client's life (a pipe that worked and is down for a
+moment is waited for, never traded for a password prompt). A client honours `peer_login`
+only on a channel it opened as the pipe (console, native GUI; the WebView relay clears it
+from any other hello). Honouring it from an impostor would send no credential at all.
+
+**The client-side listeners had to be locked first** (they were harmless while the Clay
+password was still asked for): the native GUI runs its WebSocket over the channel itself
+(no listener); the WebView GUI's relay wants a per-run token in the URL query (`?t=`,
+constant-time); Android's `--ssh-proxy` wants `0xC5` + the 32-byte token
+(`CLAY_SSH_PROXY_TOKEN`, made per start by `SshProxyManager.java`) before any bytes, and
+without a token never uses the pipe.
+
+**Setting:** Web Settings' SSH Pipe, off by default (user ruling), every interface.
+
 ## Phase 0 — Refactor and plumbing (no behavior change)
 
 Files: `src/http.rs`, `src/websocket.rs`, `src/main.rs`.

@@ -126,6 +126,8 @@ pub struct SettingsView {
     /// The Text Reveal value before Custom was picked, which the prompt's Cancel restores.
     reveal_before: String,
     port_mode: Pick,
+    /// The SSH Pipe (src/sshpipe.rs), shown where the server can have one.
+    ssh_pipe: Pick,
     custom_cert: Pick,
     /// Preferred Interface (src/clientconf.rs): the interfaces this machine can start in,
     /// and what it showed - Save writes client.dat only when that was changed.
@@ -264,6 +266,7 @@ impl SettingsView {
             text_reveal,
             reveal_before: reveal_value,
             port_mode: Pick::new(&[("disabled", "Disabled"), ("9000", "9000"), ("custom", "Custom")], port_mode, window, cx),
+            ssh_pipe: Pick::new(&[("off", "Off"), ("on", "On")], if edit.ssh_pipe == Some(true) { "on" } else { "off" }, window, cx),
             custom_cert: Pick::new(&[("no", "No"), ("yes", "Yes")], if edit.tls_configured { "yes" } else { "no" }, window, cx),
             preferred,
             preferred_shown,
@@ -501,6 +504,9 @@ impl SettingsView {
             s.ws_cert_file = if custom { self.text(&f.cert_file, cx) } else { String::new() };
             s.ws_key_file = if custom { self.text(&f.key_file, cx) } else { String::new() };
             s.remote_initial_lines = self.text(&f.remote_lines, cx).trim().parse::<i64>().map_or(100, |n| n.clamp(10, 5000) as u16);
+            if s.ssh_pipe.is_some() {
+                s.ssh_pipe = Some(self.ssh_pipe.value(cx) == "on");
+            }
             password = self.text(&f.password, cx);
         }
         let mut msg = crate::native_gui::core::client::settings_update(&s);
@@ -716,6 +722,10 @@ impl SettingsView {
         let mut server = k.card().flex().flex_col().gap(px(6.0)).child(row(k, "Port", self.port_mode.view()));
         if custom_port {
             server = server.child(row(k, "Custom Port", input(&f.custom_port)));
+        }
+        // The SSH Pipe: an SSH login as this server's account needs no Clay password.
+        if self.edit.ssh_pipe.is_some() {
+            server = server.child(row(k, "SSH Pipe", self.ssh_pipe.view()));
         }
         server = server
             .child(row(k, "Web Path", input(&f.web_path)))

@@ -182,7 +182,161 @@ impl SshSession {
             .channel_open_direct_tcpip("127.0.0.1", clay_port as u32, "127.0.0.1", 0)
             .await
             .map_err(|e| SshError::ChannelRefused(format!("{e}")))?;
-        Ok(SshTunnel { stream: channel.into_stream(), _session: self.clone() })
+        Ok(SshTunnel { stream: channel.into_stream(), pending: Vec::new(), pipe: false, _session: self.clone() })
+    }
+
+    /// Open the server's SSH Pipe (src/sshpipe.rs): run its launcher as the logged-in
+    /// user - the Unix one, then the Windows one - and read up to the bridge's hello. The
+    /// channel is then a connection the server's operating system vouched for, whose
+    /// `ServerHello.peer_login` this client may honour (`SshTunnel::is_pipe`).
+    pub async fn open_pipe(&self) -> Result<SshTunnel, SshError> {
+        let mut why = String::new();
+        for launcher in crate::sshpipe::LAUNCHERS {
+            match self.try_pipe(launcher).await {
+                Ok(tunnel) => return Ok(tunnel),
+                Err(e) => why = e,
+            }
+        }
+        Err(SshError::ChannelRefused(format!("no SSH Pipe ({why})")))
+    }
+
+    async fn try_pipe(&self, launcher: &str) -> Result<SshTunnel, String> {
+        use tokio::io::AsyncReadExt;
+        let channel = self.handle.channel_open_session().await.map_err(|e| e.to_string())?;
+        channel.exec(true, launcher).await.map_err(|e| e.to_string())?;
+        let mut stream = channel.into_stream();
+        let deadline = tokio::time::Instant::now() + PIPE_HELLO_TIMEOUT;
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut buf)).await
+                .map_err(|_| "no answer from it".to_string())?
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("off, or Clay isn't running there".to_string());
+            }
+            received.extend_from_slice(&buf[..n]);
+            match crate::sshpipe::after_hello(&received) {
+                crate::sshpipe::Hello::Found(rest) => {
+                    let pending = rest.to_vec();
+                    return Ok(SshTunnel { stream, pending, pipe: true, _session: self.clone() });
+                }
+                crate::sshpipe::Hello::Waiting => {}
+                crate::sshpipe::Hello::NotClay => return Err("not Clay's bridge".to_string()),
+            }
+        }
+    }
+
+    /// Whether the SSH connection is gone (the network dropped, the far end closed it).
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+}
+
+/// The first byte of what an Android app connection to `--ssh-proxy` sends before its own
+/// bytes, then the app's 32-byte token: neither CLAY-KNOCK's 0xC7, TLS's 0x16 nor ASCII.
+pub const PROXY_PREAMBLE_MARK: u8 = 0xC5;
+
+/// `CLAY_SSH_PROXY_TOKEN`: 64 hex digits, 32 bytes.
+pub fn proxy_token_from_hex(hex_text: &str) -> Option<[u8; 32]> {
+    hex::decode(hex_text.trim()).ok()?.try_into().ok()
+}
+
+/// Whether a connection's first 33 bytes are [`PROXY_PREAMBLE_MARK`] and the token.
+pub fn proxy_preamble_ok(got: &[u8; 33], token: &[u8; 32]) -> bool {
+    got[0] == PROXY_PREAMBLE_MARK && crate::util::constant_time_eq(&got[1..], token)
+}
+
+/// How long a pipe launcher has to say hello: start `clay --ssh-bridge` and open the pipe.
+#[cfg(feature = "ssh-transport")]
+const PIPE_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How a client reaches its server's Clay over SSH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// The SSH Pipe (src/sshpipe.rs): no Clay password.
+    Pipe,
+    /// A `direct-tcpip` channel to the server's Clay port, and the Clay password.
+    Port,
+}
+
+/// A client's way to its Clay over SSH (the SSH Pipe, user request 2026-12-03): the SSH
+/// login - made again when it has died, with what it was first made with but never a
+/// typed prompt (keys and the agent; no terminal by then) - and the [`Route`] the first
+/// connection found: the SSH Pipe when the server has it on, else the Clay port and the
+/// password, as before. The route is kept for the client's life, so a pipe that worked
+/// and is gone for a moment (the server restarting) is waited for and never traded for a
+/// password prompt, and a server without one isn't asked again at every reconnect. The one
+/// place every SSH client opens a channel: the console, the native GUI, the WebView GUI and
+/// the Android app's `--ssh-proxy`.
+#[cfg(feature = "ssh-transport")]
+#[derive(Clone)]
+pub struct SshLink {
+    target: SshTarget,
+    creds: SshCredentials,
+    session: Arc<tokio::sync::Mutex<SshSession>>,
+    route: Arc<std::sync::Mutex<Option<Route>>>,
+}
+
+#[cfg(feature = "ssh-transport")]
+impl SshLink {
+    pub fn new(target: SshTarget, creds: SshCredentials, session: SshSession) -> SshLink {
+        SshLink {
+            target,
+            creds,
+            session: Arc::new(tokio::sync::Mutex::new(session)),
+            route: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub fn target(&self) -> &SshTarget {
+        &self.target
+    }
+
+    /// The route the first connection found (`None` before one has been made).
+    pub fn route(&self) -> Option<Route> {
+        *self.route.lock().unwrap()
+    }
+
+    /// Never the SSH Pipe: for a proxy whose local end isn't locked to its one client.
+    pub fn use_port_only(&self) {
+        *self.route.lock().unwrap() = Some(Route::Port);
+    }
+
+    /// Whether the SSH login itself is gone.
+    pub async fn session_closed(&self) -> bool {
+        self.session.lock().await.is_closed()
+    }
+
+    /// A new channel to the Clay. When it can't be opened and `may_log_in_again`, the SSH
+    /// login is made again first and the channel tried once more.
+    pub async fn open(&self, may_log_in_again: bool) -> Result<SshTunnel, SshError> {
+        let mut session = self.session.lock().await;
+        match self.open_on(&session).await {
+            Ok(tunnel) => Ok(tunnel),
+            Err(_) if may_log_in_again => {
+                *session = establish_session(&self.target, &self.creds, AuthContext::NonInteractive).await?;
+                self.open_on(&session).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn open_on(&self, session: &SshSession) -> Result<SshTunnel, SshError> {
+        let route = self.route();
+        match route {
+            Some(Route::Pipe) => session.open_pipe().await,
+            Some(Route::Port) => session.open_tunnel(self.target.clay_port).await,
+            None => {
+                if let Ok(tunnel) = session.open_pipe().await {
+                    *self.route.lock().unwrap() = Some(Route::Pipe);
+                    return Ok(tunnel);
+                }
+                let tunnel = session.open_tunnel(self.target.clay_port).await?;
+                *self.route.lock().unwrap() = Some(Route::Port);
+                Ok(tunnel)
+            }
+        }
     }
 }
 
@@ -194,13 +348,34 @@ impl SshSession {
 #[cfg(feature = "ssh-transport")]
 pub struct SshTunnel {
     stream: ChannelStream<client::Msg>,
+    /// Bytes read with the SSH Pipe bridge's hello that are already the connection's.
+    pending: Vec<u8>,
+    /// Opened as the SSH Pipe (`SshSession::open_pipe`).
+    pipe: bool,
     // Kept only to hold the session open; never read after construction.
     _session: SshSession,
 }
 
 #[cfg(feature = "ssh-transport")]
+impl SshTunnel {
+    /// Whether this is the server's SSH Pipe, which the server's operating system vouches
+    /// for: only then may a client log in without a credential when the hello offers it
+    /// (`ServerHello.peer_login`) - never on a channel to the Clay port, which any account
+    /// on the server could be listening on.
+    pub fn is_pipe(&self) -> bool {
+        self.pipe
+    }
+}
+
+#[cfg(feature = "ssh-transport")]
 impl AsyncRead for SshTunnel {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if !self.pending.is_empty() {
+            let n = self.pending.len().min(buf.remaining());
+            buf.put_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
@@ -568,6 +743,14 @@ async fn authenticate(
 /// (a direct-tcpip channel to `127.0.0.1:<clay_port>` looks like an ordinary
 /// loopback client to the daemon on the other end).
 ///
+/// Each channel is an [`SshLink`]'s: the server's SSH Pipe when it has one on (no Clay
+/// password, src/sshpipe.rs), else its Clay port as before. **Every local connection must
+/// first show the app's token** (`CLAY_SSH_PROXY_TOKEN`, 32 bytes as 64 hex digits, made
+/// per start by `SshProxyManager.java`): [`PROXY_PREAMBLE_MARK`] and the 32 bytes, then
+/// the connection's own bytes - any app on the phone can reach a 127.0.0.1 port, and
+/// through the pipe the login needs no password. Without a token (none given) the proxy
+/// never uses the pipe.
+///
 /// This function never returns on success (it serves forever); headless/no-TUI
 /// context, so plain `println!`/`eprintln!` are fine here per CLAUDE.md.
 #[cfg(feature = "ssh-transport")]
@@ -613,6 +796,11 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
         "clay: SSH session established; forwarding 127.0.0.1:{} -> {}:{} (via SSH)",
         listen_port, target.host, target.clay_port
     );
+    let token = std::env::var("CLAY_SSH_PROXY_TOKEN").ok().and_then(|t| proxy_token_from_hex(&t));
+    let link = SshLink::new(target.clone(), creds, session);
+    if token.is_none() {
+        link.use_port_only();
+    }
 
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", listen_port)).await {
         Ok(l) => l,
@@ -630,26 +818,34 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
                 continue;
             }
         };
-        let session = session.clone();
-        let clay_port = target.clay_port;
+        let link = link.clone();
         tokio::spawn(async move {
-            match session.open_tunnel(clay_port).await {
+            if let Some(token) = token {
+                use tokio::io::AsyncReadExt;
+                let mut got = [0u8; 33];
+                let read = tokio::time::timeout(std::time::Duration::from_secs(10), local_stream.read_exact(&mut got)).await;
+                if !matches!(read, Ok(Ok(_))) || !proxy_preamble_ok(&got, &token) {
+                    eprintln!("clay: a local connection without this app's token: dropped");
+                    return;
+                }
+            }
+            match link.open(false).await {
                 Ok(mut tunnel) => {
                     let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut tunnel).await;
                 }
-                Err(e) => {
-                    // A failed direct-tcpip open almost always means the SSH session/transport
-                    // itself is dead (network change, remote drop) rather than a one-off - and
-                    // this loop has no way to distinguish that from "session fine, remote Clay
-                    // port refused" anyway. Exit rather than keep accepting local connections
-                    // over a session that can't forward them: this is what makes
-                    // Process.isAlive() (Android's SshProxyManager.isRunning()) an honest signal
-                    // again, so the client's network-change/resume watchdog can detect this and
-                    // restart the tunnel instead of silently failing forever. See
-                    // MainActivity.restartSshTunnel() on the Android side.
+                // The SSH session/transport itself is dead (network change, remote drop):
+                // exit rather than keep accepting local connections over a session that
+                // can't forward them. This is what makes Process.isAlive() (Android's
+                // SshProxyManager.isRunning()) an honest signal, so the client's
+                // network-change/resume watchdog can detect this and restart the tunnel
+                // instead of silently failing forever. See MainActivity.restartSshTunnel().
+                Err(e) if link.session_closed().await => {
                     eprintln!("clay: failed to open SSH tunnel for a local connection: {} - SSH session appears dead, exiting so the client can restart it", render_ssh_error(&e));
                     std::process::exit(1);
                 }
+                // The session is fine but the server's Clay can't be reached right now (it is
+                // restarting): this connection fails, the next one tries again.
+                Err(e) => eprintln!("clay: couldn't reach Clay through SSH: {}", render_ssh_error(&e)),
             }
         });
     }
@@ -661,6 +857,25 @@ mod tests {
     use crate::persistence;
     #[cfg(not(feature = "ssh-transport"))]
     use crate::platform;
+
+    /// The Android proxy's lock: the mark and the app's token, compared whole.
+    #[test]
+    fn the_proxy_lets_in_only_the_apps_own_connections() {
+        let hex_token = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let token = proxy_token_from_hex(hex_token).unwrap();
+        assert!(proxy_token_from_hex("0011").is_none(), "not 32 bytes");
+        assert!(proxy_token_from_hex("zz").is_none());
+        let mut got = [0u8; 33];
+        got[0] = PROXY_PREAMBLE_MARK;
+        got[1..].copy_from_slice(&token);
+        assert!(proxy_preamble_ok(&got, &token));
+        let mut wrong = got;
+        wrong[32] ^= 1;
+        assert!(!proxy_preamble_ok(&wrong, &token));
+        let mut no_mark = got;
+        no_mark[0] = 0xC7;
+        assert!(!proxy_preamble_ok(&no_mark, &token), "a knock is not the app's preamble");
+    }
 
     #[test]
     fn test_parse_bare_host() {

@@ -273,6 +273,37 @@ MUD world passwords are separate: they go to the MUD exactly as the MUD's own co
 requires (unencrypted on a non-SSL world).
 
 
+# SSH Pipe: SSH logins without the Clay password
+
+**Web Settings → SSH Pipe** (off by default) lets anyone logged in to the server machine as
+the account running Clay use Clay without the Clay password. `clay --console --ssh
+host` and `clay --gui=host --ssh` (and the Android app's SSH mode, and the Termux WebView
+GUI's `--ssh`) then connect with nothing more than your SSH login. It works with the web
+server off and no Clay password set at all.
+
+How it stays safe:
+
+- Clay listens on a private socket (`~/.clay/sock/clay.sock` on Linux, macOS and Termux; a
+  named pipe on Windows, whose name is random and kept in `~/clay/sock/pipe-name`). Only
+  your own account can open it: the directory is closed to everyone else, the operating
+  system tells Clay which account connected, and any other account is refused (logged
+  as `PEER-REJECT` in `remote.log`).
+- An SSH client reaches it by running `~/.clay/sock/bridge` (written by Clay; it runs
+  `clay --ssh-bridge`) as you, through your SSH login. So your SSH key is the login.
+- Your account can already read `~/.clay`, including the key that decrypts the stored Clay
+  password, so the pipe gives nobody anything they could not already get.
+- Never for `clay_multi` or `clay_web`: every user of those servers shares one account.
+- The local ends of the GUIs' and the Android app's SSH tunnels are locked to that one
+  program (the native GUI has none; the WebView GUI's needs a per-run token in its URL,
+  the Android app's `--ssh-proxy` a per-start token before any bytes), so another account
+  or app on your computer or phone cannot ride the tunnel in.
+
+One thing to check: an `authorized_keys` entry with a forced command (`command="..."`)
+but without `restrict` or `no-port-forwarding` lets that key's holder ask for the SSH Pipe
+too (the bridge is an SSH exec). Mark such keys `restrict`, or leave the SSH Pipe off.
+To turn the pipe off for everyone at once, switch it off in Web Settings.
+
+
 # Shell worlds give remote clients a shell
 
 A world whose Type is **Shell** (see `docs/markdown/23-shell-worlds.md`) runs a terminal —

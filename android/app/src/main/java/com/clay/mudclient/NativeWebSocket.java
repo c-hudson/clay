@@ -98,10 +98,19 @@ public class NativeWebSocket {
 
     public void connect(String url, String authKey) {
         boolean useKnock = authKey != null && !authKey.isEmpty() && !knockUnsupported;
-        connectInternal(url, authKey, useKnock);
+        connectInternal(url, authKey, useKnock, null);
     }
 
-    private void connectInternal(String url, String authKey, boolean useKnock) {
+    /**
+     * Through this app's --ssh-proxy (SshProxyManager): every connection starts with the
+     * proxy's token, which it wants before forwarding anything - and never a knock, which
+     * the server's SSH Pipe wouldn't understand (and its loopback port doesn't need).
+     */
+    public void connectThroughSshProxy(String url, byte[] proxyToken) {
+        connectInternal(url, null, false, proxyToken);
+    }
+
+    private void connectInternal(String url, String authKey, boolean useKnock, byte[] proxyToken) {
         Log.d(TAG, "Connecting to: " + url + (useKnock ? " (with CLAY-KNOCK)" : ""));
 
         try {
@@ -126,7 +135,9 @@ public class NativeWebSocket {
                 .writeTimeout(10, TimeUnit.SECONDS)
                 .pingInterval(30, TimeUnit.SECONDS); // Keep connection alive
 
-            if (useKnock) {
+            if (proxyToken != null) {
+                builder.socketFactory(new PreambleSocketFactory(proxyToken));
+            } else if (useKnock) {
                 // OkHttp creates the raw socket via this factory and calls
                 // socket.connect(address, timeout) to establish the TCP
                 // connection BEFORE layering sslSocketFactory (wss) or writing
@@ -198,7 +209,7 @@ public class NativeWebSocket {
                         Log.w(TAG, "Knock rejected/unsupported, falling back without knock: " + t.getMessage());
                         knockUnsupported = true;
                         isConnected = false;
-                        connectInternal(url, authKey, false);
+                        connectInternal(url, authKey, false, null);
                         return;
                     }
 
@@ -326,6 +337,74 @@ public class NativeWebSocket {
      * socket it creates, so the CLAY-KNOCK v1 preamble runs as part of the
      * TCP connect step, before OkHttp layers TLS or writes the HTTP upgrade.
      */
+    /** Hands OkHttp a {@link PreambleSocket} for every raw socket (the --ssh-proxy's lock). */
+    private static class PreambleSocketFactory extends SocketFactory {
+        private final byte[] token;
+
+        PreambleSocketFactory(byte[] token) {
+            this.token = token;
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            return new PreambleSocket(token);
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            Socket s = new PreambleSocket(token);
+            s.connect(new java.net.InetSocketAddress(host, port));
+            return s;
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            Socket s = new PreambleSocket(token);
+            s.bind(new java.net.InetSocketAddress(localHost, localPort));
+            s.connect(new java.net.InetSocketAddress(host, port));
+            return s;
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            Socket s = new PreambleSocket(token);
+            s.connect(new java.net.InetSocketAddress(host, port));
+            return s;
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
+            Socket s = new PreambleSocket(token);
+            s.bind(new java.net.InetSocketAddress(localAddress, localPort));
+            s.connect(new java.net.InetSocketAddress(address, port));
+            return s;
+        }
+    }
+
+    /**
+     * A plain TCP socket that sends the --ssh-proxy's preamble right after connecting:
+     * 0xC5 (src/ssh.rs PROXY_PREAMBLE_MARK), then the proxy's 32-byte token. The proxy drops
+     * a connection without it; with it, everything after is the WebSocket's own bytes.
+     */
+    private static class PreambleSocket extends Socket {
+        private final byte[] token;
+
+        PreambleSocket(byte[] token) {
+            this.token = token;
+        }
+
+        @Override
+        public void connect(SocketAddress endpoint, int timeout) throws IOException {
+            super.connect(endpoint, timeout);
+            byte[] preamble = new byte[1 + token.length];
+            preamble[0] = (byte) 0xC5;
+            System.arraycopy(token, 0, preamble, 1, token.length);
+            OutputStream out = getOutputStream();
+            out.write(preamble);
+            out.flush();
+        }
+    }
+
     private static class KnockSocketFactory extends SocketFactory {
         private final String authKey;
 

@@ -812,10 +812,11 @@ enum ConnectTarget {
         fallback_url: Option<String>,
         remote: crate::util::RemoteAddr,
     },
+    /// Over SSH: the SSH Pipe when the server has it on (no Clay password), else the
+    /// server's Clay port (src/ssh.rs `SshLink`).
     #[cfg(feature = "ssh-transport")]
     Ssh {
-        target: crate::ssh::SshTarget,
-        session: crate::ssh::SshSession,
+        link: crate::ssh::SshLink,
     },
 }
 
@@ -844,13 +845,21 @@ struct SavedLogin {
     username: Option<String>,
     password_hash: String,
     auth_key: Option<String>,
+    /// Through the server's SSH Pipe, which needs no credential (src/sshpipe.rs).
+    peer: bool,
 }
 
 impl SavedLogin {
+    /// The SSH Pipe's login: nothing but the request itself.
+    fn peer() -> SavedLogin {
+        SavedLogin { username: None, password_hash: String::new(), auth_key: None, peer: true }
+    }
+
     /// The login answering `challenge`: the auth key's answer when there is one, else the
-    /// password's - neither ever sent as itself.
+    /// password's - neither ever sent as itself - or nothing through the SSH Pipe.
     fn auth_request(&self, challenge: &str) -> WsMessage {
         let (password_hash, auth_key) = match &self.auth_key {
+            _ if self.peer => (String::new(), None),
             Some(key) => (String::new(), Some(hash_with_challenge(key, challenge))),
             None => (hash_with_challenge(&self.password_hash, challenge), None),
         };
@@ -873,6 +882,16 @@ impl SavedLogin {
 }
 
 impl ConnectTarget {
+    /// Whether the connection runs through the server's SSH Pipe, where a login needs no
+    /// credential when the hello offers it (`ServerHello.peer_login`).
+    fn on_pipe(&self) -> bool {
+        match self {
+            ConnectTarget::Direct { .. } => false,
+            #[cfg(feature = "ssh-transport")]
+            ConnectTarget::Ssh { link } => link.route() == Some(crate::ssh::Route::Pipe),
+        }
+    }
+
     /// The WebSocket, over TLS (or plain `ws://` to this machine) or the SSH tunnel.
     /// `first`: the console's first connect, which may print progress (the TUI isn't up).
     async fn open(&mut self, first: bool) -> Result<(BoxedWsWrite, BoxedWsRead), ConnectError> {
@@ -913,27 +932,21 @@ impl ConnectTarget {
                 }
             }
             #[cfg(feature = "ssh-transport")]
-            ConnectTarget::Ssh { target, session } => {
+            ConnectTarget::Ssh { link } => {
                 // A new channel on the same SSH login. If the SSH connection itself is gone
                 // (a reconnect after a network drop), log in again without prompting: the
                 // agent or a key file, never a typed password.
-                let tunnel = match session.open_tunnel(target.clay_port).await {
-                    Ok(t) => t,
-                    Err(_) if !first => {
-                        let creds = crate::ssh::SshCredentials::desktop_default();
-                        *session = crate::ssh::establish_session(target, &creds, crate::ssh::AuthContext::NonInteractive)
-                            .await
-                            .map_err(|e| ConnectError::Failed(crate::ssh::render_ssh_error(&e)))?;
-                        session.open_tunnel(target.clay_port).await.map_err(|e| ConnectError::Failed(crate::ssh::render_ssh_error(&e)))?
-                    }
-                    Err(e) => return Err(ConnectError::Failed(crate::ssh::render_ssh_error(&e))),
-                };
+                let tunnel = link.open(!first).await.map_err(|e| ConnectError::Failed(crate::ssh::render_ssh_error(&e)))?;
                 // Plaintext ws:// inside the tunnel: SSH already encrypts everything, and
                 // the daemon's loopback listener (which is where this direct-tcpip channel
                 // lands) never presents a TLS cert - see src/ssh.rs's doc comment.
-                let ws_url = format!("ws://127.0.0.1:{}/", target.clay_port);
+                let ws_url = format!("ws://127.0.0.1:{}/", link.target().clay_port);
                 if first {
-                    println!("Connecting to {} (via SSH tunnel)...", ws_url);
+                    if tunnel.is_pipe() {
+                        println!("Connecting to Clay through its SSH Pipe...");
+                    } else {
+                        println!("Connecting to {} (via SSH tunnel)...", ws_url);
+                    }
                 }
                 match tokio_tungstenite::client_async(ws_url.as_str(), tunnel).await {
                     Ok((stream, _)) => {
@@ -999,12 +1012,12 @@ async fn reconnect_once(
     let result = async {
         let (mut write, mut read) = target.open(false).await?;
         let failed = |what: &str| ConnectError::Failed(what.to_string());
-        let (multiuser, challenge) = tokio::time::timeout(RECONNECT_STEP_TIMEOUT, async {
+        let (multiuser, challenge, peer_login) = tokio::time::timeout(RECONNECT_STEP_TIMEOUT, async {
             loop {
                 match read.next().await {
                     Some(Ok(Message::Text(text))) => {
-                        if let Ok(WsMessage::ServerHello { multiuser_mode, challenge }) = serde_json::from_str::<WsMessage>(&text) {
-                            return Ok((multiuser_mode, challenge));
+                        if let Ok(WsMessage::ServerHello { multiuser_mode, challenge, peer_login }) = serde_json::from_str::<WsMessage>(&text) {
+                            return Ok((multiuser_mode, challenge, peer_login));
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => return Err(failed("the connection closed before the login")),
@@ -1017,6 +1030,11 @@ async fn reconnect_once(
         .map_err(|_| failed("no answer from the server"))??;
         if multiuser && login.username.is_none() {
             return Err(ConnectError::Refused("the server now asks for a user name".to_string()));
+        }
+        // Logged in through the SSH Pipe: a server that now wants a password (the pipe
+        // switched off) is a refusal, not a prompt nobody is there to answer.
+        if login.peer && !(peer_login && target.on_pipe()) {
+            return Err(ConnectError::Refused("the server's SSH Pipe is off now; reconnect with the Clay password".to_string()));
         }
         let auth = login.auth_request(&challenge);
         let json = serde_json::to_string(&auth).map_err(|e| ConnectError::Failed(e.to_string()))?;
@@ -1190,7 +1208,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             println!("Establishing SSH tunnel to {}@{}:{}...", target.user, target.host, target.ssh_port);
             let creds = crate::ssh::SshCredentials::desktop_default();
             match crate::ssh::establish_session(&target, &creds, crate::ssh::AuthContext::InteractiveTerminal).await {
-                Ok(session) => ConnectTarget::Ssh { target, session },
+                Ok(session) => ConnectTarget::Ssh { link: crate::ssh::SshLink::new(target, creds, session) },
                 Err(e) => {
                     eprintln!("{}", crate::ssh::render_ssh_error(&e));
                     return Ok(());
@@ -1259,11 +1277,11 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
     let (mut ws_tx, mut ws_write_handle) = spawn_ws_writer(ws_write);
 
     // Wait for ServerHello to know if we're in multiuser mode and get challenge
-    let (multiuser_mode, server_challenge) = loop {
+    let (multiuser_mode, server_challenge, peer_login) = loop {
         match ws_read.next().await {
             Some(Ok(Message::Text(text))) => {
-                if let Ok(WsMessage::ServerHello { multiuser_mode: is_multiuser, challenge }) = serde_json::from_str::<WsMessage>(&text) {
-                    break (is_multiuser, challenge);
+                if let Ok(WsMessage::ServerHello { multiuser_mode: is_multiuser, challenge, peer_login }) = serde_json::from_str::<WsMessage>(&text) {
+                    break (is_multiuser, challenge, peer_login);
                 }
             }
             Some(Ok(Message::Close(_))) | None => {
@@ -1283,13 +1301,21 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
         #[cfg(feature = "ssh-transport")]
         ConnectTarget::Ssh { .. } => None,
     };
-    if let Some(login) = saved.filter(|l| (l.password().is_some() || l.auth_key().is_some()) && (!multiuser_mode || l.username().is_some())) {
-        let user = multiuser_mode.then(|| login.username().unwrap_or_default().to_string());
-        let kept = SavedLogin {
-            username: user.clone(),
-            password_hash: login.password().map(hash_password).unwrap_or_default(),
-            auth_key: login.auth_key().map(str::to_string),
-        };
+    // Through the server's SSH Pipe a login needs nothing at all (src/sshpipe.rs) - only
+    // on a channel this console opened as the pipe, whatever a hello elsewhere says.
+    let first_try = if peer_login && target.on_pipe() {
+        Some(SavedLogin::peer())
+    } else {
+        saved.filter(|l| (l.password().is_some() || l.auth_key().is_some()) && (!multiuser_mode || l.username().is_some()))
+            .map(|login| SavedLogin {
+                username: multiuser_mode.then(|| login.username().unwrap_or_default().to_string()),
+                password_hash: login.password().map(hash_password).unwrap_or_default(),
+                auth_key: login.auth_key().map(str::to_string),
+                peer: false,
+            })
+    };
+    if let Some(kept) = first_try {
+        let user = kept.username.clone();
         let _ = ws_tx.send(kept.auth_request(&server_challenge));
         let answer = tokio::time::timeout(RECONNECT_STEP_TIMEOUT, async {
             loop {
@@ -1311,7 +1337,8 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             }
             Ok(Some((false, error))) => {
                 let error = printable(&error);
-                println!("The login saved for this server was refused ({}); asking instead.", if error.is_empty() { "no reason given" } else { &error });
+                let which = if kept.peer { "The SSH Pipe's login" } else { "The login saved for this server" };
+                println!("{which} was refused ({}); asking instead.", if error.is_empty() { "no reason given" } else { &error });
             }
             Ok(None) => {
                 eprintln!("Connection closed during the login");
@@ -1386,7 +1413,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                                 let password_hash = hash_password(&password);
                                 password.clear();
                                 let challenge_hash = hash_with_challenge(&password_hash, &server_challenge);
-                                saved_login = Some(SavedLogin { username: username.clone(), password_hash, auth_key: None });
+                                saved_login = Some(SavedLogin { username: username.clone(), password_hash, auth_key: None, peer: false });
                                 // `resume` is empty: a reconnect gets the server's whole state
                                 // again (apply_initial_state replaces the mirrored worlds), so
                                 // there is no per-world state to resume from. Live gap recovery
@@ -1447,7 +1474,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             }
         }
     }
-    let saved_login = saved_login.unwrap_or(SavedLogin { username, password_hash: String::new(), auth_key: None });
+    let saved_login = saved_login.unwrap_or(SavedLogin { username, password_hash: String::new(), auth_key: None, peer: false });
 
     // Create App struct and set it up for remote client mode
     let mut app = App::new();
@@ -2686,6 +2713,8 @@ pub(crate) fn handle_remote_client_key(
                     icon_bar_profile: None,
                     // None where the server sent none: nothing of ours to send back.
                     update_newest: app.update_newest_known.then_some(app.settings.update_newest),
+                    // Web Settings' row, not this page's: unchanged.
+                    ssh_pipe: None,
                     // An older server ignores it; `color_offset_percent` above stays the shared
                     // one, as it was sent.
                     color_offset_profile: app.settings.console_color_offset.map(|percent| crate::websocket::InterfaceChoice {
@@ -2709,6 +2738,9 @@ pub(crate) fn handle_remote_client_key(
                     def.custom_data.insert("ws_cert_file".to_string(), settings.ws_cert_file);
                     def.custom_data.insert("ws_key_file".to_string(), settings.ws_key_file);
                     def.custom_data.insert("remote_initial_lines".to_string(), settings.remote_initial_lines.to_string());
+                    if let Some(on) = settings.ssh_pipe {
+                        def.custom_data.insert("ssh_pipe".to_string(), on.to_string());
+                    }
                     app.popup_manager.open(def);
                 } else {
                     apply_remote_web_settings(app, &settings, ws_tx);
@@ -3944,8 +3976,11 @@ pub(crate) fn apply_remote_web_settings(
         app.settings.websocket_key_file = String::new();
     }
     app.settings.remote_initial_lines = settings.remote_initial_lines.clamp(10, 5000) as u16;
+    if let Some(on) = settings.ssh_pipe {
+        app.settings.ssh_pipe = on;
+    }
 
-    send_global_settings(app, settings.ws_password.clone(), ws_tx);
+    send_global_settings_with(app, settings.ws_password.clone(), settings.ssh_pipe, ws_tx);
 }
 
 /// Send the daemon every global setting as this client holds it, with `ws_password`
@@ -3953,6 +3988,12 @@ pub(crate) fn apply_remote_web_settings(
 /// a drag of the separator bar - the SSH console keeps no settings.dat of its own, so a
 /// setting it changes is kept by the server it is attached to.
 pub(crate) fn send_global_settings(app: &mut App, ws_password: String, ws_tx: &tokio::sync::mpsc::UnboundedSender<crate::websocket::WsMessage>) {
+    send_global_settings_with(app, ws_password, None, ws_tx);
+}
+
+/// `send_global_settings`, with the SSH Pipe the Web Settings save chose (`None`:
+/// unchanged - it is sent only from where it is shown).
+fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Option<bool>, ws_tx: &tokio::sync::mpsc::UnboundedSender<crate::websocket::WsMessage>) {
 
     let _ = ws_tx.send(crate::websocket::WsMessage::UpdateGlobalSettings {
         more_mode_enabled: app.settings.more_mode_enabled,
@@ -4020,6 +4061,7 @@ pub(crate) fn send_global_settings(app: &mut App, ws_password: String, ws_tx: &t
         icon_bar_profile: None,
         update_newest: None,
         color_offset_profile: None,
+        ssh_pipe,
     });
 }
 pub(crate) fn handle_remote_filter_popup_key(app: &mut App, key: KeyEvent) {
@@ -4085,15 +4127,23 @@ mod tests {
     /// answer when there is one (never the key), else the password's.
     #[test]
     fn a_saved_login_answers_the_challenge_with_its_key_first() {
-        let key = SavedLogin { username: None, password_hash: hash_password("pw"), auth_key: Some("the-key".into()) };
+        let key = SavedLogin { username: None, password_hash: hash_password("pw"), auth_key: Some("the-key".into()), peer: false };
         let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, .. } = key.auth_request("c1") else { panic!() };
         assert_eq!(auth_key.as_deref(), Some(hash_with_challenge("the-key", "c1").as_str()));
         assert!(password_hash.is_empty() && challenge_response);
-        let pw = SavedLogin { username: Some("alice".into()), password_hash: hash_password("pw"), auth_key: None };
+        let pw = SavedLogin { username: Some("alice".into()), password_hash: hash_password("pw"), auth_key: None, peer: false };
         let WsMessage::AuthRequest { password_hash, auth_key, username, .. } = pw.auth_request("c2") else { panic!() };
         assert_eq!(password_hash, hash_with_challenge(&hash_password("pw"), "c2"));
         assert!(auth_key.is_none());
         assert_eq!(username.as_deref(), Some("alice"));
+    }
+
+    /// Through the SSH Pipe the login is the request alone: no password, no key - it is
+    /// sent only where the hello offered it on a pipe channel (`ConnectTarget::on_pipe`).
+    #[test]
+    fn the_ssh_pipes_login_carries_no_credential() {
+        let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, .. } = SavedLogin::peer().auth_request("c3") else { panic!() };
+        assert!(password_hash.is_empty() && auth_key.is_none() && challenge_response);
     }
 
     /// A minimal `App` with `connected.len()` worlds named `w0`, `w1`, ... whose

@@ -199,6 +199,9 @@ pub struct Policy {
     /// GMCP is accepted from the game (`TelnetConfig::gmcp_enabled`) and a client may toggle
     /// or send it. A clay_web visitor's game gets `DONT GMCP` (user ruling 2026-11-11).
     pub gmcp: bool,
+    /// The SSH Pipe may run (src/sshpipe.rs): a way in for the account running this Clay.
+    /// Never for an instance - every user and visitor of a server shares its one account.
+    pub ssh_pipe: bool,
 }
 
 impl Policy {
@@ -218,6 +221,7 @@ impl Policy {
         auto_connect_on_login: false,
         pictures: true,
         gmcp: true,
+        ssh_pipe: true,
     };
 
     /// A `clay_multi` user: a full Clay minus the server's files, processes, sound and
@@ -238,6 +242,7 @@ impl Policy {
             auto_connect_on_login: false,
             pictures: true,
             gmcp: true,
+            ssh_pipe: false,
         }
     }
 
@@ -258,6 +263,7 @@ impl Policy {
             auto_connect_on_login: true,
             pictures: false,
             gmcp: false,
+            ssh_pipe: false,
         }
     }
 

@@ -1264,6 +1264,15 @@
                                         <input type="text" id="web-custom-port" autocomplete="off" class="web-input">
                                     </div>
                                 </div>
+                                <div class="setting-row" id="web-ssh-pipe-row" style="display: none;">
+                                    <span class="setting-label" title="On lets anyone logged in to this machine as this account (for example over SSH) use Clay without the Clay password: clay --console --ssh and --gui --ssh then just connect. Other accounts are refused. It works with the web server disabled, and is off by default.">SSH Pipe</span>
+                                    <div class="setting-value">
+                                        <select id="web-ssh-pipe-select" class="form-select">
+                                            <option value="off">Off</option>
+                                            <option value="on">On</option>
+                                        </select>
+                                    </div>
+                                </div>
                                 <div class="setting-row">
                                     <span class="setting-label" title="Stealth path prefix for the web UI: the UI is served only at /<path>/ and every other path is silently dropped for non-localhost connections. Default &quot;clay&quot;. Empty = legacy mode (UI at &quot;/&quot;, visible to scanners). Localhost always works at both.">Web Path</span>
                                     <div class="setting-value">
