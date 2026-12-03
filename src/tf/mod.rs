@@ -1739,7 +1739,7 @@ impl TfEngine {
             if line.is_empty() {
                 return Vec::new();
             }
-            return vec![effects::TfEffect::Send { text: line.to_string(), world: None, no_eol: false }];
+            return vec![effects::TfEffect::Send { text: line.to_string(), world: None, no_eol: false, telnet: false }];
         }
         let result = parser::execute_command_substituted(self, line);
         let mut out = Vec::new();

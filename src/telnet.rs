@@ -104,6 +104,10 @@ const MAX_MSP_TRIGGER_HOLDBACK: usize = 1024;
 pub enum WriteCommand {
     Text(String),     // Regular command (will add \r\n)
     Raw(Vec<u8>),     // Raw bytes (for telnet responses and NOP)
+    /// A line from TF's `/send` or `send()`: `script_send_bytes` - the telnet commands a
+    /// script wrote into it go out as they are, the rest as `Text` does; `eol` adds the
+    /// `\r\n` (`/send -n` leaves it off). A chat world is sent `script_send_text`.
+    Script { text: String, eol: bool },
     Shutdown,         // Close the connection gracefully
     /// Switch the writer's active `Encoding` for every subsequent `Text`
     /// command (plan Job 13, Phase 4 / 4.4, finding 7). Sent in-band through
@@ -513,6 +517,113 @@ pub(crate) fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
             out.push(TELNET_IAC); // Escape 0xFF as 0xFF 0xFF
         }
     }
+}
+
+/// One piece of a line from TF's `/send` or `send()`: text, or a telnet command written
+/// into it (`script_pieces`).
+enum ScriptPiece<'a> {
+    Text(&'a str),
+    Command(Vec<u8>),
+}
+
+/// Split a line from TF's `/send` or `send()` into its text and the telnet commands a
+/// script wrote into it as `char(255)` and the command's byte (user report 2026-12-03:
+/// `/eval /send -n $[strcat(char(255), char(246))]`, IAC AYT). TinyFugue's lines are
+/// bytes, sent as they are, so that is how a TF script writes a telnet command; Clay's
+/// are characters, so here a U+00FF followed by a command is that command, and nothing
+/// else in the line changes meaning. A command is IAC (U+00FF) and:
+/// - IAC (a data 255, already escaped), or EOR, SE .. GA (239-249);
+/// - WILL, WONT, DO or DONT (251-254) and an option (U+0000-U+00FF);
+/// - SB (250), an option, a payload and IAC SE, all in the same line: each character its
+///   byte (one above U+00FF its UTF-8), the payload's own IAC IAC left as written.
+///
+/// A U+00FF that starts none of these is text, as it is everywhere else.
+fn script_pieces(text: &str) -> Vec<ScriptPiece<'_>> {
+    let mut pieces = Vec::new();
+    let mut text_from = 0;
+    let mut at = 0;
+    while let Some(off) = text[at..].find('\u{FF}') {
+        let start = at + off;
+        match telnet_command_at(&text[start..]) {
+            Some((bytes, len)) => {
+                if text_from < start {
+                    pieces.push(ScriptPiece::Text(&text[text_from..start]));
+                }
+                pieces.push(ScriptPiece::Command(bytes));
+                at = start + len;
+                text_from = at;
+            }
+            None => at = start + '\u{FF}'.len_utf8(),
+        }
+    }
+    if text_from < text.len() {
+        pieces.push(ScriptPiece::Text(&text[text_from..]));
+    }
+    pieces
+}
+
+/// The telnet command `rest` starts with (it starts with U+00FF), and how many of its
+/// bytes the command took: `script_pieces`' grammar.
+fn telnet_command_at(rest: &str) -> Option<(Vec<u8>, usize)> {
+    let byte = |c: char| u8::try_from(u32::from(c)).ok();
+    let mut chars = rest.chars();
+    if chars.next()? != '\u{FF}' {
+        return None;
+    }
+    let verb = byte(chars.next()?)?;
+    let mut out = vec![TELNET_IAC, verb];
+    match verb {
+        TELNET_IAC | TELNET_EOR..=TELNET_GA => {}
+        TELNET_WILL..=TELNET_DONT => out.push(byte(chars.next()?)?),
+        TELNET_SB => {
+            out.push(byte(chars.next()?)?);
+            let mut after_iac = false;
+            loop {
+                let c = chars.next()?;
+                match byte(c) {
+                    Some(b) => out.push(b),
+                    None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                }
+                if after_iac && c == char::from(TELNET_SE) {
+                    break;
+                }
+                // IAC IAC is a data 255: the second IAC starts nothing.
+                after_iac = c == '\u{FF}' && !after_iac;
+            }
+        }
+        _ => return None,
+    }
+    Some((out, rest.len() - chars.as_str().len()))
+}
+
+/// What a line from TF's `/send` or `send()` puts on the wire: its text in `encoding`
+/// and IAC-escaped, as a typed line's is, the telnet commands written into it as they
+/// are (`script_pieces`), and `\r\n` when `eol` (`/send -n` leaves it off).
+pub(crate) fn script_send_bytes(text: &str, encoding: crate::encoding::Encoding, eol: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 2);
+    for piece in script_pieces(text) {
+        match piece {
+            ScriptPiece::Text(t) => push_escaped(&mut out, &encoding.encode(t)),
+            ScriptPiece::Command(bytes) => out.extend_from_slice(&bytes),
+        }
+    }
+    if eol {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// A line from TF's `/send` or `send()` without the telnet commands written into it:
+/// what is recorded (`/recall -i`, the log, `%secho`) and what a chat world is sent.
+pub(crate) fn script_send_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\u{FF}') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let pieces = script_pieces(text);
+    std::borrow::Cow::Owned(pieces.iter().filter_map(|p| match p {
+        ScriptPiece::Text(t) => Some(*t),
+        ScriptPiece::Command(_) => None,
+    }).collect())
 }
 
 /// Undo telnet byte-stuffing (RFC 854) in a subnegotiation *payload*: every
@@ -3140,6 +3251,53 @@ mod tests {
     // ==================================================================
     // Step 0.2 — outbound IAC escaping (finding 6)
     // ==================================================================
+
+    /// A line from TF's /send: `char(255)` and a command's byte is that telnet command,
+    /// sent as it is (real tf sends a line's bytes as they are); everything else is text,
+    /// in the world's encoding and IAC-escaped, as a typed line is.
+    #[test]
+    fn script_send_bytes_sends_a_written_telnet_command_as_it_is() {
+        use crate::encoding::Encoding::{Latin1, Utf8};
+        let c = |n: u8| char::from(n);
+        let line = |parts: &[&str]| parts.concat();
+        // The user's report: IAC AYT, with no end-of-line.
+        assert_eq!(script_send_bytes("\u{FF}\u{F6}", Utf8, false), [0xFF, 0xF6]);
+        assert_eq!(script_send_bytes("\u{FF}\u{F6}", Latin1, false), [0xFF, 0xF6]);
+        // Text around it, and the end-of-line.
+        assert_eq!(script_send_bytes("a\u{FF}\u{F1}b", Utf8, true), [b'a', 0xFF, 0xF1, b'b', b'\r', b'\n']);
+        // EOR and GA, the prompt markers; IAC IAC, a data 255 as TF writes it.
+        assert_eq!(script_send_bytes("\u{FF}\u{EF}\u{FF}\u{F9}", Utf8, false), [0xFF, 0xEF, 0xFF, 0xF9]);
+        assert_eq!(script_send_bytes("\u{FF}\u{FF}", Utf8, false), [0xFF, 0xFF]);
+        // WILL/WONT/DO/DONT take an option.
+        assert_eq!(script_send_bytes(&line(&["\u{FF}", &c(TELNET_DO).to_string(), &c(TELNET_OPT_GMCP).to_string()]), Utf8, false),
+            [TELNET_IAC, TELNET_DO, TELNET_OPT_GMCP]);
+        // SB runs to IAC SE, each character its byte; its own IAC IAC stays as written.
+        let sb = line(&["\u{FF}\u{FA}", &c(TELNET_OPT_GMCP).to_string(), "Core.Hello \u{FF}\u{FF}x\u{FF}\u{F0}!"]);
+        let mut want = vec![TELNET_IAC, TELNET_SB, TELNET_OPT_GMCP];
+        want.extend_from_slice(b"Core.Hello ");
+        want.extend_from_slice(&[0xFF, 0xFF, b'x', TELNET_IAC, TELNET_SE, b'!']);
+        assert_eq!(script_send_bytes(&sb, Utf8, false), want);
+
+        // A U+00FF that starts no command is text, as anywhere else: UTF-8, or Latin-1's
+        // 0xFF escaped.
+        assert_eq!(script_send_bytes("\u{FF}", Utf8, false), [0xC3, 0xBF]);
+        assert_eq!(script_send_bytes("\u{FF}a", Latin1, false), [0xFF, 0xFF, b'a']);
+        assert_eq!(script_send_bytes("\u{FF}\u{FB}", Utf8, false), [0xC3, 0xBF, 0xC3, 0xBB], "WILL with no option");
+        assert_eq!(script_send_bytes("\u{FF}\u{FA}\u{C9}x", Utf8, false), [0xC3, 0xBF, 0xC3, 0xBA, 0xC3, 0x89, b'x'],
+            "SB with no IAC SE");
+        assert_eq!(script_send_bytes("\u{FF}\u{FB}\u{2502}", Utf8, false), [0xC3, 0xBF, 0xC3, 0xBB, 0xE2, 0x94, 0x82],
+            "an option above U+00FF");
+        // Text is encoded: `/send -n` used to send UTF-8 whatever the world spoke.
+        assert_eq!(script_send_bytes("caf\u{E9}", Latin1, false), [b'c', b'a', b'f', 0xE9]);
+        assert_eq!(script_send_bytes("caf\u{E9}", Utf8, false), [b'c', b'a', b'f', 0xC3, 0xA9]);
+        assert_eq!(script_send_bytes("", Utf8, true), [b'\r', b'\n']);
+
+        // What is recorded: the line without its commands.
+        assert_eq!(script_send_text("a\u{FF}\u{F6}b"), "ab");
+        assert_eq!(script_send_text("\u{FF}\u{F6}"), "");
+        assert_eq!(script_send_text("\u{FF}a"), "\u{FF}a");
+        assert!(matches!(script_send_text("look"), std::borrow::Cow::Borrowed("look")));
+    }
 
     #[test]
     fn test_push_escaped_doubles_iac_only() {

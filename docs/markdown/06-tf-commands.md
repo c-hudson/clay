@@ -56,12 +56,21 @@ is bold green), `h` for `%hiliteattr`; inline `@{...}` codes add up until `@{n}`
 `/echo -ag` keeps the line in the history without showing it.
 
 ### /send
-Send text to the MUD, bypassing macro/alias expansion.
+Send text to the MUD, bypassing macro/alias expansion. `-n` sends it without an
+end-of-line.
 
 ```
 /send look
 /send -w MyMUD say hello    Send to a specific world
+/eval /send -n $[strcat(char(255), char(246))]    Send IAC AYT
 ```
+
+A telnet command written into the text as `char(255)` and the command's byte goes to
+the MUD as that command, as it does in TinyFugue: a two-byte command such as NOP, GA
+or AYT (or IAC again, a 255 data byte); WILL, WONT, DO or DONT and an option; SB, an
+option, its data and IAC SE. The rest of the line is sent the way typed text is, in the
+world's encoding. The same goes for the `send()` function, whose flags `u`, `0` or `f`
+leave off the end-of-line.
 
 ### /beep
 Ring the terminal bell.

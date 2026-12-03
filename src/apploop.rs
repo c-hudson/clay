@@ -241,6 +241,9 @@ pub(crate) async fn prepare_app(opts: SetupOptions) -> io::Result<Prepared> {
     if signals {
         crate::spawn_tf_signal_handlers(&event_tx);
     }
+    // Windows and Android have no such signals.
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let _ = signals;
 
     // Reconstruct connections from saved fds if in reload/crash mode
     #[cfg(any(unix, windows))]
@@ -735,7 +738,7 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                             app.current_world_index = saved_current_world;
                         }
                     }
-                    AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
+                    AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ReleaseHeldBlanks(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
                     AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                         app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                     }
@@ -1076,6 +1079,8 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                 // Timed-prompt inference: promote any WorldType::MudTimedPrompt world
                 // whose parked partial has waited past prompt_wait_ms.
                 app.promote_due_timed_prompts(now);
+                // Blank lines held for a match that didn't come go out now.
+                app.release_due_held_blanks(now);
                 // Re-arm: check again in 150ms if any world still needs it
                 let any_pending = app.worlds.iter().any(|w| w.fansi_detect_until.is_some());
                 if any_pending {

@@ -484,9 +484,14 @@ impl App {
             TfEffect::Error { msg, at: None } => {
                 self.emit_tf_error(world_idx, &msg, ctx.daemon_mode);
             }
-            TfEffect::Send { text, world, no_eol: _ } => {
+            TfEffect::Send { text, world, no_eol, telnet } => {
                 let idx = self.tf_world_or(&world, world_idx);
-                if self.send_to_world(idx, text) {
+                let sent = if telnet || no_eol {
+                    self.send_script_to_world(idx, text, !no_eol)
+                } else {
+                    self.send_to_world(idx, text)
+                };
+                if sent {
                     self.worlds[idx].last_send_time = Some(std::time::Instant::now());
                     if ctx.typed_at_console {
                         self.worlds[idx].last_user_command_time = Some(std::time::Instant::now());

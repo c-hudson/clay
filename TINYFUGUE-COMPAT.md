@@ -350,6 +350,16 @@ From the drop-in work (user rulings, or what Clay's design allows):
   Clay's only when you switch away.
 - `/recordline -i` adds to the console's Up/Down history only; the web, desktop and
   Android clients keep their own input histories.
+- TF sends a line's bytes as they are; Clay's text is characters, sent in the world's
+  encoding with a 255 byte doubled (RFC 854). So that a script can still write a telnet
+  command (user report 2026-12-03: `/eval /send -n $[strcat(char(255), char(246))]`,
+  IAC AYT), `/send` and `send()` send a U+00FF followed by a command's byte as that
+  command (`telnet::script_send_bytes`: IAC, EOR and SE..GA; WILL..DONT and an option;
+  SB to IAC SE), and nothing else in the line changes meaning. A typed line or a
+  macro's bare text line does not do this. Real tf turns `char(255)` into 127 in a
+  UTF-8 or C locale (it keeps only characters printable in the locale), so there the
+  same line sends `7F 76`; in a Latin-1 locale it sends `FF F6`, which is what Clay
+  sends everywhere. `/send -n` used to send the text's UTF-8 whatever the world spoke.
 - `/dc` really closes the connection now - it used to leave the socket open, so the
   server's text kept arriving in a world shown as disconnected.
 - A TLS server that closes without close_notify is reported as an ordinary close

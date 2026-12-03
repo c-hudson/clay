@@ -30,8 +30,10 @@ pub enum TfEffect {
     /// or `<file>, lines A-B` for a command continued over several lines); such an error
     /// prints TF-style, `% <at>: <msg>`.
     Error { msg: String, at: Option<String> },
-    /// A line for a MUD. `world` None means the world the command ran for.
-    Send { text: String, world: Option<String>, no_eol: bool },
+    /// A line for a MUD. `world` None means the world the command ran for. `telnet`: it
+    /// came from `/send` or `send()`, so a telnet command written into it as `char(255)`
+    /// and the command's byte goes out as that command (`telnet::script_send_bytes`).
+    Send { text: String, world: Option<String>, no_eol: bool, telnet: bool },
     /// A command only Clay can run (`/addworld`, `/world`, `/log`, `/dc`, ...). `at`: as
     /// for `Error`, so a command Clay doesn't know either can say where it was.
     Clay { cmd: String, at: Option<String> },
@@ -160,7 +162,7 @@ pub fn push_result_effects(result: TfCommandResult, out: &mut Vec<TfEffect>) {
                 out.push(TfEffect::error(e));
             }
         }
-        TfCommandResult::SendToMud(text) => out.push(TfEffect::Send { text, world: None, no_eol: false }),
+        TfCommandResult::SendToMud(text) => out.push(TfEffect::Send { text, world: None, no_eol: false, telnet: false }),
         TfCommandResult::ClayCommand(cmd) => out.push(TfEffect::clay(cmd)),
         TfCommandResult::Recall(opts) => out.push(TfEffect::Recall(opts)),
         TfCommandResult::RepeatProcess(p) => out.push(TfEffect::StartProcess(p)),
@@ -194,7 +196,7 @@ pub fn effects_to_result(effects: Vec<TfEffect>) -> TfCommandResult {
         return match effect {
             // A located error or command stays an effect: folded, it would lose its place.
             TfEffect::Error { msg, at: None } => TfCommandResult::Error(msg),
-            TfEffect::Send { text, world: None, no_eol: false } => TfCommandResult::SendToMud(text),
+            TfEffect::Send { text, world: None, no_eol: false, telnet: false } => TfCommandResult::SendToMud(text),
             TfEffect::Clay { cmd, at: None } => TfCommandResult::ClayCommand(cmd),
             TfEffect::Recall(opts) => TfCommandResult::Recall(opts),
             TfEffect::StartProcess(p) => TfCommandResult::RepeatProcess(p),

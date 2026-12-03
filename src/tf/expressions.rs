@@ -2692,7 +2692,8 @@ impl<'a> Evaluator<'a> {
             }
 
             // send(s [,world [,flags]]) - function form of /send
-            // flags: 0 or "off" = don't append EOL
+            // flags (/help send): letters; "u" sends without the end-of-line, and "0" and
+            // "f" are the same ("off" has an f). "h" (SEND hooks) is not done here.
             // Returns 1 on success
             "send" => {
                 if args.is_empty() {
@@ -2707,11 +2708,11 @@ impl<'a> Evaluator<'a> {
                 };
                 let no_eol = if args.len() > 2 {
                     let f = self.eval(&args[2])?.to_string_value();
-                    f == "0" || f.eq_ignore_ascii_case("off")
+                    f.chars().any(|c| matches!(c.to_ascii_lowercase(), 'u' | '0' | 'f'))
                 } else {
                     false
                 };
-                self.engine.emit(super::effects::TfEffect::Send { text, world, no_eol });
+                self.engine.emit(super::effects::TfEffect::Send { text, world, no_eol, telnet: true });
                 Ok(TfValue::Integer(1))
             }
 

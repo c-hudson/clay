@@ -122,6 +122,16 @@ pub fn spawn_telnet_writer(
                     }
                     let _ = write_half.flush().await;
                 }
+                WriteCommand::Script { text, eol } => {
+                    let bytes = crate::telnet::script_send_bytes(&text, encoding, eol);
+                    if write_half.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                    if let Some(d) = &diag {
+                        d.add_out(bytes.len());
+                    }
+                    let _ = write_half.flush().await;
+                }
                 WriteCommand::Raw(raw) => {
                     // Already a complete, correctly-escaped wire payload
                     // (telnet negotiation, GMCP/MSDP/CHARSET/NAWS
@@ -300,6 +310,17 @@ mod tests {
     // complete wire payload built by one of the telnet.rs builders, which
     // already escaped whatever needed it).
     // ==================================================================
+
+    /// A /send line: its telnet command as it is, its text in the writer's encoding, and
+    /// no end-of-line for `/send -n`.
+    #[tokio::test]
+    async fn writer_script_command_sends_a_written_telnet_command() {
+        let (cmd_tx, mut server) = spawn(Encoding::Latin1);
+        cmd_tx.send(WriteCommand::Script { text: "\u{FF}\u{F6}".to_string(), eol: false }).await.unwrap();
+        cmd_tx.send(WriteCommand::Script { text: "caf\u{E9}".to_string(), eol: true }).await.unwrap();
+        assert_eq!(read_n(&mut server, 2).await, vec![0xFF, 0xF6]);
+        assert_eq!(read_n(&mut server, 6).await, vec![b'c', b'a', b'f', 0xE9, b'\r', b'\n']);
+    }
 
     #[tokio::test]
     async fn writer_raw_command_bypasses_encoding_and_escaping() {

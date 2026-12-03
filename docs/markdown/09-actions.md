@@ -48,9 +48,12 @@ Press `A` to add a new action:
 | Name | Action name (also used for manual invocation) |
 | World | Restrict to specific world (empty = all worlds) |
 | Match Type | Regexp or Wildcard |
-| Pattern | Trigger pattern (empty = manual-only) |
+| Pattern | Trigger patterns, any of which fires the action (none = manual-only). The list scrolls when there are more than fit |
 | Command | Commands to execute (multiline, semicolon-separated) |
 | Enabled | Whether the action is active |
+| Startup | Run the command when Clay starts or reloads |
+| GUI Menu Shortcut | Show the action as a tile in the GUI and web icon bar |
+| Suppress Blanks | Also hide up to 3 blank lines just before and after a matched line (see below) |
 
 ## Match Types
 
@@ -152,6 +155,29 @@ Command: /gag
 - Gagged lines are still stored (visible with F2/Show tags)
 - What you type is kept too, for `/recall -i` and the log, but F2 never shows it
 - Useful for filtering spam while preserving history
+
+### Suppress Blanks
+
+A game often pads a message with blank lines, so gagging the message leaves the empty
+space behind. With **Suppress Blanks** on, an action also hides up to 3 blank lines
+just before and up to 3 just after each line it matches. Either run stops at the first
+line with visible text, and a line holding only colour codes counts as blank. Like
+`/gag`, the blank lines are hidden, not thrown away: F2 still shows them.
+
+The blank line before a message can arrive a moment before the message itself. So
+while an action with Suppress Blanks applies to a world, a blank line at the very end of
+that world's output waits up to a second for the next text. If a matched line follows,
+the blank line is hidden with it; if not, it is shown as usual.
+
+```
+Name: backup_notice
+World: mymud
+Match Type: Wildcard
+Pattern: -*> Starting Daily Backup*
+Pattern: -*> Daily Backups*
+Command: /gag
+Suppress Blanks: on
+```
 
 ### Combined Gag and Command
 

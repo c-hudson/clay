@@ -1442,6 +1442,14 @@ fn cmd_send(_engine: &TfEngine, args: &str) -> TfCommandResult {
     let is_flag = first_token == "-W" || first_token == "-n" || first_token == "-h"
         || first_token.starts_with("-w") || first_token.starts_with("-T");
     if !is_flag {
+        // A telnet command written into the line (char(255) and its byte) goes out as that
+        // command (telnet::script_send_bytes); a line with no U+00FF is sent the same
+        // either way, so it keeps the plain SendToMud shape.
+        if trimmed.contains('\u{FF}') {
+            return TfCommandResult::Effects(vec![super::effects::TfEffect::Send {
+                text: trimmed.to_string(), world: None, no_eol: false, telnet: true,
+            }]);
+        }
         return TfCommandResult::SendToMud(trimmed.to_string());
     }
 
@@ -1969,7 +1977,7 @@ fn cmd_help(engine: &TfEngine, args: &str) -> TfCommandResult {
                 "/export variable\n\nMakes a global variable an environment variable,\navailable to /sh and /quote commands.\nLocal variables may not be exported.\n\nSee also: /setenv".to_string()
             )),
             "send" => TfCommandResult::Success(Some(
-                "/send [-W] [-T<type>] [-w[<world>]] [-n] [-h] text\n\nSend text to a world (or several), bypassing macro/alias expansion.\n\nOptions:\n  -W          Send to every connected world\n  -T<type>    Send to every connected world whose type matches <type>\n  -w<world>   Send to <world> (attached, no space; bare -w means the current world)\n  -n          Do not append an end-of-line marker\n  -h          Fire the SEND hook first (by default /send does not run hooks)\n\nExamples:\n  /send say Hello everyone!\n  /send -wOtherMUD look\n  /send -W quit\n  /send -Tmud who".to_string()
+                "/send [-W] [-T<type>] [-w[<world>]] [-n] [-h] text\n\nSend text to a world (or several), bypassing macro/alias expansion.\n\nOptions:\n  -W          Send to every connected world\n  -T<type>    Send to every connected world whose type matches <type>\n  -w<world>   Send to <world> (attached, no space; bare -w means the current world)\n  -n          Do not append an end-of-line marker\n  -h          Fire the SEND hook first (by default /send does not run hooks)\n\nA telnet command written into the text as char(255) and the command's\nbyte goes out as that command; the rest is sent as typed text is.\n\nExamples:\n  /send say Hello everyone!\n  /send -wOtherMUD look\n  /send -W quit\n  /send -Tmud who\n  /eval /send -n $[strcat(char(255), char(246))]   (IAC AYT)".to_string()
             )),
             "def" => TfCommandResult::Success(Some(
                 r#"/def [options] name = body

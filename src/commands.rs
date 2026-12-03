@@ -1882,13 +1882,11 @@ pub(crate) fn execute_send_command(
     message_world_idx: usize,
     is_daemon_mode: bool,
 ) {
-    let make_write_cmd = |t: &str| -> WriteCommand {
-        if no_newline {
-            WriteCommand::Raw(t.as_bytes().to_vec())
-        } else {
-            WriteCommand::Text(t.to_string())
-        }
-    };
+    // The world's encoding, IAC-escaped, with any telnet command a script wrote into the
+    // line (char(255) and its byte) sent as that command (telnet::script_send_bytes); -n
+    // leaves off the end-of-line. What is recorded is the line without its commands.
+    let make_write_cmd = |t: &str| WriteCommand::Script { text: t.to_string(), eol: !no_newline };
+    let recorded = crate::telnet::script_send_text(text);
 
     let targets: Vec<usize> = if all_worlds {
         // Every connected world but a hidden shell world (World::is_hidden).
@@ -1959,11 +1957,11 @@ pub(crate) fn execute_send_command(
         if let Some(tx) = &app.worlds[idx].command_tx {
             if tx.try_send(make_write_cmd(text)).is_ok() {
                 app.worlds[idx].last_send_time = Some(std::time::Instant::now());
-                // Capture directly (not send_to_world: that always frames a
-                // WriteCommand::Text, but -n/no_newline above sends Raw bytes instead) -
-                // /send is the single shared implementation for all three interfaces, so
-                // this one call covers typed AND trigger-issued /send alike.
-                app.capture_sent_line(idx, text);
+                // Capture directly (not send_to_world: that frames a WriteCommand::Text,
+                // and this is a Script line) - /send is the single shared implementation
+                // for all three interfaces, so this one call covers typed AND
+                // trigger-issued /send alike.
+                app.capture_sent_line(idx, &recorded);
                 sent_count += 1;
             }
         }

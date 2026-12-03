@@ -469,59 +469,67 @@ impl ActionsView {
             }))
             .child(k.header("action-editor-close", title, cx.listener(|this, _, w, cx| this.close_editor(w, cx))))
             .child(
+                // A block scroller around a column, never a flex column that scrolls: a card
+                // clips (`overflow_hidden`), which lets a flex item shrink below its content,
+                // so the cards squeezed into the window and cut off the patterns instead of
+                // overflowing - there was never anything to scroll (user report 2026-12-03,
+                // nine patterns). Settings and Edit World are built the same way.
                 div()
                     .id("action-editor-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .pr(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    // Two cards: what the action matches, then how it behaves.
                     .child(
-                        k.card()
+                        div()
                             .flex()
                             .flex_col()
-                            .gap(px(8.0))
-                            .child(row("Name:", k.input(&ed.name).font_family(mono.clone()).into_any_element()))
-                            .child(row("World:", k.input(&ed.world).font_family(mono.clone()).into_any_element()))
-                            .child(row("Match Type:", select(&ed.match_type)))
+                            .gap(px(10.0))
+                            // Two cards: what the action matches, then how it behaves.
                             .child(
-                                div()
+                                k.card()
                                     .flex()
-                                    .items_start()
-                                    .gap(px(10.0))
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(row("Name:", k.input(&ed.name).font_family(mono.clone()).into_any_element()))
+                                    .child(row("World:", k.input(&ed.world).font_family(mono.clone()).into_any_element()))
+                                    .child(row("Match Type:", select(&ed.match_type)))
                                     .child(
                                         div()
-                                            .w(px(90.0))
-                                            .flex_shrink_0()
-                                            .text_right()
-                                            .text_color(t.fg2)
-                                            .child("Patterns:")
-                                            .child(div().text_size(px(11.0)).opacity(0.7).child("(any match fires; first supplies $1..$9)")),
-                                    )
-                                    .child(patterns),
-                            ),
-                    )
-                    .child(
-                        k.card()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(row("Enabled:", select(&ed.enabled)))
-                            .child(row("Startup:", select(&ed.startup)))
-                            .child(row("GUI Menu Shortcut:", select(&ed.shortcut)))
-                            .child(row("Suppress Blanks:", select(&ed.blanks)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(10.0))
-                                    .child(label("Command:"))
-                                    .child(Textarea::new(&ed.command).w(px(350.0)).bg(k.field_bg).text_color(t.fg).font_family(k.fonts.primary.clone()).text_size(px(13.0))),
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .w(px(90.0))
+                                                    .flex_shrink_0()
+                                                    .text_right()
+                                                    .text_color(t.fg2)
+                                                    .child("Patterns:")
+                                                    .child(div().text_size(px(11.0)).opacity(0.7).child("(any match fires; first supplies $1..$9)")),
+                                            )
+                                            .child(patterns),
+                                    ),
                             )
-                            .child(k.error(ed.error.as_deref())),
+                            .child(
+                                k.card()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(row("Enabled:", select(&ed.enabled)))
+                                    .child(row("Startup:", select(&ed.startup)))
+                                    .child(row("GUI Menu Shortcut:", select(&ed.shortcut)))
+                                    .child(row("Suppress Blanks:", select(&ed.blanks)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(10.0))
+                                            .child(label("Command:"))
+                                            .child(Textarea::new(&ed.command).w(px(350.0)).bg(k.field_bg).text_color(t.fg).font_family(k.fonts.primary.clone()).text_size(px(13.0))),
+                                    )
+                                    .child(k.error(ed.error.as_deref())),
+                            ),
                     ),
             )
             .child(

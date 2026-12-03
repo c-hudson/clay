@@ -310,14 +310,15 @@ fn action_editor_help_text() -> Vec<String> {
         "  tile in the web/GUI icon bar. No effect on the",
         "  console.",
         "",
-        "Suppress Blanks: Also hide up to 3 blank lines that",
-        "  immediately follow a matched line (MUD output often",
+        "Suppress Blanks: Also hide up to 3 blank lines just",
+        "  before and after a matched line (MUD output often",
         "  pads a line with blanks, so gagging the line alone",
-        "  leaves the empty space behind). The run stops at the",
+        "  leaves the empty space behind). Each run stops at the",
         "  first line with visible text. A line containing only",
-        "  colour codes counts as blank. Like /gag, the lines",
-        "  are hidden rather than discarded - F2 still shows",
-        "  them.",
+        "  colour codes counts as blank. A blank line at the end",
+        "  of the game's output waits up to a second to see if",
+        "  a matched line follows. Like /gag, the lines are",
+        "  hidden rather than discarded - F2 still shows them.",
     ].into_iter().map(|s| s.to_string()).collect()
 }
 

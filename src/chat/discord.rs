@@ -876,6 +876,11 @@ async fn writer(
             }
             WriteCommand::Chat(ChatOp::SendTo(mut t, text)) => send_text(&rest, &dir, &mut t, &text, &sink).await,
             WriteCommand::Shutdown => return,
+            // A /send line: its text, without the telnet commands a script wrote in it.
+            WriteCommand::Script { text, .. } => match target.as_mut() {
+                Some(t) => send_text(&rest, &dir, t, &crate::telnet::script_send_text(&text), &sink).await,
+                None => sink.status("No send target - pick one with /chat to <channel> (see /chat channels).").await,
+            },
             // Telnet-level (keepalive NOP) or encoding changes: never chat text.
             WriteCommand::Raw(_) | WriteCommand::SetEncoding(_) | WriteCommand::CountInto(_) => {}
         }

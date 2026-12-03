@@ -2441,6 +2441,61 @@
         assert_eq!(matches.len(), 1, "one typed command must appear in /recall -i exactly once: {:?}", matches);
     }
 
+    /// What a world's writer puts on the wire for everything queued, in a UTF-8 world.
+    fn queued_wire_bytes(rx: &mut mpsc::Receiver<WriteCommand>) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                WriteCommand::Text(t) => out.extend(crate::telnet::script_send_bytes(&t, Encoding::Utf8, true)),
+                WriteCommand::Script { text, eol } => out.extend(crate::telnet::script_send_bytes(&text, Encoding::Utf8, eol)),
+                WriteCommand::Raw(raw) => out.extend(raw),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// A user's report (2026-12-03): `/eval /send -n $[strcat(char(255), char(246))]`
+    /// "isn't working". It is TinyFugue's way of sending IAC AYT, and real tf (in a
+    /// Latin-1 locale) sends exactly FF F6; Clay sent the two characters' UTF-8. Every
+    /// form of /send and send() now sends a telnet command written into the line as that
+    /// command, from either server handler, and a line that was only commands is not
+    /// recorded as a line sent.
+    #[tokio::test]
+    async fn tf_send_writes_a_telnet_command_as_it_is() {
+        let cases: [(&str, &[u8]); 5] = [
+            ("/eval /send -n $[strcat(char(255), char(246))]", &[0xFF, 0xF6]),
+            ("/eval /send $[strcat(char(255), char(241))]", &[0xFF, 0xF1, b'\r', b'\n']),
+            ("/eval /send -n $[char(255)]$[char(249)]", &[0xFF, 0xF9]),
+            ("/test send(strcat(char(255), char(246)), \"\", \"u\")", &[0xFF, 0xF6]),
+            ("/send -n look", b"look"),
+        ];
+        for handler_b in [false, true] {
+            for (line, want) in cases {
+                let mut app = App::new();
+                app.worlds.clear();
+                app.worlds.push(World::new("test"));
+                app.current_world_index = 0;
+                app.worlds[0].login_capture_guard = 0;
+                app.worlds[0].connected = true;
+                let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
+                app.worlds[0].command_tx = Some(tx);
+                let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
+                let msg = WsMessage::SendCommand { world_index: 0, command: line.to_string() };
+                if handler_b {
+                    crate::daemon::handle_daemon_ws_message(&mut app, 7, msg, &event_tx).await;
+                } else {
+                    let _ = app.handle_ws_client_msg(7, msg, &event_tx);
+                }
+                assert_eq!(queued_wire_bytes(&mut rx), want, "B={handler_b}: {line}");
+                let opts = tf::RecallOptions { source: tf::RecallSource::Input, ..tf::RecallOptions::default() };
+                let recorded: Vec<String> = app.recall_matches(&opts, 0).unwrap().into_iter().map(|(text, _)| text).collect();
+                let text_sent = if line.ends_with("look") { vec!["» look".to_string()] } else { vec![] };
+                assert_eq!(recorded, text_sent, "B={handler_b}: {line}");
+            }
+        }
+    }
+
     #[test]
     fn test_send_to_world_trigger_send_appears_in_recall_i() {
         // The redefinition itself: a send that was never typed at all - the
@@ -8559,6 +8614,9 @@ third
     fn test_suppress_blanks_run_ends_at_the_first_visible_line() {
         let mut app = app_with_suppress_blanks_action("^spam");
         app.process_server_data(0, b"spam here\r\n\r\ntext\r\n\r\n", 24, 80, false);
+        // The read ends with a blank line, so it waits a second for a match first.
+        assert_eq!(app.worlds[0].held_blanks, vec![String::new()]);
+        assert!(release_held_blanks(&mut app));
 
         assert_eq!(visible_texts(&app), vec!["text".to_string(), String::new()],
             "only the blank directly after the match is suppressed; the blank after 'text' \
@@ -8613,6 +8671,204 @@ third
         assert_eq!(visible_texts(&app), vec!["real line".to_string()],
             "a colour-reset-only line must count as blank; got {:?}",
             app.worlds[0].output_lines.iter().map(|l| (l.text.clone(), l.gagged)).collect::<Vec<_>>());
+    }
+
+    /// What every interface shows of the world, as (text, gagged), for a failing assert.
+    fn shown_and_gagged(app: &App) -> Vec<(String, bool)> {
+        app.worlds[0].output_lines.iter().map(|l| (l.text.clone(), l.gagged)).collect()
+    }
+
+    /// Let the held blank lines out as the event loop does once their second is up:
+    /// `release_due_held_blanks` sends `ReleaseHeldBlanks`, `preprocess_event` makes it an
+    /// empty read, and the read shows them. False if nothing was sent or nothing came of it.
+    fn release_held_blanks(app: &mut App) -> bool {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        app.event_tx = Some(tx);
+        app.release_due_held_blanks(std::time::Instant::now() + HELD_BLANKS_WAIT + Duration::from_millis(10));
+        let Ok(event) = rx.try_recv() else { return false };
+        match app.preprocess_event(event) {
+            Some(AppEvent::ServerData(name, bytes)) => {
+                let idx = app.find_world_index(&name).expect("the world");
+                app.process_server_data(idx, &bytes, 24, 80, false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Suppress Blanks hides the blank lines just before a match too (user report
+    /// 2026-12-03: a blank line stayed above a gagged backup notice), up to the cap,
+    /// stopping at the first line with text.
+    #[test]
+    fn suppress_blanks_hides_the_blank_lines_before_a_match() {
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.process_server_data(0, b"a\r\n\r\n\x1b[0m\r\nspam here\r\nb\r\n", 24, 80, false);
+        assert_eq!(visible_texts(&app), vec!["a".to_string(), "b".to_string()], "{:?}", shown_and_gagged(&app));
+        assert_eq!(app.worlds[0].output_lines.len(), 5, "gagged, never dropped: F2 shows them");
+
+        // Four blanks before: the cap is 3, so the first stays.
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.process_server_data(0, b"a\r\n\r\n\r\n\r\n\r\nspam here\r\nb\r\n", 24, 80, false);
+        assert_eq!(visible_texts(&app), vec!["a".to_string(), String::new(), "b".to_string()], "{:?}", shown_and_gagged(&app));
+
+        // A line with text between them ends the run.
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.process_server_data(0, b"\r\nx\r\nspam here\r\nb\r\n", 24, 80, false);
+        assert_eq!(visible_texts(&app), vec![String::new(), "x".to_string(), "b".to_string()], "{:?}", shown_and_gagged(&app));
+    }
+
+    /// The blank line before a match can come in an earlier read: a read's trailing blank
+    /// lines wait for the next one, and a match there hides them (the user's "do 1 and 2").
+    #[test]
+    fn a_reads_trailing_blank_lines_wait_for_a_match_in_the_next() {
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.process_server_data(0, b"a\r\n\r\n\r\n", 24, 80, false);
+        assert_eq!(visible_texts(&app), vec!["a".to_string()], "both blanks wait");
+        assert_eq!(app.worlds[0].held_blanks.len(), 2);
+        let until = app.worlds[0].held_blanks_until.expect("a deadline");
+        assert_eq!(app.next_timed_prompt_deadline(), Some(until), "the loop's timer wakes for it");
+
+        app.process_server_data(0, b"spam here\r\nb\r\n", 24, 80, false);
+        assert_eq!(visible_texts(&app), vec!["a".to_string(), "b".to_string()], "{:?}", shown_and_gagged(&app));
+        assert_eq!(app.worlds[0].output_lines.len(), 5, "the held blanks are in the buffer, gagged");
+        assert!(app.worlds[0].held_blanks.is_empty() && app.worlds[0].held_blanks_until.is_none());
+        assert_eq!(app.next_timed_prompt_deadline(), None);
+        assert!(!release_held_blanks(&mut app), "nothing left to let out");
+    }
+
+    /// No match after them: the held lines come out in their place, with the next read.
+    #[test]
+    fn held_blank_lines_with_no_match_after_them_are_shown_in_order() {
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.process_server_data(0, b"a\r\n\r\n", 24, 80, false);
+        app.process_server_data(0, b"b\r\n", 24, 80, false);
+        assert_eq!(visible_texts(&app), vec!["a".to_string(), String::new(), "b".to_string()], "{:?}", shown_and_gagged(&app));
+        assert!(app.worlds[0].held_blanks.is_empty());
+    }
+
+    /// Nothing more from the game: they go out on their own after a second, and only then.
+    #[test]
+    fn held_blank_lines_go_out_after_a_second() {
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.process_server_data(0, b"a\r\n\r\n", 24, 80, false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        app.event_tx = Some(tx);
+        app.release_due_held_blanks(std::time::Instant::now());
+        assert!(rx.try_recv().is_err(), "not before the second is up");
+
+        assert!(release_held_blanks(&mut app));
+        assert_eq!(visible_texts(&app), vec!["a".to_string(), String::new()], "{:?}", shown_and_gagged(&app));
+        let w = &app.worlds[0];
+        assert!(w.held_blanks.is_empty() && w.held_blanks_until.is_none() && !w.held_blanks_due);
+
+        // A release that a read beat to it does nothing.
+        app.process_server_data(0, b"c\r\n\r\n", 24, 80, false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        app.event_tx = Some(tx);
+        app.release_due_held_blanks(std::time::Instant::now() + HELD_BLANKS_WAIT + Duration::from_millis(10));
+        let event = rx.try_recv().expect("sent");
+        assert!(app.worlds[0].held_blanks_due && app.worlds[0].held_blanks_until.is_none(), "asked once: the timer doesn't spin");
+        app.process_server_data(0, b"d\r\n\r\n", 24, 80, false);
+        assert!(app.worlds[0].held_blanks.is_empty(), "nothing is held while the release is on its way");
+        assert!(!app.worlds[0].held_blanks_due);
+        assert!(app.preprocess_event(event).is_none(), "nothing left for it to let out");
+        assert_eq!(visible_texts(&app), vec!["a".to_string(), String::new(), "c".to_string(), String::new(), "d".to_string(), String::new()],
+            "{:?}", shown_and_gagged(&app));
+    }
+
+    /// Holding them again keeps the first deadline, so a stream of bare blank lines can't
+    /// hold them for ever; and no more than the cap is ever held.
+    #[test]
+    fn held_blank_lines_keep_their_first_deadline() {
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.process_server_data(0, b"\r\n", 24, 80, false);
+        let first = app.worlds[0].held_blanks_until.expect("held");
+        std::thread::sleep(Duration::from_millis(5));
+        app.process_server_data(0, b"\r\n\r\n\r\n", 24, 80, false);
+        assert_eq!(app.worlds[0].held_blanks_until, Some(first));
+        assert_eq!(app.worlds[0].held_blanks.len(), SUPPRESS_BLANKS_MAX as usize, "the rest went out");
+        assert_eq!(visible_texts(&app), vec![String::new()]);
+    }
+
+    /// Only a world with an enabled Suppress Blanks action that applies to it holds.
+    #[test]
+    fn only_a_world_with_a_suppress_blanks_action_holds_blank_lines() {
+        type Setup = fn(&mut crate::actions::Action);
+        let setups: [(&str, Setup); 3] = [
+            ("the option off", |a| a.suppress_blanks = false),
+            ("the action disabled", |a| a.enabled = false),
+            ("another world's action", |a| a.world = "elsewhere".to_string()),
+        ];
+        for (what, setup) in setups {
+            let mut app = app_with_suppress_blanks_action("^spam");
+            setup(&mut app.settings.actions[0]);
+            app.process_server_data(0, b"a\r\n\r\n", 24, 80, false);
+            assert!(app.worlds[0].held_blanks.is_empty(), "{what}");
+            assert_eq!(visible_texts(&app), vec!["a".to_string(), String::new()], "{what}");
+        }
+        // A world named in the action's list holds.
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.settings.actions[0].world = "other, Test".to_string();
+        app.process_server_data(0, b"a\r\n\r\n", 24, 80, false);
+        assert_eq!(app.worlds[0].held_blanks.len(), 1);
+    }
+
+    /// A closing connection lets them out ahead of its message, even when the message is
+    /// gagged; `/dc` (a stale notice) drops them rather than give them to the next connection.
+    #[test]
+    fn a_closing_connection_lets_held_blank_lines_out() {
+        use crate::telnet_reader::CloseReason;
+        let mut app = app_with_suppress_blanks_action("^spam");
+        app.worlds[0].connected = true;
+        let id = app.worlds[0].connection_id;
+        app.process_server_data(0, b"a\r\n\r\n", 24, 80, false);
+        app.tf_engine.execute("/def -ag -hDISCONNECT quiet = /echo x");
+        match app.close_notice("test", id, &CloseReason::ByServer) {
+            Some(AppEvent::ServerData(_, bytes)) => {
+                assert!(bytes.is_empty(), "the message is gagged, the lines still go");
+                app.process_server_data(0, &bytes, 24, 80, false);
+            }
+            other => panic!("expected an empty read, got {:?}", other.is_some()),
+        }
+        assert_eq!(visible_texts(&app), vec!["a".to_string(), String::new()], "{:?}", shown_and_gagged(&app));
+
+        app.process_server_data(0, b"b\r\n\r\n", 24, 80, false);
+        assert_eq!(app.worlds[0].held_blanks.len(), 1);
+        app.worlds[0].clear_connection_state(false, false);
+        assert!(app.worlds[0].held_blanks.is_empty() && app.worlds[0].held_blanks_until.is_none());
+    }
+
+    /// The user's own action and output (2026-12-03), with the blank line in the same
+    /// read as the notice and in a read of its own.
+    #[test]
+    fn the_backup_notice_leaves_no_blank_line() {
+        let settings = "[action:brig_dump]\nworld=brig,haven\nmatch_type=wildcard\n\
+            pattern.0.text= -*> Starting Daily Backup*\npattern.1.text= -*> The system will resume*\n\
+            pattern.2.text= -*> Validating all rooms\npattern.3.text= -*> Defragmenting rooms\n\
+            pattern.4.text= -*> Handling mail*\npattern.5.text= -*> Syncing objects*\n\
+            pattern.6.text= -*> Saving Residents\npattern.7.text= -*> Updating resident*\n\
+            pattern.8.text= -*> Daily Backups*\ncommand=/gag\nsuppress_blanks=true\n";
+        for split in [false, true] {
+            let mut app = App::new();
+            crate::persistence::load_settings_from_str(&mut app, settings);
+            for a in app.settings.actions.iter_mut() {
+                a.compile_regex();
+            }
+            app.worlds.clear();
+            app.worlds.push(World::new("brig"));
+            app.current_world_index = 0;
+            let notice: &[u8] = b" -=> Starting Daily Backup Malarkey\r\n -=> The system will resume shortly (sheeshyeahright)!\r\n";
+            if split {
+                app.process_server_data(0, b"\r\n", 24, 80, false);
+                app.process_server_data(0, notice, 24, 80, false);
+            } else {
+                app.process_server_data(0, &[b"\r\n".as_slice(), notice].concat(), 24, 80, false);
+            }
+            app.process_server_data(0, b"-=> It's 08:00 AM Adrick, the best time to spod with cartoons.\r\n", 24, 80, false);
+            app.process_server_data(0, b" -=> Daily Backups Complete!\r\n", 24, 80, false);
+            assert_eq!(visible_texts(&app), vec!["-=> It's 08:00 AM Adrick, the best time to spod with cartoons.".to_string()],
+                "split={split}: {:?}", shown_and_gagged(&app));
+        }
     }
 
     /// A scrollback reply must carry each line's real `viewed`/`display_id`, not placeholders.
@@ -22331,6 +22587,7 @@ third
                 );
             }
             WriteCommand::Text(_) => panic!("expected a Raw wire write, got Text"),
+            WriteCommand::Script { .. } => panic!("expected a Raw wire write, got Script"),
             WriteCommand::Shutdown => panic!("expected a Raw wire write, got Shutdown"),
             WriteCommand::SetEncoding(_) => panic!("expected a Raw wire write, got SetEncoding"),
             WriteCommand::Chat(_) => panic!("expected a Raw wire write, got Chat"),
@@ -22522,6 +22779,7 @@ third
         match cmd_rx.try_recv() {
             Ok(WriteCommand::Raw(bytes)) => assert_eq!(bytes, expected),
             Ok(WriteCommand::Text(_)) => panic!("expected a Raw CHARSET ACCEPTED response, got Text"),
+            Ok(WriteCommand::Script { .. }) => panic!("expected a Raw CHARSET ACCEPTED response, got Script"),
             Ok(WriteCommand::Shutdown) => panic!("expected a Raw CHARSET ACCEPTED response, got Shutdown"),
             Ok(WriteCommand::SetEncoding(_)) => panic!("expected the Raw CHARSET ACCEPTED response first, got SetEncoding"),
             Ok(WriteCommand::Chat(_)) => panic!("expected the Raw CHARSET ACCEPTED response first, got Chat"),

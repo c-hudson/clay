@@ -175,6 +175,10 @@ static CUSTOM_CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// of output; a non-blank line ends the run before this in the normal case.
 pub(crate) const SUPPRESS_BLANKS_MAX: u8 = 3;
 
+/// How long blank lines at the end of a read wait for a matched line before they are shown
+/// anyway (`World::held_blanks`; the user's "a timeout of 1 seconds", 2026-12-03).
+pub(crate) const HELD_BLANKS_WAIT: Duration = Duration::from_secs(1);
+
 pub(crate) static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Tracks whether the startup header has been written to ~/.clay/debug.log
@@ -4727,6 +4731,20 @@ pub struct World {
     /// Per-world and persistent across TCP reads for the same reason `just_filtered_idler`
     /// is: the blanks that follow a match frequently arrive in a later packet than the match.
     suppress_blanks_remaining: u8,
+    /// Blank lines from the end of the game's last read, held back while an action with
+    /// Suppress Blanks applies to this world (`App::holds_blanks_for`), so that a matched
+    /// line in the next read can hide them too - the blank line before a match usually
+    /// comes with it, but not always in the same read (user request 2026-12-03). Already
+    /// through the trigger sweep: the next read puts them in front of its own lines as
+    /// they are, and they go out on their own after `HELD_BLANKS_WAIT`
+    /// (`App::release_due_held_blanks`), or when the connection closes (`close_notice`).
+    pub(crate) held_blanks: Vec<String>,
+    /// When `held_blanks` go out by themselves; set when the hold begins and never moved
+    /// on by holding them again, so a stream of bare blank lines can't hold them for ever.
+    pub(crate) held_blanks_until: Option<std::time::Instant>,
+    /// The release has been asked for (`AppEvent::ReleaseHeldBlanks` is on its way): no
+    /// read holds anything until it has gone out.
+    pub(crate) held_blanks_due: bool,
     /// When a partial line with no terminating newline was parked in `trigger_partial_line`
     /// on a world that guesses prompts (`timed_prompt_wait_for`: the Timed type, or any MUD
     /// world while TF's %lp is on) with nothing else arriving since.
@@ -5086,6 +5104,9 @@ impl World {
             trigger_partial_line: String::new(),
             just_filtered_idler: false,
             suppress_blanks_remaining: 0,
+            held_blanks: Vec::new(),
+            held_blanks_until: None,
+            held_blanks_due: false,
             timed_prompt_since: None,
             prompt_timed: false,
             answered_prompt: String::new(),
@@ -5310,6 +5331,11 @@ impl World {
         self.timed_prompt_since = None;
         self.prompt_timed = false;
         self.answered_prompt.clear();
+        // Held blank lines went out with the close notice; after a `/dc` (whose notice is
+        // stale) they are dropped rather than put in front of the next connection's text.
+        self.held_blanks.clear();
+        self.held_blanks_until = None;
+        self.held_blanks_due = false;
         // Clear active media tracking (processes already killed by stop_world_media)
         self.active_media.clear();
         if clear_prompt {
@@ -6557,6 +6583,20 @@ impl<'a> PacketLine<'a> {
 /// `process_server_data`: `(gagged, lines)`. Named because the nested tuple is otherwise
 /// repeated at every boundary it crosses.
 type OutputRun<'a, 'b> = (bool, Vec<&'b PacketLine<'a>>);
+
+/// Suppress Blanks before a match (user request 2026-12-03): gag the run of blank lines at
+/// the end of `lines` - the ones just before the matched line, which isn't in it yet - up to
+/// `SUPPRESS_BLANKS_MAX`, stopping at the first line with text, and never below `floor`
+/// (an answered prompt). The after-run in `process_server_data` is its mirror.
+fn gag_blank_run_before(lines: &mut [PacketLine<'_>], floor: usize) {
+    let floor = floor.min(lines.len());
+    for line in lines[floor..].iter_mut().rev().take(SUPPRESS_BLANKS_MAX as usize) {
+        if !is_visually_empty(&line.text) {
+            break;
+        }
+        line.gagged = true;
+    }
+}
 
 /// The console's split output (`/split`, user request 2026-10-30): a second pane above the
 /// usual one. The focused pane's world is `App::current_world_index`, so everything that
@@ -14009,11 +14049,27 @@ impl App {
     /// here exactly as they do to typed input - a trigger firing during a password prompt
     /// must never be recorded either.
     pub(crate) fn send_to_world(&mut self, world_idx: usize, text: String) -> bool {
+        self.send_command_to_world(world_idx, WriteCommand::Text(text.clone()), &text, true)
+    }
+
+    /// `send_to_world` for a line from TF's `/send` or `send()`: a telnet command written
+    /// into it (`char(255)` and its byte) goes out as that command, and `eol` false leaves
+    /// off the end-of-line (`telnet::script_send_bytes`). What is recorded and echoed is
+    /// the line without its commands, and a line that was only commands records nothing.
+    pub(crate) fn send_script_to_world(&mut self, world_idx: usize, text: String, eol: bool) -> bool {
+        let shown = crate::telnet::script_send_text(&text).into_owned();
+        let record = !shown.is_empty() || text.is_empty();
+        self.send_command_to_world(world_idx, WriteCommand::Script { text, eol }, &shown, record)
+    }
+
+    /// `send_to_world`'s body: send `cmd`, then record `text` as the line sent - unless
+    /// `record` is false (a line that was only telnet commands).
+    fn send_command_to_world(&mut self, world_idx: usize, cmd: WriteCommand, text: &str, record: bool) -> bool {
         if let Some(tx) = self.worlds.get(world_idx).and_then(|w| w.command_tx.as_ref()) {
-            let sent = tx.try_send(WriteCommand::Text(text.clone())).is_ok();
-            if sent {
-                self.tf_echo_line(world_idx, "secho", "sprefix", &text);
-                self.capture_sent_line(world_idx, &text);
+            let sent = tx.try_send(cmd).is_ok();
+            if sent && record {
+                self.tf_echo_line(world_idx, "secho", "sprefix", text);
+                self.capture_sent_line(world_idx, text);
                 // A line from a script or action answers a guessed prompt as a typed one
                 // does - the server's reply must not run onto it. Cleared here, and told,
                 // since no client cleared its own copy.
@@ -14335,6 +14391,9 @@ impl App {
             // previously indistinguishable from outside.
             writeln!(file, "prompt: {:?}", world.prompt)?;
             writeln!(file, "trigger_partial_line: {:?}", world.trigger_partial_line)?;
+            if !world.held_blanks.is_empty() {
+                writeln!(file, "held_blanks: {:?} (due: {})", world.held_blanks, world.held_blanks_due)?;
+            }
             writeln!(file, "timed_prompt_since: {}", world.timed_prompt_since
                 .map(|t| format!("{}ms ago", t.elapsed().as_millis()))
                 .unwrap_or_else(|| "None".to_string()))?;
@@ -16564,18 +16623,27 @@ impl App {
             self.handle_mcp_event(world_idx, event);
         }
         let mut tf_effects: Vec<tf::effects::TfEffect> = Vec::new();
-        let ends_with_newline = combined_data.ends_with('\n');
+        // Blank lines the last read held back (`World::held_blanks`) go in front of this
+        // read's own lines - after an answered prompt, which goes first - as the trigger
+        // sweep left them, so a match here can still hide them. Nothing else in a read
+        // (the release's, `App::release_due_held_blanks`) leaves them complete lines.
+        let mut held_in = std::mem::take(&mut self.worlds[world_idx].held_blanks);
+        let ends_with_newline = combined_data.is_empty() || combined_data.ends_with('\n');
         let lines: Vec<&str> = combined_data.lines().collect();
         let line_count = lines.len();
         let mut has_partial = false;
         // Use persistent flag to track idler filtering across TCP packets
         let mut just_filtered_idler = self.worlds[world_idx].just_filtered_idler;
         let mut suppress_blanks_remaining = self.worlds[world_idx].suppress_blanks_remaining;
+        let held_line = |text: String| PacketLine { text: std::borrow::Cow::Owned(text), gagged: false, highlight: None, original: None };
 
 
         for (i, line) in lines.iter().enumerate() {
             let is_last = i == line_count - 1;
             let is_partial = is_last && !ends_with_newline;
+            if i == answered_lines && !held_in.is_empty() {
+                processed_lines.extend(held_in.drain(..).map(held_line));
+            }
 
             // An answered timed prompt: shown and logged, never matched again - it was
             // already handled as the prompt (PROMPT hook, auto-login).
@@ -16684,6 +16752,8 @@ impl App {
                 tf_effects.extend(tr.tf_effects);
                 if tr.suppress_blanks {
                     suppress_blanks_remaining = SUPPRESS_BLANKS_MAX;
+                    // And the blank lines just before it (user request 2026-12-03).
+                    gag_blank_run_before(&mut processed_lines, answered_lines);
                 }
                 // A `/substitute` shows its rewrite in the line's place and keeps the line
                 // (as its triggers' attributes drew it) for F2 and /recall -ao.
@@ -16717,6 +16787,48 @@ impl App {
                     highlight: tr.highlight_color,
                     original,
                 });
+            }
+        }
+        processed_lines.extend(held_in.drain(..).map(held_line));
+
+        // Hold back the blank lines this read ends with, while an action with Suppress
+        // Blanks applies here, for a match in the next read to hide (`World::held_blanks`).
+        // Never from a read that brought nothing (the release, a close notice: they are what
+        // lets the lines out), past a parked partial, or once the release is on its way.
+        let hold = is_mud
+            && !bytes.is_empty()
+            && !has_partial
+            && !self.worlds[world_idx].held_blanks_due
+            && self.holds_blanks_for(world_idx);
+        if hold {
+            let world = &self.worlds[world_idx];
+            // A line a TF trigger marked keeps its mark only for this read (the lists are
+            // cleared below), so it is never held.
+            let marked = |t: &str| {
+                world.tf_nolog.iter().any(|m| m == t)
+                    || world.tf_noactivity.iter().any(|m| m == t)
+                    || world.tf_nohistory.iter().any(|m| m == t)
+                    || world.tf_line_attrs.iter().any(|(m, _)| m == t)
+            };
+            let floor = answered_lines.min(processed_lines.len());
+            let mut keep = processed_lines.len();
+            while keep > floor && processed_lines.len() - keep < SUPPRESS_BLANKS_MAX as usize {
+                let l = &processed_lines[keep - 1];
+                if l.gagged || l.highlight.is_some() || l.original.is_some() || !is_visually_empty(&l.text) || marked(&l.text) {
+                    break;
+                }
+                keep -= 1;
+            }
+            let held: Vec<String> = processed_lines.drain(keep..).map(|l| l.text.into_owned()).collect();
+            self.worlds[world_idx].held_blanks = held;
+        }
+        {
+            let world = &mut self.worlds[world_idx];
+            if world.held_blanks.is_empty() {
+                world.held_blanks_until = None;
+                world.held_blanks_due = false;
+            } else if world.held_blanks_until.is_none() {
+                world.held_blanks_until = Some(std::time::Instant::now() + HELD_BLANKS_WAIT);
             }
         }
 
@@ -17308,6 +17420,10 @@ impl App {
             AppEvent::Chat(owner, conn_id, ev) => self.handle_chat_event(owner, conn_id, ev),
             AppEvent::Shell(world, conn_id, ev) => self.handle_shell_event(world, conn_id, ev),
             AppEvent::CloseNotice(world_name, conn_id, reason) => self.close_notice(&world_name, conn_id, &reason),
+            AppEvent::ReleaseHeldBlanks(world_name) => {
+                let idx = self.find_world_index(&world_name)?;
+                (!self.worlds[idx].held_blanks.is_empty()).then(|| AppEvent::ServerData(world_name, Vec::new()))
+            }
             AppEvent::TlsCipher(world_name, conn_id, cipher) => {
                 if let Some(idx) = self.find_world_index(&world_name) {
                     if self.worlds[idx].connection_id == conn_id {
@@ -17372,8 +17488,10 @@ impl App {
             text.push('\n');
         }
         // An answered timed prompt still waiting for the server's next text goes into the
-        // output on its way (process_server_data puts it first), even with nothing to say.
-        if text.is_empty() && self.worlds[idx].answered_prompt.is_empty() {
+        // output on its way (process_server_data puts it first), even with nothing to say;
+        // so do blank lines held for a match (`World::held_blanks`: a read with no bytes
+        // never holds them).
+        if text.is_empty() && self.worlds[idx].answered_prompt.is_empty() && self.worlds[idx].held_blanks.is_empty() {
             return None;
         }
         Some(AppEvent::ServerData(world_name.to_string(), text.into_bytes()))
@@ -18304,7 +18422,34 @@ impl App {
             });
         // The same timer sends a login held for the Pueblo banner (`finish_due_fansi_logins`).
         let logins = self.worlds.iter().filter_map(|w| w.pueblo_login_hold.as_ref().map(|h| h.until));
-        prompts.chain(logins).min()
+        // And lets out blank lines held for a match (`release_due_held_blanks`).
+        let blanks = self.worlds.iter().filter_map(|w| w.held_blanks_until);
+        prompts.chain(logins).chain(blanks).min()
+    }
+
+    /// Whether this world's reads hold back their trailing blank lines (`World::held_blanks`):
+    /// an enabled action with Suppress Blanks and a pattern applies to it - the actions
+    /// `actions::check_action_triggers_plain` would try on its lines.
+    fn holds_blanks_for(&self, world_idx: usize) -> bool {
+        let name = &self.worlds[world_idx].name;
+        self.settings.actions.iter().any(|a| {
+            a.enabled && a.suppress_blanks && !a.patterns.is_empty() && actions::action_matches_world(&a.world, name)
+        })
+    }
+
+    /// Let out the blank lines every world has held for `HELD_BLANKS_WAIT` with no match
+    /// after them: each such world is sent `AppEvent::ReleaseHeldBlanks`, which the event
+    /// loop's own read path then shows (so a trigger's commands run where they always do).
+    /// Called from both loops' prompt timer, which `next_timed_prompt_deadline` wakes.
+    fn release_due_held_blanks(&mut self, now: std::time::Instant) {
+        let Some(tx) = self.event_tx.clone() else { return };
+        for world in self.worlds.iter_mut() {
+            if world.held_blanks_until.is_some_and(|until| until <= now) {
+                world.held_blanks_until = None;
+                world.held_blanks_due = true;
+                let _ = tx.try_send(AppEvent::ReleaseHeldBlanks(world.name.clone()));
+            }
+        }
     }
 
     /// TF's %lp: while on, every MUD world infers prompts from silence the way a Timed
@@ -22544,6 +22689,10 @@ pub enum AppEvent {
     /// world's message, unless TF's DISCONNECT hook gags it): world_name,
     /// connection_id, why. Handled before each loop's match (`App::preprocess_event`).
     CloseNotice(String, u64, telnet_reader::CloseReason),
+    /// A world's held blank lines (`World::held_blanks`) have waited `HELD_BLANKS_WAIT`:
+    /// `App::preprocess_event` makes it an empty read of that world, which lets them out,
+    /// or nothing when a read has taken them since. Sent by `App::release_due_held_blanks`.
+    ReleaseHeldBlanks(String),
     Prompt(String, Vec<u8>),      // world_name, prompt bytes (from telnet GA/EOR; empty: the parked line)
     /// One telnet negotiation/data event for a single-user world (plan Phase 2, Step 2.7).
     /// Replaces the nine formerly-separate variants (`TelnetDetected`, `WontEchoSeen`,
@@ -27576,7 +27725,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             }
                         }
                     }
-                    AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
+                    AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ReleaseHeldBlanks(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
                     AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                         app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                     }
@@ -27958,6 +28107,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 if app.promote_due_timed_prompts(now) {
                     urgent_draw = true; // Prompt promoted — redraw input area
                 }
+                // Blank lines held for a match that didn't come go out now.
+                app.release_due_held_blanks(now);
                 // Re-arm: check again in 150ms if any world still needs it
                 let any_pending_prompt = app.worlds.iter().any(|w| w.fansi_detect_until.is_some());
                 if any_pending_prompt {
@@ -28125,7 +28276,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                         app.current_world_index = saved_current_world;
                     }
                 }
-                AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
+                AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ReleaseHeldBlanks(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
                 AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                     app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                 }

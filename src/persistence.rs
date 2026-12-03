@@ -1976,6 +1976,12 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
             let escaped = world.trigger_partial_line.replace('=', "\\e");
             writeln!(file, "trigger_partial_line={}", escaped)?;
         }
+        // Blank lines held for a match - see `World::held_blanks`. Each ends in a newline,
+        // so one empty line is still something to write.
+        if !world.held_blanks.is_empty() {
+            let text: String = world.held_blanks.iter().map(|l| format!("{l}\n")).collect();
+            writeln!(file, "held_blanks={}", escape_multiline(&text))?;
+        }
         // An answered timed prompt not yet in the output - see `World::answered_prompt`.
         if !world.answered_prompt.is_empty() {
             let escaped = world.answered_prompt.replace('=', "\\e");
@@ -2472,6 +2478,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
         log_custom_path: Option<PathBuf>,
         connect_ip: Option<String>,
         trigger_partial_line: String,
+        held_blanks: Vec<String>,
         answered_prompt: String,
         /// Keyed by index (see `mssp_name_N`/`mssp_value_N` in save_reload_state_to)
         /// rather than accumulated straight into a `Vec` because name and value are
@@ -2590,6 +2597,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                         log_custom_path: None,
                         connect_ip: None,
                         trigger_partial_line: String::new(),
+                        held_blanks: Vec::new(),
                         answered_prompt: String::new(),
                         mssp_names: std::collections::HashMap::new(),
                         mssp_values: std::collections::HashMap::new(),
@@ -3054,6 +3062,11 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             "log_custom_path" => tw.log_custom_path = Some(PathBuf::from(unescape_string(value))),
                             "connect_ip" => tw.connect_ip = Some(value.to_string()),
                             "trigger_partial_line" => tw.trigger_partial_line = unescape_string(value),
+                            "held_blanks" => {
+                                let text = unescape_string(value);
+                                let text = text.strip_suffix('\n').unwrap_or(&text);
+                                tw.held_blanks = text.split('\n').map(str::to_string).collect();
+                            }
                             "answered_prompt" => tw.answered_prompt = unescape_string(value),
                             "prompt" => {
                                 // Prompts always end with a single trailing space (normalized on receive)
@@ -3349,6 +3362,12 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
         world.connect_ip = tw.connect_ip;
         world.trigger_partial_line = tw.trigger_partial_line;
         world.answered_prompt = tw.answered_prompt;
+        // Held blank lines wait their second again from the restore (an `Instant` can't be
+        // saved); the loop's first `next_timed_prompt_deadline` arms the timer for them.
+        world.held_blanks = tw.held_blanks;
+        if !world.held_blanks.is_empty() {
+            world.held_blanks_until = Some(std::time::Instant::now() + crate::HELD_BLANKS_WAIT);
+        }
         // Job (investigate-differences-between-tinyfugu-fluffy-stallman.md): `Instant`
         // cannot be persisted, so a restored non-empty partial on a Timed Prompt world
         // must re-arm `timed_prompt_since` here or it would sit parked forever (nothing
@@ -4034,6 +4053,8 @@ mod tests {
             // '=' in the path exercises the escaping, same as the prompt/notes fields do.
             w.log_custom_path = Some(std::path::PathBuf::from("/tmp/custom=path.log"));
             w.trigger_partial_line = "Enter your na".to_string();
+            // Blank lines held for a Suppress Blanks match, one of them colour codes only.
+            w.held_blanks = vec![String::new(), "\x1b[0m".to_string()];
             // T3.4
             w.protocol.mssp_data = vec![
                 ("NAME".to_string(), "Discworld".to_string()),
@@ -4076,6 +4097,8 @@ mod tests {
             "log_custom_path (T2.7) must survive a reload, '=' included"
         );
         assert_eq!(rw.trigger_partial_line, "Enter your na", "trigger_partial_line (T2.7) must survive a reload");
+        assert_eq!(rw.held_blanks, vec![String::new(), "\x1b[0m".to_string()], "held blank lines must survive a reload");
+        assert!(rw.held_blanks_until.is_some(), "and wait their second again from the restore");
         assert_eq!(
             rw.protocol.mssp_data,
             vec![("NAME".to_string(), "Discworld".to_string()), ("PLAYERS".to_string(), "42".to_string())],

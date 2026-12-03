@@ -499,7 +499,7 @@ impl ActionEditor {
                     .child(check("ae-shortcut", "GUI Menu Shortcut", a.gui_shortcut, |a, on| a.gui_shortcut = on, cx))
                     .child(
                         check("ae-blanks", "Suppress Blanks", a.suppress_blanks, |a, on| a.suppress_blanks = on, cx)
-                            .tooltip("Also hide up to 3 blank lines immediately following a matched line"),
+                            .tooltip("Also hide up to 3 blank lines just before and after a matched line"),
                     ),
             )
             .child(field("Match Type", div().w(px(200.0)).child(form.match_type.view()).into_any_element()))
