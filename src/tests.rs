@@ -1242,6 +1242,99 @@
         server_task.abort();
     }
 
+    /// Security fix 2026-12-03: a login never makes a loopback address the whitelisted
+    /// host (every account on the machine and every SSH tunnel connects from there), and
+    /// a bare `*` earns no host the trust - only a specific allow-list entry does (D6).
+    #[test]
+    fn whitelist_is_never_loopback_and_never_earned_by_a_bare_star() {
+        use crate::websocket::{earns_whitelist, whitelist_admits};
+        let star = vec!["*".to_string()];
+        let local = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        for ip in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "localhost"] {
+            assert!(!earns_whitelist(ip, &star), "{ip} with *");
+            assert!(!earns_whitelist(ip, &local), "{ip} with localhost");
+            assert!(!whitelist_admits(ip, Some(ip)), "{ip}: never let in, stored or not");
+        }
+        assert!(!earns_whitelist("203.0.113.5", &star), "a bare * earns nothing");
+        let specific = vec!["*".to_string(), "203.0.113.*".to_string()];
+        assert!(earns_whitelist("203.0.113.5", &specific), "a specific entry still does");
+        assert!(!earns_whitelist("198.51.100.1", &specific));
+        assert!(whitelist_admits("203.0.113.5", Some("203.0.113.5")));
+        assert!(!whitelist_admits("203.0.113.6", Some("203.0.113.5")));
+        assert!(!whitelist_admits("203.0.113.5", None));
+
+        // An allow list cut down to a bare `*` no longer keeps a host it earned before.
+        let server = WebSocketServer::new("pw", 0, "*,203.0.113.5", Some("203.0.113.5".to_string()), false, BanList::new());
+        server.update_allow_list("*,203.0.113.5");
+        assert_eq!(server.whitelisted_host.read().unwrap().as_deref(), Some("203.0.113.5"));
+        server.update_allow_list("*");
+        assert_eq!(*server.whitelisted_host.read().unwrap(), None);
+    }
+
+    /// The report behind the fix: with an allow list of `*`, a login over loopback (the
+    /// GUI's, at every start) whitelisted 127.0.0.1, and every later loopback connection
+    /// was logged in with no password. Now the second connection gets the usual hello and
+    /// nothing more.
+    #[tokio::test]
+    async fn a_loopback_login_never_lets_the_next_loopback_connection_in() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsRawMessage;
+        use crate::websocket::{WsMessage, WsClientInfo, hash_with_challenge};
+        use std::sync::{Arc, RwLock};
+
+        let clients: Arc<RwLock<std::collections::HashMap<u64, WsClientInfo>>> = Arc::new(RwLock::new(Default::default()));
+        let allow_list = Arc::new(RwLock::new(vec!["*".to_string()]));
+        let whitelisted: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
+        let loopback: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let open = |id: u64| {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let backend = crate::http::Backend::Single { clients: clients.clone(), event_tx: event_tx.clone() };
+            let (allow_list, whitelisted) = (allow_list.clone(), whitelisted.clone());
+            let task = tokio::spawn(async move {
+                let _ = crate::websocket::handle_ws_client(server, id, backend, hash_password("pw"), true,
+                    allow_list, whitelisted, loopback, BanList::new(), false).await;
+            });
+            (client, task)
+        };
+        let next_msg = |text: Option<Result<WsRawMessage, _>>| -> Option<WsMessage> {
+            match text {
+                Some(Ok(WsRawMessage::Text(t))) => serde_json::from_str(&t).ok(),
+                _ => None,
+            }
+        };
+
+        let (client, first_task) = open(1);
+        let (ws, _) = tokio_tungstenite::client_async("ws://127.0.0.1/", client).await.unwrap();
+        let (mut sink, mut source) = ws.split();
+        let Some(WsMessage::ServerHello { challenge, .. }) = next_msg(source.next().await) else { panic!("no hello") };
+        let login = WsMessage::AuthRequest {
+            username: None, password_hash: hash_with_challenge(&hash_password("pw"), &challenge),
+            current_world: None, auth_key: None, request_key: false, challenge_response: true,
+            resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(),
+            client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+        };
+        sink.send(WsRawMessage::Text(serde_json::to_string(&login).unwrap())).await.unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(WsMessage::AuthResponse { success, .. }) = next_msg(source.next().await) {
+                    return success;
+                }
+            }
+        }).await.expect("an answer to the login");
+        assert!(answer, "the password login itself still works");
+        assert_eq!(*whitelisted.read().unwrap(), None, "loopback must not become the whitelisted host");
+
+        let (client, second_task) = open(2);
+        let (ws, _) = tokio_tungstenite::client_async("ws://127.0.0.1/", client).await.unwrap();
+        let (_sink2, mut source2) = ws.split();
+        assert!(matches!(next_msg(source2.next().await), Some(WsMessage::ServerHello { .. })));
+        let more = tokio::time::timeout(std::time::Duration::from_millis(300), source2.next()).await;
+        assert!(more.is_err(), "a second loopback connection must not be logged in by itself: {more:?}");
+        first_task.abort();
+        second_task.abort();
+    }
+
     /// Test: Failed password auth triggers ban violation
     #[tokio::test]
     async fn test_security_failed_auth_records_violation() {

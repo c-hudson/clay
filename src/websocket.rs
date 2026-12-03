@@ -3632,12 +3632,11 @@ impl WebSocketServer {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        // Clear whitelisted host if it's no longer in the new allow list
+        // Clear whitelisted host if the new allow list no longer earns it the trust
         {
             let mut whitelist = self.whitelisted_host.write().unwrap();
             if let Some(ref host) = *whitelist {
-                let still_valid = allow_list_vec.iter().any(|entry| entry == "*" || entry == host);
-                if !still_valid {
+                if !earns_whitelist(host, &allow_list_vec) {
                     *whitelist = None;
                 }
             }
@@ -3663,6 +3662,36 @@ pub fn is_loopback_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_loopback(),
         std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    }
+}
+
+/// Whether a successful login from `ip` makes it the trusted host whose later
+/// connections skip the login (`whitelisted_host`). Never a loopback address: every
+/// account on the machine, and every SSH user's tunnel, connects from there, and the
+/// GUIs log in over it at every start, so a `*` or `localhost` allow list used to open
+/// loopback to all of them (security fix 2026-12-03). Never by a bare `*` either: only a
+/// specific allow-list entry earns it, as only a specific entry exempts from bans (D6) -
+/// `*` means "anyone may reach the login", and an address shared by many (a carrier's
+/// NAT) would let them all in.
+pub fn earns_whitelist(ip: &str, allow_list: &[String]) -> bool {
+    if whitelist_never_for(ip) {
+        return false;
+    }
+    let specific: Vec<String> = allow_list.iter().filter(|p| p.trim() != "*").cloned().collect();
+    !specific.is_empty() && is_ip_in_allow_list(ip, &specific)
+}
+
+/// Whether a connection from `ip` is let in without a login by `whitelisted`: only when
+/// it is that host, and never for a loopback address (`earns_whitelist`), whatever was
+/// stored.
+pub fn whitelist_admits(ip: &str, whitelisted: Option<&str>) -> bool {
+    !whitelist_never_for(ip) && whitelisted == Some(ip)
+}
+
+fn whitelist_never_for(ip: &str) -> bool {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(addr) => is_loopback_ip(&addr),
+        Err(_) => ip.eq_ignore_ascii_case("localhost"),
     }
 }
 
@@ -3904,10 +3933,7 @@ where
     // Check if client IP is whitelisted (previously authenticated from an allow-list host).
     // A single Clay's rule only: a server of many has no one user to let in by address.
     let client_ip = client_addr.ip().to_string();
-    let is_whitelisted = is_single && {
-        let whitelist_guard = whitelisted_host.read().unwrap();
-        whitelist_guard.as_ref().map(|h| h == &client_ip).unwrap_or(false)
-    };
+    let is_whitelisted = is_single && whitelist_admits(&client_ip, whitelisted_host.read().unwrap().as_deref());
 
     // Localhost always allowed for password auth (embedded GUI connects via 127.0.0.1)
     let is_localhost = client_ip == "127.0.0.1" || client_ip == "::1";
@@ -4369,14 +4395,15 @@ where
                                     client.username = auth_username.clone();
                                 }
 
-                                // If client IP is in allow list, whitelist this host (single-user mode only)
-                                // This clears any previously whitelisted host
+                                // A host a specific allow-list entry names becomes the
+                                // whitelisted one, replacing the last (single-user mode
+                                // only; never loopback, never by a bare `*`: earns_whitelist)
                                 if is_single {
-                                    let in_allow_list = {
+                                    let earns = {
                                         let allow_list_guard = allow_list.read().unwrap();
-                                        is_ip_in_allow_list(&client_ip, &allow_list_guard)
+                                        earns_whitelist(&client_ip, &allow_list_guard)
                                     };
-                                    if in_allow_list {
+                                    if earns {
                                         let mut whitelist = whitelisted_host.write().unwrap();
                                         *whitelist = Some(client_ip.clone());
                                     }

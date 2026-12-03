@@ -298,6 +298,9 @@ Configure "WS Allow List" in `/web` as a CSV of IP addresses:
 3. Future connections from that IP → auto-authenticated
 4. Different allow-list IP authenticates → previous whitelist cleared
 5. Non-allow-list IPs must always use password
+6. Only an entry that names the address (an exact IP or a pattern such as
+   `192.168.1.*`) whitelists it; a bare `*` lets anyone reach the login but whitelists
+   nobody, and this machine's own address (127.0.0.1) is never whitelisted
 
 **Use case:** Authenticate once from home, then reconnect without password. Moving locations automatically requires re-authentication.
 
