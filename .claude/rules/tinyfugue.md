@@ -98,3 +98,4 @@ changed defaults, intentional differences) and `docs/markdown/06-tf-commands.md`
   inside a macro body, or via `/eval`'s own substitution pass; a script-test probe
   that needs expansion must be wrapped in a macro or `/eval`, and any engine change
   that substitutes a top-level file line unconditionally is reintroducing this bug.
+- **TF control flow in macros** (moved from CLAUDE.md, 2026-12-03): a body is split by `%;`, its blocks grouped by `split_body_preserving_control_flow()`; plain text in a loop body becomes `SendToMud`, queued in `engine.pending_commands`.
