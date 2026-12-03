@@ -688,6 +688,15 @@
                                     <div id="world-edit-ssl-toggle" class="toggle"></div>
                                 </div>
                             </div>
+                            <!-- Pueblo (WorldSettings::pueblo_enabled), beside Use SSL, off unless turned
+                                 on: answer a MUSH's offer of it; its links and pictures are then drawn.
+                                 Shown only for a server that sends it. -->
+                            <div class="setting-row type-gated" id="world-edit-pueblo-field" title="Answer a MUSH that offers Pueblo: its text then carries links that send a command when clicked (or chosen with /links), and pictures.">
+                                <span class="setting-label">Pueblo</span>
+                                <div class="setting-value">
+                                    <div id="world-edit-pueblo-toggle" class="toggle"></div>
+                                </div>
+                            </div>
                             <div class="setting-row type-gated" id="world-edit-slack-token-field">
                                 <span class="setting-label">Bot Token</span>
                                 <div class="setting-value">
@@ -882,14 +891,6 @@
                                     <span class="setting-label">Status Panel</span>
                                     <div class="setting-value">
                                         <div id="world-edit-status-panel-toggle" class="toggle"></div>
-                                    </div>
-                                </div>
-                                <!-- Pueblo (WorldSettings::pueblo_enabled): answer a MUSH's offer of it; its
-                                     links and pictures are then drawn. Shown only for a server that sends it. -->
-                                <div class="setting-row type-gated" id="world-edit-pueblo-field" title="Answer a MUSH that offers Pueblo: its text then carries links that send a command when clicked (or chosen with /links), and pictures.">
-                                    <span class="setting-label">Pueblo</span>
-                                    <div class="setting-value">
-                                        <div id="world-edit-pueblo-toggle" class="toggle"></div>
                                     </div>
                                 </div>
                             </div>

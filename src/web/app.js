@@ -1012,6 +1012,14 @@
     let pendingReconnectWorldName = null;
     let commandHistory = [];
     let historyIndex = -1;
+    // The shared input area (user request 2026-11-30): every interface's sent lines and
+    // history are the server's, and each line entered anywhere comes to all (InputEntered).
+    // This page's token, so its own lines coming back are skipped; whether the server keeps
+    // one (InitialState.input_sync); and the line the last history push recorded.
+    const inputOrigin = 'web-' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+    let serverInputSync = false;
+    let historyPushes = 0;
+    let lastPushed = null;
     let connectionFailures = 0;
     let reloadReconnect = false;
     // /update (src/selfupdate.rs), while the server's half runs: {want, stage, timer}
@@ -1028,9 +1036,17 @@
     // page starts.
     let ansiPaletteKept = null;
     let ansiColorNamesKept = null;
+    let themeBgKept = null;
+    let themeFgKept = null;
+    // What Color Offset leaves as the line colours it (contrast::is_picture_char): box
+    // drawing, block elements, shades and geometric shapes, a picture's strokes.
+    const PICTURE_CHAR = /[─-◿]/;
+    const PICTURE_RUN = /([─-◿]+)/;
     function forgetAnsiPalette() {
         ansiPaletteKept = null;
         ansiColorNamesKept = null;
+        themeBgKept = null;
+        themeFgKept = null;
     }
     // Settings' "/update to newest" (Settings::update_newest), one setting for the
     // instance: every update command takes the newest release, alpha or stable. null
@@ -1481,8 +1497,24 @@
     let showTags = false;
     let highlightActions = false;
 
-    // Color offset percentage (0 = disabled, 1-100 = adjustment percentage)
-    let colorOffsetPercent = 0;
+    // Color Offset (src/contrast.rs; 0 = off, 1-100): this page's own under fontProfileKey
+    // (user request 2026-12-02: each interface's screen differs), else the server's shared
+    // one - which this page sends back as it came once the server keeps profiles.
+    let colorOffsetPercent = 0;      // what this page draws with (myColorOffset())
+    let colorOffsetShared = 0;       // the shared one, for an interface without its own
+    let colorOffsetProfiles = null;  // each interface's own; null = a server before the split
+    function myColorOffset() {
+        const own = colorOffsetProfiles ? colorOffsetProfiles[fontProfileKey] : undefined;
+        return Math.min(100, own !== undefined ? own : colorOffsetShared);
+    }
+    // Takes the server's Color Offset settings; true when what this page draws with changed.
+    function receiveColorOffset(settings) {
+        const before = colorOffsetPercent;
+        if (settings.color_offset_percent !== undefined) colorOffsetShared = settings.color_offset_percent;
+        colorOffsetProfiles = settings.color_offset_profiles ? Object.assign({}, settings.color_offset_profiles) : null;
+        colorOffsetPercent = myColorOffset();
+        return colorOffsetPercent !== before;
+    }
 
     // Wrapspace: hanging indent (in spaces) for wrapped output continuation rows (0 = off)
     let wrapspace = 0;
@@ -2650,7 +2682,56 @@
         elements.input.style.fontFamily = monoStyle || '';
         if (elements.prompt) elements.prompt.style.fontFamily = monoStyle || '';
         if (elements.inputSent) elements.inputSent.style.fontFamily = monoStyle || '';
+        outputRowChanged();
         layoutInputArea();
+    }
+
+    // A row of the output is the font's own height, ascent plus descent, as a terminal
+    // makes its cells and the native GUI its rows (output.rs row_height; user ruling
+    // 2026-12-02: rows one text size tall left DejaVu Sans Mono's `_` wholly below its
+    // row, under the next row's background). Measured in a canvas (the font's own
+    // numbers, as GPUI reads them), else from a line-height: normal box, and kept in
+    // --output-lh as a multiple of the text size (style.css #output), so a size change
+    // needs nothing here. True when it changed.
+    let outputRowKept = '';
+    let outputRowCanvas = null;
+    function outputRowRefresh() {
+        if (!elements.output) return false;
+        const cs = getComputedStyle(elements.output);
+        const size = parseFloat(cs.fontSize) || 14;
+        let ratio = 0;
+        try {
+            if (!outputRowCanvas) outputRowCanvas = document.createElement('canvas');
+            const ctx = outputRowCanvas.getContext('2d');
+            ctx.font = cs.fontStyle + ' ' + cs.fontWeight + ' ' + size + 'px ' + cs.fontFamily;
+            const m = ctx.measureText('0');
+            if (m.fontBoundingBoxAscent > 0 && m.fontBoundingBoxDescent >= 0) {
+                ratio = (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent) / size;
+            }
+        } catch (e) { /* the box below */ }
+        if (!(ratio > 0)) {
+            const probe = document.createElement('span');
+            probe.style.cssText = 'position:absolute;visibility:hidden;display:inline-block;line-height:normal;white-space:pre';
+            probe.textContent = '0';
+            elements.output.appendChild(probe);
+            ratio = probe.getBoundingClientRect().height / size;
+            probe.remove();
+        }
+        if (!(ratio > 0.5 && ratio < 3)) ratio = 1.2;
+        const value = ratio.toFixed(4);
+        if (value === outputRowKept) return false;
+        outputRowKept = value;
+        document.documentElement.style.setProperty('--output-lh', value);
+        return true;
+    }
+    // The output font (or the face it has loaded) may have changed: a new row height moves
+    // every row-based measure - the view's rows, the box-drawing cell - and a following
+    // view stays at the bottom.
+    function outputRowChanged() {
+        if (!outputRowRefresh()) return;
+        invalidateViewMetrics();
+        boxDrawingRefresh();
+        if (followBottom) scrollToBottom();
     }
 
     function applyFontWeight(w) {
@@ -2677,8 +2758,9 @@
         var output = elements.output;
         var input = elements.input;
         // The line height is the INPUT's ("Input Ht"), with its prompt, which sits on the
-        // input's first row. Output rows stay at 1.0 (style.css #output .line) so block and
-        // box-drawing art joins up; lineHeightPx() measures them.
+        // input's first row. Output rows are the font's own height (outputRowRefresh,
+        // style.css #output .line), the same for every row so block and box-drawing art
+        // joins up; lineHeightPx() measures them.
         output.style.lineHeight = '';
         input.style.lineHeight = webFontLineHeight;
         elements.prompt.style.lineHeight = webFontLineHeight;
@@ -3442,7 +3524,8 @@
         // gap-fill and bounded scrollback cache" section below) - this is a local
         // IndexedDB read, normally much faster than the network round trip to
         // connect and authenticate.
-        preloadWorldCacheForServer(getServerIdentity());
+        preloadWorldCacheForServer(worldCacheIdForStart());
+        sweepWorldCache();
         // On Android, never auto-connect from init() — Java calls connect() via
         // evaluateJavascript in onPageFinished() after verifying settings exist.
         if (!window.Android) {
@@ -3481,9 +3564,9 @@
     // Single definition because three separate things now convert between pixels and rows -
     // the visible-line count, the "History NNN" distance-from-bottom, and the drag-to-release
     // gesture - and a disagreement between them shows up as the wrong number of lines.
-    // One output row in px, measured: output lines are line-height 1.0 (style.css), not the
-    // 1.2 this used to assume, which put more-mode's pause, PgDn's screenful, the History
-    // count and TF's line scroll about a fifth short.
+    // One output row in px, measured: output lines are the font's own height (style.css
+    // --output-lh, outputRowRefresh), not the 1.2 this once assumed, which put more-mode's
+    // pause, PgDn's screenful, the History count and TF's line scroll about a fifth short.
     function lineHeightPx() {
         const px = parseFloat(getComputedStyle(elements.output).lineHeight);
         return px > 0 ? px : (currentFontSize || 14);
@@ -3567,7 +3650,9 @@
                 // This page splits its own output (/split): a server-run /split comes back.
                 splits: true,
                 // And has its own link mode (/links): a server-run /links comes back too.
-                links: true
+                links: true,
+                // And takes the shared input area's lines (InputEntered).
+                input_sync: true
             })) {
                 lastSentViewState = newState;
             }
@@ -5104,6 +5189,12 @@
                 } catch (e) {
                     console.error('Clay: error normalizing InitialState worlds - continuing with partial state', e);
                 }
+                // The world cache follows the name the server gives itself, now that the
+                // worlds above were hydrated from what was preloaded under whichever key.
+                adoptWorldCacheServerId(msg.server_id);
+                // The input area every interface shares: this page's sent lines and history
+                // become the server's (the line being typed stays).
+                adoptInputArea(msg);
                 // Wrapped in try/catch for the same reason as the worlds.forEach above -
                 // one unexpected/missing settings field must not prevent the world name
                 // and output from ever rendering.
@@ -5245,9 +5336,7 @@
                     }
                     // After the colours: the lightness is read back from them.
                     applyThemeAppearance();
-                    if (msg.settings.color_offset_percent !== undefined) {
-                        colorOffsetPercent = msg.settings.color_offset_percent;
-                    }
+                    receiveColorOffset(msg.settings);
                     if (msg.settings.wrapspace !== undefined) {
                         wrapspace = msg.settings.wrapspace;
                         applyWrapspace(wrapspace);
@@ -5456,16 +5545,13 @@
                         // dropped must not land in arrow-key recall once the reconnect
                         // resends it, same guard sendCommand() applies on the normal path.
                         const maskedOnReconnect = worlds[pendingReconnectTargetIdx] && worlds[pendingReconnectTargetIdx].echo_masked;
-                        if (pendingReconnectCommand.length > 0 && !maskedOnReconnect) {
-                            commandHistory.push(pendingReconnectCommand);
-                            if (commandHistory.length > 1000) {
-                                commandHistory.shift();
-                            }
-                        }
+                        const remembered = pendingReconnectCommand.length > 0 && !maskedOnReconnect;
+                        if (remembered) pushHistory(pendingReconnectCommand);
                         const resent = sentLineFor(pendingReconnectCommand);
                         elements.input.value = '';
                         if (typedLineAnswersPrompt(pendingReconnectCommand, worlds[pendingReconnectTargetIdx])) elements.prompt.textContent = '';
                         keepSentLine(resent);
+                        reportInputLine(maskedOnReconnect ? '' : resent.text, remembered ? pendingReconnectCommand : null);
                     }
                     // Clear pending state
                     pendingReconnectCommand = null;
@@ -5600,7 +5686,7 @@
                         // A hidden shell world raises no activity at all.
                         const liveText = isFromServer && !isGapFill && !world.is_activity && !isHiddenWorld(world);
                         if (liveText) noteWorldActivity(msg.world_index);
-                        if (liveText && !msg.gagged && msg.data) noteTaskbarAlert();
+                        if (liveText && !msg.gagged && msg.data && !worldActivityPaused(world)) noteTaskbarAlert();
 
                         // Prepend any partial line from previous read (only for server data)
                         let data = msg.data;
@@ -5899,7 +5985,9 @@
                 if (msg.world_index !== undefined && worlds[msg.world_index]) {
                     const w = worlds[msg.world_index];
                     if (msg.name) w.name = msg.name;
+                    const wasPaused = worldActivityPaused(w);
                     if (msg.settings) w.settings = Object.assign(w.settings || {}, msg.settings);
+                    if (!wasPaused && worldActivityPaused(w)) releasePausedWorldHolds(msg.world_index);
                     updateStatusBar();
                     // Hide Input takes the status bar and the input away (or gives them back).
                     applyShellFull();
@@ -6164,12 +6252,8 @@
                     }
                     // After the colours: the lightness is read back from them.
                     applyThemeAppearance();
-                    if (msg.settings.color_offset_percent !== undefined) {
-                        const oldOffset = colorOffsetPercent;
-                        colorOffsetPercent = msg.settings.color_offset_percent;
-                        if (oldOffset !== colorOffsetPercent) {
-                            renderOutput(); // Re-render with new color offset
-                        }
+                    if (receiveColorOffset(msg.settings)) {
+                        renderOutput(); // Re-render with this page's new color offset
                     }
                     if (msg.settings.wrapspace !== undefined) {
                         wrapspace = msg.settings.wrapspace;
@@ -6538,7 +6622,7 @@
                 // Update pending count for a world (used for activity indicator)
                 if (msg.world_index !== undefined && worlds[msg.world_index]) {
                     // Text held by the server's more-mode came from the MUD all the same.
-                    if ((msg.count || 0) > (worlds[msg.world_index].pending_count || 0)) noteTaskbarAlert();
+                    if ((msg.count || 0) > (worlds[msg.world_index].pending_count || 0) && !worldActivityPaused(worlds[msg.world_index])) noteTaskbarAlert();
                     worlds[msg.world_index].pending_count = msg.count || 0;
                     statusBarSoon();
                 }
@@ -6573,6 +6657,12 @@
                 // Another interface showed this world through a line: let go of what is
                 // held here up to it.
                 releaseShownThrough(msg.world_index, msg.seq);
+                break;
+
+            case 'InputEntered':
+                // A line entered in another interface: above the line being typed and into
+                // history (the shared input area).
+                inputEnteredElsewhere(msg);
                 break;
 
             case 'ExecuteLocalCommand':
@@ -6820,7 +6910,7 @@
                 // Periodic pending count update from server
                 if (msg.world_index !== undefined && worlds[msg.world_index]) {
                     // Text held by the server's more-mode came from the MUD all the same.
-                    if ((msg.count || 0) > (worlds[msg.world_index].pending_count || 0)) noteTaskbarAlert();
+                    if ((msg.count || 0) > (worlds[msg.world_index].pending_count || 0) && !worldActivityPaused(worlds[msg.world_index])) noteTaskbarAlert();
                     worlds[msg.world_index].pending_count = msg.count || 0;
                     updateStatusBar();
                 }
@@ -7184,7 +7274,8 @@
         const m = moreOf(worldIndex);
         const onScreen = worldIndex === currentWorldIndex;
         // The Activity world never pauses: it is there to watch everything go by.
-        const pages = moreModeEnabled && !(heldWorld && heldWorld.is_activity);
+        // Nor does a world under `/pause -w`.
+        const pages = moreModeEnabled && !(heldWorld && (heldWorld.is_activity || worldActivityPaused(heldWorld)));
         // A line some interface has already shown (shownSeq) is never held or counted.
         const rows = (m.paused || !pages || shownThroughLine(m, obj)) ? 0 : lineRows(obj ? shownText(obj) : text, !!(obj && obj.gagged));
 
@@ -7898,6 +7989,79 @@
         return serverId + '|' + worldName;
     }
 
+    // How long a cached world is kept without being saved: a server not reached for this
+    // long has its entries deleted at the next start (sweepWorldCache). The native GUI's
+    // cache::MAX_AGE_DAYS is the same age, pinned by a test there.
+    const WORLD_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+    // A server's entries are kept under the name it gives itself (InitialState.server_id:
+    // its host name and web port), so two names this page reaches one server by - the
+    // Android app's settings, say - share them. The id each name led to last is kept in
+    // localStorage for the next start's preload, which runs before the server has spoken;
+    // until a name has led anywhere (or from an older server, which sends no id) its
+    // entries are under the name itself, as they always were.
+    const WORLD_CACHE_SERVER_PREFIX = 'server:';
+    function serverIdStorageKey() {
+        return 'clay_server_id_' + getServerIdentity();
+    }
+    function worldCacheIdForStart() {
+        try {
+            const id = localStorage.getItem(serverIdStorageKey());
+            if (id) return WORLD_CACHE_SERVER_PREFIX + id;
+        } catch (e) { /* storage unavailable - fall back to the name */ }
+        return getServerIdentity();
+    }
+    // At each InitialState: keep this server's entries under its own name from now on. The
+    // worlds were just hydrated from the preload, so they are saved again under it; entries
+    // under the name this page connected with are then superseded and go. Entries under
+    // another server's id stay theirs.
+    function adoptWorldCacheServerId(serverId) {
+        if (typeof serverId !== 'string' || !serverId) return;
+        try { localStorage.setItem(serverIdStorageKey(), serverId); } catch (e) { /* non-critical */ }
+        const key = WORLD_CACHE_SERVER_PREFIX + serverId;
+        if (worldCacheServerId === key) return;
+        const previous = worldCacheServerId;
+        worldCacheServerId = key;
+        worlds.forEach((w, idx) => { if (w && w.name) scheduleWorldCacheSave(idx); });
+        if (previous && previous.indexOf(WORLD_CACHE_SERVER_PREFIX) !== 0) deleteWorldCachePrefix(previous);
+    }
+    function deleteWorldCachePrefix(serverId) {
+        openWorldCacheDb().then((db) => {
+            if (!db) return;
+            try {
+                const prefix = serverId + '|';
+                const tx = db.transaction(WORLD_CACHE_STORE, 'readwrite');
+                tx.objectStore(WORLD_CACHE_STORE).delete(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+            } catch (e) { /* ignore - cache is best-effort */ }
+        });
+    }
+    // Delete every cached world not saved for WORLD_CACHE_MAX_AGE_MS (a server not reached
+    // since). An entry from a page before the savedAt stamp is stamped now, so it ages out
+    // like the rest instead of going at once.
+    function sweepWorldCache() {
+        openWorldCacheDb().then((db) => {
+            if (!db) return;
+            try {
+                const now = Date.now();
+                const tx = db.transaction(WORLD_CACHE_STORE, 'readwrite');
+                const req = tx.objectStore(WORLD_CACHE_STORE).openCursor();
+                req.onsuccess = function() {
+                    const cursor = req.result;
+                    if (!cursor) return;
+                    const v = cursor.value;
+                    if (!v || typeof v !== 'object') {
+                        cursor.delete();
+                    } else if (typeof v.savedAt !== 'number') {
+                        v.savedAt = now;
+                        cursor.update(v);
+                    } else if (now - v.savedAt > WORLD_CACHE_MAX_AGE_MS) {
+                        cursor.delete();
+                    }
+                    cursor.continue();
+                };
+            } catch (e) { /* ignore - cache is best-effort */ }
+        });
+    }
+
     // Load every cached world for this server in one pass (world names aren't
     // known yet at connect time - InitialState hasn't arrived). Call this as
     // early as possible so the read has time to finish before InitialState is
@@ -7977,7 +8141,7 @@
                 if (!db) return;
                 try {
                     const tx = db.transaction(WORLD_CACHE_STORE, 'readwrite');
-                    tx.objectStore(WORLD_CACHE_STORE).put({ lines: lines, maxSeq: maxSeq, seenRanges: seenRanges, seqEpoch: seqEpoch }, worldCacheKey(worldCacheServerId, name));
+                    tx.objectStore(WORLD_CACHE_STORE).put({ lines: lines, maxSeq: maxSeq, seenRanges: seenRanges, seqEpoch: seqEpoch, savedAt: Date.now() }, worldCacheKey(worldCacheServerId, name));
                 } catch (e) { /* ignore */ }
             });
         }, WORLD_CACHE_SAVE_DEBOUNCE_MS);
@@ -8356,8 +8520,53 @@
         if (!authenticated) return;
         const line = sentLineFor(elements.input.value);
         const queued = pendingReconnectCommand;
+        const pushes = historyPushes;
         sendCommandLine();
-        if (elements.input.value === '' && pendingReconnectCommand === queued) keepSentLine(line);
+        if (elements.input.value === '' && pendingReconnectCommand === queued) {
+            keepSentLine(line);
+            // And to every interface's input area (the server's shared one): what stays
+            // above, and the line history took, if it took one.
+            reportInputLine(line.text, historyPushes !== pushes ? lastPushed : null);
+        }
+    }
+
+    // A line onto the end of history (1,000 kept). A walk through it in progress stays on
+    // the line it shows when the oldest goes - a line entered elsewhere can arrive mid-walk.
+    function pushHistory(line) {
+        commandHistory.push(line);
+        historyPushes++;
+        lastPushed = line;
+        if (commandHistory.length > 1000) {
+            commandHistory.shift();
+            if (historyIndex > 0) historyIndex--;
+        }
+    }
+
+    // A line this page entered, to the server's shared input area (InputEntered), when
+    // it keeps one. Never from a clay_web page: a visitor's input area is its own.
+    function reportInputLine(kept, history) {
+        if (!serverInputSync || WEB_FRONT) return;
+        send({ type: 'InputEntered', origin: inputOrigin, kept: kept, history: history });
+    }
+
+    // The shared input area as the server keeps it, at each InitialState: its lines sent
+    // and its history replace this page's own. The line being typed is left as it is.
+    function adoptInputArea(msg) {
+        serverInputSync = !!msg.input_sync && !WEB_FRONT;
+        if (!serverInputSync) return;
+        clearSentLines();
+        (msg.input_sent || []).forEach(function(text) { keepSentLine({ text: text }); });
+        commandHistory = (msg.input_history || []).slice(-1000);
+        historyIndex = -1;
+    }
+
+    // A line entered in another interface (InputEntered): above the line being typed
+    // (keepSentLine leaves it out where this page keeps none - a phone, Clear Input on
+    // Send, a shell world) and into history. This page's own come back too: skipped.
+    function inputEnteredElsewhere(msg) {
+        if (msg.origin === inputOrigin) return;
+        if (msg.history) pushHistory(msg.history);
+        keepSentLine({ text: msg.kept || '' });
     }
 
     function sendCommandLine() {
@@ -8388,10 +8597,7 @@
                 return;
             }
             const maskedWorld = worlds[0] && worlds[0].echo_masked;
-            if (cmd.length > 0 && !maskedWorld) {
-                commandHistory.push(cmd);
-                if (commandHistory.length > 1000) commandHistory.shift();
-            }
+            if (cmd.length > 0 && !maskedWorld) pushHistory(cmd);
             historyIndex = -1;
             elements.input.value = '';
             elements.prompt.textContent = '';
@@ -8613,12 +8819,7 @@
         // history/log/scrollback/broadcast copy in App::record_user_input - this only
         // covers this client's own in-memory commandHistory.
         const maskedWorld = worlds[currentWorldIndex] && worlds[currentWorldIndex].echo_masked;
-        if (cmd.length > 0 && !maskedWorld) {
-            commandHistory.push(cmd);
-            if (commandHistory.length > 1000) {
-                commandHistory.shift();
-            }
-        }
+        if (cmd.length > 0 && !maskedWorld) pushHistory(cmd);
         historyIndex = -1;
         elements.input.value = '';
         if (typedLineAnswersPrompt(cmd, worlds[currentWorldIndex])) elements.prompt.textContent = '';
@@ -9839,6 +10040,23 @@
         return !!(w && w.settings && w.settings.world_type === 'shell' && w.settings.hidden === true);
     }
 
+    // `/pause -w <world>` (main.rs World::activity_paused, in the world's settings; an
+    // older server sends none): More never holds the world here, and it raises no
+    // activity and no Taskbar Alert. It still cycles and lists like any world.
+    function worldActivityPaused(w) {
+        return !!(w && w.settings && w.settings.activity_paused === true);
+    }
+
+    // A world just put under `/pause -w`: let go of whatever this page holds of it (the
+    // server's shown mark covers only the lines it numbered). Nobody else is told: the
+    // server already released everywhere.
+    function releasePausedWorldHolds(worldIndex) {
+        const m = moreOf(worldIndex);
+        if (m.held.length > 0) showHeldLines(worldIndex, m.held.length, false);
+        m.paused = false;
+        m.rowsSincePause = 0;
+    }
+
     // A live shell world with Hide Input on (main.rs App::hides_input; an older server
     // sends no `hide_input`: the input shows).
     function hidesInput(w) {
@@ -10692,6 +10910,7 @@
             { l: '/remote --pause &lt;id&gt;', r: 'Toggle pause on a client' },
             { l: '/remote --pause console', r: 'Toggle pause on the console' },
             { l: '/pause', r: 'Pause every other interface' },
+            { l: '/pause -w &lt;world&gt;', r: 'No activity or More for a world' },
         ]},
         { heading: 'TF Commands', rows: [
             { l: 'For TinyFugue commands (triggers, macros,', r: '' },
@@ -11160,7 +11379,9 @@
             '  "Unseen First" prioritizes worlds with new activity.',
             '  "Alphabetical" cycles worlds in name order.', '',
             'Theme: Dark or Light theme for web/GUI clients.', '',
-            'Color Offset: Shifts the base ANSI color palette.', '',
+            'Color Offset: Text too close to its background is drawn',
+            '  lighter or darker until it reads (0 = off). Box',
+            '  drawing, blocks and shapes keep their colours.', '',
             'Input Height: Number of input lines visible (1-10).', '',
             'Clear Input on Send: Off (TinyFugue\'s default), each',
             '  line you send stays in the input area above the',
@@ -11297,6 +11518,11 @@
             'User: Your character/login name. Used for auto-login.', '',
             'Password: Your password. Used for auto-login.', '',
             'Use SSL: Enable TLS/SSL encryption for the connection.', '',
+            'Pueblo: Answer a MUSH that offers Pueblo. Its text',
+            '  then carries links that send a command - click',
+            '  one, or choose one by key with /links (Esc-k) -',
+            '  and pictures. Off (the default): its text stays',
+            '  plain. Takes effect at the next connect.', '',
             'Type Shell: a terminal on the machine Clay runs on; its',
             '  only settings are Command, Hide and Hide Input.', '',
             'Hide (a Shell world\'s): leaves the world out of world',
@@ -11331,11 +11557,6 @@
             '  still works, just uncompressed. Toggling this on',
             '  a live connection asks the server to start/stop',
             '  compressing immediately.', '',
-            'Pueblo: Answer a MUSH that offers Pueblo. Its text',
-            '  then carries links that send a command - click',
-            '  one, or choose one by key with /links (Esc-k) -',
-            '  and pictures. Off: its text stays plain. Takes',
-            '  effect at the next connect.', '',
             'Login Command: Commands run once Clay has logged in',
             '  (sent the connect line, or answered the login',
             '  prompts): one per line, and ; between commands on',
@@ -11572,16 +11793,28 @@
         return regex;
     }
 
-    // Check if text matches filter pattern (supports wildcards * and ?)
-    function matchesFilter(text, pattern) {
-        const hasWildcards = pattern.includes('*') || pattern.includes('?');
-        if (hasWildcards) {
-            const regex = filterWildcardToRegex(pattern);
-            return regex ? regex.test(text) : false;
-        } else {
-            // Simple case-insensitive substring match
-            return text.toLowerCase().includes(pattern.toLowerCase());
+    // Check if text matches filter pattern (supports wildcards * and ?). The test is built
+    // once per pattern (filterTesterOf) - F4 and F5 call this for every line, and it built
+    // a RegExp (or lower-cased the pattern) for each one.
+    let filterTesterPattern = null;
+    let filterTester = null;
+    function filterTesterOf(pattern) {
+        if (pattern !== filterTesterPattern) {
+            const hasWildcards = pattern.includes('*') || pattern.includes('?');
+            if (hasWildcards) {
+                const regex = filterWildcardToRegex(pattern);
+                filterTester = regex ? (text) => regex.test(text) : () => false;
+            } else {
+                // Simple case-insensitive substring match
+                const needle = pattern.toLowerCase();
+                filterTester = (text) => text.toLowerCase().includes(needle);
+            }
+            filterTesterPattern = pattern;
         }
+        return filterTester;
+    }
+    function matchesFilter(text, pattern) {
+        return filterTesterOf(pattern)(text);
     }
 
     // Check if a line matches any action pattern (for F8 highlighting)
@@ -12089,6 +12322,7 @@
     // A font still loading was measured as its fallback: measure again.
     if (document.fonts && document.fonts.addEventListener) {
         document.fonts.addEventListener('loadingdone', function() {
+            outputRowChanged();
             if (!glyphFitCache.size) return;
             glyphFitCache.clear();
             renderOutput({ preserveScroll: true });
@@ -12812,6 +13046,7 @@
     }
 
     function renderOutput(opts) {
+        if (!outputRowKept) outputRowChanged();
         boxDrawingRefresh();
         const preserveScroll = !!(opts && opts.preserveScroll);
         noteScrollCause(preserveScroll ? 'render-keep' : 'render');
@@ -13468,7 +13703,9 @@
                     if (colorNameToRgb[colorName]) return colorNameToRgb[colorName];
                 }
             }
-            return getThemeVarRgb('--theme-fg', [232, 228, 236]); // Default text color (matches theme fg)
+            // Default text colour, read once per theme like the palette.
+            if (!themeFgKept) themeFgKept = getThemeVarRgb('--theme-fg', [232, 228, 236]);
+            return themeFgKept;
         }
 
         function getBgRgb(classes, style) {
@@ -13505,125 +13742,40 @@
             };
         }
 
-        // Adjust foreground color for contrast when it's too similar to background
+        // Color Offset: src/contrast.rs `adjust`, ported (pinned by
+        // app_js_adjusts_contrast_by_the_same_rule). WCAG's contrast ratio against the
+        // run's background or, where it sets none, the theme's; text short of the ratio
+        // the setting asks for (1:1 at 0, 4.5:1 at 100%) is mixed toward white (or black)
+        // just far enough. The RGB-distance rule before it never caught a dark blue.
+        function contrastLuminance(c) {
+            const lin = (v) => {
+                const s = v / 255;
+                return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            };
+            return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+        }
+        function contrastRatio(la, lb) {
+            return la > lb ? (la + 0.05) / (lb + 0.05) : (lb + 0.05) / (la + 0.05);
+        }
         function adjustFgForContrast(fgRgb, bgRgb, offsetPercent) {
             if (offsetPercent === 0) return fgRgb;
-
-            // Use theme background if no explicit background
-            const effectiveBg = bgRgb || [13, 17, 23]; // Dark theme background
-
-            // Calculate color distance (simple RGB distance)
-            const dr = Math.abs(fgRgb[0] - effectiveBg[0]);
-            const dg = Math.abs(fgRgb[1] - effectiveBg[1]);
-            const db = Math.abs(fgRgb[2] - effectiveBg[2]);
-            const distance = dr + dg + db;
-
-            // Threshold for "too similar" - scale by color_offset_percent
-            // At 100%, colors within distance 150 are adjusted
-            const threshold = Math.floor((150 * offsetPercent) / 100);
-
-            if (distance >= threshold) return fgRgb; // Colors are different enough
-
-            // Calculate background brightness to determine if bg is light or dark
-            const bgBrightness = Math.floor((effectiveBg[0] + effectiveBg[1] + effectiveBg[2]) / 3);
-            const isBgDark = bgBrightness < 128;
-
-            // Adjustment amount based on color_offset_percent
-            const adjustment = Math.min(offsetPercent * 2, 200); // Max 200 adjustment
-
-            // If background is dark, lighten foreground; if light, darken foreground
-            if (isBgDark) {
-                return [
-                    Math.min(fgRgb[0] + adjustment, 255),
-                    Math.min(fgRgb[1] + adjustment, 255),
-                    Math.min(fgRgb[2] + adjustment, 255)
-                ];
-            } else {
-                return [
-                    Math.max(fgRgb[0] - adjustment, 0),
-                    Math.max(fgRgb[1] - adjustment, 0),
-                    Math.max(fgRgb[2] - adjustment, 0)
-                ];
+            const target = 1 + 3.5 * Math.min(offsetPercent, 100) / 100;
+            const lb = contrastLuminance(bgRgb || themeBgForContrast());
+            if (contrastRatio(contrastLuminance(fgRgb), lb) >= target) return fgRgb;
+            const toward = contrastRatio(1, lb) >= contrastRatio(0, lb) ? 255 : 0;
+            const mix = (t) => fgRgb.map(v => Math.round(v + (toward - v) * t));
+            let lo = 0, hi = 1;
+            for (let i = 0; i < 12; i++) {
+                const mid = (lo + hi) / 2;
+                if (contrastRatio(contrastLuminance(mix(mid)), lb) >= target) hi = mid; else lo = mid;
             }
+            return mix(hi);
         }
-
-        // Blend two RGB colors
-        function blendColors(fg, bg, fgWeight) {
-            return [
-                Math.round(fg[0] * fgWeight + bg[0] * (1 - fgWeight)),
-                Math.round(fg[1] * fgWeight + bg[1] * (1 - fgWeight)),
-                Math.round(fg[2] * fgWeight + bg[2] * (1 - fgWeight))
-            ];
-        }
-
-        // Process shade characters - replace with solid blocks using blended colors
-        function processShadeChars(text, classes, fgStyle, bgStyle) {
-            const hasBg = classes.some(c => c.startsWith('ansi-bg-')) || bgStyle;
-            if (!hasBg) return { wasProcessed: false }; // No background, keep as-is
-
-            const shadeChars = /[░▒▓]/;
-            if (!shadeChars.test(text)) return { wasProcessed: false }; // No shade chars
-
-            const fgRgb = getFgRgb(classes, fgStyle);
-            const bgRgb = getBgRgb(classes, bgStyle);
-            if (!bgRgb) return { wasProcessed: false };
-
-            // Pre-calculate blended colors for each shade type
-            const lightBlend = blendColors(fgRgb, bgRgb, 0.25);
-            const mediumBlend = blendColors(fgRgb, bgRgb, 0.5);
-            const darkBlend = blendColors(fgRgb, bgRgb, 0.75);
-
-            // Group consecutive characters by their color
-            let segments = [];
-            let currentSegment = { chars: '', color: null };
-
-            for (const char of text) {
-                let charColor = null;
-                let outputChar = char;
-
-                if (char === '░') {
-                    charColor = `rgb(${lightBlend[0]},${lightBlend[1]},${lightBlend[2]})`;
-                    outputChar = '█';
-                } else if (char === '▒') {
-                    charColor = `rgb(${mediumBlend[0]},${mediumBlend[1]},${mediumBlend[2]})`;
-                    outputChar = '█';
-                } else if (char === '▓') {
-                    charColor = `rgb(${darkBlend[0]},${darkBlend[1]},${darkBlend[2]})`;
-                    outputChar = '█';
-                }
-
-                // Check if we need to start a new segment
-                if (charColor !== currentSegment.color) {
-                    if (currentSegment.chars) {
-                        segments.push({ ...currentSegment });
-                    }
-                    currentSegment = { chars: outputChar, color: charColor };
-                } else {
-                    currentSegment.chars += outputChar;
-                }
-            }
-            if (currentSegment.chars) {
-                segments.push(currentSegment);
-            }
-
-            // Build HTML from segments
-            let html = '';
-            const baseClasses = classes.filter(c => !c.startsWith('ansi-') || c.startsWith('ansi-bg-') || ['ansi-bold', 'ansi-italic', 'ansi-underline', 'ansi-blink'].includes(c));
-
-            for (const seg of segments) {
-                const escapedChars = escapeHtml(seg.chars);
-                if (seg.color) {
-                    // Shade character - use blended color, keep background
-                    html += `<span style="color:${seg.color};${bgStyle}">${escapedChars}</span>`;
-                } else {
-                    // Regular character - use original styling
-                    const cls = classes.length > 0 ? ` class="${classes.join(' ')}"` : '';
-                    const sty = (fgStyle || bgStyle) ? ` style="${fgStyle}${bgStyle}"` : '';
-                    html += `<span${cls}${sty}>${escapedChars}</span>`;
-                }
-            }
-
-            return { processedHtml: html, wasProcessed: true };
+        // The theme's background as Color Offset judges against it, read once per theme
+        // (themeBgKept, dropped by forgetAnsiPalette with the palette).
+        function themeBgForContrast() {
+            if (!themeBgKept) themeBgKept = getThemeBgRgb();
+            return themeBgKept;
         }
 
         // Now parse SGR (color/style) sequences
@@ -13645,12 +13797,13 @@
             return applyReverseVideo(currentClasses, currentFgStyle, currentBgStyle);
         }
 
-        // One stretch of text in the style that is current, as HTML. `shade`: blend shade
-        // characters over a background (the text between two codes; never the line's tail).
-        function styledRun(rawText, shade) {
+        // One stretch of text in the style that is current, as HTML. A shade (░▒▓) is drawn
+        // as dots of the text colour over the background, as a cell (renderBlockElements,
+        // src/shade.rs), never blended into a solid block (user choice 2026-12-02).
+        function styledRun(rawText) {
             // Resolve reverse-video (swaps fg/bg) before anything else uses the
-            // style state - contrast adjustment and shade blending below then run
-            // on top of the already-swapped colors, same as for any other color.
+            // style state - contrast adjustment below then runs on top of the
+            // already-swapped colors, same as for any other color.
             const { classes: effClasses, fgStyle: effFgStyle, bgStyle: effBgStyle } = currentEffectiveStyle();
 
             // Apply color contrast adjustment if enabled
@@ -13665,19 +13818,23 @@
                 }
             }
 
-            const classes = effClasses.length > 0 ? ` class="${effClasses.join(' ')}"` : '';
-            const styles = (adjustedFgStyle || effBgStyle) ? ` style="${adjustedFgStyle}${effBgStyle}"` : '';
-
-            if (shade) {
-                // Check for shade characters that need blending
-                const shadeResult = processShadeChars(rawText, effClasses, effFgStyle, effBgStyle);
-                if (shadeResult.wasProcessed) {
-                    // Shade chars were processed, use the pre-built HTML
-                    return `<span${classes}${styles}>${shadeResult.processedHtml}</span>`;
-                }
+            // A background is painted one row tall from --bg (style.css [class*="ansi-bg-"]):
+            // a colour of its own goes there, under the class ansi-bg-rgb.
+            const bgStyle = effBgStyle ? effBgStyle.replace('background-color:', '--bg:') : '';
+            const allClasses = effBgStyle ? effClasses.concat('ansi-bg-rgb') : effClasses;
+            const classes = allClasses.length > 0 ? ` class="${allClasses.join(' ')}"` : '';
+            const span = (text, fgStyle) => {
+                const styles = (fgStyle || bgStyle) ? ` style="${fgStyle}${bgStyle}"` : '';
+                const escaped = escapeHtml(text);
+                return (classes || styles) ? `<span${classes}${styles}>${escaped}</span>` : escaped;
+            };
+            // Color Offset leaves a picture's strokes - box drawing, blocks, shades and
+            // geometric shapes - as the line has them (contrast::is_picture_char).
+            if (adjustedFgStyle !== effFgStyle && PICTURE_CHAR.test(rawText)) {
+                return rawText.split(PICTURE_RUN).map((piece, k) =>
+                    piece === '' ? '' : span(piece, k % 2 === 1 ? effFgStyle : adjustedFgStyle)).join('');
             }
-            const escaped = escapeHtml(rawText);
-            return (classes || styles) ? `<span${classes}${styles}>${escaped}</span>` : escaped;
+            return span(rawText, adjustedFgStyle);
         }
 
         // A link is one <a> around every span of its words (its text may change colour
@@ -13685,16 +13842,16 @@
         // link still open when another begins, or at the line's end, is closed there; a
         // close with nothing open is nothing.
         const linkState = marks !== null ? { commands: 0, pre: links.pre || 0, at: 0, close: '' } : null;
-        function emitRun(rawText, shade) {
+        function emitRun(rawText) {
             if (linkState === null) {
-                result += styledRun(rawText, shade);
+                result += styledRun(rawText);
                 return;
             }
             let from = 0;
             for (let k = 0; k < rawText.length; k++) {
                 const c = rawText.charCodeAt(k);
                 if (c !== 0xFDD0 && c !== 0xFDD1) continue;
-                if (k > from) result += styledRun(rawText.substring(from, k), shade);
+                if (k > from) result += styledRun(rawText.substring(from, k));
                 from = k + 1;
                 result += linkState.close;
                 linkState.close = '';
@@ -13704,13 +13861,13 @@
                     linkState.close = tags.close;
                 }
             }
-            if (from < rawText.length) result += styledRun(rawText.substring(from), shade);
+            if (from < rawText.length) result += styledRun(rawText.substring(from));
         }
 
         let match;
         while ((match = ansiRegex.exec(text)) !== null) {
             // Add text before this escape sequence
-            if (match.index > lastIndex) emitRun(text.substring(lastIndex, match.index), true);
+            if (match.index > lastIndex) emitRun(text.substring(lastIndex, match.index));
 
             // Parse the codes
             const codes = match[1].split(';').map(c => parseInt(c, 10) || 0);
@@ -13842,7 +13999,7 @@
         }
 
         // Add remaining text (resolved as the text between codes is, in styledRun)
-        if (lastIndex < text.length) emitRun(text.substring(lastIndex), false);
+        if (lastIndex < text.length) emitRun(text.substring(lastIndex));
         if (linkState !== null) {
             // A link never closed ends with the line.
             result += linkState.close;
@@ -13891,19 +14048,20 @@
         const quad = (side, y) => ['linear-gradient(to right,' + (side === 'L' ? c + ' 50%,' + t + ' 50%' : t + ' 50%,' + c + ' 50%') + ')',
             '0 ' + y, '1ch 50%', 'repeat-x'];
         const UL = quad('L', '0'), UR = quad('R', '0'), LL = quad('L', '100%'), LR = quad('R', '100%');
-        // A shade is the text colour at 25/50/75% over the cell's background: an overlay
-        // of that opacity (cellSpan), not color-mix(), which older WebKit (Safari 16 /
-        // macOS 11) doesn't draw at all - the shades simply vanished there.
-        const shade = (p) => ({ shade: p / 100 });
+        // A shade is dots of the text colour over the cell's background, the CP437 way
+        // (src/shade.rs; user report 2026-12-02: flat blocks didn't look like ░▒▓): an
+        // overlay masked with the shade's dot tile (cellSpan, style.css .blk-shade-*),
+        // never color-mix(), which older WebKit (Safari 16 / macOS 11) doesn't draw at all.
+        const shade = (name) => ({ shade: name });
         const m = {};
         m['▀'] = [band('to bottom', 4)];                                  // upper half
         for (let n = 1; n <= 7; n++) m[String.fromCharCode(0x2580 + n)] = [band('to top', n)]; // lower n/8
         m['█'] = [solid(c)];                                              // full
         for (let n = 7; n >= 1; n--) m[String.fromCharCode(0x2589 + 7 - n)] = [band('to right', n, true)]; // left n/8
         m['▐'] = [band('to left', 4, true)];                              // right half
-        m['░'] = shade(25);                                               // light shade
-        m['▒'] = shade(50);                                               // medium shade
-        m['▓'] = shade(75);                                               // dark shade
+        m['░'] = shade('light');                                          // light shade
+        m['▒'] = shade('medium');                                         // medium shade
+        m['▓'] = shade('dark');                                           // dark shade
         m['▔'] = [band('to bottom', 1)];                                  // upper 1/8
         m['▕'] = [band('to left', 1, true)];                              // right 1/8
         const quads = { '▖': [LL], '▗': [LR], '▘': [UL], '▙': [UL, LL, LR],
@@ -13915,11 +14073,13 @@
 
     function cellSpan(text, layers) {
         let style = 'width:' + text.length + 'ch;';
-        if (layers && layers.shade) {
-            return '<span class="blk" style="' + style + '"><span class="blk-shade" style="opacity:' + layers.shade +
+        // A run of spaces on a background: the one cell an underline goes under (style.css).
+        if (!layers) return '<span class="blk blk-sp" style="' + style + '">' + text + '</span>';
+        if (layers.shade) {
+            return '<span class="blk" style="' + style + '"><span class="blk-shade blk-shade-' + layers.shade +
                 '"></span>' + text + '</span>';
         }
-        if (layers && layers.length) {
+        if (layers.length) {
             const col = (i) => layers.map(function(l) { return l[i]; }).join(',');
             style += 'background-image:' + col(0) + ';background-position:' + col(1) +
                 ';background-size:' + col(2) + ';background-repeat:' + col(3) + ';';
@@ -14119,8 +14279,19 @@
         }
         boxDrawingRules.sheet.textContent = css;
     }
+    // A shade's dot (src/shade.rs dot_px): one device pixel per whole step of the screen's
+    // scale, as CSS pixels, in --shade-dot for style.css's .blk-shade-* masks.
+    let shadeDotKept = '';
+    function shadeDotRefresh() {
+        const dpr = window.devicePixelRatio || 1;
+        const dot = (Math.max(1, Math.round(dpr)) / dpr) + 'px';
+        if (dot === shadeDotKept) return;
+        shadeDotKept = dot;
+        document.documentElement.style.setProperty('--shade-dot', dot);
+    }
     // The font, its size or the screen's scale may have changed: remake the masks if the cell did.
     function boxDrawingRefresh() {
+        shadeDotRefresh();
         if (!boxDrawingRules.codes.size || !elements.output) return;
         const cell = boxDrawingCell();
         const old = boxDrawingRules.cell;
@@ -14436,7 +14607,7 @@
         // Reversed: the text's colour behind it, the background's on it, whatever colours
         // its spans have. (Both ids are numbers this page wrote.)
         const chosen = '#output .line[data-lid="' + Number(link.lid) + '"] a.cmd-link[data-ln="' + Number(link.ord) + '"]';
-        style.textContent = chosen + ', ' + chosen + ' span:not(.blk) { background-color: var(--theme-fg, #e8e4ec) !important; '
+        style.textContent = chosen + ', ' + chosen + ' span:not(.blk) { --bg: var(--theme-fg, #e8e4ec) !important; background-color: var(--theme-fg, #e8e4ec) !important; '
             + 'color: var(--theme-bg, #131926) !important; }';
         // The box is the choice's now, wherever the mouse was left; it shows a link the
         // mouse moves onto again.
@@ -15273,6 +15444,7 @@
     // and disagreeing with the server's own ActivityUpdate whenever a background world
     // was more-mode paused) - that duplicate is now removed, this is the only definition.
     function worldHasActivity(w) {
+        if (worldActivityPaused(w)) return false;
         return ((w.unseen_lines || 0) > 0) || ((w.pending_count || 0) > 0);
     }
 
@@ -18127,7 +18299,10 @@
             console_theme: consoleTheme,
             gui_theme: guiTheme,
             gui_transparency: guiTransparency,
-            color_offset_percent: colorOffsetPercent,
+            // The shared Color Offset as it came (a server before the split: this page's
+            // edit), and this page's own once it has one.
+            color_offset_percent: colorOffsetShared,
+            color_offset_profile: (colorOffsetProfiles && fontProfileKey in colorOffsetProfiles) ? { key: fontProfileKey, value: String(colorOffsetProfiles[fontProfileKey]) } : null,
             wrapspace: wrapspace,
             remote_initial_lines: remoteInitialLines,
             font_name: shared.name,
@@ -18371,7 +18546,15 @@
         scrollbackEnabled = setupArchive;
         logInputEnabled = setupLogInput;
         guiTheme = setupGuiTheme;
-        colorOffsetPercent = setupColorOffset;
+        // This page's own Color Offset (once it has one, or picks other than the shared
+        // one; merely saving Settings doesn't make one), or the shared one for a server
+        // before the split.
+        if (colorOffsetProfiles) {
+            if (fontProfileKey in colorOffsetProfiles || setupColorOffset !== colorOffsetShared) colorOffsetProfiles[fontProfileKey] = setupColorOffset;
+        } else {
+            colorOffsetShared = setupColorOffset;
+        }
+        colorOffsetPercent = myColorOffset();
         wrapspace = setupWrapspace;
         // The new theme's colours (and so its lightness) arrive with the server's
         // GlobalSettingsUpdated; nothing to apply from the name alone.
@@ -18638,7 +18821,8 @@
         applyFontWeight(fontEditWeight);
         var output = elements.output;
         var input = elements.input;
-        output.style.lineHeight = fontEditLineHeight;
+        // The input's line height only: output rows are the font's (outputRowRefresh).
+        output.style.lineHeight = '';
         input.style.lineHeight = fontEditLineHeight;
         output.style.letterSpacing = fontEditLetterSpacing ? fontEditLetterSpacing + 'px' : '';
         input.style.letterSpacing = fontEditLetterSpacing ? fontEditLetterSpacing + 'px' : '';
@@ -19362,10 +19546,10 @@
         const statusPanelKnown = typeof world.settings?.status_panel === 'boolean';
         elements.worldEditStatusPanelToggle.classList.toggle('active', world.settings?.status_panel !== false);
         elements.worldEditStatusPanelField.style.display = statusPanelKnown ? '' : 'none';
-        // The world's Pueblo: default on, and the same rule - a server from before it sends
+        // The world's Pueblo: default off, and the same rule - a server from before it sends
         // none, the row stays hidden and Save sends none back.
         const puebloKnown = typeof world.settings?.pueblo_enabled === 'boolean';
-        elements.worldEditPuebloToggle.classList.toggle('active', world.settings?.pueblo_enabled !== false);
+        elements.worldEditPuebloToggle.classList.toggle('active', world.settings?.pueblo_enabled === true);
         elements.worldEditPuebloField.style.display = puebloKnown ? '' : 'none';
         elements.worldEditKeepAliveCmd.value = world.settings?.keep_alive_cmd || '';
         elements.worldEditKeepAliveGagEnabled.checked = !!world.settings?.keep_alive_gag_enabled;
@@ -20907,7 +21091,8 @@
             }
             // TF PAUSE: pause the current world so new output queues as pending.
             case 'pause_output':
-                moreNow().paused = true;
+                // A world under `/pause -w` is never held.
+                if (!worldActivityPaused(worlds[currentWorldIndex])) moreNow().paused = true;
                 updateStatusBar();
                 return true;
             // TF kb_expand_line: substitute %var/$[]/$() in the current input line in
@@ -22530,7 +22715,7 @@
             // If the user scrolls up, trigger pause (like console behavior). followBottom,
             // not raw isAtBottom(): a late or code-caused scroll event on a following view
             // must never pause it - see followBottom's declaration.
-            if (moreModeEnabled && !moreNow().paused && !followBottom && !isAtBottom()) {
+            if (moreModeEnabled && !worldActivityPaused(worlds[currentWorldIndex]) && !moreNow().paused && !followBottom && !isAtBottom()) {
                 moreNow().paused = true;
                 scheduleStatusBar();
             }

@@ -306,6 +306,12 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             "Use SSL",
             FieldKind::toggle(settings.use_ssl),
         ))
+        // Beside Use SSL (user request 2026-12-02); off unless turned on.
+        .with_field(Field::new(
+            WORLD_FIELD_PUEBLO,
+            "Pueblo",
+            FieldKind::toggle(settings.pueblo_enabled),
+        ))
         .with_field(Field::new(
             WORLD_FIELD_LOG_ENABLED,
             "Log File",
@@ -384,11 +390,6 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             WORLD_FIELD_STATUS_LINE,
             "Status Line",
             FieldKind::toggle(settings.status_panel),
-        ))
-        .with_field(Field::new(
-            WORLD_FIELD_PUEBLO,
-            "Pueblo",
-            FieldKind::toggle(settings.pueblo_enabled),
         ))
         .with_field(Field::new(
             WORLD_FIELD_LOGIN_COMMAND,
@@ -567,6 +568,12 @@ fn world_editor_help_text() -> Vec<String> {
         "Use SSL: Enable TLS/SSL encryption for the connection.",
         "  Required if the MUD uses a secure port.",
         "",
+        "Pueblo: Answer a MUSH that offers Pueblo. Its text then",
+        "  carries links that send a command - choose one with",
+        "  /links (Esc-k) - and pictures, which are links here.",
+        "  Off (the default): its text stays plain. Takes effect",
+        "  at the next connect. /help links has more.",
+        "",
         "Log File: Save all output to a timestamped log file.",
         "",
         "Encoding: Character encoding for the connection.",
@@ -642,12 +649,6 @@ fn world_editor_help_text() -> Vec<String> {
         "  over GMCP or MSDP) for this world, in every interface",
         "  (the GUIs call it the Status Panel). /stats lists them",
         "  either way; Status Line in /setup hides it everywhere.",
-        "",
-        "Pueblo: Answer a MUSH that offers Pueblo. Its text then",
-        "  carries links that send a command - choose one with",
-        "  /links (Esc-k) - and pictures, which are links here.",
-        "  Off: its text stays plain. Takes effect at the next",
-        "  connect. /help links has more.",
         "",
         "Login Cmd: Commands run once Clay has logged in (sent",
         "  the connect line, or answered the login prompts):",

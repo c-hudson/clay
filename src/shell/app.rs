@@ -128,7 +128,7 @@ impl crate::App {
         let applied = screen.apply(snapshot);
         // A hidden shell world (`World::is_hidden`) raises no activity: no unseen count,
         // no ACT, no ACTIVITY hook. Its screen still updates.
-        if applied.gained_printable && !is_current && !self.worlds[idx].is_hidden() {
+        if applied.gained_printable && !is_current && !self.worlds[idx].no_activity() {
             let unseen_before = self.worlds[idx].unseen_lines;
             if unseen_before == 0 && self.worlds[idx].first_unseen_at.is_none() {
                 self.worlds[idx].first_unseen_at = Some(Instant::now());

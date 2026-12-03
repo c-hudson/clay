@@ -346,33 +346,10 @@ fn effective(s: &Sgr, palette: &Palette) -> Effective {
     }
 }
 
-/// app.js `adjustFgForContrast`. Note it compares a default background against a fixed
-/// dark colour, not the theme's background.
-fn adjust_for_contrast(fg: Rgb, bg: Option<Rgb>, percent: u32) -> Rgb {
-    if percent == 0 {
-        return fg;
-    }
-    let bg = bg.unwrap_or([13, 17, 23]);
-    let distance: u32 = (0..3).map(|i| (fg[i] as i32 - bg[i] as i32).unsigned_abs()).sum();
-    let threshold = 150 * percent / 100;
-    if distance >= threshold {
-        return fg;
-    }
-    let dark = (bg[0] as u32 + bg[1] as u32 + bg[2] as u32) / 3 < 128;
-    let adjustment = (percent * 2).min(200) as i32;
-    let shift = |v: u8| {
-        if dark {
-            (v as i32 + adjustment).min(255) as u8
-        } else {
-            (v as i32 - adjustment).max(0) as u8
-        }
-    };
-    [shift(fg[0]), shift(fg[1]), shift(fg[2])]
-}
-
-fn blend(fg: Rgb, bg: Rgb, fg_weight: f32) -> Rgb {
-    let mix = |f: u8, b: u8| (f as f32 * fg_weight + b as f32 * (1.0 - fg_weight)).round() as u8;
-    [mix(fg[0], bg[0]), mix(fg[1], bg[1]), mix(fg[2], bg[2])]
+/// Color Offset: `crate::contrast::adjust` (app.js `adjustFgForContrast` is its port),
+/// against the run's own background or, where it sets none, the theme's.
+fn adjust_for_contrast(fg: Rgb, bg: Option<Rgb>, palette: &Palette, percent: u32) -> Rgb {
+    crate::contrast::adjust(fg, bg.unwrap_or(palette.bg), percent)
 }
 
 fn is_block_element(c: char) -> bool {
@@ -606,7 +583,7 @@ fn style_text(out: &mut StyledLine, line: &str, sgr: &mut Sgr, target: Option<u1
 /// is the link's: drawn as a link, and never searched for an address of its own.
 fn push_chunk(out: &mut StyledLine, chunk: &str, sgr: &Sgr, target: Option<u16>, palette: &Palette, opts: &StyleOptions) {
     let eff = effective(sgr, palette);
-    let text_fg = adjust_for_contrast(eff.fg, eff.bg, opts.color_offset_percent);
+    let text_fg = adjust_for_contrast(eff.fg, eff.bg, palette, opts.color_offset_percent);
     let base = Run {
         len: 0,
         fg: text_fg,
@@ -651,20 +628,17 @@ fn push_chunk(out: &mut StyledLine, chunk: &str, sgr: &Sgr, target: Option<u16>,
         out.text.push(c);
         let mut run = base.clone();
         run.len = c.len_utf8();
+        // Color Offset leaves a picture's strokes as the line has them (contrast.rs).
+        if crate::contrast::is_picture_char(c) {
+            run.fg = eff.fg;
+        }
         if target.is_some() || links.iter().any(|r| r.contains(&i)) {
             run.link = true;
             run.fg = palette.link;
             run.underline = true;
         }
-        if let Some(bg) = eff.bg {
+        if eff.bg.is_some() {
             match c {
-                // processShadeChars: on a background, a shade is a solid block in the
-                // blend of the two colours (it uses the unadjusted text colour).
-                '░' | '▒' | '▓' => {
-                    let w = match c { '░' => 0.25, '▒' => 0.5, _ => 0.75 };
-                    run.fg = blend(eff.fg, bg, w);
-                    run.cell = Some(Cell::Block('█'));
-                }
                 ' ' => run.cell = Some(Cell::Space),
                 c if is_block_element(c) => run.cell = Some(Cell::Block(c)),
                 c if is_box_drawing(c) => run.cell = Some(Cell::Box(c)),
@@ -815,13 +789,14 @@ mod tests {
         }
     }
 
+    /// A shade is a shade cell whatever its background (user choice 2026-12-02: dots of the
+    /// text colour over the background, src/shade.rs), never a blended full block.
     #[test]
-    fn shade_on_a_background_becomes_a_blended_full_block() {
+    fn a_shade_stays_a_shade_cell_on_a_background() {
         let p = palette();
         let l = style("\x1b[37;44m▒");
-        assert_eq!(l.runs[0].cell, Some(Cell::Block('█')));
-        assert_eq!(l.runs[0].fg, blend(p.ansi[7], p.ansi[4], 0.5));
-        // Without a background it stays a shade cell.
+        assert_eq!(l.runs[0].cell, Some(Cell::Block('▒')));
+        assert_eq!((l.runs[0].fg, l.runs[0].bg), (p.ansi[7], Some(p.ansi[4])));
         assert_eq!(style("▒").runs[0].cell, Some(Cell::Block('▒')));
     }
 
@@ -870,6 +845,30 @@ mod tests {
         let opts = StyleOptions { color_offset_percent: 50, ..StyleOptions::default() };
         let l = style_line("\x1b[30mx", &palette(), &opts);
         assert_ne!(l.runs[0].fg, palette().ansi[0]);
+        // The report's line (2026-12-02): a dark 24-bit blue, judged against the theme's
+        // own background, comes out readable; the old RGB-distance rule never touched it.
+        let l = style_line("\x1b[38;2;0;0;160mKrin says, \"hi\"\x1b[0m", &palette(), &opts);
+        assert_ne!(l.runs[0].fg, [0, 0, 160]);
+        assert!(crate::contrast::contrast_ratio(l.runs[0].fg, palette().bg) >= crate::contrast::target_ratio(50));
+        let off = style_line("\x1b[38;2;0;0;160mx", &palette(), &StyleOptions::default());
+        assert_eq!(off.runs[0].fg, [0, 0, 160]);
+    }
+
+    #[test]
+    fn colour_offset_leaves_a_pictures_strokes_alone() {
+        // The report's cells (ANSI City, 2026-12-02): a car's window, 67 on 196, and the
+        // spire's `╔` and `▐`, light grey on lighter grey; the letter after each is text.
+        let opts = StyleOptions { color_offset_percent: 35, ..StyleOptions::default() };
+        for (line, fg) in [
+            ("\x1b[38;5;67m\x1b[48;5;196m■x", [95, 135, 175]),
+            ("\x1b[38;5;252m\x1b[48;5;7m╔x", [208, 208, 208]),
+            ("\x1b[38;5;252m\x1b[48;5;253m▐x", [208, 208, 208]),
+        ] {
+            let l = style_line(line, &palette(), &opts);
+            assert_eq!(l.runs[0].fg, fg, "{line:?}: the picture character keeps its colour");
+            let x = l.runs.last().unwrap();
+            assert_ne!(x.fg, fg, "{line:?}: the letter is still adjusted");
+        }
     }
 
     fn emoji_of(l: &StyledLine) -> Vec<(String, String, bool)> {

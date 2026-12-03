@@ -128,11 +128,14 @@ pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>
             std::process::exit(1);
         }
     }
-    // A cold start shows what was cached and comes back to the world last shown.
+    // A cold start shows what was cached (read at the first InitialState, under the name
+    // the server gives itself) and comes back to the world last shown; a cache file not
+    // written for a month is for a server not reached since, and goes.
     let mut session = session;
     let key = session.target.key();
-    session.core.set_cache(core::cache::load(&key));
+    session.core.set_cache_source(key.clone(), core::cache::load);
     session.core.prefer_world(core::store::server(&key).last_world);
+    std::thread::spawn(|| core::cache::sweep(std::time::SystemTime::now()));
     // Started from a desktop: no console window behind it (as `--web-gui` does).
     #[cfg(windows)]
     {

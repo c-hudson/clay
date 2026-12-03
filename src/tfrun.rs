@@ -103,12 +103,31 @@ pub(crate) fn typed_line_answers_prompt(line: &str, world_type: &str, masked: bo
 pub(crate) struct QuoteSource {
     shell: crate::tf::QuoteShell,
     task: tokio::task::AbortHandle,
+    /// `-i`: where the world's lines go in (`App::feed_quotes`).
+    feed: Option<QuoteFeed>,
 }
 
 impl Drop for QuoteSource {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(feed) = &self.feed {
+            feed.writer.abort();
+        }
     }
+}
+
+/// How many of the world's lines a `/quote -i` command may have waiting to be read before
+/// more are dropped: a command that stops reading never holds Clay up.
+pub(crate) const QUOTE_FEED_MAX: usize = 4096;
+
+/// A `/quote -i` command's input (`QuoteSource::feed`): the world whose lines it reads, by
+/// name as the quote's process keeps it, and the queue a task writes to its stdin from.
+pub(crate) struct QuoteFeed {
+    world: String,
+    tx: tokio::sync::mpsc::Sender<String>,
+    writer: tokio::task::AbortHandle,
+    /// Lines dropped because the command wasn't reading (logged once, the first time).
+    dropped: u64,
 }
 
 /// The complete lines at the front of `pending` (a command's output so far), taken out
@@ -778,14 +797,33 @@ impl App {
     /// `AppEvent::TfQuoteOutput`, then `TfQuoteEnded`, and the quote runs at its own pace
     /// meanwhile. `Ok(Some(lines))`: there is no loop to report back to, so it ran to the
     /// end here. An error is TF's message.
-    pub(crate) fn start_quote_source(&mut self, pid: u32, shell: crate::tf::QuoteShell) -> Result<Option<Vec<String>>, String> {
-        use tokio::io::AsyncReadExt;
+    ///
+    /// With `-i` (`shell.feed`) the command's standard input is a pipe a task of its own
+    /// writes `world`'s lines to as they arrive (`feed_quotes`), a line and `\n` at a time;
+    /// it stops when the command closes its input or the quote ends.
+    pub(crate) fn start_quote_source(&mut self, pid: u32, shell: crate::tf::QuoteShell, world: Option<String>) -> Result<Option<Vec<String>>, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let Some(tx) = self.tf_event_tx.clone() else {
             return shell.run_blocking(&self.tf_engine).map(|(lines, _status)| Some(lines));
         };
         let mut cmd = tokio::process::Command::from(shell.process(&self.tf_engine));
         cmd.kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| shell.spawn_error(&e))?;
+        let feed = match (child.stdin.take(), world) {
+            (Some(mut stdin), Some(world)) if shell.feed => {
+                let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(QUOTE_FEED_MAX);
+                let writer = tokio::spawn(async move {
+                    while let Some(mut line) = line_rx.recv().await {
+                        line.push('\n');
+                        if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Some(QuoteFeed { world, tx: line_tx, writer: writer.abort_handle(), dropped: 0 })
+            }
+            _ => None,
+        };
         let stdout = child.stdout.take();
         let task = tokio::spawn(async move {
             if let Some(mut out) = stdout {
@@ -812,8 +850,32 @@ impl App {
             let _ = child.wait().await;
             let _ = tx.send(AppEvent::TfQuoteEnded(pid)).await;
         });
-        self.quote_sources.insert(pid, QuoteSource { shell, task: task.abort_handle() });
+        self.quote_sources.insert(pid, QuoteSource { shell, task: task.abort_handle(), feed });
         Ok(None)
+    }
+
+    /// A complete line `world` received from the MUD (`process_server_data`, before its
+    /// triggers, gags and `/substitute`), to every `/quote -i` command reading that world:
+    /// without escape codes unless the quote said `-A`, never with a link mark. Nothing to
+    /// do, and no cost, while no background quote's command runs. A command that isn't
+    /// reading has the line dropped rather than holding Clay up; the first drop is logged.
+    pub(crate) fn feed_quotes(&mut self, world: &str, line: &str) {
+        if self.quote_sources.is_empty() {
+            return;
+        }
+        for (pid, source) in self.quote_sources.iter_mut() {
+            let Some(feed) = source.feed.as_mut().filter(|f| f.world.eq_ignore_ascii_case(world)) else { continue };
+            let text = crate::linkmark::strip(line);
+            let text = if source.shell.strip_ansi { crate::util::strip_ansi_codes(&text) } else { text.into_owned() };
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = feed.tx.try_send(text) {
+                feed.dropped += 1;
+                if feed.dropped == 1 {
+                    crate::debug_log(true, &format!(
+                        "QUOTE {pid}: its command isn't reading its input; {world}'s lines are dropped until it does"
+                    ));
+                }
+            }
+        }
     }
 
     /// Lines a background quote's command printed (`AppEvent::TfQuoteOutput`): they join
@@ -1939,6 +2001,112 @@ mod tests {
         lines.extend(take_quote_lines(&mut pending, true));
         assert_eq!(lines, "one\r\ntwo é\nthree".lines().collect::<Vec<_>>());
         assert!(pending.is_empty());
+    }
+
+    /// A `/quote -i` feed for `world` with no command behind it: what it is fed is read
+    /// straight from the returned queue.
+    fn test_feed(app: &mut App, pid: u32, world: &str, strip_ansi: bool) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel(QUOTE_FEED_MAX);
+        let shell = crate::tf::QuoteShell { command: "cat".into(), prefix: String::new(), suffix: String::new(), strip_ansi, feed: true };
+        let task = tokio::spawn(async {}).abort_handle();
+        let writer = tokio::spawn(async {}).abort_handle();
+        app.quote_sources.insert(pid, QuoteSource { shell, task, feed: Some(QuoteFeed { world: world.into(), tx, writer, dropped: 0 }) });
+        rx
+    }
+
+    fn fed(rx: &mut mpsc::Receiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            out.push(line);
+        }
+        out
+    }
+
+    /// `/quote -i` (Clay's): what a world receives from the MUD reaches the quotes reading
+    /// that world - each complete line once, before triggers gag or rewrite it (a gagged
+    /// line, a /substitute'd one as the MUD sent it), without escape codes unless -A - and
+    /// not Clay's own (the keepalive's reply), nor a line still arriving, nor another
+    /// world's.
+    #[tokio::test]
+    async fn a_worlds_lines_reach_the_quotes_reading_it_as_the_mud_sent_them() {
+        let mut app = app_with_world();
+        app.settings.more_mode_enabled = false;
+        {
+            let w = &mut app.worlds[0];
+            w.showing_splash = false;
+            w.settings.keep_alive_type = crate::KeepAliveType::Custom;
+            w.settings.keep_alive_cmd = "help idlecheck".to_string();
+            w.settings.keep_alive_gag_enabled = true;
+            w.settings.keep_alive_gag = "idlecheck".to_string();
+            w.last_nop_time = Some(std::time::Instant::now());
+        }
+        app.worlds.push(World::new("Other"));
+        app.tf_engine.execute("/def -ag -t\"gag*\" gag_it");
+        app.tf_engine.execute("/def -t\"swap*\" swap_it = /substitute swapped");
+        let mut plain = test_feed(&mut app, 1, "test", true);
+        let mut raw = test_feed(&mut app, 2, "Test", false);
+        let mut other = test_feed(&mut app, 3, "Other", true);
+
+        app.process_server_data(0, b"\x1b[1mone\x1b[0m\r\ngag me\r\nswap this\r\nNo help on idlecheck.\r\nprompt> ", 24, 80, false);
+        assert_eq!(fed(&mut plain), ["one", "gag me", "swap this"], "world names in any case");
+        assert_eq!(fed(&mut raw), ["\x1b[1mone\x1b[0m", "gag me", "swap this"], "-A keeps the escape codes");
+        assert!(fed(&mut other).is_empty(), "another world's lines");
+        // The line that was arriving, once it's complete.
+        app.process_server_data(0, b"look\r\n", 24, 80, false);
+        assert_eq!(fed(&mut plain), ["prompt> look"]);
+        // And nothing is fed while no quote reads: the call returns at once.
+        app.quote_sources.clear();
+        app.feed_quotes("Test", "nobody reads this");
+    }
+
+    /// A real `/quote -i` command reads the lines and its answers come back as any quote's
+    /// do; one that doesn't read has lines dropped (counted, logged once) rather than Clay
+    /// held up; only a background `!` quote takes -i.
+    #[tokio::test]
+    async fn a_quote_with_i_reads_its_worlds_lines_on_its_input() {
+        let mut app = app_with_world();
+        let (event_tx, mut event_rx) = mpsc::channel::<AppEvent>(64);
+        app.tf_event_tx = Some(event_tx);
+
+        let effects = app.tf_engine.run_typed("/quote -0 -i -decho !head -n 2");
+        app.apply_tf_effects_now(effects, TfEffectCtx::typed(0));
+        assert_eq!(app.quote_sources.len(), 1);
+        app.feed_quotes("Other", "not this world's");
+        app.feed_quotes("Test", "\x1b[1;31mhello\x1b[0m world");
+        app.feed_quotes("Test", "second");
+        follow_quote_source(&mut app, &mut event_rx, std::time::Duration::from_secs(20)).await;
+        for (ctx, effects) in app.tick_tf_processes(std::time::Instant::now(), false) {
+            app.apply_tf_effects_now(effects, ctx);
+        }
+        let shown = texts(&app);
+        assert!(shown.ends_with(&["hello world".to_string(), "second".to_string()]), "{shown:?}");
+
+        // A command that never reads: Clay goes on, the overflow is dropped and counted.
+        let effects = app.tf_engine.run_typed("/quote -0 -i -decho !sleep 30");
+        app.apply_tf_effects_now(effects, TfEffectCtx::typed(0));
+        let started = std::time::Instant::now();
+        for i in 0..(QUOTE_FEED_MAX + 500) {
+            app.feed_quotes("Test", &format!("line {i}"));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "feeding never waits on the command");
+        let dropped: u64 = app.quote_sources.values().filter_map(|s| s.feed.as_ref()).map(|f| f.dropped).sum();
+        assert!(dropped >= 500, "dropped {dropped}");
+        let pid = app.tf_engine.processes[0].id;
+        let effects = app.tf_engine.run_typed(&format!("/kill {pid}"));
+        app.apply_tf_effects_now(effects, TfEffectCtx::typed(0));
+        app.drop_killed_quote_sources();
+        assert!(app.quote_sources.is_empty());
+
+        // -i is a background !command's.
+        let before = texts(&app).len();
+        for line in ["/quote -i -S !cat", "/quote -i '/etc/hostname", "/quote -i `/echo hi"] {
+            let effects = app.tf_engine.run_typed(line);
+            app.apply_tf_effects_now(effects, TfEffectCtx::typed(0));
+        }
+        let said: Vec<String> = texts(&app)[before..].to_vec();
+        assert!(said.iter().any(|t| t.contains("-i needs a background quote")), "{said:?}");
+        assert_eq!(said.iter().filter(|t| t.contains("-i reads into a !command")).count(), 2, "{said:?}");
+        assert!(app.quote_sources.is_empty() && app.tf_engine.processes.is_empty());
     }
 
     /// A Clay that may not start processes refuses a background quote's command too.

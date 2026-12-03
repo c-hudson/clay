@@ -309,7 +309,9 @@ fn invalid_enum_value(cmd: &str, opt: char, value: &str, valid: &[&str]) -> TfCo
 /// %ptime, the first an interval after the /quote) or, with `-P`, at each prompt. `%?`
 /// is then its pid; after `-S` it is the shell's exit status, the TF command's value,
 /// or for a file 1 (0 when it can't be read). `-A` (Clay's) keeps escape sequences,
-/// which are otherwise removed from the generated text.
+/// which are otherwise removed from the generated text. `-i` (Clay's) gives a background
+/// `!command` the quote's world's lines from the MUD on its standard input
+/// (`App::feed_quotes`), so a helper program can read the game and answer it.
 /// `/quote`'s `<pre>`, `<suf>` and ANSI stripping, applied to one line of its source.
 pub(crate) fn decorate_quote_line(prefix: &str, line: &str, suffix: &str, strip_ansi: bool) -> String {
     // `-A` keeps colour codes, never a link mark: that is Clay's own, with this run's key.
@@ -323,12 +325,14 @@ impl super::QuoteShell {
         decorate_quote_line(&self.prefix, line, &self.suffix, self.strip_ansi)
     }
 
-    /// The process to run: `sh -c`, standard error merged in order as in TF, no input,
-    /// in TF's current directory with its exported environment.
+    /// The process to run: `sh -c`, standard error merged in order as in TF, in TF's
+    /// current directory with its exported environment. Its input is empty, or with `-i` a
+    /// pipe the App writes the world's lines to.
     pub fn process(&self, engine: &super::TfEngine) -> std::process::Command {
         let mut cmd = std::process::Command::new("sh");
+        let stdin = if self.feed { std::process::Stdio::piped() } else { std::process::Stdio::null() };
         cmd.arg("-c").arg(format!("exec 2>&1\n{}", self.command))
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+            .stdin(stdin).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         if let Some(ref dir) = engine.current_dir {
             cmd.current_dir(dir);
         }
@@ -366,6 +370,7 @@ pub fn cmd_quote(engine: &mut super::TfEngine, args: &str) -> TfCommandResult {
     let mut interval: Option<Duration> = None;
     let mut sub = SubMode::Full;
     let mut strip_ansi = true;
+    let mut feed = false;
 
     // Options: a word starting with '-' (`--` ends them).
     while let Some(word_rest) = rest.strip_prefix('-') {
@@ -404,6 +409,8 @@ pub fn cmd_quote(engine: &mut super::TfEngine, args: &str) -> TfCommandResult {
                 'S' => sync = true,
                 'P' => on_prompt = true,
                 'A' => strip_ansi = false,
+                // Clay's own: a background !command reads the world's lines on its input.
+                'i' => feed = true,
                 c if c.is_ascii_digit() || c == '.' => {
                     // -<time>; any letters after it in the word are more options.
                     let len = word[i..].find(|ch: char| !(ch.is_ascii_digit() || ch == '.' || ch == ':'))
@@ -454,6 +461,12 @@ pub fn cmd_quote(engine: &mut super::TfEngine, args: &str) -> TfCommandResult {
     let Some((source_char, after)) = source else {
         return TfCommandResult::Error("QUOTE: missing command character".to_string());
     };
+    if feed && source_char != '!' {
+        return TfCommandResult::Error("QUOTE: -i reads into a !command".to_string());
+    }
+    if feed && sync {
+        return TfCommandResult::Error("QUOTE: -i needs a background quote (not -S)".to_string());
+    }
 
     // The source: "quoted" (with \-escapes) and then <suf>, or the rest of the line.
     let (source_text, suffix) = match after.strip_prefix('"') {
@@ -522,6 +535,7 @@ pub fn cmd_quote(engine: &mut super::TfEngine, args: &str) -> TfCommandResult {
                 prefix: prefix.clone(),
                 suffix: suffix.clone(),
                 strip_ansi,
+                feed,
             };
             if sync {
                 // -S: the whole output now, and its exit status is %? - TF blocks here too.

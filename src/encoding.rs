@@ -64,10 +64,12 @@ const ENCODE_SUBSTITUTE: u8 = b'?';
 /// ... ▲▼, and ⌂ for 0x7F), and FANSI MUDs send them as such - passed through as control
 /// characters, `decode`'s control filter silently dropped them (a `☼` never showed).
 /// The bytes that really are controls on a MUD connection stay controls: BEL (beeps, and
-/// the OSC terminator), BS, TAB, LF, CR, ESC, and 0x0E, which ends an ANSI music
-/// sequence (ansi_music.rs) - so no `•◘○◙♪♫←` from those.
+/// the OSC terminator), BS, TAB, LF, CR and ESC - so no `•◘○◙♪←` from those. 0x0E is ♫,
+/// as a FANSI MUD's character table shows it (user report 2026-12-02), except where it
+/// ends an ANSI music sequence (ansi_music.rs): `decode` keeps that one a control.
 fn fansi_low_char(b: u8) -> char {
     match b {
+        0x0E => '\u{266B}', // ♫ (the ANSI music terminator is decided in `decode`)
         0x01 => '\u{263A}', // ☺
         0x02 => '\u{263B}', // ☻
         0x03 => '\u{2665}', // ♥
@@ -95,6 +97,19 @@ fn fansi_low_char(b: u8) -> char {
         0x7F => '\u{2302}', // ⌂
         _ => b as char,
     }
+}
+
+/// Whether `c`, right after `ESC [ M` or `ESC [ N`, makes it an ANSI music sequence rather
+/// than a plain CSI (Delete Lines / ...): a note, octave, tempo, length, digit, space or one
+/// of `<>.#+-`. The one rule for `strip_non_sgr_sequences`, which keeps such a sequence
+/// whole for ansi_music.rs, and FANSI's `decode`, which keeps its 0x0E a control.
+pub(crate) fn is_music_lead(c: char) -> bool {
+    matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | ' ' | '<' | '>' | '.' | '#' | '+' | '-')
+}
+
+/// Whether `bytes` starts an ANSI music sequence: `ESC [ M|N` and a music lead character.
+fn starts_music(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x1B, b'[', b'M' | b'N', lead, ..] if is_music_lead(*lead as char))
 }
 
 impl Encoding {
@@ -152,9 +167,7 @@ impl Encoding {
             Encoding::Fansi => {
                 // FANSI: CP437 encoding used by many MUDs
                 // Full CP437 mapping to avoid C1 control character issues
-                bytes
-                    .iter()
-                    .map(|&b| {
+                let to_char = |b: u8| -> char {
                         if b < 128 {
                             fansi_low_char(b)
                         } else {
@@ -297,8 +310,31 @@ impl Encoding {
                                 _ => b as char, // Should never reach here
                             }
                         }
-                    })
-                    .collect()
+                };
+                // 0x0E is ♫, except the one that ends an ANSI music sequence (an ESC that
+                // starts one, up to its 0x0E or the end of the line): that stays the control
+                // ansi_music.rs looks for in the decoded text.
+                let mut music_open = false;
+                let mut text = String::with_capacity(bytes.len());
+                for (i, &b) in bytes.iter().enumerate() {
+                    let c = match b {
+                        0x1B => {
+                            music_open = starts_music(&bytes[i..]);
+                            '\x1b'
+                        }
+                        0x0E if music_open => {
+                            music_open = false;
+                            '\x0e'
+                        }
+                        b'\n' | b'\r' => {
+                            music_open = false;
+                            b as char
+                        }
+                        _ => to_char(b),
+                    };
+                    text.push(c);
+                }
+                text
             }
         };
         // Strip control characters that could cause rendering issues
@@ -923,8 +959,9 @@ pub fn strip_non_sgr_sequences(s: &str) -> String {
                         let mut lookahead = chars.clone();
                         lookahead.next(); // skip M/N
                         // Allow any letter (notes A-G, octave O, tempo T, length L,
-                        // rest P, style S, execute X, modifiers F/B, etc.)
-                        matches!(lookahead.peek(), Some(&('A'..='Z' | 'a'..='z' | '0'..='9' | ' ' | '<' | '>' | '.' | '#' | '+' | '-')))
+                        // rest P, style S, execute X, modifiers F/B, etc.): `is_music_lead`,
+                        // the rule FANSI's decode keeps a music sequence's 0x0E by.
+                        lookahead.peek().is_some_and(|&c| is_music_lead(c))
                     } {
                         let music_prefix = chars.next().unwrap(); // consume M or N
                         // Preserve the sequence - add ESC [ M/N and continue collecting until terminator
@@ -1493,6 +1530,27 @@ mod tests {
         // Other encodings are untouched.
         assert_eq!(Encoding::Utf8.decode(b"a\x0fb"), "ab");
         assert_eq!(Encoding::Latin1.decode(b"a\x0fb"), "ab");
+    }
+
+    /// FANSI's 0x0E is ♫, as a MUD's `+c` table shows it (user report 2026-12-02: code 14
+    /// was blank), except the 0x0E that ends an ANSI music sequence, which stays the
+    /// control ansi_music.rs ends the tune at.
+    #[test]
+    fn fansi_0x0e_is_a_note_except_as_the_music_terminator() {
+        assert_eq!(Encoding::Fansi.decode(b"14:\x0e 15:\x0f"), "14:\u{266B} 15:\u{263C}");
+        // A tune, then a ♫ in the text after it: the tune is still found and played.
+        let decoded = Encoding::Fansi.decode(b"a\x1b[MT120CDE\x0eb \x0e");
+        assert_eq!(decoded, "a\x1b[MT120CDE\x0eb \u{266B}");
+        let (text, tunes) = crate::ansi_music::extract_music(&decoded);
+        assert_eq!((text.as_str(), tunes.len()), ("ab \u{266B}", 1));
+        // `ESC[M` with no note after it is a plain CSI (stripped), not music.
+        assert_eq!(Encoding::Fansi.decode(b"\x1b[M\x0e"), "\u{266B}");
+        // A tune ended by the line instead: the next line's 0x0E is a note again.
+        assert_eq!(Encoding::Fansi.decode(b"\x1b[MCDE\n\x0e"), "\x1b[MCDE\n\u{266B}");
+        // Typed back to a FANSI MUD, ♫ is 0x0E; other encodings keep 0x0E the control.
+        assert_eq!(Encoding::Fansi.encode("\u{266B}"), vec![0x0E]);
+        assert_eq!(Encoding::Utf8.decode(b"a\x0eb"), "a\x0eb");
+        assert_eq!(Encoding::Latin1.decode(b"a\x0eb"), "a\x0eb");
     }
 
     #[test]

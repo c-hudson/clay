@@ -156,8 +156,10 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
     let use_cache = std::env::var_os("CLAY_SNAPSHOT_CACHE").is_some();
     let cache_key = session.target.key();
     if use_cache {
-        session.core.set_cache(crate::native_gui::core::cache::load(&cache_key));
+        session.core.set_cache_source(cache_key.clone(), crate::native_gui::core::cache::load);
         session.core.prefer_world(crate::native_gui::core::store::server(&cache_key).last_world);
+        // The real window sweeps on a thread; here it's done before anything else.
+        crate::native_gui::core::cache::sweep(std::time::SystemTime::now());
     }
     // CLAY_SNAPSHOT_SETTLE=ms: how long the output must be quiet before the view takes
     // over. 0 hands the view the session as soon as the initial state is in, so what
@@ -168,13 +170,17 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
     let start = Instant::now();
     let mut last = Instant::now();
     let _ = session.start();
+    // What the real window's view takes from the session's first messages and this loop
+    // has no view for yet: the shared input area (InitialState), applied once it exists.
+    let mut for_the_view = Vec::new();
     loop {
         match events.try_recv() {
             Ok(ev) => {
                 if let Input::Closed(reason) = &ev {
                     eprintln!("snapshot: connection closed: {reason}");
                 }
-                let _ = session.handle(ev);
+                let fx = session.handle(ev);
+                for_the_view.extend(fx.into_iter().filter(|e| matches!(e, crate::native_gui::core::client::Effect::InputArea { .. })));
                 last = Instant::now();
             }
             Err(mpsc::TryRecvError::Closed) => break,
@@ -229,6 +235,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                 // as the real window does when the InitialState arrives (else the first
                 // change after this looks like a world switch and moves the view).
                 view.follow_world();
+                view.after(std::mem::take(&mut for_the_view), cx);
                 window.focus(&view.focus.clone(), cx);
                 view
             });
@@ -418,8 +425,8 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                         let _ = w.draw(app);
                     });
                     cx.update(|app| {
-                        view.update(app, |v, _| {
-                            let shown = v.split.is_some().then(|| v.split_lines_shown());
+                        view.update(app, |v, cx| {
+                            let shown = v.split.is_some().then(|| v.split_lines_shown(cx));
                             println!("snapshot-split: kept {:?} shown {:?}", v.split_size.top_lines, shown);
                         })
                     });
@@ -455,7 +462,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     cx.update(|app| {
                         let v = view.read(app);
                         let last: Vec<String> = v.session.core.current_world().map_or(Vec::new(), |w| {
-                            w.lines.iter().rev().take(3).map(|l| super::find::plain(&l.text)).collect()
+                            w.lines.iter().rev().take(3).map(|l| super::find::plain(&l.text).into_owned()).collect()
                         });
                         let sent: Vec<String> = v.input.sent.iter().map(|e| e.text.clone()).collect();
                         println!("snapshot-input: {arg} text={:?} cursor={} last_lines={:?} picture_upload={} sent={:?} sent_rows={}", v.editor.text, v.editor.cursor, last, v.session.core.server_picture_upload, sent, v.input.sent_rows);
@@ -831,9 +838,15 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
         }
     }
     if use_cache {
-        let worlds = cx.update(|app| view.read(app).session.core.cache_snapshot());
-        if !worlds.is_empty() {
-            crate::native_gui::core::cache::save(&cache_key, &worlds);
+        let (key, worlds, superseded) = cx.update(|app| {
+            view.update(app, |v, _| (v.session.core.cache_key().cloned(), v.session.core.cache_snapshot(), v.session.core.take_superseded_cache()))
+        });
+        if let Some(key) = key.filter(|_| !worlds.is_empty()) {
+            if crate::native_gui::core::cache::save(&key, &worlds) {
+                if let Some(old) = superseded {
+                    crate::native_gui::core::cache::forget(&old);
+                }
+            }
         }
     }
 }

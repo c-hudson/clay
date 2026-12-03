@@ -116,6 +116,11 @@ impl H {
     }
 
     fn initial(&mut self, worlds: Vec<WorldStateMsg>) -> &mut Self {
+        self.initial_from(worlds, "", false)
+    }
+
+    /// An InitialState from a server that calls itself `server_id` (empty: an older one).
+    fn initial_from(&mut self, worlds: Vec<WorldStateMsg>, server_id: &str, web_front: bool) -> &mut Self {
         self.msg(WsMessage::InitialState {
             worlds,
             settings: settings(),
@@ -132,13 +137,18 @@ impl H {
             picture_upload: true,
             history_on_demand: true,
             grep_archive: false,
+            grep_live: false,
             map: false,
             resume_session: true,
             shown_through: true,
             info_report: true,
             link_key: 0,
+            server_id: server_id.to_string(),
+            input_sync: false,
+            input_sent: Vec::new(),
+            input_history: Vec::new(),
             shell_worlds: true,
-            web_front: false,
+            web_front,
             server_sound: true,
             change_password: true,
             emoji_json: String::new(),
@@ -1013,6 +1023,31 @@ fn tabs_save_from_the_native_settings_under_its_own_key() {
     assert!(matches!(settings_update(&old), WsMessage::UpdateGlobalSettings { tabs_profile: None, ref tabs, .. } if tabs == "bottom"));
 }
 
+/// Color Offset saves from the native Settings under this GUI's own key (user request
+/// 2026-12-02: each interface's screen differs): the shared value goes back as sent,
+/// nothing is sent until it has one of its own, the console's is untouched, and a server
+/// before the split gets the shared field instead.
+#[test]
+fn color_offset_saves_from_the_native_settings_under_its_own_key() {
+    let key = crate::font_profile::native_key();
+    let mut app = crate::App::new();
+    app.settings.color_offset_percent = 20;
+    app.settings.console_color_offset = Some(5);
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let mut s = app.build_global_settings_msg();
+    assert_eq!(s.color_offset_for(key), 20, "never chosen: the shared value");
+    assert!(matches!(settings_update(&s), WsMessage::UpdateGlobalSettings { color_offset_profile: None, .. }));
+    s.set_color_offset_for(key, 65);
+    let _ = app.handle_ws_client_msg(1, settings_update(&s), &tx);
+    assert_eq!(app.settings.color_offset_profiles.get(key), Some(&65));
+    assert_eq!(app.settings.color_offset_percent, 20, "the shared value is untouched");
+    assert_eq!(app.settings.console_color_offset(), 5, "and so is the console's own");
+    let mut old = app.build_global_settings_msg();
+    old.color_offset_profiles = None;
+    old.set_color_offset_for(key, 45);
+    assert!(matches!(settings_update(&old), WsMessage::UpdateGlobalSettings { color_offset_profile: None, color_offset_percent: 45, .. }));
+}
+
 /// The icon bar's place saves from this GUI's Settings under its own key (user request
 /// 2026-11-04): until it has one, the shared App/Tablet puts it at the top here; the shared
 /// value goes back as sent; a server before the split gets the shared field instead, All for
@@ -1156,6 +1191,95 @@ fn cached(name: &str, epoch: u64, seqs: std::ops::Range<u64>) -> crate::native_g
         .map(|s| CachedLine { text: format!("cached {s}"), ts: 1_000, seq: Some(s), from_server: true, gagged: false, highlight: None, original: None })
         .collect();
     CachedWorld { name: name.into(), epoch, lines, seen: vec![(seqs.start, seqs.end - 1)] }
+}
+
+// ---- which file the cache is in ----
+
+use crate::native_gui::core::cache::CacheKey;
+
+thread_local! {
+    /// The files `test_loader` was asked for, in order, and what it has.
+    static ASKED: std::cell::RefCell<Vec<CacheKey>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ON_DISK: std::cell::RefCell<Vec<(CacheKey, Vec<crate::native_gui::core::cache::CachedWorld>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn test_loader(key: &CacheKey) -> Vec<crate::native_gui::core::cache::CachedWorld> {
+    ASKED.with(|a| a.borrow_mut().push(key.clone()));
+    ON_DISK.with(|d| d.borrow().iter().find(|(k, _)| k == key).map(|(_, w)| w.clone()).unwrap_or_default())
+}
+
+/// A window reached as `localhost:9000`, with `on_disk` in its cache folder.
+fn cache_harness(on_disk: Vec<(CacheKey, Vec<crate::native_gui::core::cache::CachedWorld>)>) -> H {
+    ASKED.with(|a| a.borrow_mut().clear());
+    ON_DISK.with(|d| *d.borrow_mut() = on_disk);
+    let mut h = H::password();
+    h.core.set_cache_source("localhost:9000".into(), test_loader);
+    h.connect_and_login();
+    h
+}
+
+fn asked() -> Vec<CacheKey> {
+    ASKED.with(|a| a.borrow().clone())
+}
+
+/// A server that names itself is one file however this window reached it: read by that
+/// name, saved by it, and the file named by what was typed is superseded.
+#[test]
+fn a_server_that_names_itself_is_one_cache_however_it_was_reached() {
+    let mine = CacheKey::Server("mini:9000".into());
+    let mut h = cache_harness(vec![(mine.clone(), vec![cached("A", 9, 0..5)])]);
+    assert!(asked().is_empty(), "nothing is read before the server has said who it is");
+    assert_eq!(h.core.cache_key(), None, "and nothing would be saved");
+    h.initial_from(vec![world_msg(0, "A", 0..8, 9)], "mini:9000", false);
+    assert_eq!(asked(), vec![mine.clone()]);
+    assert_eq!(h.texts(0), vec!["cached 0", "cached 1", "cached 2", "cached 3", "cached 4", "line 5", "line 6", "line 7"]);
+    assert_eq!(h.core.cache_key(), Some(&mine));
+    assert_eq!(h.core.take_superseded_cache(), Some(CacheKey::Target("localhost:9000".into())));
+    assert_eq!(h.core.take_superseded_cache(), None, "taken once");
+}
+
+/// The first time a server is reached by its own name, the file named by what was typed
+/// holds its lines: read in its place, then superseded.
+#[test]
+fn the_file_named_by_the_target_stands_in_until_the_server_has_its_own() {
+    let typed = CacheKey::Target("localhost:9000".into());
+    let mut h = cache_harness(vec![(typed.clone(), vec![cached("A", 9, 0..5)])]);
+    h.initial_from(vec![world_msg(0, "A", 0..8, 9)], "mini:9000", false);
+    assert_eq!(asked(), vec![CacheKey::Server("mini:9000".into()), typed.clone()]);
+    assert_eq!(h.texts(0)[0], "cached 0");
+    assert_eq!(h.core.cache_key(), Some(&CacheKey::Server("mini:9000".into())));
+    assert_eq!(h.core.take_superseded_cache(), Some(typed));
+}
+
+/// An older server sends no id: the file is named by what was typed, as it always was.
+#[test]
+fn an_older_server_keeps_the_file_named_by_the_target() {
+    let typed = CacheKey::Target("localhost:9000".into());
+    let mut h = cache_harness(vec![(typed.clone(), vec![cached("A", 9, 0..5)])]);
+    h.initial(vec![world_msg(0, "A", 0..8, 9)]);
+    assert_eq!(asked(), vec![typed.clone()]);
+    assert_eq!(h.texts(0)[0], "cached 0");
+    assert_eq!(h.core.cache_key(), Some(&typed));
+    assert_eq!(h.core.take_superseded_cache(), None);
+}
+
+/// A clay_web visit is a new Clay every time: nothing read, nothing saved.
+#[test]
+fn a_clay_web_page_keeps_no_cache() {
+    let mut h = cache_harness(vec![(CacheKey::Target("localhost:9000".into()), vec![cached("A", 9, 0..5)])]);
+    h.initial_from(vec![world_msg(0, "A", 0..8, 9)], "", true);
+    assert!(asked().is_empty());
+    assert_eq!(h.core.cache_key(), None);
+    assert_eq!(h.texts(0)[0], "line 0");
+}
+
+/// The disk is read at the first InitialState only; a reconnect keeps what is in memory.
+#[test]
+fn only_the_first_initial_state_reads_the_cache() {
+    let mut h = cache_harness(vec![(CacheKey::Server("mini:9000".into()), vec![cached("A", 9, 0..5)])]);
+    h.initial_from(vec![world_msg(0, "A", 0..8, 9)], "mini:9000", false);
+    h.initial_from(vec![world_msg(0, "A", 0..9, 9)], "mini:9000", false);
+    assert_eq!(asked().len(), 1);
 }
 
 #[test]
@@ -1616,11 +1740,16 @@ fn the_worlds_other_windows_show_are_told_once_per_change_and_again_after_a_logi
         picture_upload: false,
         history_on_demand: false,
         grep_archive: false,
+        grep_live: false,
         map: false,
         resume_session: false,
         shown_through: false,
         info_report: false,
         link_key: 0,
+        server_id: String::new(),
+        input_sync: false,
+        input_sent: Vec::new(),
+        input_history: Vec::new(),
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1661,11 +1790,16 @@ fn the_map_view_is_told_at_login_and_on_each_change_and_only_to_a_server_with_th
         picture_upload: true,
         history_on_demand: true,
         grep_archive: false,
+        grep_live: false,
         map,
         resume_session: false,
         shown_through: false,
         info_report: false,
         link_key: 0,
+        server_id: String::new(),
+        input_sync: false,
+        input_sent: Vec::new(),
+        input_history: Vec::new(),
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1731,11 +1865,16 @@ fn version_names_this_gui_and_the_server() {
         picture_upload: true,
         history_on_demand: true,
         grep_archive: false,
+        grep_live: false,
         map: false,
         resume_session: false,
         shown_through: false,
         info_report: false,
         link_key: 0,
+        server_id: String::new(),
+        input_sync: false,
+        input_sent: Vec::new(),
+        input_history: Vec::new(),
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1770,11 +1909,16 @@ fn version_names_this_gui_and_the_server() {
         picture_upload: true,
         history_on_demand: true,
         grep_archive: false,
+        grep_live: false,
         map: false,
         resume_session: false,
         shown_through: false,
         info_report: false,
         link_key: 0,
+        server_id: String::new(),
+        input_sync: false,
+        input_sent: Vec::new(),
+        input_history: Vec::new(),
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -1961,11 +2105,16 @@ fn a_paused_session_asks_once_to_resume_and_a_login_takes_the_badge_down() {
         picture_upload: true,
         history_on_demand: true,
         grep_archive: false,
+        grep_live: false,
         map: false,
         resume_session: false,
         shown_through: false,
         info_report: false,
         link_key: 0,
+        server_id: String::new(),
+        input_sync: false,
+        input_sent: Vec::new(),
+        input_history: Vec::new(),
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -2108,6 +2257,29 @@ fn archive_lines_go_first_and_only_when_unpinned() {
     assert_eq!(w.history_position().0, (Some(total + 1 - MAX_LINES as u64), None));
 }
 
+/// `/pause -w` (main.rs `World::activity_paused`): the native core reads it from the
+/// world's settings, at a connect and when the server changes it, and a paused world's
+/// text asks for no Taskbar Alert; an older server's missing field pauses nothing.
+#[test]
+fn a_paused_world_is_known_and_asks_for_no_alert() {
+    let mut t = H::password();
+    t.connect_and_login();
+    let mut worlds = vec![world_msg(0, "a", 0..1, 7), world_msg(1, "busy", 0..1, 7)];
+    worlds[1].settings.activity_paused = true;
+    t.initial(worlds);
+    assert!(t.core.worlds[1].activity_paused() && !t.core.worlds[0].activity_paused());
+    t.msg(data(1, 5, "chatter\n"));
+    assert!(!t.core.take_live_text(), "a paused world's text is no alert");
+    t.msg(WsMessage::PendingLinesUpdate { world_index: 1, count: 5 });
+    assert!(!t.core.take_live_text());
+    let mut settings = world_msg(1, "busy", 0..1, 7).settings;
+    settings.activity_paused = false;
+    t.msg(WsMessage::WorldSettingsUpdated { world_index: 1, settings, name: "busy".into() });
+    assert!(!t.core.worlds[1].activity_paused(), "the server ended it");
+    t.msg(data(1, 6, "news\n"));
+    assert!(t.core.take_live_text());
+}
+
 /// A shell world with Hide on (main.rs `World::is_hidden`): the native core reads it from
 /// the server's settings and its connected-world keys pass it by; another type's Hide, or
 /// an older server's missing field, hides nothing.
@@ -2247,11 +2419,16 @@ fn shown_through_reaches_the_window_and_goes_only_to_a_server_that_takes_it() {
         picture_upload: true,
         history_on_demand: true,
         grep_archive: false,
+        grep_live: false,
         map: false,
         resume_session: false,
         shown_through: false,
         info_report: false,
         link_key: 0,
+        server_id: String::new(),
+        input_sync: false,
+        input_sent: Vec::new(),
+        input_history: Vec::new(),
         shell_worlds: true,
         web_front: false,
         server_sound: true,
@@ -2264,4 +2441,49 @@ fn shown_through_reaches_the_window_and_goes_only_to_a_server_that_takes_it() {
     let e = old.core.shown_through(0, 8);
     old.keep(e);
     assert!(old.sent().is_empty(), "an older server is never sent one");
+}
+
+/// The shared input area (user request 2026-11-30). A server that keeps one hands each
+/// window its lines and history to take as its own (`Effect::InputArea`), and the window's
+/// view state says it takes them. A line it enters is reported only to such a server and
+/// only while online; its own coming back is skipped (another window of the connection
+/// typed it, or this one), anyone else's is handed to the GUI.
+#[test]
+fn the_shared_input_area_comes_in_and_goes_out() {
+    let mut app = crate::App::new();
+    app.worlds = vec![crate::World::new("Mini")];
+    app.input_log.extend(["look".to_string(), String::new()]);
+    app.input.history = vec!["north".to_string(), "look".to_string()];
+    let state = app.build_initial_state(7);
+    let mut h = H::password();
+    h.connect_and_login().msg(state);
+    assert!(h.core.server_input_sync);
+    let adopted = h.drain().into_iter().find_map(|e| if let Effect::InputArea { sent, history } = e { Some((sent, history)) } else { None });
+    assert_eq!(adopted, Some((vec!["look".to_string(), String::new()], vec!["north".to_string(), "look".to_string()])));
+    let e = h.core.set_view(24, 80);
+    h.keep(e);
+    assert!(h.sent().iter().any(|m| matches!(m, WsMessage::UpdateViewState { input_sync: true, .. })), "says it takes them");
+
+    // Out: this window's line, with its origin.
+    let e = h.core.report_input_line("say hi".into(), Some("say hi".into()));
+    h.keep(e);
+    let origin = h.core.input_origin.clone();
+    assert!(h.sent().iter().any(|m| matches!(m, WsMessage::InputEntered { origin: o, kept, history } if *o == origin && kept == "say hi" && history.as_deref() == Some("say hi"))));
+
+    // In: its own is skipped, another's handed on.
+    h.msg(WsMessage::InputEntered { origin: origin.clone(), kept: "say hi".into(), history: Some("say hi".into()) });
+    assert!(!h.drain().iter().any(|e| matches!(e, Effect::Event(m) if matches!(**m, WsMessage::InputEntered { .. }))));
+    h.msg(WsMessage::InputEntered { origin: "web-x".into(), kept: "west".into(), history: Some("west".into()) });
+    assert!(h.drain().iter().any(|e| matches!(e, Effect::Event(m) if matches!(&**m, WsMessage::InputEntered { kept, .. } if kept == "west"))));
+
+    // Two windows of one process are two origins.
+    assert_ne!(H::password().core.input_origin, origin);
+
+    // A server before the shared input area: nothing to adopt, nothing reported.
+    let mut old = H::password();
+    old.connect_and_login().initial(vec![world_msg(0, "Mini", 0..2, 1)]);
+    assert!(!old.drain().iter().any(|e| matches!(e, Effect::InputArea { .. })));
+    let e = old.core.report_input_line("say hi".into(), None);
+    old.keep(e);
+    assert!(!old.sent().iter().any(|m| matches!(m, WsMessage::InputEntered { .. })));
 }

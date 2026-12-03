@@ -10,12 +10,14 @@ const KEY: u64 = 4_503_599_627_111_111;
 const BANNER: &[u8] = b"This world is Pueblo 1.10 Enhanced.\r\n";
 const SWITCH: &[u8] = b"</xch_mudtext><img xch_mode=purehtml><xch_page clear=text>\n";
 
-/// An App with one connected MUD world, and what Clay sends it.
+/// An App with one connected MUD world with Pueblo on (off by default), and what Clay
+/// sends it.
 fn app_and_wire() -> (App, tokio::sync::mpsc::Receiver<WriteCommand>) {
     let mut app = App::new();
     app.link_key = KEY;
     app.worlds.clear();
     let mut world = World::new("mush");
+    world.settings.pueblo_enabled = true;
     world.connected = true;
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     world.command_tx = Some(tx);

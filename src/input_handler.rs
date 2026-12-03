@@ -137,10 +137,8 @@ pub(crate) fn handle_search_popup_key(app: &mut App, key: KeyEvent) {
             app.needs_output_redraw = true;
         }
         KeyCode::Enter => {
-            let output_lines = app.current_world().output_lines.clone();
-            let show_tags = app.show_tags;
             // Re-update in case lines changed
-            app.search_popup.update_search(&output_lines, show_tags);
+            app.refresh_search();
             if let Some(line_idx) = app.search_popup.advance() {
                 show_search_match(app, line_idx);
                 app.needs_output_redraw = true;
@@ -150,9 +148,7 @@ pub(crate) fn handle_search_popup_key(app: &mut App, key: KeyEvent) {
             if app.search_popup.cursor > 0 {
                 app.search_popup.cursor -= 1;
                 app.search_popup.search_text.remove(app.search_popup.cursor);
-                let output_lines = app.current_world().output_lines.clone();
-                let show_tags = app.show_tags;
-                app.search_popup.update_search(&output_lines, show_tags);
+                app.refresh_search();
                 if let Some(line_idx) = app.search_popup.current_match_line() {
                     show_search_match(app, line_idx);
                 }
@@ -162,9 +158,7 @@ pub(crate) fn handle_search_popup_key(app: &mut App, key: KeyEvent) {
         KeyCode::Delete => {
             if app.search_popup.cursor < app.search_popup.search_text.len() {
                 app.search_popup.search_text.remove(app.search_popup.cursor);
-                let output_lines = app.current_world().output_lines.clone();
-                let show_tags = app.show_tags;
-                app.search_popup.update_search(&output_lines, show_tags);
+                app.refresh_search();
                 if let Some(line_idx) = app.search_popup.current_match_line() {
                     show_search_match(app, line_idx);
                 }
@@ -198,9 +192,7 @@ pub(crate) fn handle_search_popup_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.search_popup.search_text.insert(app.search_popup.cursor, c);
             app.search_popup.cursor += 1;
-            let output_lines = app.current_world().output_lines.clone();
-            let show_tags = app.show_tags;
-            app.search_popup.update_search(&output_lines, show_tags);
+            app.refresh_search();
             if let Some(line_idx) = app.search_popup.current_match_line() {
                 show_search_match(app, line_idx);
             }
@@ -830,6 +822,19 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                 if let Some(on) = settings.update_newest {
                     app.settings.update_newest = on;
                 }
+                // The console's own Color Offset (src/contrast.rs), kept apart from every other
+                // interface's: a terminal draws colours unlike a GUI.
+                if let Some(percent) = settings.color_offset {
+                    let percent = percent.clamp(0, 100) as u8;
+                    if app.settings.console_color_offset() != percent {
+                        app.needs_output_redraw = true;
+                    }
+                    // Once it has one, or picks other than the shared one: merely saving
+                    // Setup doesn't make one.
+                    if app.settings.console_color_offset.is_some() || percent != app.settings.color_offset_percent {
+                        app.settings.console_color_offset = Some(percent);
+                    }
+                }
                 app.settings.zwj_enabled = settings.zwj_enabled;
                 app.settings.ansi_music_enabled = settings.ansi_music;
                 app.settings.new_indicator = crate::NewIndicator::from_name(&settings.new_indicator);
@@ -1269,24 +1274,21 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
             KeyCode::F(2) => {
                 // F2 toggles show_tags while filter is open
                 app.show_tags = !app.show_tags;
-                let output_lines = app.current_world().output_lines.clone();
-                app.filter_popup.update_filter(&output_lines);
+                app.refresh_filter();
                 app.needs_output_redraw = true;
             }
             KeyCode::Backspace => {
                 if app.filter_popup.cursor > 0 {
                     app.filter_popup.cursor -= 1;
                     app.filter_popup.filter_text.remove(app.filter_popup.cursor);
-                    let output_lines = app.current_world().output_lines.clone();
-                    app.filter_popup.update_filter(&output_lines);
+                    app.refresh_filter();
                     app.needs_output_redraw = true;
                 }
             }
             KeyCode::Delete => {
                 if app.filter_popup.cursor < app.filter_popup.filter_text.len() {
                     app.filter_popup.filter_text.remove(app.filter_popup.cursor);
-                    let output_lines = app.current_world().output_lines.clone();
-                    app.filter_popup.update_filter(&output_lines);
+                    app.refresh_filter();
                     app.needs_output_redraw = true;
                 }
             }
@@ -1326,8 +1328,7 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
             KeyCode::Char(c) => {
                 app.filter_popup.filter_text.insert(app.filter_popup.cursor, c);
                 app.filter_popup.cursor += 1;
-                let output_lines = app.current_world().output_lines.clone();
-                app.filter_popup.update_filter(&output_lines);
+                app.refresh_filter();
                 app.needs_output_redraw = true;
             }
             _ => {}
@@ -1608,8 +1609,7 @@ pub(crate) fn handle_paste(app: &mut App, text: &str) {
         let clean = sanitize_paste(text, false);
         app.filter_popup.filter_text.insert_str(app.filter_popup.cursor, &clean);
         app.filter_popup.cursor += clean.len();
-        let output_lines = app.current_world().output_lines.clone();
-        app.filter_popup.update_filter(&output_lines);
+        app.refresh_filter();
         app.needs_output_redraw = true;
         return;
     }
@@ -1619,9 +1619,7 @@ pub(crate) fn handle_paste(app: &mut App, text: &str) {
         let clean = sanitize_paste(text, false);
         app.search_popup.search_text.insert_str(app.search_popup.cursor, &clean);
         app.search_popup.cursor += clean.len();
-        let output_lines = app.current_world().output_lines.clone();
-        let show_tags = app.show_tags;
-        app.search_popup.update_search(&output_lines, show_tags);
+        app.refresh_search();
         if let Some(line_idx) = app.search_popup.current_match_line() {
             show_search_match(app, line_idx);
         }
@@ -2259,17 +2257,14 @@ fn dispatch_action_impl(action: &str, app: &mut App) -> Option<KeyAction> {
         }
         "filter_popup" => {
             app.filter_popup.open();
-            let output_lines = app.current_world().output_lines.clone();
-            app.filter_popup.update_filter(&output_lines);
+            app.refresh_filter();
             app.needs_output_redraw = true;
             KeyAction::None
         }
         "search_popup" => {
             app.search_popup.open();
             app.current_world_mut().search_active = true;
-            let output_lines = app.current_world().output_lines.clone();
-            let show_tags = app.show_tags;
-            app.search_popup.update_search(&output_lines, show_tags);
+            app.refresh_search();
             app.needs_output_redraw = true;
             KeyAction::None
         }
@@ -2377,7 +2372,10 @@ fn dispatch_action_impl(action: &str, app: &mut App) -> Option<KeyAction> {
         }
         // TF PAUSE: pause the current world so new output queues as pending.
         "pause_output" => {
-            app.current_world_mut().paused = true;
+            // A world under `/pause -w` is never held (World::pages).
+            if !app.current_world().activity_paused {
+                app.current_world_mut().paused = true;
+            }
             KeyAction::None
         }
 

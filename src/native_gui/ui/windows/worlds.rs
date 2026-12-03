@@ -763,6 +763,19 @@ impl WorldsView {
                 }))
                 .into_any_element(),
             ));
+            // Pueblo, beside Use SSL (user request 2026-12-02); None from a server before it.
+            if let Some(on) = ed.pueblo {
+                server = server.child(row(
+                    "Pueblo",
+                    k.toggle("world-pueblo", on, cx.listener(|this, _, _w, cx| {
+                        if let Some(ed) = &mut this.editor {
+                            ed.pueblo = ed.pueblo.map(|on| !on);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ));
+            }
         }
         if is_slack {
             server = server.child(row("Bot Token", input("slack_token"))).child(row("App Token", input("slack_app_token"))).child(row("Workspace", input("slack_workspace")));
@@ -852,9 +865,6 @@ impl WorldsView {
                 .child(toggle_cell("MCCP2", "world-mccp2", ed.mccp2, |e| e.mccp2 = !e.mccp2, cx));
             if let Some(on) = ed.status_panel {
                 toggles = toggles.child(toggle_cell("Status Panel", "world-status-panel", on, |e| e.status_panel = e.status_panel.map(|on| !on), cx));
-            }
-            if let Some(on) = ed.pueblo {
-                toggles = toggles.child(toggle_cell("Pueblo", "world-pueblo", on, |e| e.pueblo = e.pueblo.map(|on| !on), cx));
             }
         }
         options = options.child(toggles);

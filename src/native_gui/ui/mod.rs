@@ -409,6 +409,11 @@ impl ClayView {
                         }
                         changed = true;
                     }
+                    // A line entered in another interface or window (the shared input area).
+                    crate::websocket::WsMessage::InputEntered { kept, history, .. } => {
+                        self.input_entered_elsewhere(kept, history);
+                        changed = true;
+                    }
                     // Another interface showed a world through a line (more.rs).
                     crate::websocket::WsMessage::ShownThrough { world_index, seq } => {
                         self.release_shown_through(world_index, seq);
@@ -495,6 +500,10 @@ impl ClayView {
                     _ => {}
                 },
                 Effect::SelfUpdate { want } => self.self_update(want, cx),
+                Effect::InputArea { sent, history } => {
+                    self.adopt_input_area(sent, history);
+                    changed = true;
+                }
                 _ => {}
             }
         }
@@ -644,8 +653,15 @@ impl ClayView {
                 output::estimated_rows(&styled, cols, indent, pic_view)
             };
             let m = self.more.entry(world.name.clone()).or_default();
+            // A world under `/pause -w` is never held: this window lets go of whatever it
+            // holds of it (the server's shown mark covers the lines it numbered).
+            if world.activity_paused() && m.paused {
+                m.release_all();
+                arrived_all.extend(m.take_released());
+            }
             // The Activity world never pauses: it is there to watch everything go by.
-            let paused_now = m.arrivals(world, enabled && !world.is_activity, threshold, &mut rows);
+            let pages = enabled && !world.is_activity && !world.activity_paused();
+            let paused_now = m.arrivals(world, pages, threshold, &mut rows);
             arrived_all.extend(m.take_arrived());
             if paused_now && i == shown {
                 self.scroll.borrow_mut().follow_bottom();
@@ -1013,10 +1029,20 @@ impl ClayView {
         }
         c.changed = None;
         c.dirty_since = None;
+        // Under the name the server gives itself (none before the first InitialState, or on
+        // a clay_web page); the file named by what this window connected to goes only once
+        // the new one is written.
+        let Some(key) = self.session.core.cache_key().cloned() else { return };
         let worlds = self.session.core.cache_snapshot();
         if !worlds.is_empty() {
-            let key = self.session.target.key();
-            std::thread::spawn(move || crate::native_gui::core::cache::save(&key, &worlds));
+            let superseded = self.session.core.take_superseded_cache();
+            std::thread::spawn(move || {
+                if crate::native_gui::core::cache::save(&key, &worlds) {
+                    if let Some(old) = superseded {
+                        crate::native_gui::core::cache::forget(&old);
+                    }
+                }
+            });
         }
     }
 
@@ -1120,7 +1146,8 @@ impl ClayView {
             self.style.link_key = self.session.core.server_link_key;
             restyle = true;
         }
-        let offset = s.color_offset_percent as u32;
+        // This GUI's own Color Offset, else the shared one (src/contrast.rs).
+        let offset = s.color_offset_for(crate::font_profile::native_key()) as u32;
         if offset != self.style.color_offset_percent || s.show_tags != self.show_tags {
             self.style.color_offset_percent = offset;
             self.show_tags = s.show_tags;
@@ -1203,7 +1230,7 @@ impl ClayView {
         };
         let mut out = Vec::with_capacity(world.lines.len());
         // Find's filter is the focused pane's (`/split`).
-        let filter = self.find.filtering().map(str::to_string).filter(|_| !self.drawing_other_pane);
+        let filter = self.find.filtering().filter(|_| !self.drawing_other_pane).map(find::Matcher::new);
         // The seqs are only for placing TF's %textdiv divider: built while a visit is on.
         let want_seqs = self.textdiv.visit.is_some() && filter.is_none();
         let mut seqs = Vec::with_capacity(if want_seqs { world.lines.len() } else { 0 });
@@ -1228,7 +1255,7 @@ impl ClayView {
             // F4: only the lines containing Find's text.
             // Both read the text drawn (F2 shows a rewritten line's original).
             let shown = line.shown(self.show_tags);
-            if filter.as_deref().is_some_and(|f| !find::matches_filter(&find::plain(shown), f)) {
+            if filter.as_ref().is_some_and(|f| !f.matches(&find::plain(shown))) {
                 continue;
             }
             // A grep window: only the lines matching its pattern.
@@ -1290,8 +1317,8 @@ impl ClayView {
         // The top pane its lines (`/split -n`, a drag of the bar: split.rs), else half; it
         // gives way to the bottom pane's one line when the window is short. Each says how
         // high it was laid out, for a drag to measure from.
-        let one_line = px(self.pane_height(1));
-        let top_basis = self.split_size.top_lines.map(|n| px(self.pane_height(n)));
+        let one_line = px(self.pane_height(1, cx));
+        let top_basis = self.split_size.top_lines.map(|n| px(self.pane_height(n, cx)));
         let pane = |el: gpui::AnyElement, h: std::rc::Rc<std::cell::Cell<f32>>| {
             div()
                 .relative()

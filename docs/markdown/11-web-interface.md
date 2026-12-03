@@ -54,7 +54,8 @@ Enter your WebSocket password to authenticate.
 The web interface provides a complete MUD experience:
 
 - **ANSI color rendering**: Xubuntu Dark palette, 256-color and true color
-- **Shade character blending**: ░▒▓ rendered with proper color blending
+- **Shade characters**: ░▒▓ drawn as dots of the text colour over the background, the way a DOS screen or a terminal draws them, in exact cells so shaded art lines up
+- **Underlines in art**: underlined spaces on a background colour and underlined box-drawing characters are underlined, so a picture drawn in underlines shows (a brick wall of `┴┬` gets the line between its rows); block and shade characters (`▄ █ ░ ▒ ▓`) are never underlined (ANSI art often leaves an underline on over them), here, in the desktop GUI and on the console. Here and in the desktop GUI an underline is drawn on the bottom pixels of its row, as a DOS-style terminal draws it, so an underlined `■` has a gap between the square and its line; a link's underline stays just under its text
 - **Clickable URLs**: Links in the theme's link colour, underlined, open in new tab
 - **More-mode pausing**: Tab to release, same as console. Every world pauses on its own, so a world you switch to with a backlog shows one screenful and holds the rest under MORE, as the console does
 - **Command history**: Ctrl+P/N navigation
@@ -94,8 +95,9 @@ Clay goes from Thin to Extra Bold, while most system fonts, `monospace` among th
 only Normal and Bold. The **Sample Text** card at the top shows two lines in the font as
 you edit it, at the size the device you are on uses, so you can see a change before you
 save it; a line too long for the window is cut off. Tick **Advanced** to unfold its
-settings: **Input Ht** is the line height of the input line (the output's rows stay
-at 1.0, so ANSI and box-drawing art joins up), **Letter** and **Word** add spacing to the
+settings: **Input Ht** is the line height of the input line (the output's rows are
+always the font's own height, as in a terminal, so every character fits in its row and
+ANSI and box-drawing art joins up), **Letter** and **Word** add spacing to the
 output and the input. Unticking it folds them away again; what they are set to still
 applies. The desktop GUI's Settings window has the same controls.
 

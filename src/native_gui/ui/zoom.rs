@@ -30,7 +30,7 @@
 
 use std::time::Instant;
 
-use gpui::{px, size, Context, Window};
+use gpui::{px, size, App, Context, Window};
 
 use super::ClayView;
 use crate::zoom::{Frame, Observed, Rect, Step};
@@ -39,6 +39,12 @@ impl ClayView {
     /// The size this window's text is drawn at: the saved font size times the zoom.
     pub(super) fn text_size(&self) -> f32 {
         self.font_size * self.zoom.scale()
+    }
+
+    /// How tall a row of this window's output is: the font's own height at `text_size()`
+    /// (output.rs `row_height`).
+    pub(super) fn row_height(&self, cx: &App) -> f32 {
+        super::output::row_height(self.text_size(), &self.fonts, cx.text_system())
     }
 
     /// A zoom key: step, then resize (and move) the window as the state says. Nothing

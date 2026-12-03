@@ -438,6 +438,9 @@ pub struct QuoteShell {
     pub suffix: String,
     /// Strip ANSI from each line (default; `-A` keeps it).
     pub strip_ansi: bool,
+    /// `-i` (Clay's): the command reads the quote's world's lines from the MUD on its
+    /// standard input while it runs (`App::feed_quotes`); otherwise its input is empty.
+    pub feed: bool,
 }
 
 /// When a /quote's lines are done (`/help quote`, `/help processes`).

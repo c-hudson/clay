@@ -243,7 +243,9 @@ it sends the login: a fraction of a second. PennMUSH says nothing until spoken t
 there the login goes first and the room you arrive in is plain; links start with the next
 thing the game sends.
 
-**The switch.** Edit World has a **Pueblo** switch for MUD worlds, on by default. Off, the
+**The switch.** Edit World has a **Pueblo** switch for MUD worlds, beside Use SSL, **off by
+default**: a new world and every world saved before the switch was added have it off, so
+turn it on for each game you want links and pictures from. Off, the
 game's announcement is left unanswered, the login is sent at once as it always was, and
 the game sends plain text; a connection that
 has already switched stays as it is until it closes. `/info` has a Pueblo row saying where

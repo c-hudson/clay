@@ -49,6 +49,23 @@ pub(crate) fn grep_regex(pattern: &str, use_regex: bool) -> String {
     }
 }
 
+/// This SSH console's `InputEntered.origin`: its own lines come back from the server and
+/// are skipped by it.
+pub(crate) fn input_origin() -> String {
+    format!("ssh-{}", crate::util::process_instance_id())
+}
+
+/// The line the Enter just took, reported to the server's shared input area once its
+/// `^old^new` has settled what history keeps (`App::take_input_line` left what stays
+/// above, `InputArea::last_recorded` the history line) - to a server that keeps one.
+fn report_input_line(app: &mut App, ws_tx: &mpsc::UnboundedSender<WsMessage>) {
+    let Some(kept) = app.input_share.take() else { return };
+    let history = app.input.last_recorded.take();
+    if app.server_input_sync {
+        let _ = ws_tx.send(WsMessage::InputEntered { origin: input_origin(), kept, history });
+    }
+}
+
 /// One line of `--grep`'s output: `HH:MM:SS:world  text`, with `-D` (`dated`, the archive
 /// spans days) `MM/DD HH:MM:SS:world  text`.
 pub(crate) fn grep_line(ts_secs: i64, dated: bool, world: &str, text: &str, strip_ansi: bool) -> String {
@@ -234,11 +251,11 @@ pub(crate) async fn run_grep_client(
     }
 
     // Wait for InitialState
-    let (worlds, server_greps_archive): (Vec<WorldStateMsg>, bool) = loop {
+    let (worlds, server_greps_archive, server_greps_live): (Vec<WorldStateMsg>, bool, bool) = loop {
         match ws_read.next().await {
             Some(Ok(Message::Text(text))) => {
-                if let Ok(WsMessage::InitialState { worlds, grep_archive, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                    break (worlds, grep_archive);
+                if let Ok(WsMessage::InitialState { worlds, grep_archive, grep_live, .. }) = serde_json::from_str::<WsMessage>(&text) {
+                    break (worlds, grep_archive, grep_live);
                 }
             }
             Some(Ok(Message::Close(_))) | None => {
@@ -303,6 +320,8 @@ pub(crate) async fn run_grep_client(
         let mut key_reader = keys_readable.then(EventStream::new);
         // Raw mode turns off the terminal's own \n -> \r\n; a pipe or a file wants \n alone.
         let eol = if raw_mode_enabled && std::io::stdout().is_terminal() { "\r\n" } else { "\n" };
+        // Each line is stripped of its escape codes into this one buffer.
+        let mut plain = String::new();
 
         loop {
             tokio::select! {
@@ -341,8 +360,7 @@ pub(crate) async fn run_grep_client(
                                             Some(Some(o)) if original => o.as_str(),
                                             _ => line,
                                         };
-                                        let clean = strip_ansi_codes(line);
-                                        if re.is_match(&clean) {
+                                        if re.is_match(crate::util::strip_ansi_reuse(line, &mut plain)) {
                                             print!("{}{eol}", format_line(ts, world_name, line));
                                         }
                                     }
@@ -375,8 +393,12 @@ pub(crate) async fn run_grep_client(
             let _ = disable_raw_mode();
         }
     } else {
-        // History search mode: request scrollback, search, exit
+        // History search mode: search, print, exit. A server that says `grep_live` matches
+        // its own live lines (`GrepLive`) and sends only the matches; an older one is asked
+        // for every line (`RequestScrollback`), matched here as each batch arrives.
         let mut had_match = false;
+        // Each line is stripped of its escape codes into this one buffer.
+        let mut plain = String::new();
 
         // Determine which worlds to search
         let search_worlds: Vec<(usize, String)> = worlds.iter()
@@ -384,168 +406,181 @@ pub(crate) async fn run_grep_client(
             .map(|w| (w.index, w.name.clone()))
             .collect();
 
-        // Collect all lines per world: scrollback + initial state lines
-        let mut world_lines: std::collections::HashMap<usize, Vec<TimestampedLine>> = std::collections::HashMap::new();
-        let mut pending_worlds: std::collections::HashSet<usize> = search_worlds.iter().map(|&(idx, _)| idx).collect();
-
-        // Pre-populate with initial state lines (InitialState already gave us the most
-        // recent `remote_initial_lines` lines per world, so scrollback below only needs
-        // to fetch older history than that).
-        for w in &worlds {
-            if matches_world(w.index) {
-                world_lines.insert(w.index, w.output_lines_ts.clone());
-            }
-        }
-
-        // Request scrollback for each world, anchored just before whatever InitialState
-        // already gave us. Anchoring here (rather than `before_seq: None`, which would ask
-        // the server for its own most-recent lines - the same range InitialState already
-        // covered) means this and every follow-up request below only ever fetch strictly
-        // older, non-overlapping ranges. Combined with the guaranteed in-order, unreordered
-        // delivery of a direct tokio_tungstenite connection (PROTOCOL-ROADMAP.md Step 6),
-        // that removes the need to sort+dedup by seq afterward: nothing overlapping or
-        // out-of-order is ever received in the first place.
-        for &(world_index, _) in &search_worlds {
-            let before_seq = world_lines.get(&world_index)
-                .and_then(|lines| lines.iter().map(|l| l.seq).min())
-                .filter(|&s| s > 0);
-            // request_id: None - this client (history-search mode) has no correlator state
-            // to track; it drains ScrollbackLines replies purely by pending_worlds/
-            // backfill_complete and never has more than one outstanding request per world at
-            // a time, so there's nothing for a request_id to disambiguate here.
-            let _ = ws_tx.send(WsMessage::RequestScrollback {
-                world_index,
-                count: 10000,
-                before_seq,
-                after_seq: None,
-                request_id: None,
-            });
-        }
-
-        // Receive scrollback responses
-        while !pending_worlds.is_empty() {
-            match ws_read.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    match serde_json::from_str::<WsMessage>(&text) {
-                        Ok(WsMessage::ScrollbackLines { world_index, lines, backfill_complete, .. }) => {
-                            if let Some(existing) = world_lines.get_mut(&world_index) {
-                                // Scrollback lines come before existing lines
-                                let mut merged = lines;
-                                merged.append(existing);
-                                *existing = merged;
-                            }
-                            if backfill_complete {
-                                pending_worlds.remove(&world_index);
-                            } else {
-                                // Request more scrollback
-                                if let Some(existing) = world_lines.get(&world_index) {
-                                    let min_seq = existing.iter().map(|l| l.seq).min();
-                                    let _ = ws_tx.send(WsMessage::RequestScrollback {
-                                        world_index,
-                                        count: 10000,
-                                        before_seq: min_seq,
-                                        after_seq: None,
-                                        request_id: None,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(WsMessage::Ping) => {
-                            let _ = ws_tx.send(WsMessage::Pong);
-                        }
-                        Ok(WsMessage::PingCheck { nonce }) => {
-                            // `acked` stays empty: this is the one-shot history-search fetch
-                            // loop (connect, backfill everything, print, exit) - by the time
-                            // any PingCheck could arrive we're either still actively backfilling
-                            // (no stable "caught up to N" boundary worth reporting) or about to
-                            // disconnect, and there's no reconnect path here to benefit from a
-                            // resume anchor. See PROTOCOL-ROADMAP.md Step 6.
-                            let _ = ws_tx.send(WsMessage::PongCheck { nonce, acked: Vec::new() });
-                        }
-                        _ => {}
+        // The live matches matched here (an older server): (time, seq, printed line).
+        let mut live_found: Vec<(u64, u64, String)> = Vec::new();
+        if !server_greps_live {
+            let mut match_lines = |world_idx: usize, lines: &[TimestampedLine]| {
+                let world_name = world_names.get(&world_idx).map(|s| s.as_str()).unwrap_or("?");
+                for line in lines {
+                    if !line.from_server { continue; }
+                    let text = match &line.original {
+                        Some(o) if original => o.as_str(),
+                        _ => line.text.as_str(),
+                    };
+                    if re.is_match(crate::util::strip_ansi_reuse(text, &mut plain)) {
+                        live_found.push((line.ts, line.seq, format_line(line.ts, world_name, text)));
                     }
                 }
-                Some(Ok(Message::Close(_))) | None => {
-                    break;
+            };
+            // Each world's oldest seq held so far: where the next request starts. Only the
+            // matches are kept - prepending each batch to everything held was quadratic.
+            let mut oldest: std::collections::HashMap<usize, Option<u64>> = std::collections::HashMap::new();
+            let mut pending_worlds: std::collections::HashSet<usize> = search_worlds.iter().map(|&(idx, _)| idx).collect();
+
+            // InitialState already gave us the most recent `remote_initial_lines` lines per
+            // world, so scrollback below only needs to fetch older history than that.
+            for w in &worlds {
+                if matches_world(w.index) {
+                    match_lines(w.index, &w.output_lines_ts);
+                    oldest.insert(w.index, w.output_lines_ts.iter().map(|l| l.seq).min());
                 }
-                _ => {}
+            }
+
+            // Request scrollback for each world, anchored just before whatever InitialState
+            // already gave us. Anchoring here (rather than `before_seq: None`, which would ask
+            // the server for its own most-recent lines - the same range InitialState already
+            // covered) means this and every follow-up request below only ever fetch strictly
+            // older, non-overlapping ranges, in order, so nothing is ever received twice
+            // (PROTOCOL-ROADMAP.md Step 6).
+            for &(world_index, _) in &search_worlds {
+                let before_seq = oldest.get(&world_index).copied().flatten().filter(|&s| s > 0);
+                // request_id: None - this client (history-search mode) has no correlator state
+                // to track; it drains ScrollbackLines replies purely by pending_worlds/
+                // backfill_complete and never has more than one outstanding request per world at
+                // a time, so there's nothing for a request_id to disambiguate here.
+                let _ = ws_tx.send(WsMessage::RequestScrollback {
+                    world_index,
+                    count: 10000,
+                    before_seq,
+                    after_seq: None,
+                    request_id: None,
+                });
+            }
+
+            // Receive scrollback responses
+            while !pending_worlds.is_empty() {
+                match ws_read.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<WsMessage>(&text) {
+                            Ok(WsMessage::ScrollbackLines { world_index, lines, backfill_complete, .. }) => {
+                                if let Some(held) = oldest.get_mut(&world_index) {
+                                    match_lines(world_index, &lines);
+                                    if let Some(min) = lines.iter().map(|l| l.seq).min() {
+                                        *held = Some(held.map_or(min, |h| h.min(min)));
+                                    }
+                                    if backfill_complete {
+                                        pending_worlds.remove(&world_index);
+                                    } else {
+                                        // Request more scrollback
+                                        let _ = ws_tx.send(WsMessage::RequestScrollback {
+                                            world_index,
+                                            count: 10000,
+                                            before_seq: *held,
+                                            after_seq: None,
+                                            request_id: None,
+                                        });
+                                    }
+                                } else if backfill_complete {
+                                    pending_worlds.remove(&world_index);
+                                }
+                            }
+                            Ok(WsMessage::Ping) => {
+                                let _ = ws_tx.send(WsMessage::Pong);
+                            }
+                            Ok(WsMessage::PingCheck { nonce }) => {
+                                // `acked` stays empty: this is the one-shot history-search fetch
+                                // loop (connect, backfill everything, print, exit) - by the time
+                                // any PingCheck could arrive we're either still actively backfilling
+                                // (no stable "caught up to N" boundary worth reporting) or about to
+                                // disconnect, and there's no reconnect path here to benefit from a
+                                // resume anchor. See PROTOCOL-ROADMAP.md Step 6.
+                                let _ = ws_tx.send(WsMessage::PongCheck { nonce, acked: Vec::new() });
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        break;
+                    }
+                    _ => {}
+                }
             }
         }
 
-        // No per-world sort+dedup needed here (PROTOCOL-ROADMAP.md Step 6): each world's
-        // `lines` is the InitialState seed followed by zero or more strictly-older,
-        // non-overlapping before_seq batches (see the request loop above), each already
-        // seq-ascending as sent by the server and prepended in oldest-first request order -
-        // so the accumulated Vec is already fully sorted with no duplicates.
-
-        // -D: the host's archive. Each world it holds is cut at its oldest live line, which
-        // the backfill above already has, so the two halves never list a line twice.
+        // What the server is asked to search: its live lines (`GrepLive`, request 2) and,
+        // with -D, its archive (`GrepArchive`, request 1), each world it holds cut at its
+        // oldest live line, so the two halves never list a line twice.
+        const ARCHIVE: u64 = 1;
+        const LIVE: u64 = 2;
         let mut archive_hits: Vec<websocket::GrepArchiveHit> = Vec::new();
+        let mut live_hits: Vec<websocket::GrepArchiveHit> = Vec::new();
+        let mut archive_open = false;
+        let mut live_open = false;
         if archive && !server_greps_archive {
             eprintln!("{addr} can't search its archive (an older Clay); searching its live output only.");
         } else if archive {
             let _ = ws_tx.send(WsMessage::GrepArchive {
-                request_id: 1,
+                request_id: ARCHIVE,
                 world: world_filter.map(str::to_string),
                 regex: regex_pattern.clone(),
                 original,
             });
-            loop {
-                match ws_read.next().await {
-                    Some(Ok(Message::Text(text))) => match serde_json::from_str::<WsMessage>(&text) {
-                        Ok(WsMessage::GrepArchiveLines { lines, done, error, .. }) => {
+            archive_open = true;
+        }
+        if server_greps_live {
+            let _ = ws_tx.send(WsMessage::GrepLive {
+                request_id: LIVE,
+                world: world_filter.map(str::to_string),
+                regex: regex_pattern.clone(),
+                original,
+            });
+            live_open = true;
+        }
+        while archive_open || live_open {
+            match ws_read.next().await {
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<WsMessage>(&text) {
+                    Ok(WsMessage::GrepArchiveLines { request_id, lines, done, error }) => {
+                        if request_id == ARCHIVE && archive_open {
                             if let Some(error) = error {
                                 eprintln!("{addr}: {error}; searching its live output only.");
                             }
                             archive_hits.extend(lines);
-                            if done {
-                                break;
+                            archive_open = !done;
+                        } else if request_id == LIVE && live_open {
+                            if let Some(error) = error {
+                                eprintln!("{addr}: {error}");
                             }
+                            live_hits.extend(lines);
+                            live_open = !done;
                         }
-                        Ok(WsMessage::Ping) => {
-                            let _ = ws_tx.send(WsMessage::Pong);
-                        }
-                        Ok(WsMessage::PingCheck { nonce }) => {
-                            // As in the backfill loop above: nothing held to resume.
-                            let _ = ws_tx.send(WsMessage::PongCheck { nonce, acked: Vec::new() });
-                        }
-                        _ => {}
-                    },
-                    Some(Ok(Message::Close(_))) | None => break,
+                    }
+                    Ok(WsMessage::Ping) => {
+                        let _ = ws_tx.send(WsMessage::Pong);
+                    }
+                    Ok(WsMessage::PingCheck { nonce }) => {
+                        // As in the backfill loop above: nothing held to resume.
+                        let _ = ws_tx.send(WsMessage::PongCheck { nonce, acked: Vec::new() });
+                    }
                     _ => {}
-                }
-            }
-            archive_hits.sort_by_key(|h| h.ts_ms);
-        }
-
-        // Collect all lines across worlds, sort by timestamp then seq
-        let mut all_lines: Vec<(usize, &TimestampedLine)> = Vec::new();
-        for (world_idx, lines) in &world_lines {
-            for line in lines {
-                all_lines.push((*world_idx, line));
+                },
+                Some(Ok(Message::Close(_))) | None => break,
+                _ => {}
             }
         }
-        all_lines.sort_by(|a, b| a.1.ts.cmp(&b.1.ts).then(a.1.seq.cmp(&b.1.seq)));
+        archive_hits.sort_by_key(|h| h.ts_ms);
 
-        // Match, then print in time order: the archive's first where a second ties, as
-        // they are older (a stable sort keeps each half's own order).
-        let mut found: Vec<(u64, String)> = archive_hits.iter()
-            .map(|h| {
-                let ts = (h.ts_ms / 1000).max(0) as u64;
-                (ts, format_line(ts, &h.world, &h.text))
-            })
-            .collect();
-        for (world_idx, line) in &all_lines {
-            if !line.from_server { continue; }
-            let text = match &line.original {
-                Some(o) if original => o.as_str(),
-                _ => line.text.as_str(),
-            };
-            let clean = strip_ansi_codes(text);
-            if re.is_match(&clean) {
-                let world_name = world_names.get(world_idx).map(|s| s.as_str()).unwrap_or("?");
-                found.push((line.ts, format_line(line.ts, world_name, text)));
-            }
+        // Print in time order: the archive's first where a second ties, as they are older,
+        // then the live ones - each world's in its own order (a stable sort keeps it).
+        let hit_line = |h: &websocket::GrepArchiveHit| {
+            let ts = (h.ts_ms / 1000).max(0) as u64;
+            (ts, format_line(ts, &h.world, &h.text))
+        };
+        let mut found: Vec<(u64, String)> = archive_hits.iter().map(hit_line).collect();
+        if server_greps_live {
+            found.extend(live_hits.iter().map(hit_line));
+        } else {
+            live_found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            found.extend(live_found.into_iter().map(|(ts, _, line)| (ts, line)));
         }
         found.sort_by_key(|(ts, _)| *ts);
         for (_, line) in &found {
@@ -1014,10 +1049,11 @@ async fn reconnect_once(
 /// console's worlds, settings and view become the server's again. What belongs to the
 /// console - the input line, its history, an open editor - stays.
 fn apply_initial_state(app: &mut App, msg: WsMessage, ws_tx: &mpsc::UnboundedSender<WsMessage>, version_mismatch_shown: &mut bool) {
-    let WsMessage::InitialState { worlds, current_world_index, settings, splash_lines, actions, server_version, server_version_detail, tf_status, expand_line, picture_upload, history_on_demand, other_views, map, info_report, shell_worlds, link_key, shown_through, .. } = msg else {
+    let WsMessage::InitialState { worlds, current_world_index, settings, splash_lines, actions, server_version, server_version_detail, tf_status, expand_line, picture_upload, history_on_demand, other_views, map, info_report, shell_worlds, link_key, shown_through, input_sync, input_sent, input_history, .. } = msg else {
         return;
     };
     app.server_shown_through = shown_through;
+    app.server_input_sync = input_sync;
     app.server_info_report = info_report;
     // The server's key: its lines' link marks are links here too (src/linkmark.rs).
     app.link_key = link_key;
@@ -1045,6 +1081,18 @@ fn apply_initial_state(app: &mut App, msg: WsMessage, ws_tx: &mpsc::UnboundedSen
         .collect();
     // Initialize app state from server
     app.init_from_initial_state(worlds, current_world_index, settings, splash_lines, actions);
+    // The shared input area is the server's: its sent lines and history replace this
+    // console's (the line being typed stays as it is).
+    if input_sync {
+        app.input.clear_sent();
+        if !app.settings.clear_input_on_send {
+            for text in input_sent {
+                app.input.push_sent(crate::input::SentEntry::new(text));
+            }
+        }
+        app.input.history = input_history;
+        app.input.history_index = None;
+    }
     app.tf_status = tf_status.into_iter().map(|e| (e.world_index, e.view)).collect();
     let find = |app: &App, name: &str| app.worlds.iter().position(|w| w.name == name);
     if let Some(name) = split_world {
@@ -1108,6 +1156,7 @@ fn apply_initial_state(app: &mut App, msg: WsMessage, ws_tx: &mpsc::UnboundedSen
         visible_columns: Some(width as usize),
         splits: true,
         links: true,
+        input_sync: true,
     });
     // Mark the world we're displaying as seen. Only a world *switch* ever sends
     // MarkWorldSeen otherwise, so the world on screen at connect would keep its
@@ -1620,6 +1669,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                     visible_columns: Some(view.1 as usize),
                     splits: true,
                     links: true,
+                    input_sync: true,
                 });
                 if split_changed || other.is_some() {
                     if let Some(msg) = app.remote_other_views() {
@@ -2516,6 +2566,19 @@ pub(crate) fn handle_remote_client_key(
                 if let Some(on) = settings.update_newest {
                     app.settings.update_newest = on;
                 }
+                // This console's own Color Offset: drawn at once, kept by the server under its
+                // key (REMOTE_CONSOLE_REVEAL_KEY) in the UpdateGlobalSettings below.
+                if let Some(percent) = settings.color_offset {
+                    let percent = percent.clamp(0, 100) as u8;
+                    if app.settings.console_color_offset() != percent {
+                        app.needs_output_redraw = true;
+                    }
+                    // Once it has one, or picks other than the shared one: merely saving
+                    // Setup doesn't make one.
+                    if app.settings.console_color_offset.is_some() || percent != app.settings.color_offset_percent {
+                        app.settings.console_color_offset = Some(percent);
+                    }
+                }
                 app.settings.zwj_enabled = settings.zwj_enabled;
                 app.settings.ansi_music_enabled = settings.ansi_music;
                 app.settings.new_indicator = crate::NewIndicator::from_name(&settings.new_indicator);
@@ -2623,6 +2686,12 @@ pub(crate) fn handle_remote_client_key(
                     icon_bar_profile: None,
                     // None where the server sent none: nothing of ours to send back.
                     update_newest: app.update_newest_known.then_some(app.settings.update_newest),
+                    // An older server ignores it; `color_offset_percent` above stays the shared
+                    // one, as it was sent.
+                    color_offset_profile: app.settings.console_color_offset.map(|percent| crate::websocket::InterfaceChoice {
+                        key: crate::REMOTE_CONSOLE_REVEAL_KEY.to_string(),
+                        value: percent.to_string(),
+                    }),
                 });
             }
             NewPopupAction::WebSaved(settings) => {
@@ -3134,6 +3203,7 @@ pub(crate) fn handle_remote_client_key(
                 match app.input.substitute_history(&cmd) {
                     crate::input::HistorySub::NoMatch => {
                         app.add_output("% No match.");
+                        report_input_line(app, ws_tx);
                         return false;
                     }
                     crate::input::HistorySub::Substituted(line) => {
@@ -3143,6 +3213,7 @@ pub(crate) fn handle_remote_client_key(
                     crate::input::HistorySub::NotSubstitution => {}
                 }
             }
+            report_input_line(app, ws_tx);
             // The splash goes on the first user input (as for server data) - before the
             // command runs, or what a command prints here (/version) goes with it.
             clear_splash_on_input(app);
@@ -3642,7 +3713,8 @@ pub(crate) fn dispatch_remote_action(
         "scroll_line_back" => { app.move_viewport_up(1); }
         // TF CLEAR/PAUSE (Job 19).
         "clear_screen" => app.clear_console_view(),
-        "pause_output" => { app.current_world_mut().paused = true; }
+        // A world under `/pause -w` is never held (World::pages).
+        "pause_output" => if !app.current_world().activity_paused { app.current_world_mut().paused = true; },
         "flush_output" => {
             let has_pending = !app.current_world().pending_lines.is_empty() || app.current_world().pending_count > 0;
             if app.current_world().paused && has_pending {
@@ -3786,9 +3858,7 @@ pub(crate) fn dispatch_remote_action(
         "search_popup" => {
             app.search_popup.open();
             app.current_world_mut().search_active = true;
-            let output_lines = app.current_world().output_lines.clone();
-            let show_tags = app.show_tags;
-            app.search_popup.update_search(&output_lines, show_tags);
+            app.refresh_search();
             app.needs_output_redraw = true;
         }
 
@@ -3949,6 +4019,7 @@ pub(crate) fn send_global_settings(app: &mut App, ws_password: String, ws_tx: &t
         status_panel: None,
         icon_bar_profile: None,
         update_newest: None,
+        color_offset_profile: None,
     });
 }
 pub(crate) fn handle_remote_filter_popup_key(app: &mut App, key: KeyEvent) {

@@ -460,6 +460,12 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     writeln!(file, "gui_theme={}", app.settings.gui_theme)?;
     writeln!(file, "gui_transparency={}", app.settings.gui_transparency)?;
     writeln!(file, "color_offset_percent={}", app.settings.color_offset_percent)?;
+    if let Some(percent) = app.settings.console_color_offset {
+        writeln!(file, "console_color_offset={percent}")?;
+    }
+    for (key, percent) in &app.settings.color_offset_profiles {
+        writeln!(file, "color_offset.{key}={percent}")?;
+    }
     writeln!(file, "wrapspace={}", app.settings.wrapspace)?;
     writeln!(file, "remote_initial_lines={}", app.settings.remote_initial_lines)?;
     if app.settings.web_front_max_sessions != crate::instance::DEFAULT_MAX_VISITORS {
@@ -637,9 +643,10 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
         if !world.settings.status_panel {
             writeln!(file, "status_panel=false")?;
         }
-        // Edit World's Pueblo: default `true`, same convention.
-        if !world.settings.pueblo_enabled {
-            writeln!(file, "pueblo_enabled=false")?;
+        // Edit World's Pueblo: default `false` (it was `true` until 2026-12-02, written
+        // only when off), so written only when on: a world without the line is off.
+        if world.settings.pueblo_enabled {
+            writeln!(file, "pueblo_enabled=true")?;
         }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
@@ -1180,6 +1187,17 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                             app.settings.color_offset_percent = p.min(100);
                         }
                     }
+                    // The console's own Color Offset, and each other interface's.
+                    "console_color_offset" => {
+                        if let Ok(p) = value.parse::<u8>() {
+                            app.settings.console_color_offset = Some(p.min(100));
+                        }
+                    }
+                    k if k.starts_with("color_offset.") => {
+                        if let (Some(key), Ok(p)) = (k.strip_prefix("color_offset."), value.parse::<u8>()) {
+                            app.settings.color_offset_profiles.insert(key.to_string(), p.min(100));
+                        }
+                    }
                     "wrapspace" => {
                         // No clamp here — wrap_ansi_line/visual_line_count clamp the
                         // *effective* indent internally against whatever width is in play
@@ -1702,6 +1720,12 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     writeln!(file, "gui_theme={}", app.settings.gui_theme)?;
     writeln!(file, "gui_transparency={}", app.settings.gui_transparency)?;
     writeln!(file, "color_offset_percent={}", app.settings.color_offset_percent)?;
+    if let Some(percent) = app.settings.console_color_offset {
+        writeln!(file, "console_color_offset={percent}")?;
+    }
+    for (key, percent) in &app.settings.color_offset_profiles {
+        writeln!(file, "color_offset.{key}={percent}")?;
+    }
     writeln!(file, "wrapspace={}", app.settings.wrapspace)?;
     writeln!(file, "remote_initial_lines={}", app.settings.remote_initial_lines)?;
     if app.settings.web_front_max_sessions != crate::instance::DEFAULT_MAX_VISITORS {
@@ -1832,6 +1856,11 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     if app.input.sent_rows > 0 {
         writeln!(file, "input_sent_rows={}", app.input.sent_rows)?;
     }
+    // The shared input area's lines (App::input_log): every interface's input area is
+    // this instance's, so a reload keeps what each is sent at its next InitialState.
+    for line in &app.input_log {
+        writeln!(file, "input_log={}", escape_state_string(line))?;
+    }
 
     // Save input history (base64 encode each line to handle special chars)
     writeln!(file, "history_count={}", app.input.history.len())?;
@@ -1852,6 +1881,10 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
         }
         if world.is_activity {
             writeln!(file, "is_activity=true")?;
+        }
+        // `/pause -w` (runtime state: kept by a reload, never written to settings.dat).
+        if world.activity_paused {
+            writeln!(file, "activity_paused=true")?;
         }
         writeln!(file, "scroll_offset={}", world.scroll_offset)?;
         // A shell world (src/shell): on Linux its PTY is carried across the reload exec
@@ -2100,9 +2133,10 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
         if !world.settings.status_panel {
             writeln!(file, "status_panel=false")?;
         }
-        // Edit World's Pueblo: default `true`, same convention.
-        if !world.settings.pueblo_enabled {
-            writeln!(file, "pueblo_enabled=false")?;
+        // Edit World's Pueblo: default `false` (it was `true` until 2026-12-02, written
+        // only when off), so written only when on: a world without the line is off.
+        if world.settings.pueblo_enabled {
+            writeln!(file, "pueblo_enabled=true")?;
         }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
@@ -2409,6 +2443,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
         was_connected: bool,
         is_temporary: bool,
         is_activity: bool,
+        activity_paused: bool,
         showing_splash: bool,
         telnet_mode: bool,
         negotiated_encoding: Option<Encoding>,
@@ -2531,6 +2566,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                         was_connected: false,
                         is_temporary: false,
                         is_activity: false,
+                        activity_paused: false,
                         showing_splash: false,
                         telnet_mode: false,
                         negotiated_encoding: None,
@@ -2735,6 +2771,17 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                     "color_offset_percent" => {
                         if let Ok(p) = value.parse::<u8>() {
                             app.settings.color_offset_percent = p.min(100);
+                        }
+                    }
+                    // The console's own Color Offset, and each other interface's.
+                    "console_color_offset" => {
+                        if let Ok(p) = value.parse::<u8>() {
+                            app.settings.console_color_offset = Some(p.min(100));
+                        }
+                    }
+                    k if k.starts_with("color_offset.") => {
+                        if let (Some(key), Ok(p)) = (k.strip_prefix("color_offset."), value.parse::<u8>()) {
+                            app.settings.color_offset_profiles.insert(key.to_string(), p.min(100));
                         }
                     }
                     "wrapspace" => {
@@ -2948,6 +2995,9 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                         // Fitted to the area on the first frame (InputArea::fit_sent).
                         app.input.sent_rows = value.parse().unwrap_or(0);
                     }
+                    "input_log" => {
+                        app.input_log.push_back(unescape_string(value));
+                    }
                     k if k.starts_with("history_") => {
                         app.input.history.push(unescape_string(value));
                     }
@@ -2982,6 +3032,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             "was_connected" => tw.was_connected = value == "true",
                             "is_temporary" => tw.is_temporary = value == "true",
                             "is_activity" => tw.is_activity = value == "true",
+                            "activity_paused" => tw.activity_paused = value == "true",
                             "showing_splash" => tw.showing_splash = value == "true",
                             "telnet_mode" => tw.telnet_mode = value == "true",
                             "negotiated_encoding" => tw.negotiated_encoding = Encoding::from_iana_name(value),
@@ -3203,6 +3254,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
         world.was_connected = tw.was_connected;
         world.is_temporary = tw.is_temporary;
         world.is_activity = tw.is_activity;
+        world.activity_paused = tw.activity_paused;
         world.showing_splash = tw.showing_splash;
         world.telnet_mode = tw.telnet_mode;
         world.protocol.negotiated_encoding = tw.negotiated_encoding;
@@ -3541,6 +3593,8 @@ mod tests {
             .collect(),                        // default: empty
             screen_reader: true,               // default: false
             screen_reader_profiles: [("browser-windows".to_string(), true), ("app-android".to_string(), false)].into_iter().collect(), // default: empty
+            color_offset_profiles: [("native-linux".to_string(), 35), ("app-android".to_string(), 0)].into_iter().collect(), // default: empty
+            console_color_offset: Some(60),    // default: None
             announce_screen_reader: true,      // default: false
             status_panel: false,               // default: true
             update_newest: true,               // default: false
@@ -3612,7 +3666,7 @@ mod tests {
             auto_reconnect_on_web: true,                   // default: false
             msp_enabled: false,                            // default: true
             status_panel: false,                           // default: true
-            pueblo_enabled: false,                         // default: true
+            pueblo_enabled: true,                          // default: false
             hidden: true,                                  // default: false
             hide_input: true,                              // default: false
             mcp_enabled: false,                            // default: true
@@ -3696,6 +3750,8 @@ mod tests {
         assert_eq!(a.icon_bar_profiles, b.icon_bar_profiles, "{context}: icon_bar_profiles");
         assert_eq!(a.screen_reader, b.screen_reader, "{context}: screen_reader");
         assert_eq!(a.screen_reader_profiles, b.screen_reader_profiles, "{context}: screen_reader_profiles");
+        assert_eq!(a.color_offset_profiles, b.color_offset_profiles, "{context}: color_offset_profiles");
+        assert_eq!(a.console_color_offset, b.console_color_offset, "{context}: console_color_offset");
         assert_eq!(a.announce_screen_reader, b.announce_screen_reader, "{context}: announce_screen_reader");
         assert_eq!(a.status_panel, b.status_panel, "{context}: status_panel");
         assert_eq!(a.update_newest, b.update_newest, "{context}: update_newest");
@@ -3932,6 +3988,29 @@ mod tests {
         assert!(world.settings.hide_input, "Hide Input must survive a reload");
     }
 
+    /// `/pause -w` is runtime state: a /reload keeps it, settings.dat never has it.
+    #[test]
+    fn a_paused_worlds_pause_survives_a_reload_but_is_never_saved() {
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("busy"));
+        app.worlds.push(World::new("calm"));
+        app.worlds[0].activity_paused = true;
+
+        let mut buf: Vec<u8> = Vec::new();
+        save_reload_state_to(&app, &mut buf).expect("save_reload_state_to failed");
+        let content = String::from_utf8(buf).expect("reload state is valid UTF-8");
+        let mut reloaded = App::new();
+        load_reload_state_from_str(&mut reloaded, &content).expect("load_reload_state_from_str failed");
+        let paused = |name: &str| reloaded.worlds.iter().find(|w| w.name == name).expect(name).activity_paused;
+        assert!(paused("busy") && !paused("calm"));
+
+        let mut out = Vec::new();
+        write_settings_dat(&app, &mut out, true).expect("write");
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(!text.contains("activity_paused"), "{text}");
+    }
+
     // ------------------------------------------------------------------
     // Job 5 (T1.8/T2.7/T3.4): connection state the socket survives but the old
     // allowlist dropped on the floor at every hot reload.
@@ -4131,6 +4210,36 @@ mod tests {
         ));
         let mcp::LineOutcome::Consumed { events, .. } = another else { panic!("expected Consumed, got {another:?}") };
         assert_eq!(events.len(), 1, "a message signed with the restored key must still dispatch");
+    }
+
+    /// Pueblo is off by default (user request 2026-12-02), for a new world and for every
+    /// world saved before then: a world without the line - an old file, or one 1.8.2 saved
+    /// while Pueblo was on by default - loads off, and only an on is written.
+    #[test]
+    fn test_pueblo_is_off_unless_saved_on() {
+        assert!(!crate::WorldSettings::default().pueblo_enabled, "a new world");
+        let load = |text: &str| {
+            let mut app = App::new();
+            load_settings_from_str(&mut app, text);
+            app.worlds.iter().find(|w| w.name == "Mush").expect("the world").settings.pueblo_enabled
+        };
+        assert!(!load("[world:Mush]\nhostname=mush.example\nport=4201\n"), "saved before the switch");
+        assert!(!load("[world:Mush]\nhostname=mush.example\nport=4201\npueblo_enabled=false\n"), "saved off");
+        assert!(load("[world:Mush]\nhostname=mush.example\nport=4201\npueblo_enabled=true\n"), "saved on");
+        for on in [false, true] {
+            let mut app = App::new();
+            app.worlds.clear();
+            let mut world = crate::World::new("Mush");
+            world.settings.hostname = "mush.example".to_string();
+            world.settings.pueblo_enabled = on;
+            app.worlds.push(world);
+            let mut buf = Vec::new();
+            write_settings_dat(&app, &mut buf, false).unwrap();
+            let text = String::from_utf8(buf).unwrap();
+            assert_eq!(text.contains("pueblo_enabled=true"), on, "{text}");
+            assert!(!text.contains("pueblo_enabled=false"), "{text}");
+            assert_eq!(load(&text), on, "round trip");
+        }
     }
 
     /// New Indicator is saved by name beside the bool an older build reads; the name wins
@@ -4686,6 +4795,22 @@ mod tests {
         assert!(!String::from_utf8(buf).unwrap().contains("input_sent"));
     }
 
+    /// The shared input area (every interface's, kept by this instance) survives a hot
+    /// reload: its lines entered (`App::input_log`) and its history.
+    #[test]
+    fn test_the_shared_input_area_survives_a_hot_reload() {
+        let mut app = App::new();
+        app.input_log.extend(["north".to_string(), String::new(), "say a=b\nc".to_string()]);
+        app.input.history = vec!["north".to_string(), "say a=b\nc".to_string()];
+        let mut buf: Vec<u8> = Vec::new();
+        save_reload_state_to(&app, &mut buf).expect("save");
+        let content = String::from_utf8(buf).expect("utf8");
+        let mut reloaded = App::new();
+        load_reload_state_from_str(&mut reloaded, &content).expect("load");
+        assert_eq!(reloaded.input_log, app.input_log);
+        assert_eq!(reloaded.input.history, app.input.history);
+    }
+
     /// A line's place in TF's history - `G` (nohistory), or recorded by /recordline -
     /// survives a hot reload, so /recall still leaves the one out and finds the other.
     #[test]
@@ -5141,6 +5266,8 @@ pattern=foo
         assert_ne!(non_default.tabs_profiles, default.tabs_profiles, "tabs_profiles should differ");
         assert_ne!(non_default.screen_reader, default.screen_reader, "screen_reader should differ");
         assert_ne!(non_default.screen_reader_profiles, default.screen_reader_profiles, "screen_reader_profiles should differ");
+        assert_ne!(non_default.color_offset_profiles, default.color_offset_profiles, "color_offset_profiles should differ");
+        assert_ne!(non_default.console_color_offset, default.console_color_offset, "console_color_offset should differ");
         assert_ne!(non_default.announce_screen_reader, default.announce_screen_reader, "announce_screen_reader should differ");
         assert_ne!(non_default.status_panel, default.status_panel, "status_panel should differ");
         assert_ne!(non_default.update_newest, default.update_newest, "update_newest should differ");

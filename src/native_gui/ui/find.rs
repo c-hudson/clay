@@ -43,18 +43,46 @@ fn wildcard_regex(pattern: &str) -> Option<Regex> {
     Regex::new(&re).ok()
 }
 
-/// app.js `matchesFilter`: a plain substring test unless the pattern has a wildcard.
-pub fn matches_filter(text: &str, pattern: &str) -> bool {
-    if pattern.contains(['*', '?']) {
-        wildcard_regex(pattern).is_some_and(|re| re.is_match(text))
-    } else {
-        text.to_lowercase().contains(&pattern.to_lowercase())
+/// One line against one pattern, for the tests: what `Matcher` does for a whole walk.
+#[cfg(test)]
+fn matches_filter(text: &str, pattern: &str) -> bool {
+    Matcher::new(pattern).matches(text)
+}
+
+/// app.js `matchesFilter`: a plain substring test unless the pattern has a wildcard - built
+/// once for a pattern, so a walk over every line (each frame while Find is open) compiles
+/// nothing per line. It compiled a regex for every line (user request 2026-11-30).
+pub enum Matcher {
+    /// No wildcard: a substring, any case (the needle lower-cased once).
+    Contains(String),
+    /// `*`/`?`: `None` when it didn't compile, which matches nothing.
+    Wild(Option<Regex>),
+}
+
+impl Matcher {
+    pub fn new(pattern: &str) -> Matcher {
+        if pattern.contains(['*', '?']) {
+            Matcher::Wild(wildcard_regex(pattern))
+        } else {
+            Matcher::Contains(pattern.to_lowercase())
+        }
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        match self {
+            Matcher::Contains(needle) => crate::util::contains_ignore_case(text, needle),
+            Matcher::Wild(re) => re.as_ref().is_some_and(|re| re.is_match(text)),
+        }
     }
 }
 
-/// A line's text as Find and Search see it: no escape codes, no line breaks.
-pub fn plain(text: &str) -> String {
-    strip_ansi(text).replace(['\r', '\n'], "")
+/// A line's text as Find and Search see it: no escape codes, no line breaks. Borrowed when
+/// there is nothing to take out, as for nearly every line.
+pub fn plain(text: &str) -> Cow<'_, str> {
+    match strip_ansi(text) {
+        Cow::Borrowed(t) if !t.contains(['\r', '\n']) => Cow::Borrowed(t),
+        t => Cow::Owned(t.replace(['\r', '\n'], "")),
+    }
 }
 
 pub struct FindState {
@@ -143,7 +171,8 @@ pub fn search_matches(world: &World, text: &str) -> Vec<u64> {
     if text.is_empty() {
         return Vec::new();
     }
-    world.lines.iter().filter(|l| matches_filter(&plain(&l.text), text)).map(|l| l.id).collect()
+    let matcher = Matcher::new(text);
+    world.lines.iter().filter(|l| matcher.matches(&plain(&l.text))).map(|l| l.id).collect()
 }
 
 impl ClayView {

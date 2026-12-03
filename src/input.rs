@@ -455,6 +455,10 @@ pub struct InputArea {
     /// Display state of this console only - nothing else sees it.
     pub sent: VecDeque<SentEntry>,
     pub sent_rows: usize,
+    /// The line the last Enter put in history (`take_input`, then `substitute_history`):
+    /// `None` when it put none. What the console shares with every interface's history
+    /// (`App::flush_input_share`).
+    pub last_recorded: Option<String>,
 }
 
 impl InputArea {
@@ -477,6 +481,7 @@ impl InputArea {
             insert: true,
             sent: VecDeque::new(),
             sent_rows: 0,
+            last_recorded: None,
         }
     }
 
@@ -819,8 +824,10 @@ impl InputArea {
     /// this one only ever affects this `InputArea`'s own in-memory `history`.
     pub fn take_input(&mut self, record_history: bool) -> String {
         let input = self.buffer.clone();
+        self.last_recorded = None;
         if !input.is_empty() && record_history {
             self.history.push(input.clone());
+            self.last_recorded = Some(input.clone());
         }
         self.clear();
         input
@@ -842,9 +849,13 @@ impl InputArea {
             Some(found) => {
                 let substituted = found.replacen(old, new, 1);
                 self.history.push(substituted.clone());
+                self.last_recorded = Some(substituted.clone());
                 HistorySub::Substituted(substituted)
             }
-            None => HistorySub::NoMatch,
+            None => {
+                self.last_recorded = None;
+                HistorySub::NoMatch
+            }
         }
     }
 

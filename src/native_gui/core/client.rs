@@ -24,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use super::cache::{CachedLine, CachedWorld};
+use super::cache::{CacheKey, CachedLine, CachedWorld};
 use super::seq::SeenRanges;
 use crate::actions::Action;
 use crate::stats::StatEntry;
@@ -121,6 +121,10 @@ pub enum Effect {
     /// `/update`, its own half (src/selfupdate.rs): the server's is over - update this
     /// program's binary now and restart attached again.
     SelfUpdate { want: crate::selfupdate::UpdateWant },
+    /// The shared input area as the server keeps it (`InitialState.input_sent` and
+    /// `input_history`): it replaces this window's sent lines and history, the line being
+    /// typed left alone.
+    InputArea { sent: Vec<String>, history: Vec<String> },
 }
 
 /// Which world to ask the server for.
@@ -255,6 +259,13 @@ impl World {
     /// Taskbar Alert.
     pub fn is_hidden(&self) -> bool {
         self.settings.as_ref().is_some_and(|s| s.world_type == "shell" && s.hidden == Some(true))
+    }
+
+    /// `/pause -w <world>` (main.rs `World::activity_paused`, from the server's settings;
+    /// an older server sends none): More never holds this world here, and its text asks
+    /// for no Taskbar Alert.
+    pub fn activity_paused(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| s.activity_paused)
     }
 
     /// A live shell world with Hide Input on: main.rs `App::hides_input`'s copy (an older
@@ -409,6 +420,12 @@ pub struct ClientCore {
     server_shown_through: bool,
     /// The server takes `RequestInfo` (`InitialState.info_report`): `/info` opens a window.
     pub server_info_report: bool,
+    /// The server keeps the input area every interface shares (`InitialState.input_sync`):
+    /// each line this window enters is reported (`report_input_line`).
+    pub server_input_sync: bool,
+    /// This window's `InputEntered.origin`: its own lines come back from the server (for
+    /// the other windows on the connection) and are skipped here. Each window has a core.
+    pub input_origin: String,
     /// The server can run a shell world (`InitialState.shell_worlds`): the world editor
     /// offers the Shell type only then, or for a world that already is one.
     pub server_shell_worlds: bool,
@@ -417,6 +434,18 @@ pub struct ClientCore {
     pub splash_lines: Vec<String>,
     /// Worlds from the disk cache, offered once, at the first InitialState.
     cached: HashMap<String, CachedWorld>,
+    /// What this window connected to (`Target::key`): the cache file of a server that
+    /// sends no `server_id`. None where nothing is kept on disk (the tests).
+    cache_target: Option<String>,
+    /// Reads a server's cache file (`cache::load`), once: at the first InitialState,
+    /// when the server has said what it calls itself.
+    cache_loader: Option<fn(&CacheKey) -> Vec<CachedWorld>>,
+    /// The file this server's cache goes in, from the latest InitialState: the server's
+    /// own name (`InitialState.server_id`), else `cache_target`. None for a clay_web page.
+    cache_key: Option<CacheKey>,
+    /// `cache_target`'s file, superseded by the server's own name: deleted once the cache
+    /// has been saved under that (`take_superseded_cache`).
+    superseded_cache: Option<CacheKey>,
     /// The world to show when there's none on screen yet (the one last shown, from the
     /// previous run): it wins over the server's current world.
     preferred_world: Option<String>,
@@ -506,9 +535,19 @@ impl ClientCore {
             server_resumes: false,
             server_shown_through: false,
             server_info_report: false,
+            server_input_sync: false,
+            input_origin: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("native-{}-{n}", crate::util::process_instance_id())
+            },
             server_shell_worlds: true,
             splash_lines: Vec::new(),
             cached: HashMap::new(),
+            cache_target: None,
+            cache_loader: None,
+            cache_key: None,
+            superseded_cache: None,
             preferred_world: None,
             visible: true,
             view: None,
@@ -560,6 +599,54 @@ impl ClientCore {
     /// Worlds from the disk cache, to stand in for what a fresh connect would download.
     pub fn set_cache(&mut self, worlds: Vec<CachedWorld>) {
         self.cached = worlds.into_iter().filter(|w| w.epoch != 0 && !w.lines.is_empty()).map(|w| (w.name.clone(), w)).collect();
+    }
+
+    /// Where this window's disk cache comes from: `loader` reads a server's file at the
+    /// first InitialState, by the server's own name or, from a server that sends none,
+    /// by `target` (what this window connected to).
+    pub fn set_cache_source(&mut self, target: String, loader: fn(&CacheKey) -> Vec<CachedWorld>) {
+        self.cache_target = Some(target);
+        self.cache_loader = Some(loader);
+    }
+
+    /// The file this server's cache is saved in; None before the first InitialState, on
+    /// a clay_web page, and where nothing is kept on disk.
+    pub fn cache_key(&self) -> Option<&CacheKey> {
+        self.cache_key.as_ref()
+    }
+
+    /// The file named by what this window connected to, once the server's own name has
+    /// replaced it: the caller deletes it after a successful save under `cache_key`.
+    pub fn take_superseded_cache(&mut self) -> Option<CacheKey> {
+        self.superseded_cache.take()
+    }
+
+    /// Decide this server's cache file from its InitialState, and read it the first time.
+    /// A server that names itself is one file however it was reached; reached for the
+    /// first time that way, the file named by the target is read in its place (it holds
+    /// this server's lines from before) and is then superseded.
+    fn note_cache_key(&mut self, server_id: &str, web_front: bool) {
+        let Some(target) = self.cache_target.clone() else { return };
+        if web_front {
+            // A clay_web visit is a new Clay every time: nothing to keep.
+            self.cache_key = None;
+            self.cache_loader = None;
+            self.superseded_cache = None;
+            return;
+        }
+        let by_target = CacheKey::Target(target);
+        let key = if server_id.is_empty() { by_target.clone() } else { CacheKey::Server(server_id.to_string()) };
+        if let Some(load) = self.cache_loader.take() {
+            if self.cached.is_empty() {
+                let mut worlds = load(&key);
+                if worlds.is_empty() && key != by_target {
+                    worlds = load(&by_target);
+                }
+                self.set_cache(worlds);
+            }
+        }
+        self.superseded_cache = (key != by_target).then_some(by_target);
+        self.cache_key = Some(key);
     }
 
     /// The world to come back to (the user's last, or one just switched to).
@@ -813,6 +900,16 @@ impl ClientCore {
         self.take()
     }
 
+    /// A line this window took out of its input: reported to the server's shared input
+    /// area (`InputEntered`) - what stays above (empty when masked) and the line as this
+    /// window's history took it - when the server keeps one and the connection is up.
+    pub fn report_input_line(&mut self, kept: String, history: Option<String>) -> Vec<Effect> {
+        if self.server_input_sync && self.is_online() {
+            self.send(WsMessage::InputEntered { origin: self.input_origin.clone(), kept, history });
+        }
+        self.take()
+    }
+
     /// Multiuser: end this user's session (the server answers `LoggedOut`).
     pub fn logout(&mut self) -> Vec<Effect> {
         if self.multiuser && self.is_online() {
@@ -869,7 +966,7 @@ impl ClientCore {
         if let Some((rows, cols)) = self.view {
             // `splits`, `links`: this GUI splits its own output and has its own link mode, so
             // a /split or /links the server ran comes back.
-            self.send(WsMessage::UpdateViewState { world_index: self.current, visible_lines: rows, visible_columns: Some(cols), splits: true, links: true });
+            self.send(WsMessage::UpdateViewState { world_index: self.current, visible_lines: rows, visible_columns: Some(cols), splits: true, links: true, input_sync: true });
         }
     }
 
@@ -1358,8 +1455,13 @@ impl ClientCore {
                 self.set_status(Status::NeedLogin { multiuser: self.multiuser, error: None });
                 self.changed();
             }
-            WsMessage::InitialState { worlds, settings, current_world_index, your_display_id, actions, tf_status, splash_lines, other_views, expand_line, picture_upload, history_on_demand, server_version, server_version_detail, map, resume_session, info_report, shell_worlds, web_front, server_sound, change_password, link_key, shown_through, .. } => {
+            WsMessage::InitialState { worlds, settings, current_world_index, your_display_id, actions, tf_status, splash_lines, other_views, expand_line, picture_upload, history_on_demand, server_version, server_version_detail, map, resume_session, info_report, shell_worlds, web_front, server_sound, change_password, link_key, shown_through, server_id, input_sync, input_sent, input_history, .. } => {
                 self.server_map = map;
+                // The input area is the server's: its lines and history replace this window's.
+                self.server_input_sync = input_sync;
+                if input_sync {
+                    self.out.push(Effect::InputArea { sent: input_sent, history: input_history });
+                }
                 self.server_link_key = link_key;
                 self.server_web_front = web_front;
                 self.server_sound = server_sound;
@@ -1382,6 +1484,7 @@ impl ClientCore {
                 self.actions = actions;
                 self.actions_rev = self.actions_rev.wrapping_add(1);
                 self.splash_lines = splash_lines;
+                self.note_cache_key(&server_id, web_front);
                 self.on_initial_state(worlds, settings, current_world_index, your_display_id, now);
                 // Connected again after the server's /update reload: our own half now.
                 if let Some(crate::selfupdate::ClientFlow::WaitingReconnect { want }) = self.update_flow.take() {
@@ -1396,7 +1499,7 @@ impl ClientCore {
                 // to read (app.js recomputes it the same way on connect).
                 let cur = self.current;
                 self.activity =
-                    self.worlds.iter().enumerate().filter(|(i, w)| *i != cur && (w.unseen > 0 || w.pending_count > 0)).count();
+                    self.worlds.iter().enumerate().filter(|(i, w)| *i != cur && !w.activity_paused() && (w.unseen > 0 || w.pending_count > 0)).count();
             }
             WsMessage::GlobalSettingsUpdated { settings, .. } => {
                 if !settings.auth_key.is_empty() {
@@ -1490,7 +1593,7 @@ impl ClientCore {
             WsMessage::PendingLinesUpdate { world_index, count } | WsMessage::PendingCountUpdate { world_index, count } => {
                 if let Some(w) = self.worlds.get_mut(world_index) {
                     // Text held by the server's more-mode came from the MUD all the same.
-                    self.live_text |= count > w.pending_count;
+                    self.live_text |= count > w.pending_count && !w.activity_paused();
                     w.pending_count = count;
                     self.changed();
                 }
@@ -1671,6 +1774,9 @@ impl ClientCore {
                 self.switch_to(world_index, now);
                 self.out.push(Effect::Changed);
             }
+            // This window's own line, back from the server for the other windows on the
+            // connection; the window that typed it has it already.
+            WsMessage::InputEntered { ref origin, .. } if *origin == self.input_origin => {}
             other => self.out.push(Effect::Event(Box::new(other))),
         }
     }
@@ -2030,7 +2136,9 @@ impl ClientCore {
             // are copies: their own worlds already counted them. A hidden shell world
             // raises no activity at all.)
             self.worlds[d.world_index].last_activity = Some(Instant::now());
-            self.live_text |= !d.gagged && !data.is_empty();
+            // A world under `/pause -w` asks for no Taskbar Alert (it still orders Recent
+            // Worlds, a list).
+            self.live_text |= !d.gagged && !data.is_empty() && !self.worlds[d.world_index].activity_paused();
         }
         if d.from_server {
             let held = std::mem::take(&mut self.worlds[d.world_index].partial);
@@ -2579,6 +2687,9 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         // None where the server sent none (one from before it, or a login that may not
         // update it): nothing to send back.
         update_newest: s.update_newest,
+        // This GUI's own Color Offset, once it has one; `color_offset_percent` above is
+        // the shared one, sent back as it came (a server before the split: the edit).
+        color_offset_profile: s.color_offset_profile_update(crate::font_profile::native_key()),
     }
 }
 

@@ -899,20 +899,36 @@ fn prepare(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut Window
     p
 }
 
-/// The output font's measures at `font_size`: a row is one text size tall, a cell the
-/// font's `0`.
+/// The output font's measures at `font_size`: a row is the font's own height
+/// (`row_height`), a cell the font's `0`.
 fn metrics_for(font_size: f32, fonts: &Fonts, window: &Window) -> Metrics {
     let size = px(font_size);
     let ts = window.text_system();
-    let primary = ts.resolve_font(&fonts.font(fonts.base(), false, false));
+    let (primary, ascent, descent) = font_extent(font_size, fonts, ts);
     Metrics {
         font_size: size,
-        row: font_size,
-        ascent: f32::from(ts.ascent(primary, size)),
-        // GPUI reports the descent as a (negative) offset below the baseline.
-        descent: f32::from(ts.descent(primary, size)).abs(),
+        row: ascent + descent,
+        ascent,
+        descent,
         ch: ts.ch_advance(primary, size).map(f32::from).unwrap_or(font_size * 0.6),
     }
+}
+
+/// How tall a row of the output is at `font_size`: the font's own height, ascent plus
+/// descent, as a terminal makes its cells, so every glyph is inside its row (user ruling
+/// 2026-12-02: rows one text size tall left DejaVu Sans Mono's `_` wholly below its row,
+/// under the next row's background). app.js `outputRowRefresh` measures the same.
+pub fn row_height(font_size: f32, fonts: &Fonts, ts: &gpui::TextSystem) -> f32 {
+    let (_, ascent, descent) = font_extent(font_size, fonts, ts);
+    (ascent + descent).max(1.0)
+}
+
+/// The output font, and its ascent and descent at `font_size`.
+fn font_extent(font_size: f32, fonts: &Fonts, ts: &gpui::TextSystem) -> (gpui::FontId, f32, f32) {
+    let size = px(font_size);
+    let primary = ts.resolve_font(&fonts.font(fonts.base(), false, false));
+    // GPUI reports the descent as a (negative) offset below the baseline.
+    (primary, f32::from(ts.ascent(primary, size)), f32::from(ts.descent(primary, size)).abs())
 }
 
 /// What a pane of `bounds` holds: the area its text is drawn in (less the padding and the
@@ -1248,6 +1264,26 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
     // Where the font's own content area starts within a row (CSS half-leading).
     let half_leading = (m.row - (m.ascent + m.descent)) / 2.0;
     let ul = Underline::new(m);
+    // A box `w` wide at `x` and the whole row at `top`, its edges on device pixels so the
+    // rows and runs next to it meet without a seam (a row is the font's height, rarely a
+    // whole number of pixels).
+    let scale = window.scale_factor();
+    let snap = |v: f32| (v * scale).round() / scale;
+    let row_box = |x: f32, w: f32, top: f32, h: f32| {
+        let (x0, y0, x1, y1) = (snap(x), snap(top), snap(x + w), snap(top + h));
+        Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0)))
+    };
+    // Where a run's underline goes in the row at `top` (baseline `baseline`), and how thick:
+    // a link's under its text, where the font puts it; the game's (SGR 4) on the row's last
+    // pixels, whole device pixels thick, as the 8bit client draws it (`Underline::foot`).
+    let foot_thickness = (ul.thickness * scale).round().max(1.0) / scale;
+    let underline_at = |link: bool, top: f32, baseline: f32| -> (f32, f32) {
+        if link {
+            (baseline + ul.offset, ul.thickness)
+        } else {
+            (snap(top + m.row) - foot_thickness, foot_thickness)
+        }
+    };
     // `animation: ansi-blink 1s step-end infinite`: shown 750 ms, hidden 250 ms.
     let blink_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() % 1000) as u64;
     let blink_on = blink_ms < 750;
@@ -1292,9 +1328,11 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
             let draw_at = |i: usize| reveal_draw(frame, line, vr.row, &range, i);
             let hidden = |i: usize| frame.is_some() && matches!(draw_at(i), Draw::Hide);
 
-            // Every coloured run's background, over the font's full height (CSS paints
-            // an inline box's background over its content area, taller than the row).
-            // Cells repaint their own exact boxes on top later.
+            // Every coloured run's background, exactly its row, as a terminal paints it
+            // (style.css `[class*="ansi-bg-"]` likewise). Over the font's full height, as
+            // CSS paints an inline box, it reached a sixth of a row into the rows above
+            // and below and covered what they had drawn there: an art's `_` under the
+            // next row's black (user report 2026-12-02). Cells repaint their boxes later.
             let mut at = 0;
             for run in &line.styled.runs {
                 let (s, e) = (at, at + run.len);
@@ -1312,19 +1350,11 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                                 continue;
                             }
                             let j = i + c.len_utf8();
-                            window.paint_quad(fill(
-                                Bounds::new(point(px(left + line.x[i] - x0), px(vr.top + half_leading)), size(px(line.x[j] - line.x[i]), px(m.ascent + m.descent))),
-                                hsla(bg),
-                            ));
+                            window.paint_quad(fill(row_box(left + line.x[i] - x0, line.x[j] - line.x[i], vr.top, m.row), hsla(bg)));
                         }
                         continue;
                     }
-                    let bx = left + line.x[s] - x0;
-                    let bw = line.x[e] - line.x[s];
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(bx), px(vr.top + half_leading)), size(px(bw), px(m.ascent + m.descent))),
-                        hsla(bg),
-                    ));
+                    window.paint_quad(fill(row_box(left + line.x[s] - x0, line.x[e] - line.x[s], vr.top, m.row), hsla(bg)));
                 }
             }
 
@@ -1347,15 +1377,19 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
             }
 
             // Glyphs, noting where they cross an underline.
-            let mut style_ends: Vec<(usize, Rgb, bool, bool)> = Vec::new();
+            let mut style_ends: Vec<(usize, Rgb, bool, bool, bool)> = Vec::new();
             let mut at = 0;
             for run in &line.styled.runs {
                 at += run.len;
-                style_ends.push((at, run.fg, underlined(run), run.blink));
+                style_ends.push((at, run.fg, underlined(run), run.blink, run.link));
                 blinking |= run.blink;
             }
             let style_at = |i: usize| {
-                style_ends.iter().find(|(end, ..)| i < *end).map(|&(_, c, u, b)| (c, u, b)).unwrap_or(([255, 255, 255], false, false))
+                style_ends
+                    .iter()
+                    .find(|(end, ..)| i < *end)
+                    .map(|&(_, c, u, b, l)| (c, u, b, l))
+                    .unwrap_or(([255, 255, 255], false, false, false))
             };
             let hover = p.snapshot.hover_link.as_ref().filter(|(id, _)| *id == p.ids[vr.line]).map(|(_, r)| r.clone());
             // Link mode's choice (links.rs), reversed: its own colour behind it, the
@@ -1465,7 +1499,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                         };
                         if !g.is_emoji && style_at(i).1 {
                             if let Some(&(_, face)) = p.bundled.iter().find(|(f, _)| *f == run.font_id) {
-                                underline_gaps(&mut gaps, &ul, face, g.id.0, f32::from(origin.x), f32::from(g.position.y));
+                                underline_gaps(&mut gaps, &ul, style_at(i).3, face, g.id.0, f32::from(origin.x), f32::from(g.position.y));
                             }
                         }
                     }
@@ -1482,32 +1516,15 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                     continue;
                 }
                 // Revealing: no underline under a hidden character.
-                let mut spans: Vec<(f32, f32)> = Vec::new();
-                if frame.is_some() {
-                    let mut start: Option<usize> = None;
-                    for (o, _) in line.styled.text[s..e].char_indices() {
-                        let i = s + o;
-                        if hidden(i) {
-                            if let Some(st) = start.take() {
-                                spans.push((left + line.x[st] - x0, left + line.x[i] - x0));
-                            }
-                        } else if start.is_none() {
-                            start = Some(i);
-                        }
-                    }
-                    if let Some(st) = start {
-                        spans.push((left + line.x[st] - x0, left + line.x[e] - x0));
-                    }
-                } else {
-                    spans.push((left + line.x[s] - x0, left + line.x[e] - x0));
-                }
-                for (sx, ex) in spans {
+                for (from, to) in shown_spans(&line.styled.text, s, e, frame.is_some(), &hidden) {
+                    let (sx, ex) = (left + line.x[from] - x0, left + line.x[to] - x0);
+                    let (y, thickness) = underline_at(run.link, vr.top, baseline);
                     for (a, b) in ink::cut(sx, ex, &gaps) {
                         if b - a >= 0.5 {
                             window.paint_underline(
-                                point(px(a), px(baseline + ul.offset)),
+                                point(px(a), px(y)),
                                 px(b - a),
-                                &UnderlineStyle { thickness: px(ul.thickness), color: Some(hsla(fg_at(s))), wavy: false },
+                                &UnderlineStyle { thickness: px(thickness), color: Some(hsla(fg_at(s))), wavy: false },
                             );
                         }
                     }
@@ -1543,6 +1560,25 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                     paint_cell(window, cell_box, cell, run.fg, run.bg);
                     if let (Some(f), Draw::Glitch) = (frame, draw) {
                         paint_glitch(window, &p, f, vr.row, &range, line, i, if c == ' ' { 'x' } else { c }, px(left + line.x[i] - x0), baseline);
+                    }
+                }
+                // An underlined space or box-drawing cell is underlined (user reports
+                // 2026-12-02: a picture drawn in underlined spaces on black showed nothing; a
+                // brick wall of underlined `┴┬` lost the mortar line between its rows, which
+                // the 8bit client draws), in one stroke across the run so cells meet without a
+                // seam; block and shade art never is (the same day: ANSI art with SGR 4 on its
+                // `░░` columns showed a line along every row; rendering.rs
+                // `no_underline_on_blocks` is the console's half).
+                if run.underline && matches!(cell, Cell::Space | Cell::Box(_)) {
+                    let hidden = |i: usize| matches!(reveal_draw(frame, line, vr.row, &range, i), Draw::Hide);
+                    let (y, thickness) = underline_at(run.link, vr.top, baseline);
+                    for (a, b) in shown_spans(&line.styled.text, s, e, frame.is_some(), &hidden) {
+                        let (sx, ex) = (left + line.x[a] - x0, left + line.x[b] - x0);
+                        window.paint_underline(
+                            point(px(sx), px(y)),
+                            px(ex - sx),
+                            &UnderlineStyle { thickness: px(thickness), color: Some(hsla(run.fg)), wavy: false },
+                        );
                     }
                 }
             }
@@ -1711,15 +1747,46 @@ fn paint_glitch(
     true
 }
 
-/// Whether a run's text is underlined (cells and emoji never are).
+/// Whether a run's text is underlined with the text: a space cell's underline is drawn over
+/// the cell, after it; a block, shade or box-drawing cell and an emoji never have one.
 fn underlined(run: &Run) -> bool {
     run.underline && run.cell.is_none() && run.emoji.is_none()
 }
 
-/// Where the underline sits: below the baseline, in the run's colour.
+/// The stretches of `text[s..e]` to underline: all of it, or while it is revealing
+/// (`revealing`), what isn't `hidden` yet.
+fn shown_spans(text: &str, s: usize, e: usize, revealing: bool, hidden: &dyn Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    if !revealing {
+        return vec![(s, e)];
+    }
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (o, _) in text[s..e].char_indices() {
+        let i = s + o;
+        if hidden(i) {
+            if let Some(st) = start.take() {
+                spans.push((st, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        spans.push((st, e));
+    }
+    spans
+}
+
+/// Where an underline sits, in the run's colour: a link's below the baseline where the
+/// font puts it, the game's (SGR 4) on the row's last pixels (`foot`).
 struct Underline {
-    /// From the baseline down to the line's top edge.
+    /// From the baseline down to a link's line's top edge.
     offset: f32,
+    /// From the baseline down to the top edge of a line on the row's last pixels (user
+    /// report 2026-12-02: the 8bit client draws it there, so ANSI City's underlined `■`
+    /// windows each have a line of their own under them, three pixels below the window,
+    /// where Clay's, at the font's place, ran into the window's foot).
+    foot: f32,
     thickness: f32,
     /// How far a gap reaches past the ink on each side: the line's thickness, as Blink
     /// does (capped at 13px there too).
@@ -1729,9 +1796,11 @@ struct Underline {
 
 impl Underline {
     fn new(m: &Metrics) -> Self {
-        let thickness = (m.row / 14.0).max(1.0);
+        let thickness = (f32::from(m.font_size) / 14.0).max(1.0);
+        let half_leading = (m.row - (m.ascent + m.descent)) / 2.0;
         Underline {
             offset: m.descent * 0.35,
+            foot: m.row - thickness - half_leading - m.ascent,
             thickness,
             clearance: thickness.round().clamp(1.0, 13.0),
             font_size: f32::from(m.font_size),
@@ -1740,12 +1809,12 @@ impl Underline {
 }
 
 /// Add the gaps a bundled-font glyph at `origin_x` (drawn `dy` below the baseline) cuts
-/// into the underline.
-fn underline_gaps(gaps: &mut Vec<(f32, f32)>, ul: &Underline, face: usize, glyph: u32, origin_x: f32, dy: f32) {
+/// into the underline (a link's, or the game's on the row's foot).
+fn underline_gaps(gaps: &mut Vec<(f32, f32)>, ul: &Underline, link: bool, face: usize, glyph: u32, origin_x: f32, dy: f32) {
     let Some(upem) = ink::units_per_em(face) else { return };
     let k = upem / ul.font_size;
     // The band in the glyph's own units, y up from its baseline.
-    let top = ul.offset - dy;
+    let top = if link { ul.offset } else { ul.foot } - dy;
     let (lo, hi) = (-(top + ul.thickness) * k, -top * k);
     for &(a, b) in ink::spans(face, glyph, lo, hi).iter() {
         gaps.push((origin_x + a / k - ul.clearance, origin_x + b / k + ul.clearance));
@@ -1801,6 +1870,28 @@ fn paint_box(window: &mut Window, cell: Bounds<Pixels>, ch: char, colour: Hsla) 
     }
 }
 
+/// ░▒▓ as dots of the text colour (src/shade.rs), in device pixels and clipped to the
+/// cell, the pattern counted from the window's corner so it runs on across cells and rows.
+fn paint_shade(window: &mut Window, cell: Bounds<Pixels>, shade: crate::shade::Shade, colour: Hsla) {
+    let scale = window.scale_factor();
+    let dot = crate::shade::dot_px(scale);
+    let device = |v: Pixels| (f32::from(v) * scale).round() as i64;
+    let (x0, y0) = (device(cell.origin.x), device(cell.origin.y));
+    let (x1, y1) = (device(cell.origin.x + cell.size.width), device(cell.origin.y + cell.size.height));
+    let logical = |v: i64| px(v as f32 / scale);
+    let clip = Bounds::new(point(logical(x0), logical(y0)), size(logical(x1 - x0), logical(y1 - y0)));
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        for q in crate::shade::quads(shade, x0, y0, x1 - x0, y1 - y0, dot) {
+            let bounds = Bounds::new(point(logical(q.x), logical(q.y)), size(logical(q.w), logical(q.h)));
+            if q.checker {
+                window.paint_quad(fill(bounds, gpui::checkerboard(colour, dot as f32)));
+            } else {
+                window.paint_quad(fill(bounds, colour));
+            }
+        }
+    });
+}
+
 /// A block element's shape, from app.js `BLOCK_ELEMENT_LAYERS`, over the cell's background.
 fn paint_cell(window: &mut Window, cell: Bounds<Pixels>, kind: Cell, fg: Rgb, bg: Option<Rgb>) {
     // Snap to device pixels so neighbouring cells meet without seams.
@@ -1836,9 +1927,11 @@ fn paint_cell(window: &mut Window, cell: Bounds<Pixels>, kind: Cell, fg: Rgb, bg
             rect(window, 0.0, 0.0, eighth(n), 1.0, c);
         }
         '▐' => rect(window, 0.5, 0.0, 1.0, 1.0, c),
-        '░' => rect(window, 0.0, 0.0, 1.0, 1.0, hsla_alpha(fg, 0.25)),
-        '▒' => rect(window, 0.0, 0.0, 1.0, 1.0, hsla_alpha(fg, 0.5)),
-        '▓' => rect(window, 0.0, 0.0, 1.0, 1.0, hsla_alpha(fg, 0.75)),
+        '░' | '▒' | '▓' => {
+            if let Some(shade) = crate::shade::Shade::of(ch) {
+                paint_shade(window, cell, shade, c);
+            }
+        }
         '▔' => rect(window, 0.0, 0.0, 1.0, eighth(1), c),
         '▕' => rect(window, 1.0 - eighth(1), 0.0, 1.0, 1.0, c),
         _ => {

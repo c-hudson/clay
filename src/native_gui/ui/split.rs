@@ -11,7 +11,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, px};
+use gpui::{App, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, px};
 
 use super::ClayView;
 use super::output::ScrollHandle;
@@ -142,7 +142,7 @@ impl ClayView {
                     self.split_open(world.as_deref())?;
                 }
                 if let Some(lines) = lines {
-                    let (shown, most) = self.split_lines_shown();
+                    let (shown, most) = self.split_lines_shown(cx);
                     self.split_size.top_lines = Some(lines.resolve(shown, most));
                 }
                 Ok(())
@@ -287,23 +287,23 @@ impl ClayView {
         self.split_size.drag = Some(SplitDrag { from_y: f32::from(ev.position.y), from_h: self.split_size.top_h.get(), moved: false });
     }
 
-    /// The height a pane takes to show `lines` (output.rs: a row is the font size, with
+    /// The height a pane takes to show `lines` (output.rs: a row is `row_height`, with
     /// `PAD_Y` above and below).
-    pub(super) fn pane_height(&self, lines: usize) -> f32 {
-        lines as f32 * self.text_size() + 2.0 * super::output::PAD_Y
+    pub(super) fn pane_height(&self, lines: usize, cx: &App) -> f32 {
+        lines as f32 * self.row_height(cx) + 2.0 * super::output::PAD_Y
     }
 
     /// The whole lines the top pane shows as last laid out, and the most it can have there
     /// (the bottom pane keeps one). Before the panes are first laid out: the size kept, and
     /// no limit (the layout clamps it).
-    pub(super) fn split_lines_shown(&self) -> (usize, usize) {
-        let row = self.text_size().max(1.0);
-        let pad = self.pane_height(0);
+    pub(super) fn split_lines_shown(&self, cx: &App) -> (usize, usize) {
+        let row = self.row_height(cx);
+        let pad = self.pane_height(0, cx);
         let (top, area) = (self.split_size.top_h.get(), self.split_size.top_h.get() + self.split_size.bottom_h.get());
         if area <= 0.0 {
             return (self.split_size.top_lines.unwrap_or(1), usize::MAX);
         }
-        let most = (((area - self.pane_height(1) - pad) / row).floor() as usize).max(1);
+        let most = (((area - self.pane_height(1, cx) - pad) / row).floor() as usize).max(1);
         // A hair over, so a pane exactly n lines high never reads as n - 1.
         let shown = (((top - pad) / row + 0.01).floor().max(1.0) as usize).min(most);
         (shown, most)
@@ -319,9 +319,9 @@ impl ClayView {
             self.split_size.drag = None;
             return;
         }
-        let row = self.text_size().max(1.0);
-        let pad = self.pane_height(0);
-        let most = self.split_lines_shown().1;
+        let row = self.row_height(cx);
+        let pad = self.pane_height(0, cx);
+        let most = self.split_lines_shown(cx).1;
         let Some(d) = self.split_size.drag.as_mut() else { return };
         let dy = f32::from(ev.position.y) - d.from_y;
         if !d.moved && dy.abs() < DRAG_SLOP {
@@ -382,15 +382,15 @@ impl ClayView {
     /// a row at a time.
     pub(super) fn wheel_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
         // Positive is towards the user (down the page in GPUI: content moves up).
-        let dy = -f32::from(ev.delta.pixel_delta(px(self.text_size())).y);
+        let row = self.row_height(cx);
+        let dy = -f32::from(ev.delta.pixel_delta(px(row)).y);
         let at_bottom = self.scroll.borrow().at_bottom();
         if dy > 0.0 && at_bottom && self.pending_total() > 0 {
-            let font_size = self.text_size();
             let more = self.more_mut();
             more.wheel_px += dy;
-            let rows = (more.wheel_px / font_size).floor() as usize;
+            let rows = (more.wheel_px / row).floor() as usize;
             if rows > 0 {
-                more.wheel_px -= rows as f32 * font_size;
+                more.wheel_px -= rows as f32 * row;
                 self.release_rows(rows, cx);
             }
         } else {
@@ -400,7 +400,7 @@ impl ClayView {
             // never scrolled up at all). Turning the other way starts afresh.
             let rows = {
                 let mut s = self.scroll.borrow_mut();
-                let turn = dy / self.text_size();
+                let turn = dy / row;
                 if s.wheel_rest * turn < 0.0 {
                     s.wheel_rest = 0.0;
                 }

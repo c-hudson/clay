@@ -628,7 +628,147 @@ pub(crate) fn expand_for_display(
     // archived before that guard existed still carry them. Stripping here rather than at
     // the `Print` sites keeps `visible_width`/`display_rows` measuring the same string the
     // renderer emits.
-    Some(crate::encoding::strip_c1_controls(converted))
+    let text = crate::encoding::strip_c1_controls(converted);
+    // No underline under block, shade or box-drawing art, as in the GUIs.
+    let text = match no_underline_on_blocks(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(changed) => changed,
+    };
+    // Color Offset (src/contrast.rs): escape codes only, so the rows are the same.
+    let bg = crate::contrast::console_default_bg(settings.theme);
+    Some(match crate::contrast::adjust_sgr_line(&text, settings.console_color_offset() as u32, bg) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(adjusted) => adjusted,
+    })
+}
+
+/// A block-element or shade character (U+2580-U+259F): the characters the GUIs draw as
+/// filled cells (native `core::style` `Cell::Block`, app.js `BLOCK_ELEMENT_LAYERS`), which
+/// no interface underlines. Box drawing (U+2500-U+257F) is not one: it is underlined.
+pub(crate) fn is_block_graphic(c: char) -> bool {
+    ('\u{2580}'..='\u{259F}').contains(&c)
+}
+
+/// The console's half of "an underline goes under text, spaces and box drawing, never under
+/// block or shade art" (user reports 2026-12-02: ANSI art drawn with SGR 4 on its `░░` and
+/// `▄▄` columns showed a line along every row in the GUIs; then a brick wall of underlined
+/// `┴┬` needed its underline for the mortar line between rows, as the 8bit client draws
+/// it): while an underline is on, a run of `is_block_graphic` characters is preceded by
+/// `ESC[24m` and the underline is put back (as it was set: `4`, `21`, `4:3`) before the
+/// next character that isn't one. Escape codes only, so rows and widths are unchanged; an
+/// OSC string (Clay's own OSC 8 links) is copied through untouched. Borrows the line when
+/// nothing changes.
+pub(crate) fn no_underline_on_blocks(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("\x1b[") || !text.chars().any(is_block_graphic) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    // The parameter that turned the underline on, while it is on.
+    let mut underline: Option<&str> = None;
+    // An `ESC[24m` of ours stands.
+    let mut held = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    let start = i + 2;
+                    let mut j = start;
+                    while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        break;
+                    }
+                    if bytes[j] == b'm' {
+                        let before = underline;
+                        underline = sgr_underline(&text[start..j], underline);
+                        // The line's own code set the underline afresh (or ended it): ours
+                        // no longer stands.
+                        if underline != before || text[start..j].split(';').any(|p| p == "4" || p.starts_with("4:") || p == "21") {
+                            held = false;
+                        }
+                    }
+                    i = j + 1;
+                }
+                b']' => {
+                    // OSC: to BEL or ST.
+                    let mut j = i + 2;
+                    while j < bytes.len() && bytes[j] != 0x07 && !(bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\')) {
+                        j += 1;
+                    }
+                    i = if j < bytes.len() && bytes[j] == 0x07 { j + 1 } else { (j + 2).min(bytes.len()) };
+                }
+                // Any other escape: the ESC alone (what follows may be a character).
+                _ => i += 1,
+            }
+            continue;
+        }
+        let c = text[i..].chars().next().unwrap_or(' ');
+        let graphic = is_block_graphic(c);
+        if let Some(param) = underline {
+            if graphic != held {
+                let s = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
+                s.push_str(&text[copied..i]);
+                if graphic {
+                    s.push_str("\x1b[24m");
+                } else {
+                    s.push_str("\x1b[");
+                    s.push_str(param);
+                    s.push('m');
+                }
+                copied = i;
+                held = graphic;
+            }
+        }
+        i += c.len_utf8();
+    }
+    match out {
+        Some(mut s) => {
+            s.push_str(&text[copied..]);
+            if held {
+                if let Some(param) = underline {
+                    s.push_str("\x1b[");
+                    s.push_str(param);
+                    s.push('m');
+                }
+            }
+            std::borrow::Cow::Owned(s)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+/// The underline after an SGR's `params` (`ESC[<params>m`), from `now`: the parameter that
+/// set it (`4`, `21`, `4:<style>`), or `None` once ended. A 38/48/58 colour's own numbers
+/// are skipped, so the `4` of `38;5;4` is a colour, not an underline.
+fn sgr_underline<'a>(params: &'a str, now: Option<&'a str>) -> Option<&'a str> {
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut state = now;
+    let mut k = 0;
+    while k < parts.len() {
+        let p = parts[k];
+        if let Some(style) = p.strip_prefix("4:") {
+            state = if style == "0" { None } else { Some(p) };
+        } else if !p.contains(':') {
+            match p.parse::<u32>().unwrap_or(if p.is_empty() { 0 } else { u32::MAX }) {
+                0 | 24 => state = None,
+                4 | 21 => state = Some(p),
+                38 | 48 | 58 => {
+                    k += match parts.get(k + 1).copied() {
+                        Some("5") => 2,
+                        Some("2") => 4,
+                        _ => 0,
+                    };
+                }
+                _ => {}
+            }
+        }
+        k += 1;
+    }
+    state
 }
 
 /// `wrap_urls_with_osc8` for the text outside link marks: a URL the game wrapped in a link

@@ -73,7 +73,12 @@ impl ClayView {
                 let fx = self.session.send(WsMessage::SelectiveFlush { world_index: world });
                 self.after(fx, cx);
             }
-            "pause_output" => self.more_mut().pause(),
+            // A world under `/pause -w` is never held.
+            "pause_output" => {
+                if !self.session.core.current_world().is_some_and(|w| w.activity_paused()) {
+                    self.more_mut().pause();
+                }
+            }
             "filter_popup" => self.toggle_filter(window, cx),
             "search_popup" => self.toggle_search(window, cx),
             "toggle_limit" => self.toggle_limit(window, cx),
@@ -325,7 +330,8 @@ impl ClayView {
         if rows < 0 {
             self.history_check = true;
         }
-        if rows < 0 && self.more_mode_enabled() && !self.more_paused() {
+        let world_paused = self.session.core.current_world().is_some_and(|w| w.activity_paused());
+        if rows < 0 && self.more_mode_enabled() && !world_paused && !self.more_paused() {
             self.more_mut().pause();
         }
     }

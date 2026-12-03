@@ -121,6 +121,27 @@ in are left alone; two GUIs running on one computer are two interfaces. `/remote
 every interface and whether it is paused. On `clay_multi` it reaches only your own
 interfaces.
 
+#### /pause -w: pause a world's activity
+`/pause -w <world>` pauses a world instead of an interface, on every interface at once.
+It suits a busy world you leave running, such as a channel with a trivia bot:
+
+- Its text no longer counts as activity: ACT, the world's unseen count, Esc-w and Unseen
+  First switching, the Taskbar Alert and TinyFugue's ACTIVITY hook all leave it alone.
+- More never stops it; anything already held for it is let go at once.
+- Its text still arrives as usual. You see it when you go there, with its ▶ marks, and it
+  still appears in the Activity world (`/world act`) and is spoken by text-to-speech.
+
+```
+/pause -w 8bit        # pause 8bit (or end it, if it is already paused)
+/pause -w             # the world you are in
+/pause -w 8bit on     # pause it, whatever it was (off ends it)
+```
+
+It lasts until `/pause -w <world>` is typed again or you type a line to that world (a
+`/command` doesn't count, and neither do lines sent by actions, triggers or `/quote`).
+It is kept by `/reload` but not saved: a fresh start of Clay begins with no world paused.
+Shell worlds and the Activity world can't be paused.
+
 ## World Management
 
 ### /worlds

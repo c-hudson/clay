@@ -20,9 +20,11 @@ Western European encoding:
 
 IBM PC character set:
 - Box drawing characters: ─│┌┐└┘├┤┬┴┼
-- Block elements: ░▒▓█
-- Line drawing symbols
+- Block elements: ░▒▓█ (the GUIs and the web page draw the shades ░▒▓ as dots of the text colour over the background, as a terminal does)
+- Line drawing symbols, and CP437's symbols for the control bytes (☺♥♦♣♠ ♫☼►◄ ...)
 - Common for BBS-style MUDs
+
+The bytes that are real controls on a MUD connection stay controls: BEL (7), BS (8), TAB (9), LF (10), CR (13) and ESC (27). Byte 14 is ♫, except where it ends an ANSI music sequence (`ESC[M...` or `ESC[N...`), where it ends the tune instead.
 
 ## B. WebSocket Protocol
 

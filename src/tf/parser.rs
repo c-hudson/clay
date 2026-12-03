@@ -2787,6 +2787,10 @@ Options:
               just after this command
   -S          Synchronous: every line now, before the next command
   -P          A line each time a prompt arrives (also: %lpquote on)
+  -i          (Clay) A background !<shell_cmd> reads the world's lines from the
+              MUD on its standard input, one per line, while it runs: a helper
+              program can read the game and answer it. Escape codes are removed
+              unless -A.
   -s<sub>     Expand <TF_cmd> as %sub=<sub> would (off, on, full; default full)
   -A          Keep escape sequences in the lines (Clay; removed by default)
 
@@ -2800,7 +2804,9 @@ Examples:
   /quote think `"/version"       - Sends "think <version>"
   /quote -S -decho !ls           - Shows the output of ls
   /quote -S /_fgrep `"/echo x"   - Runs "/_fgrep x" once, synchronously
-  /quote -0 :heard: #-wCave /2 *pages* - Sends the last 2 matching lines"#.to_string()
+  /quote -0 :heard: #-wCave /2 *pages* - Sends the last 2 matching lines
+  /quote -0 -i -wmud !~/bin/bot  - ~/bin/bot reads mud's lines and its
+                                   answers are sent to mud"#.to_string()
             )),
             "recall" => TfCommandResult::Success(Some(
                 r#"/recall [options] [#]range [pattern]
@@ -2845,6 +2851,11 @@ first, cut so the overlap between them isn't listed twice. Rows that came out
 of the archive are marked with the same symbol Page Up scrollback uses; rows
 still in memory keep the client-output symbol, as does Clay's own text
 (e.g. "No matches").
+
+A line is matched as it is shown: while F2 hides MUD tags, without its tag
+(a channel's [Public:] or a MUSH's nospoof [name(#123)]), so a glob such as
+"name says*" finds it; with F2 on, the tag is part of the line. -D matches
+the archive the same way.
 
 Range: N (last N), -N (Nth previous), N-M, N-
 

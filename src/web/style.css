@@ -166,10 +166,15 @@ body {
     scrollbar-color: var(--theme-fg-muted, #52525b) transparent;
 }
 
+/* A row of the output is the font's own height, ascent plus descent, as a terminal makes
+   its cells (user ruling 2026-12-02: rows one text size tall left DejaVu Sans Mono's `_`
+   wholly below its row, under the next row's background). app.js outputRowRefresh measures
+   it into --output-lh, a number so every row is the same whatever font a glyph comes from;
+   native output.rs row_height is the same rule. */
 #output, #split-output {
     white-space: pre-wrap;
     word-wrap: break-word;
-    line-height: 1.0;
+    line-height: var(--output-lh, 1.0);
     font-family: var(--mono);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -189,7 +194,7 @@ body {
 
 /* Block-element and coloured-space runs drawn as exact cells (app.js
    renderBlockElements): one line tall, N columns wide (width set inline), painting
-   the surrounding ANSI background (inherit) under the block shape (inline
+   the surrounding ANSI background (--bg) under the block shape (inline
    background-image layers in the text colour). position: relative paints them after
    every row's ordinary text and backgrounds, so a neighbouring row's background -
    painted over the font's glyph height, taller than the line - can't cover them.
@@ -202,9 +207,33 @@ body {
     height: 1lh;
     overflow: hidden;
     white-space: pre;
-    background-color: inherit;
+    background-color: var(--bg, transparent);
     -webkit-text-fill-color: transparent;
     letter-spacing: 0;
+}
+
+/* An underlined run of spaces on a background (app.js cellSpan's .blk-sp) or box-drawing
+   cell (.bx) is underlined (user reports 2026-12-02: a picture drawn in underlined spaces
+   on black showed nothing; a brick wall of underlined ┴┬ lost its mortar line between
+   rows); block and shade cells never are (the same day: ANSI art with SGR 4 on its ░░
+   columns showed a line along every row; native ui/output.rs and the console's
+   rendering.rs no_underline_on_blocks likewise). A bar along the cell's foot, where the
+   text's underline is too (below, after the background colours), as thick as the native
+   GUI's (a fourteenth of the text size). Not a text-decoration: an inline-block
+   gets none from its parent, Blink and WebKit would draw its own in the transparent
+   -webkit-text-fill-color, and a font puts its underline at the line's last pixel or
+   below it when the row is one font size tall, where the cell clips it (Firefox). */
+.ansi-underline > .blk-sp::after,
+.ansi-underline > .bx::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    height: max(1px, calc(1em / 14));
+    background-color: currentColor;
+    pointer-events: none;
 }
 
 /* An emoji cluster (app.js wrapEmoji): the colour emoji fonts first, ahead of any
@@ -264,7 +293,10 @@ body {
     margin-block: -0.5em;
 }
 
-/* A shade cell (░▒▓): the text colour at the shade's opacity over the cell. */
+/* A shade cell (░▒▓): dots of the text colour over the cell, the CP437 way (src/shade.rs:
+   each mask is one period of its pattern, `tile_url`; pinned by a test). --shade-dot is a
+   dot's size, one device pixel per whole step of the screen's scale (app.js
+   shadeDotRefresh), so the dots stay crisp. */
 .blk-shade {
     position: absolute;
     top: 0;
@@ -273,16 +305,40 @@ body {
     bottom: 0;
     background-color: currentColor;
     pointer-events: none;
+    -webkit-mask-repeat: repeat;
+    mask-repeat: repeat;
+    -webkit-mask-position: 0 0;
+    mask-position: 0 0;
+    image-rendering: pixelated;
+}
+.blk-shade-light {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='4' shape-rendering='crispEdges'%3E%3Cpath d='M1 0h1v1h-1zM0 2h1v1h-1z'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='4' shape-rendering='crispEdges'%3E%3Cpath d='M1 0h1v1h-1zM0 2h1v1h-1z'/%3E%3C/svg%3E");
+    -webkit-mask-size: calc(var(--shade-dot, 1px) * 2) calc(var(--shade-dot, 1px) * 4);
+    mask-size: calc(var(--shade-dot, 1px) * 2) calc(var(--shade-dot, 1px) * 4);
+}
+.blk-shade-medium {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2' shape-rendering='crispEdges'%3E%3Cpath d='M1 0h1v1h-1zM0 1h1v1h-1z'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2' shape-rendering='crispEdges'%3E%3Cpath d='M1 0h1v1h-1zM0 1h1v1h-1z'/%3E%3C/svg%3E");
+    -webkit-mask-size: calc(var(--shade-dot, 1px) * 2) calc(var(--shade-dot, 1px) * 2);
+    mask-size: calc(var(--shade-dot, 1px) * 2) calc(var(--shade-dot, 1px) * 2);
+}
+.blk-shade-dark {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='4' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h1v1h-1zM0 1h1v1h-1zM1 1h1v1h-1zM1 2h1v1h-1zM0 3h1v1h-1zM1 3h1v1h-1z'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='4' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h1v1h-1zM0 1h1v1h-1zM1 1h1v1h-1zM1 2h1v1h-1zM0 3h1v1h-1zM1 3h1v1h-1z'/%3E%3C/svg%3E");
+    -webkit-mask-size: calc(var(--shade-dot, 1px) * 2) calc(var(--shade-dot, 1px) * 4);
+    mask-size: calc(var(--shade-dot, 1px) * 2) calc(var(--shade-dot, 1px) * 4);
 }
 
 #output .line, #split-output .line {
-    line-height: 1.0;
+    line-height: var(--output-lh, 1.0);
     margin: 0;
     padding-top: 0;
     padding-right: 0;
     padding-bottom: 0;
     display: block;
     min-height: 1em;
+    min-height: 1lh;
     /* wrapspace: hanging indent for wrapped continuation rows. --wrapspace is a unitless
        column count set live via document.documentElement.style.setProperty() (see
        applyWrapspace() in app.js). The negative text-indent pulls the FIRST line back to
@@ -306,8 +362,9 @@ body {
    that arrived since, and for "clear" a blank as tall as the output area. Not selectable:
    copying output must not pick them up. */
 #output .tf-textdiv, #split-output .tf-textdiv {
-    line-height: 1.0;
+    line-height: var(--output-lh, 1.0);
     min-height: 1em;
+    min-height: 1lh;
     white-space: pre;
     overflow: hidden;
     user-select: none;
@@ -493,23 +550,69 @@ body.device-phone .stat-gauge .stat-bar-track { width: 44px; }
 .shell-cursor-bar { width: 2px; opacity: 0.9; }
 .shell-cursor-hol { background: transparent; border: 1px solid var(--theme-fg, #e8e4ec); opacity: 0.7; }
 
-/* ANSI background colors */
-.ansi-bg-black { background-color: var(--theme-ansi-0, #000000); }
-.ansi-bg-red { background-color: var(--theme-ansi-1, #aa0000); }
-.ansi-bg-green { background-color: var(--theme-ansi-2, #44aa44); }
-.ansi-bg-yellow { background-color: var(--theme-ansi-3, #aa5500); }
-.ansi-bg-blue { background-color: var(--theme-ansi-4, #0039aa); }
-.ansi-bg-magenta { background-color: var(--theme-ansi-5, #aa22aa); }
-.ansi-bg-cyan { background-color: var(--theme-ansi-6, #1a92aa); }
-.ansi-bg-white { background-color: var(--theme-ansi-7, #e8e4ec); }
-.ansi-bg-bright-black { background-color: var(--theme-ansi-8, #777777); }
-.ansi-bg-bright-red { background-color: var(--theme-ansi-9, #ff8787); }
-.ansi-bg-bright-green { background-color: var(--theme-ansi-10, #4ce64c); }
-.ansi-bg-bright-yellow { background-color: var(--theme-ansi-11, #ded82c); }
-.ansi-bg-bright-blue { background-color: var(--theme-ansi-12, #295fcc); }
-.ansi-bg-bright-magenta { background-color: var(--theme-ansi-13, #cc58cc); }
-.ansi-bg-bright-cyan { background-color: var(--theme-ansi-14, #4ccce6); }
-.ansi-bg-bright-white { background-color: var(--theme-ansi-15, #ffffff); }
+/* ANSI background colours: the colour in --bg (app.js styledRun puts a 256-colour,
+   true-colour or reversed one there too, with the class ansi-bg-rgb), painted exactly
+   one row tall, as a terminal paints it (native ui/output.rs likewise). A browser paints
+   an inline box's background over the font's whole height, a sixth of a row more above
+   and below than the row: it covered what the rows next to it drew there, an art's `_`
+   under the next row's black (user report 2026-12-02). A browser without the lh unit
+   keeps that. The cells inside (.blk) paint --bg over their own box. */
+.ansi-bg-black { --bg: var(--theme-ansi-0, #000000); }
+.ansi-bg-red { --bg: var(--theme-ansi-1, #aa0000); }
+.ansi-bg-green { --bg: var(--theme-ansi-2, #44aa44); }
+.ansi-bg-yellow { --bg: var(--theme-ansi-3, #aa5500); }
+.ansi-bg-blue { --bg: var(--theme-ansi-4, #0039aa); }
+.ansi-bg-magenta { --bg: var(--theme-ansi-5, #aa22aa); }
+.ansi-bg-cyan { --bg: var(--theme-ansi-6, #1a92aa); }
+.ansi-bg-white { --bg: var(--theme-ansi-7, #e8e4ec); }
+.ansi-bg-bright-black { --bg: var(--theme-ansi-8, #777777); }
+.ansi-bg-bright-red { --bg: var(--theme-ansi-9, #ff8787); }
+.ansi-bg-bright-green { --bg: var(--theme-ansi-10, #4ce64c); }
+.ansi-bg-bright-yellow { --bg: var(--theme-ansi-11, #ded82c); }
+.ansi-bg-bright-blue { --bg: var(--theme-ansi-12, #295fcc); }
+.ansi-bg-bright-magenta { --bg: var(--theme-ansi-13, #cc58cc); }
+.ansi-bg-bright-cyan { --bg: var(--theme-ansi-14, #4ccce6); }
+.ansi-bg-bright-white { --bg: var(--theme-ansi-15, #ffffff); }
+[class*="ansi-bg-"] { background-color: var(--bg); }
+@supports (height: 1lh) {
+    [class*="ansi-bg-"] {
+        background-color: transparent;
+        background-image: linear-gradient(var(--bg), var(--bg));
+        background-position: 0 50%;
+        background-size: 100% 1lh;
+        background-repeat: no-repeat;
+    }
+}
+
+/* The game's underline (SGR 4) in the output is on the row's last pixels, as the 8bit
+   client draws it and the native GUI does (ui/output.rs Underline::foot; user report
+   2026-12-02: ANSI City's underlined ■ windows each have a line of their own three pixels
+   under the window there, where a text-decoration at the font's place ran into the
+   window's foot). A layer of the span's own background, as thick as the native line, at
+   the foot of the one-row band its background colour paints (above); a link's underline
+   stays the text's. A space or box-drawing cell's own ::after draws it in the same place;
+   a block or shade cell paints over it (on no background, the output's), so is never
+   underlined. Without the lh unit, the text-decoration as before. */
+@supports (height: 1lh) {
+    #output .ansi-underline, #split-output .ansi-underline {
+        --ul-h: max(1px, calc(1em / 14));
+        text-decoration: none;
+        background-image: linear-gradient(currentColor, currentColor);
+        background-position: 0 calc(50% + 0.5lh - var(--ul-h) / 2);
+        background-size: 100% var(--ul-h);
+        background-repeat: no-repeat;
+    }
+    #output .ansi-underline[class*="ansi-bg-"], #split-output .ansi-underline[class*="ansi-bg-"] {
+        background-image: linear-gradient(currentColor, currentColor), linear-gradient(var(--bg), var(--bg));
+        background-position: 0 calc(50% + 0.5lh - var(--ul-h) / 2), 0 50%;
+        background-size: 100% var(--ul-h), 100% 1lh;
+    }
+    #output .ansi-underline.ansi-strike, #split-output .ansi-underline.ansi-strike { text-decoration: line-through; }
+    #output .ansi-underline > .blk:not(.blk-sp):not(.bx),
+    #split-output .ansi-underline > .blk:not(.blk-sp):not(.bx) {
+        background-color: var(--bg, var(--theme-bg, #131926));
+    }
+}
 
 /* Clickable URLs in output */
 .output-link {

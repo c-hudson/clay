@@ -600,7 +600,9 @@ impl SettingsView {
 
     fn general(&mut self, k: &Kit, cx: &mut Context<Self>) -> gpui::AnyElement {
         let e = &self.edit;
-        let offset = if e.color_offset_percent == 0 { "OFF".to_string() } else { format!("{}%", e.color_offset_percent) };
+        // This GUI's own Color Offset (each interface keeps its own: screens differ).
+        let own_offset = e.color_offset_for(crate::font_profile::native_key());
+        let offset = if own_offset == 0 { "OFF".to_string() } else { format!("{own_offset}%") };
         let (height, wrap) = (super::super::input_view::input_height_of(e).to_string(), e.wrapspace.to_string());
         let (archive, transparency) = (e.scrollback_enabled, (e.gui_transparency * 100.0).round() as u32);
         // Only what acts here: Keyboard Visible is the phone/tablet page's, ZWJ Sequence the
@@ -672,7 +674,7 @@ impl SettingsView {
                     .gap(px(6.0))
                     .child(row(k, "World switching", self.world_switch.view()))
                     .child(row(k, "Theme", self.theme.view()))
-                    .child(row(k, "Color Offset", self.stepper(k, "color-offset", offset, |v| v.edit.color_offset_percent = v.edit.color_offset_percent.saturating_sub(5), |v| v.edit.color_offset_percent = (v.edit.color_offset_percent + 5).min(100), cx)))
+                    .child(row(k, "Color Offset", self.stepper(k, "color-offset", offset, |v| step_color_offset(&mut v.edit, -5), |v| step_color_offset(&mut v.edit, 5), cx)))
                     .child(row(k, "Input height", self.stepper(k, "input-height", height, |v| step_input_height(&mut v.edit, -1), |v| step_input_height(&mut v.edit, 1), cx)))
                     .child(row(k, "Wrap Space", self.stepper(k, "wrapspace", wrap, |v| v.edit.wrapspace = v.edit.wrapspace.saturating_sub(1), |v| v.edit.wrapspace = (v.edit.wrapspace + 1).min(20), cx)))
                     .child(row(
@@ -999,6 +1001,13 @@ impl Render for SettingsView {
             .children(self.stack.render())
             .into_any_element()
     }
+}
+
+/// A step of this GUI's own Color Offset (by 5, 0 to 100), as its stepper takes it.
+fn step_color_offset(s: &mut crate::websocket::GlobalSettingsMsg, by: i16) {
+    let key = crate::font_profile::native_key();
+    let percent = (s.color_offset_for(key) as i16 + by).clamp(0, 100) as u8;
+    s.set_color_offset_for(key, percent);
 }
 
 /// The Input height stepper: this GUI's height (`input_view::input_height_of`), 1-15.

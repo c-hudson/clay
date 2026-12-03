@@ -618,6 +618,14 @@ impl ClayView {
         if self.input.clear_on_send {
             self.input.clear_sent();
         }
+        // Lines entered elsewhere join here, where they can be measured.
+        if !self.input.arriving_sent.is_empty() {
+            let width = self.sent_width(window);
+            for entry in std::mem::take(&mut self.input.arriving_sent) {
+                self.input.sent_rows += self.sent_entry_rows(&entry, width, window);
+                self.input.sent.push_back(entry);
+            }
+        }
         if self.input.sent.is_empty() {
             self.input.sent_rows = 0;
             return 0;
@@ -910,14 +918,49 @@ impl ClayView {
         // above first, so it is there afterwards as it is on the console.
         let lower = self.editor.text.trim().to_ascii_lowercase();
         if lower == "/reload" || lower.starts_with("/reload ") {
-            self.keep_sent_line(entry, window);
+            self.keep_sent_line(entry.clone(), window);
+            // As send_line_now remembers it (trimmed), never a masked line.
+            let history = (!entry.text.is_empty()).then(|| self.editor.text.trim().to_string());
+            self.report_input_line(entry, history, cx);
             self.send_line_now(window, cx);
             return;
         }
+        self.editor.last_remembered = None;
         self.send_line_now(window, cx);
         if self.editor.text.is_empty() {
-            self.keep_sent_line(entry, window);
+            self.keep_sent_line(entry.clone(), window);
+            let history = self.editor.last_remembered.take();
+            self.report_input_line(entry, history, cx);
             cx.notify();
+        }
+    }
+
+    /// A line this window entered, to every interface's input area (the server's shared
+    /// one, `ClientCore::report_input_line`): what stays above and the history line.
+    fn report_input_line(&mut self, entry: crate::input::SentEntry, history: Option<String>, cx: &mut Context<Self>) {
+        let fx = self.session.core.report_input_line(entry.text, history);
+        self.after(fx, cx);
+    }
+
+    /// A line entered in another interface or window (`InputEntered`): above the one being
+    /// typed (unless Clear Input on Send or a live shell world, as for this window's own) and
+    /// into history. The line being typed is left as it is.
+    pub(super) fn input_entered_elsewhere(&mut self, kept: String, history: Option<String>) {
+        if let Some(line) = history {
+            self.editor.push_history(line);
+        }
+        if !self.input.clear_on_send && !self.session.core.current_is_live_shell() {
+            self.input.arriving_sent.push(crate::input::SentEntry::new(kept));
+        }
+    }
+
+    /// The shared input area as the server keeps it (at each InitialState): its sent lines
+    /// and history replace this window's; the line being typed is left as it is.
+    pub(super) fn adopt_input_area(&mut self, sent: Vec<String>, history: Vec<String>) {
+        self.editor.replace_history(history);
+        self.input.clear_sent();
+        if !self.input.clear_on_send && !self.session.core.current_is_live_shell() {
+            self.input.arriving_sent = sent.into_iter().map(crate::input::SentEntry::new).collect();
         }
     }
 
@@ -1338,6 +1381,10 @@ pub struct InputState {
     /// `InputArea::sent`).
     pub sent: VecDeque<crate::input::SentEntry>,
     pub sent_rows: usize,
+    /// Lines entered in another interface or window (the shared input area, `InputEntered`
+    /// and `InitialState`), kept above at the next frame, where they can be measured
+    /// (`fit_sent`).
+    pub arriving_sent: Vec<crate::input::SentEntry>,
     /// Clear Input on Send, from the settings: then nothing is kept.
     pub clear_on_send: bool,
 }
@@ -1363,6 +1410,7 @@ impl Default for InputState {
             spell_round: None,
             sent: VecDeque::new(),
             sent_rows: 0,
+            arriving_sent: Vec::new(),
             clear_on_send: false,
         }
     }
@@ -1373,6 +1421,7 @@ impl InputState {
     pub fn clear_sent(&mut self) {
         self.sent.clear();
         self.sent_rows = 0;
+        self.arriving_sent.clear();
     }
 }
 

@@ -99,6 +99,17 @@ pub struct ArchiveQuery<'a> {
     /// Match the MUD's own text of a rewritten line rather than its rewrite
     /// (`/recall -ao`, `clay --grep -o`); every row still comes back with both.
     pub original: bool,
+    /// Match the line without its MUD tag (`util::strip_mud_tag`): `/recall -D` while F2 is
+    /// off, which is how its live half is matched (`actions::execute_recall_with_source`).
+    /// The grep searches match the whole line in both halves and pass false.
+    pub strip_tag: bool,
+    /// Keep the rows the pattern does NOT match (`/recall -D -v`). The FTS index never
+    /// routes such a query: its candidates are the matches.
+    pub inverse: bool,
+    /// `pattern` already compiled (`pattern_regex(pattern, kind)`), for a caller searching
+    /// several worlds with one pattern; `None` compiles it here. FTS routing still reads
+    /// `pattern` and `kind`.
+    pub regex: Option<&'a regex::Regex>,
 }
 
 /// What `open` found on disk.
@@ -713,7 +724,7 @@ impl ScrollbackDb {
 /// This previously always used glob semantics, so `/recall -D -msimple rc` asked
 /// the archive for an ANCHORED match of "rc" and got nothing back — the rows were
 /// discarded before the substring filter ever saw them.
-fn build_pattern_regex(pattern: &str, kind: PatternKind) -> Option<regex::Regex> {
+pub fn pattern_regex(pattern: &str, kind: PatternKind) -> Option<regex::Regex> {
     let src = match kind {
         PatternKind::Simple => regex::escape(pattern),
         PatternKind::Glob => crate::actions::wildcard_to_regex(pattern),
@@ -764,27 +775,47 @@ fn fts_match_expr(pattern: &str, kind: PatternKind) -> Option<String> {
     Some(expr)
 }
 
+/// A read-only connection to a v2 archive, for `query_with` and `world_names_with`: `None`
+/// when there is no file or it isn't one this Clay reads.
+pub fn open_for_query(path: &Path) -> Option<Connection> {
+    let conn = open_reader(path)?;
+    (archive_state(&conn) == ArchiveState::Ready).then_some(conn)
+}
+
 /// Run an `ArchiveQuery`. This is the v2 read path (`/recall -D`, `clay --grep -D`).
+pub fn query(path: &Path, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
+    match open_for_query(path) {
+        Some(conn) => query_with(&conn, q),
+        None => Vec::new(),
+    }
+}
+
+/// `query` on a connection already open (`open_for_query`), for a search of several worlds.
 ///
 /// The bounded work is what matters here: `wid = ? AND wseq < ?` is a leading
 /// equality plus a range on `idx_log_wid_wseq`, so SQLite walks an index range
-/// in order rather than scanning the table and sorting.
-pub fn query(path: &Path, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
-    let conn = match open_reader(path) {
-        Some(c) => c,
-        None => return Vec::new(),
+/// in order rather than scanning the table and sorting. A search of more than one wid
+/// (every world, or a name several worlds have had) walks `id` - the order rows were
+/// written in, which is time order - since no index gives `wseq` order across worlds and
+/// sorting the whole table first, text and all, is what it did until 2026-11-30.
+///
+/// Rows are read borrowed and each is stripped into one buffer: a row is copied out only
+/// when it matches.
+pub fn query_with(conn: &Connection, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
+    let compiled;
+    let regex = match q.regex {
+        Some(re) => Some(re),
+        None => {
+            compiled = pattern_regex(q.pattern, q.kind);
+            compiled.as_ref()
+        }
     };
-    if archive_state(&conn) != ArchiveState::Ready {
-        return Vec::new();
-    }
-
-    let regex = build_pattern_regex(q.pattern, q.kind);
     // FTS is a CANDIDATE FILTER only: every surviving row is still matched by the
     // regex above. Over-matching from tokenisation is harmless; under-matching is
     // a silent wrong answer, which is why `fts_match_expr` refuses anything it
     // cannot represent exactly. `migration_state = done` says the index covers
     // every row (the key keeps its name from the old upgrade, which set it last).
-    let mut fts_expr = if meta_get(&conn, "migration_state").as_deref() == Some("done") {
+    let mut fts_expr = if !q.inverse && meta_get(conn, "migration_state").as_deref() == Some("done") {
         fts_match_expr(q.pattern, q.kind)
     } else {
         None
@@ -830,6 +861,89 @@ pub fn query(path: &Path, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
     };
     let world_label = q.world.unwrap_or("").to_string();
 
+    let sql = query_sql(&original_column(conn, "o."), &wids, q, fts_expr.is_some());
+
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::debug_log(true, &format!("SCROLLBACK: query prepare failed: {e}"));
+            return Vec::new();
+        }
+    };
+    // Only needed when searching every world; a single-world query already knows
+    // the name it was asked for.
+    let mut name_cache: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    let rows = match &fts_expr {
+        Some(expr) => stmt.query(params![expr]),
+        None => stmt.query([]),
+    };
+    let mut out: Vec<ScrollbackLine> = Vec::new();
+    let Ok(mut rows) = rows else { return out };
+    let mut plain = String::new();
+    while let Ok(Some(row)) = rows.next() {
+        // A row that can't be read is skipped, as it always was.
+        let Ok(text) = row.get_ref(1).map(|v| v.as_str()) else { continue };
+        let Ok(text) = text else { continue };
+        let original = row.get_ref(4).ok().and_then(|v| v.as_str_or_null().ok().flatten());
+        let searched = match original {
+            Some(o) if q.original => o,
+            _ => text,
+        };
+        if let Some(re) = regex {
+            // As `/recall` matches a live line: the tag off first (it may follow escape
+            // codes), then the escape codes.
+            let shown = if q.strip_tag {
+                crate::util::strip_mud_tag_cow(searched)
+            } else {
+                std::borrow::Cow::Borrowed(searched)
+            };
+            if re.is_match(crate::util::strip_ansi_reuse(&shown, &mut plain)) == q.inverse {
+                continue;
+            }
+        }
+        let (Ok(ts_ms), Ok(wseq), Ok(wid)) = (row.get::<_, i64>(0), row.get::<_, i64>(2), row.get::<_, i64>(3)) else { continue };
+        let world = if q.world.is_some() {
+            world_label.clone()
+        } else {
+            name_cache
+                .entry(wid)
+                .or_insert_with(|| {
+                    conn.query_row(
+                        "SELECT name FROM worlds WHERE wid = ?1",
+                        params![wid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_default()
+                })
+                .clone()
+        };
+        out.push(ScrollbackLine {
+            ts_ms,
+            world,
+            text: text.to_string(),
+            wseq: Some(wseq),
+            gagged: false,
+            original: original.map(str::to_string),
+        });
+        if out.len() >= q.limit {
+            break;
+        }
+    }
+    // Callers always want oldest-first for display; newest_first only decides
+    // which end of the archive the limit keeps.
+    if q.newest_first {
+        out.reverse();
+    }
+    out
+}
+
+/// The SELECT `query_with` runs for `wids` (none: every world), a function of its own so a
+/// test can ask SQLite for its plan. One world walks `idx_log_wid_wseq` - named, because for
+/// a cut by time (a buffer from before archiving) the planner otherwise takes
+/// `idx_log_wid_ts` and sorts every row before the cut. More than one walks `id`, the order
+/// rows were written in (time order): no index gives `wseq` order across worlds. Either way
+/// rows come out in order and the scan stops at the limit.
+fn query_sql(original: &str, wids: &[i64], q: &ArchiveQuery, fts: bool) -> String {
     let mut conds: Vec<String> = Vec::new();
     match wids.len() {
         0 => {}
@@ -848,7 +962,7 @@ pub fn query(path: &Path, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
     if let Some(um) = q.until_ms {
         conds.push(format!("o.ts_ms <= {um}"));
     }
-    if fts_expr.is_some() {
+    if fts {
         // `IN (subquery)` rather than a JOIN so the planner keeps driving from the
         // highly selective (wid, wseq) range rather than from the FTS result.
         conds.push("o.id IN (SELECT rowid FROM output_fts WHERE output_fts MATCH ?1)".to_string());
@@ -859,85 +973,25 @@ pub fn query(path: &Path, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
         format!("WHERE {}", conds.join(" AND "))
     };
     let order = if q.newest_first { "DESC" } else { "ASC" };
-    let sql = format!(
-        "SELECT o.ts_ms, o.line_raw, o.wseq, o.wid, {} FROM output_log o {where_clause} ORDER BY o.wseq {order}",
-        original_column(&conn, "o."),
-    );
-
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::debug_log(true, &format!("SCROLLBACK: query prepare failed: {e}"));
-            return Vec::new();
-        }
+    let (from, order_by) = if wids.len() == 1 {
+        ("output_log o INDEXED BY idx_log_wid_wseq", "o.wseq")
+    } else {
+        ("output_log o", "o.id")
     };
-    // Only needed when searching every world; a single-world query already knows
-    // the name it was asked for.
-    let mut name_cache: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    let mapper = |row: &rusqlite::Row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<String>>(4).ok().flatten(),
-        ))
-    };
-    let rows = match &fts_expr {
-        Some(expr) => stmt.query_map(params![expr], mapper),
-        None => stmt.query_map([], mapper),
-    };
-
-    let mut out: Vec<ScrollbackLine> = Vec::new();
-    if let Ok(iter) = rows {
-        for (ts_ms, text, wseq, wid, original) in iter.flatten() {
-            let searched = match &original {
-                Some(o) if q.original => o,
-                _ => &text,
-            };
-            let matched = match &regex {
-                Some(re) => re.is_match(&crate::util::strip_ansi_codes(searched)),
-                None => true,
-            };
-            if !matched {
-                continue;
-            }
-            let world = if q.world.is_some() {
-                world_label.clone()
-            } else {
-                name_cache
-                    .entry(wid)
-                    .or_insert_with(|| {
-                        conn.query_row(
-                            "SELECT name FROM worlds WHERE wid = ?1",
-                            params![wid],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .unwrap_or_default()
-                    })
-                    .clone()
-            };
-            out.push(ScrollbackLine { ts_ms, world, text, wseq: Some(wseq), gagged: false, original });
-            if out.len() >= q.limit {
-                break;
-            }
-        }
-    }
-    // Callers always want oldest-first for display; newest_first only decides
-    // which end of the archive the limit keeps.
-    if q.newest_first {
-        out.reverse();
-    }
-    out
+    format!("SELECT o.ts_ms, o.line_raw, o.wseq, o.wid, {original} FROM {from} {where_clause} ORDER BY {order_by} {order}")
 }
 
 /// Every world name the archive holds, each once (case aside): the worlds a search of
 /// "every world" asks `query` about one at a time, those Clay no longer has included.
 pub fn world_names(path: &Path) -> Vec<String> {
-    let Some(conn) = open_reader(path) else { return Vec::new() };
-    if archive_state(&conn) != ArchiveState::Ready {
-        return Vec::new();
+    match open_for_query(path) {
+        Some(conn) => world_names_with(&conn),
+        None => Vec::new(),
     }
+}
+
+/// `world_names` on a connection already open (`open_for_query`).
+pub fn world_names_with(conn: &Connection) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare("SELECT name FROM worlds GROUP BY name COLLATE NOCASE ORDER BY MIN(wid)") else {
         return Vec::new();
     };
@@ -1631,8 +1685,9 @@ mod tests {
 
         assert!(ScrollbackDb::search(db.path(), Some("Zmc"), "*", None, None, 10, false).is_empty());
         assert!(query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "*", kind: PatternKind::Glob,
-            before_wseq: None, since_ms: None, until_ms: None, limit: 10, newest_first: true, original: false,
+            before_wseq: None, since_ms: None, until_ms: None, limit: 10, newest_first: true, original: false, strip_tag: false, inverse: false,
         }).is_empty());
         assert!(load_before_path(db.path(), "Zmc", 9_999, 10).is_empty());
         assert!(load_before_wseq(db.path(), "Zmc", 999, 10).is_empty());
@@ -1777,9 +1832,10 @@ mod tests {
         // Pretend the live buffer holds the newest 500 (wseq 500..999).
         let floor = seqs[500];
         let got = query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "*dragon*", kind: PatternKind::Glob,
             before_wseq: Some(floor), since_ms: None, until_ms: None,
-            limit: 10_000, newest_first: true, original: false,
+            limit: 10_000, newest_first: true, original: false, strip_tag: false, inverse: false,
         });
         let got_seqs: Vec<i64> = got.iter().filter_map(|l| l.wseq).collect();
         assert_eq!(got_seqs.len(), 500, "exactly the half memory does not cover");
@@ -1799,9 +1855,10 @@ mod tests {
         let db = TempDb::new("boundary_none");
         seed_v2(db.path(), "Zmc", 50);
         let got = query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "*dragon*", kind: PatternKind::Glob,
             before_wseq: None, since_ms: None, until_ms: None,
-            limit: 10_000, newest_first: true, original: false,
+            limit: 10_000, newest_first: true, original: false, strip_tag: false, inverse: false,
         });
         assert_eq!(got.len(), 50, "with nothing in memory, everything is fair game");
     }
@@ -1811,17 +1868,19 @@ mod tests {
         let db = TempDb::new("boundary_limit");
         let seqs = seed_v2(db.path(), "Zmc", 100);
         let newest = query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "*dragon*", kind: PatternKind::Glob,
             before_wseq: None, since_ms: None, until_ms: None,
-            limit: 10, newest_first: true, original: false,
+            limit: 10, newest_first: true, original: false, strip_tag: false, inverse: false,
         });
         let seqs_out: Vec<i64> = newest.iter().filter_map(|l| l.wseq).collect();
         assert_eq!(seqs_out, seqs[90..].to_vec(), "the limit must keep the most recent matches");
 
         let oldest = query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "*dragon*", kind: PatternKind::Glob,
             before_wseq: None, since_ms: None, until_ms: None,
-            limit: 10, newest_first: false, original: false,
+            limit: 10, newest_first: false, original: false, strip_tag: false, inverse: false,
         });
         let seqs_old: Vec<i64> = oldest.iter().filter_map(|l| l.wseq).collect();
         assert_eq!(seqs_old, seqs[..10].to_vec(), "and the old ordering is still available");
@@ -1939,18 +1998,20 @@ mod tests {
 
         for (pat, kind) in patterns {
             let with_fts = query(db.path(), &ArchiveQuery {
+                regex: None,
                 world: Some("Zmc"), pattern: pat, kind,
                 before_wseq: None, since_ms: None, until_ms: None,
-                limit: 10_000, newest_first: true, original: false,
+                limit: 10_000, newest_first: true, original: false, strip_tag: false, inverse: false,
             });
             // Force the scan path by disabling the gate, then restore it.
             let conn = Connection::open(db.path()).expect("open");
             meta_set(&conn, "migration_state", "fts");
             drop(conn);
             let scan_only = query(db.path(), &ArchiveQuery {
+                regex: None,
                 world: Some("Zmc"), pattern: pat, kind,
                 before_wseq: None, since_ms: None, until_ms: None,
-                limit: 10_000, newest_first: true, original: false,
+                limit: 10_000, newest_first: true, original: false, strip_tag: false, inverse: false,
             });
             let conn = Connection::open(db.path()).expect("open");
             meta_set(&conn, "migration_state", "done");
@@ -2008,16 +2069,18 @@ mod tests {
 
         // Results must be identical regardless of which path was taken.
         let hits = query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "common word*", kind: PatternKind::Glob,
             before_wseq: None, since_ms: None, until_ms: None,
-            limit: 100_000, newest_first: true, original: false,
+            limit: 100_000, newest_first: true, original: false, strip_tag: false, inverse: false,
         });
         assert_eq!(hits.len() as i64, FTS_SELECTIVITY_CAP + 500);
 
         let rare = query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "zebra*", kind: PatternKind::Glob,
             before_wseq: None, since_ms: None, until_ms: None,
-            limit: 100, newest_first: true, original: false,
+            limit: 100, newest_first: true, original: false, strip_tag: false, inverse: false,
         });
         assert_eq!(rare.len(), 1, "a selective term still finds its row through the index");
     }
@@ -2054,9 +2117,10 @@ mod tests {
             sdb.flush_and_close();
         }
         let hits = query(db.path(), &ArchiveQuery {
+            regex: None,
             world: Some("Zmc"), pattern: "a wandering*", kind: PatternKind::Glob,
             before_wseq: None, since_ms: None, until_ms: None,
-            limit: 10, newest_first: true, original: false,
+            limit: 10, newest_first: true, original: false, strip_tag: false, inverse: false,
         });
         assert_eq!(hits.len(), 1, "the write path must index as it inserts, not on a later rebuild");
     }
@@ -2091,5 +2155,164 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM output_log", [], |r| r.get(0))
             .expect("count");
         assert_eq!(n, 2, "no line may be lost across the retry");
+    }
+
+    /// A search of more than one world (`clay --grep -D` with no `-w`) walks the rows in the
+    /// order they were written, newest first, and stops at its limit: it used to order by
+    /// `wseq`, which no index gives across worlds, so SQLite sorted the whole table - text
+    /// and all - before the first row; and "the newest" were the highest wseqs of whichever
+    /// world counted highest.
+    #[test]
+    fn test_every_world_is_searched_newest_first_by_arrival_without_a_sort() {
+        let db = TempDb::new("every_world");
+        let mut rows: Vec<(i64, &str, String, bool)> = (0..10).map(|i| (1_000 + i, "Busy", format!("busy {i}"), false)).collect();
+        rows.extend((0..3).map(|i| (2_000 + i, "Quiet", format!("quiet {i}"), false)));
+        let refs: Vec<(i64, &str, &str, bool)> = rows.iter().map(|(t, w, x, g)| (*t, *w, x.as_str(), *g)).collect();
+        write_db(db.path(), &refs);
+        let got = query(db.path(), &ArchiveQuery {
+            regex: None,
+            world: None, pattern: "*", kind: PatternKind::Glob,
+            before_wseq: None, since_ms: None, until_ms: None, limit: 4, newest_first: true, original: false, strip_tag: false, inverse: false,
+        });
+        assert_eq!(got.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), vec!["busy 9", "quiet 0", "quiet 1", "quiet 2"],
+            "the four written last, oldest first - not Busy's highest wseqs");
+        assert_eq!(got.iter().map(|l| l.world.as_str()).collect::<Vec<_>>(), vec!["Busy", "Quiet", "Quiet", "Quiet"]);
+
+        let conn = Connection::open(db.path()).expect("open");
+        let plan = |wids: &[i64], before_wseq: Option<i64>, until_ms: Option<i64>, fts: bool| -> String {
+            let q = ArchiveQuery {
+                regex: None, world: None, pattern: "*", kind: PatternKind::Glob,
+                before_wseq, since_ms: None, until_ms, limit: 10, newest_first: true, original: false, strip_tag: false, inverse: false,
+            };
+            let sql = query_sql("o.original", wids, &q, fts);
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let detail = |r: &rusqlite::Row| r.get::<_, String>(3);
+            let rows: Vec<String> = if fts {
+                stmt.query_map(params!["\"x\""], detail).unwrap().flatten().collect()
+            } else {
+                stmt.query_map([], detail).unwrap().flatten().collect()
+            };
+            rows.join(" | ")
+        };
+        for (what, wids, before, until, fts) in [
+            ("every world", &[][..], None, None, false),
+            ("every world, FTS", &[][..], None, None, true),
+            ("one world", &[1][..], None, None, false),
+            ("one world cut by wseq", &[1][..], Some(5), None, false),
+            ("one world cut by time (a buffer from before archiving)", &[1][..], None, Some(1_500), false),
+            ("one world, FTS", &[1][..], Some(5), None, true),
+        ] {
+            let plan = plan(wids, before, until, fts);
+            assert!(!plan.contains("TEMP B-TREE"), "{what}: no sort, got {plan}");
+        }
+    }
+
+    /// A pattern compiled by the caller (`GrepArchive`, once for every world) answers as the
+    /// one `query` compiles itself; a row is copied out only when it matches.
+    #[test]
+    fn test_a_precompiled_pattern_answers_as_the_pattern_does() {
+        let db = TempDb::new("precompiled");
+        write_db(db.path(), &fixture());
+        let re = pattern_regex("DRAGON", PatternKind::Regex).expect("compiles");
+        for world in [None, Some("Zmc")] {
+            let q = |regex| ArchiveQuery {
+                regex,
+                world, pattern: "DRAGON", kind: PatternKind::Regex,
+                before_wseq: None, since_ms: None, until_ms: None, limit: 100, newest_first: true, original: false, strip_tag: false, inverse: false,
+            };
+            let own: Vec<String> = query(db.path(), &q(None)).into_iter().map(|l| l.text).collect();
+            let given: Vec<String> = query(db.path(), &q(Some(&re))).into_iter().map(|l| l.text).collect();
+            assert_eq!(own, given);
+            assert!(!own.is_empty() && own.iter().all(|t| t.to_lowercase().contains("dragon")));
+        }
+    }
+
+    /// `strip_tag` matches a row without its MUD tag, as `/recall` matches a live line with
+    /// F2 off (an anchored glob missed every tagged row); `inverse` keeps the rows that don't
+    /// match (`/recall -D -v`), and never asks the FTS index, whose candidates are the matches.
+    #[test]
+    fn test_strip_tag_and_inverse_match_as_recall_does() {
+        let db = TempDb::new("strip_tag_inverse");
+        write_db(db.path(), &[
+            (1_000, "W", "[wedge(#6353)] wedge says, \"hi\"", false),
+            (2_000, "W", "\x1b[36m[wedge(#6353)] wedge says, \"there\"\x1b[0m", false),
+            (3_000, "W", "a goblin appears", false),
+        ]);
+        let q = |pattern: &'static str, strip_tag: bool, inverse: bool| -> Vec<String> {
+            query(db.path(), &ArchiveQuery {
+                regex: None, world: Some("W"), pattern, kind: PatternKind::Glob,
+                before_wseq: None, since_ms: None, until_ms: None, limit: 100, newest_first: true,
+                original: false, strip_tag, inverse,
+            }).into_iter().map(|l| crate::util::strip_ansi_codes(&l.text)).collect()
+        };
+        assert!(q("wedge says*", false, false).is_empty(), "the tag is part of the line");
+        assert_eq!(q("wedge says*", true, false).len(), 2, "after its escape codes too");
+        assert_eq!(q("*wedge says*", false, false).len(), 2);
+        assert_eq!(q("wedge says*", true, true), vec!["a goblin appears"]);
+        // `a*` would route through FTS ("a" is a whole word in the goblin row only).
+        assert_eq!(fts_match_expr("a*", PatternKind::Glob).as_deref(), Some("\"a\"*"));
+        assert_eq!(q("a*", false, true).len(), 2, "the two rows FTS would never offer");
+    }
+
+    /// Search speed in the archive (user request 2026-11-30): a million rows over three
+    /// worlds, written once into `$CLAY_BENCH_DIR/bench-scrollback.db` (about 200 MB, so
+    /// never /tmp) and kept for the next run. `CLAY_BENCH_DIR=... cargo test --release --
+    /// --ignored --nocapture bench_search`.
+    #[test]
+    #[ignore]
+    fn bench_search_archive() {
+        use crate::util::bench_text::{line, median_ms};
+        let Some(dir) = std::env::var_os("CLAY_BENCH_DIR") else {
+            eprintln!("bench_search_archive: set CLAY_BENCH_DIR to a directory on disk");
+            return;
+        };
+        let path = PathBuf::from(dir).join("bench-scrollback.db");
+        const N: i64 = 1_000_000;
+        let have: i64 = open_reader(&path)
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM output_log", [], |r| r.get(0)).ok())
+            .unwrap_or(0);
+        if have != N {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = path.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(p));
+            }
+            let mut sdb = ScrollbackDb::open(&path).expect("open");
+            let tx = sdb.sender();
+            for i in 0..N {
+                let world = match i % 10 { 0..=4 => "Zmc", 5..=7 => "Other", _ => "Third" };
+                assert!(tx.send(ArchiveEntry::new(world.into(), 1_700_000_000_000 + i * 100, line(i as u64), false)));
+            }
+            sdb.flush_and_close();
+        }
+        let run = |name: &str, q: &ArchiveQuery| {
+            let (ms, n) = median_ms(|| query(&path, q).len());
+            eprintln!("bench_search {name:<34} {ms:>9.1} ms  ({n} rows)");
+        };
+        let base = |world: Option<&'static str>, pattern: &'static str, kind: PatternKind, limit: usize| ArchiveQuery {
+            regex: None,
+            world,
+            pattern,
+            kind,
+            before_wseq: None,
+            since_ms: None,
+            until_ms: None,
+            limit,
+            newest_first: true,
+            original: false,
+            strip_tag: false,
+            inverse: false,
+        };
+        run("--grep=host -D dragon (one world)", &base(Some("Zmc"), "dragon", PatternKind::Regex, 10_000));
+        run("/recall -D *dragon* (one world)", &base(Some("Zmc"), "*dragon*", PatternKind::Glob, 10_000));
+        run("/recall -D *the* (one world)", &base(Some("Zmc"), "*the*", PatternKind::Glob, 10_000));
+        run("--grep -D dragon (every world)", &base(None, "dragon", PatternKind::Regex, 100_000));
+        run("--grep -D the (every world)", &base(None, "the", PatternKind::Regex, 100_000));
+        let (ms, n) = median_ms(|| {
+            ["Zmc", "Other", "Third"].iter()
+                .map(|w| query(&path, &base(Some(w), "dragon", PatternKind::Regex, 10_000)).len())
+                .sum::<usize>()
+        });
+        eprintln!("bench_search {:<34} {ms:>9.1} ms  ({n} rows)", "GrepArchive dragon (three worlds)");
     }
 }

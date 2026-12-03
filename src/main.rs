@@ -89,6 +89,8 @@ pub mod desktop;
 pub mod zoom;
 pub mod sizepopup;
 pub mod keptwindow;
+pub mod contrast;
+pub mod shade;
 pub mod clientconf;
 pub mod selfupdate;
 #[cfg(feature = "native-gui")]
@@ -332,6 +334,7 @@ pub use telnet::{
 pub use spell::{SpellChecker, SpellState};
 pub use input::{InputArea, display_width, display_width_chars, chars_for_display_width};
 pub use util::{get_binary_name, strip_ansi_codes, get_current_time_12hr, strip_mud_tag, truncate_str, convert_temperatures, parse_discord_timestamps, local_time_from_epoch, local_time_now, color_name_to_ansi_bg};
+use util::strip_ansi_reuse;
 pub use websocket::{
     WsMessage, WorldStateMsg, WorldSettingsMsg, GlobalSettingsMsg, TimestampedLine,
     WsClientInfo, WebSocketServer,
@@ -487,43 +490,62 @@ impl FilterPopup {
         self.scroll_offset = 0;
     }
 
-    /// Matches a single line's plain (ANSI-stripped) text against `self.style` -
+    /// What a line's plain (ANSI-stripped) text is matched with, by `self.style`, built
+    /// once per filtering - it was compiled once per LINE, every keystroke.
     /// `TfMatchMode::Glob` (F4's own manual-typing default, and `/limit`'s default when
     /// no `-m` is given) is a strict superset of the old hardcoded heuristic: a pattern
     /// with no `*`/`?` compiles to a fully-escaped, unanchored regex, which is exactly
     /// equivalent to a case-insensitive substring `.contains()` - so this is not a
     /// behavior change for plain text, only an addition for `-msimple`/`-mregexp`.
-    fn pattern_matches(&self, plain: &str) -> bool {
+    fn matcher(&self) -> LineMatcher {
         if self.filter_text.is_empty() {
-            return true;
+            return LineMatcher::All;
         }
         match self.style {
-            tf::TfMatchMode::Simple => plain.to_lowercase().contains(&self.filter_text.to_lowercase()),
-            tf::TfMatchMode::Glob => filter_wildcard_to_regex(&self.filter_text)
-                .map(|re| re.is_match(plain))
-                .unwrap_or(false),
-            tf::TfMatchMode::Regexp => regex::RegexBuilder::new(&self.filter_text)
-                .case_insensitive(true)
-                .build()
-                .map(|re| re.is_match(plain))
-                .unwrap_or(false),
+            tf::TfMatchMode::Simple => LineMatcher::Contains(self.filter_text.to_lowercase()),
+            tf::TfMatchMode::Glob => LineMatcher::Regex(filter_wildcard_to_regex(&self.filter_text)),
+            tf::TfMatchMode::Regexp => LineMatcher::Regex(
+                regex::RegexBuilder::new(&self.filter_text).case_insensitive(true).build().ok(),
+            ),
         }
     }
 
     fn update_filter(&mut self, output_lines: &[OutputLine]) {
+        let matcher = self.matcher();
+        let (invert, attrs_only) = (self.invert, self.attrs_only);
+        let mut plain = String::new();
         self.filtered_indices = output_lines
             .iter()
             .enumerate()
             .filter(|(_, line)| {
-                let plain = strip_ansi_codes(&line.text);
-                let matched = self.pattern_matches(&plain);
-                let matched = if self.invert { !matched } else { matched };
-                matched && (!self.attrs_only || line_has_attrs(line))
+                let matched = matcher.matches(strip_ansi_reuse(&line.text, &mut plain));
+                let matched = if invert { !matched } else { matched };
+                matched && (!attrs_only || line_has_attrs(line))
             })
             .map(|(i, _)| i)
             .collect();
         // Reset scroll to end (most recent matches)
         self.scroll_offset = self.filtered_indices.len().saturating_sub(1);
+    }
+}
+
+/// How F4 / `/limit` and F5 match a line's plain text, built once per search.
+enum LineMatcher {
+    /// No pattern: every line.
+    All,
+    /// A substring, any case (the needle lower-cased once).
+    Contains(String),
+    /// A pattern; `None` when it didn't compile, which matches nothing.
+    Regex(Option<regex::Regex>),
+}
+
+impl LineMatcher {
+    fn matches(&self, plain: &str) -> bool {
+        match self {
+            LineMatcher::All => true,
+            LineMatcher::Contains(needle) => util::contains_ignore_case(plain, needle),
+            LineMatcher::Regex(re) => re.as_ref().is_some_and(|re| re.is_match(plain)),
+        }
     }
 }
 
@@ -601,14 +623,13 @@ impl SearchPopup {
         let has_wildcards = self.search_text.contains('*') || self.search_text.contains('?');
         if has_wildcards {
             if let Some(regex) = filter_wildcard_to_regex(&self.search_text) {
+                let mut plain = String::new();
                 self.match_indices = output_lines
                     .iter()
                     .enumerate()
                     .filter(|(_, line)| {
-                        search_line_visible(line, show_tags) && {
-                            let plain = strip_ansi_codes(line.shown_text(show_tags));
-                            regex.is_match(&plain)
-                        }
+                        search_line_visible(line, show_tags)
+                            && regex.is_match(strip_ansi_reuse(line.shown_text(show_tags), &mut plain))
                     })
                     .map(|(i, _)| i)
                     .collect();
@@ -617,14 +638,13 @@ impl SearchPopup {
             }
         } else {
             let search_lower = self.search_text.to_lowercase();
+            let mut plain = String::new();
             self.match_indices = output_lines
                 .iter()
                 .enumerate()
                 .filter(|(_, line)| {
-                    search_line_visible(line, show_tags) && {
-                        let plain = strip_ansi_codes(line.shown_text(show_tags));
-                        plain.to_lowercase().contains(&search_lower)
-                    }
+                    search_line_visible(line, show_tags)
+                        && util::contains_ignore_case(strip_ansi_reuse(line.shown_text(show_tags), &mut plain), &search_lower)
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -2232,8 +2252,18 @@ pub struct Settings {
     // `theme::BUILTIN_THEMES` or a custom one. Always `theme::normalize_theme_name`d.
     gui_theme: String,
     gui_transparency: f32,  // GUI window transparency (0.0-1.0)
-    // Color contrast adjustment for web/GUI (0 = disabled, 1-100 = adjustment percentage)
+    // Color Offset (src/contrast.rs; 0 = off, 1-100), shared: what an interface that never
+    // chose its own uses, and what an older peer reads and writes.
     color_offset_percent: u8,
+    /// Each interface's own Color Offset, by its key (`valid_interface_key`; user request
+    /// 2026-12-02: "the setting can be different for the gui, tui, web, android" - screens
+    /// and terminals differ). The master console's is `console_color_offset`.
+    pub color_offset_profiles: std::collections::BTreeMap<String, u8>,
+    /// This console's own Color Offset (`Settings::console_color_offset()`): the master
+    /// console's, kept in settings.dat; in an attached SSH console, its own from the
+    /// server's `color_offset_profiles` under `REMOTE_CONSOLE_REVEAL_KEY`. `None` = never
+    /// chosen, the shared value.
+    pub console_color_offset: Option<u8>,
     // TinyFugue-style wrapspace: number of leading spaces to hang-indent every continuation
     // row of a wrapped output line (0 = disabled/current behavior, unlike TF's own default).
     // Width-aware-clamped inside wrap_ansi_line/visual_line_count, not here — see their docs.
@@ -2402,6 +2432,11 @@ impl Settings {
         self.text_reveal_profiles.get(key).copied().unwrap_or_default()
     }
 
+    /// The Color Offset this console draws with: its own, else the shared one.
+    pub fn console_color_offset(&self) -> u8 {
+        self.console_color_offset.unwrap_or(self.color_offset_percent).min(100)
+    }
+
     /// One interface's own Screen Reader mode, by its key; off until it chose one.
     pub fn screen_reader_for(&self, key: &str) -> bool {
         self.screen_reader_profiles.get(key).copied().unwrap_or(false)
@@ -2488,6 +2523,8 @@ impl Default for Settings {
             gui_theme: "dark".to_string(),
             gui_transparency: 1.0,
             color_offset_percent: 0,   // 0 = disabled, 1-100 = adjustment percentage
+            color_offset_profiles: std::collections::BTreeMap::new(),
+            console_color_offset: None,
             wrapspace: 0,   // 0 = no hanging indent (current behavior); TF itself defaults differently
             wrap_columns: 0,
             clock_format: String::new(),
@@ -2707,10 +2744,11 @@ pub struct WorldSettings {
     /// hides it for every world; it shows only while both are on. `/stats hide|show` (the
     /// GUIs' × on the panel) sets it too. Default on.
     pub status_panel: bool,
-    /// Edit World's Pueblo: answer a game that announces the Pueblo protocol at connect
-    /// (src/pueblo.rs). Off, the banner is left unanswered and the game sends plain text;
-    /// a connection already switched stays so until it closes. Default on (user ruling
-    /// 2026-11-25).
+    /// Edit World's Pueblo, beside Use SSL: answer a game that announces the Pueblo
+    /// protocol at connect (src/pueblo.rs). Off, the banner is left unanswered and the game
+    /// sends plain text; a connection already switched stays so until it closes. Default
+    /// off, for a new world and for one saved before 2026-12-02 (user ruling that day; it
+    /// was on), so settings.dat writes it only when on.
     pub pueblo_enabled: bool,
     /// Edit World's Hide, shown for a Shell world only (user request 2026-11-19): the world
     /// is left out of world cycling, every list of connected worlds and every activity
@@ -2774,7 +2812,7 @@ impl Default for WorldSettings {
             mcp_enabled: true,
             mccp2_enabled: true,
             status_panel: true,
-            pueblo_enabled: true,
+            pueblo_enabled: false,
             hidden: false,
             hide_input: false,
             prompt_wait_ms: DEFAULT_PROMPT_WAIT_MS,
@@ -3177,6 +3215,12 @@ pub enum Command {
     RemotePauseConsole,
     /// /pause - `/remote --pause` on every interface but the one that typed it
     Pause,
+    /// /pause -w [<world>] [on|off] - the world raises no activity and More never holds it
+    /// (`App::set_world_activity_paused`); `world` None = the one it was typed in, `set`
+    /// None = toggle
+    PauseWorld { world: Option<String>, set: Option<bool> },
+    /// /pause with anything but `-w`: the usage line (`PAUSE_USAGE`)
+    PauseUsage,
     /// /ban - show banned hosts
     BanList,
     /// /unban <host> - remove ban for host
@@ -3388,7 +3432,7 @@ pub fn parse_command(input: &str) -> Command {
                 Command::Remote
             }
         }
-        "/pause" => Command::Pause,
+        "/pause" => parse_pause_args(args),
         "/ban" => Command::BanList,
         "/unban" => {
             if args.is_empty() {
@@ -3874,6 +3918,38 @@ pub(crate) fn dokey_action_id(name: tf::DokeyName) -> &'static str {
 /// Formats:
 ///   /import host:port
 ///   /import host port
+/// What `/pause` says to arguments it doesn't take.
+pub(crate) const PAUSE_USAGE: &str = "Usage: /pause (every other interface), or /pause -w [<world>] [on|off] (a world's activity and More)";
+
+/// `/pause`'s arguments: none is the bare `/pause`; `-w <world>`, `-w<world>` or `-w` alone
+/// (the world it is typed in, as TF's `-w`) with an optional `on|off` (none toggles) is
+/// `PauseWorld`; anything else is the usage line.
+fn parse_pause_args(args: &[&str]) -> Command {
+    let on_off = |a: &str| match a.to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    let Some(first) = args.first() else { return Command::Pause };
+    let Some(attached) = first.strip_prefix("-w") else { return Command::PauseUsage };
+    let (world, rest) = if !attached.is_empty() {
+        (Some(attached.to_string()), &args[1..])
+    } else {
+        match args.get(1) {
+            Some(a) if on_off(a).is_none() => (Some(a.to_string()), &args[2..]),
+            _ => (None, &args[1..]),
+        }
+    };
+    match rest {
+        [] => Command::PauseWorld { world, set: None },
+        [a] => match on_off(a) {
+            Some(set) => Command::PauseWorld { world, set: Some(set) },
+            None => Command::PauseUsage,
+        },
+        _ => Command::PauseUsage,
+    }
+}
+
 fn parse_import_command(args: &[&str]) -> Command {
     let addr = match args.len() {
         0 => String::new(),
@@ -4260,13 +4336,6 @@ impl LineMarks {
     pub(crate) fn is_empty(&self) -> bool {
         *self == LineMarks::default()
     }
-}
-
-/// The lines TF's history holds: all but those with the `G` (nohistory) attribute. Done
-/// before /recall counts or ranges anything, since TF never recorded them at all.
-pub(crate) fn in_history(mut lines: Vec<OutputLine>) -> Vec<OutputLine> {
-    lines.retain(|l| !l.hist.nohistory);
-    lines
 }
 
 impl LineHistory {
@@ -4690,6 +4759,11 @@ pub struct World {
     /// (`App::ensure_activity_world`); never connected, saved to settings.dat, counted or
     /// switched to by a key.
     pub(crate) is_activity: bool,
+    /// `/pause -w <world>` (user request 2026-11-30): the world's output raises no activity
+    /// (`no_activity`) and More never holds it (`pages`), until a second `/pause -w` or a
+    /// line the user types to it (`App::typed_line_for`). Changed only by
+    /// `App::set_world_activity_paused`; kept across `/reload`, never in settings.dat.
+    pub(crate) activity_paused: bool,
     /// `/connect -q`: the next login is a quiet one.
     pub(crate) quiet_login: bool,
     /// `/connect -x`: use SSL for the next connection even though the world doesn't.
@@ -5020,6 +5094,7 @@ impl World {
             skip_auto_login: false,
             is_temporary: false,
             is_activity: false,
+            activity_paused: false,
             quiet_login: false,
             force_ssl_once: false,
             temp_connect_started: None,
@@ -5655,7 +5730,9 @@ impl World {
         // sending a command or a release still zeroes it - and switching more-mode on
         // resets and recounts nothing: counting simply starts from that moment, added to
         // what the count already was (user ruling 2026-11-23), as both GUIs' own counts do.
-        let counting = settings.more_mode_enabled;
+        // A world under `/pause -w` is paged by nothing (`World::pages`).
+        let pages = self.pages(settings.more_mode_enabled);
+        let counting = pages;
 
         // For non-current worlds that aren't paused: recalculate lines_since_pause
         // based on actual visible content at the bottom of output_lines.
@@ -5816,7 +5893,7 @@ impl World {
         // the phone doesn't". Draining first keeps the sorted-by-seq invariant (see
         // CLAUDE.md) and puts the released lines inside the range every caller already
         // broadcasts, so they reach clients too — they previously never did.
-        if !settings.more_mode_enabled {
+        if !pages {
             self.paused = false;
             if !self.pending_lines.is_empty() {
                 let (first, last) = (self.pending_lines[0].seq, self.pending_lines[self.pending_lines.len() - 1].seq);
@@ -5836,8 +5913,9 @@ impl World {
             let is_last = i == line_count - 1;
             let is_partial = is_last && !ends_with_newline;
             let nolog = take_mark(&mut self.tf_nolog, line);
-            // A hidden shell world's lines count as no activity too (World::is_hidden).
-            let noactivity = take_mark(&mut self.tf_noactivity, line) | self.is_hidden();
+            // A hidden shell world's lines count as no activity too (World::is_hidden), and
+            // a world under `/pause -w` (World::no_activity).
+            let noactivity = take_mark(&mut self.tf_noactivity, line) | self.no_activity();
             let nohistory = take_mark(&mut self.tf_nohistory, line);
             let line_attrs = self.tf_line_attrs.iter().position(|(m, _)| m == line)
                 .map(|i| self.tf_line_attrs.remove(i).1);
@@ -5868,7 +5946,7 @@ impl World {
             }
 
             // Track if this line goes to pending (for partial tracking)
-            let goes_to_pending = self.paused && settings.more_mode_enabled;
+            let goes_to_pending = self.paused && pages;
             // New-text rule (▶ indicator): a line is new iff it came from the world (not
             // client-generated) AND no instance is currently viewing this world. Arrival
             // wins over display state — a pending line on the world you're viewing right
@@ -5908,7 +5986,7 @@ impl World {
             // A blank line is a line like any other here (user ruling 2026-11-11): it counts
             // toward the page and is held behind a pause, even when it is all that is left.
             let triggers_pause = !goes_to_pending
-                && settings.more_mode_enabled
+                && pages
                 && (self.lines_since_pause + visual_lines) > max_lines;
 
             if goes_to_pending {
@@ -5916,7 +5994,7 @@ impl World {
                 if self.pending_lines.is_empty() {
                     self.pending_since = Some(std::time::Instant::now());
                     // Also track first unseen timestamp
-                    if self.first_unseen_at.is_none() {
+                    if self.first_unseen_at.is_none() && !noactivity {
                         self.first_unseen_at = Some(std::time::Instant::now());
                     }
                 }
@@ -5982,10 +6060,10 @@ impl World {
     /// silently dropped as a false duplicate when it's eventually released via
     /// `broadcast_released_lines`. See `handle_disconnected`'s callers for why this matters.)
     fn push_line_respecting_pending(&mut self, line: OutputLine, more_mode_enabled: bool) -> bool {
-        if self.paused && more_mode_enabled {
+        if self.paused && self.pages(more_mode_enabled) {
             if self.pending_lines.is_empty() {
                 self.pending_since = Some(std::time::Instant::now());
-                if self.first_unseen_at.is_none() {
+                if self.first_unseen_at.is_none() && !self.no_activity() {
                     self.first_unseen_at = Some(std::time::Instant::now());
                 }
             }
@@ -6153,8 +6231,23 @@ impl World {
 
     /// Returns true if this world has activity (unseen lines or pending output)
     pub(crate) fn has_activity(&self) -> bool {
-        // A hidden shell world never counts (its unseen lines aren't kept either).
-        !self.is_hidden() && (self.unseen_lines > 0 || !self.pending_lines.is_empty())
+        // A hidden shell world never counts (its unseen lines aren't kept either), nor
+        // does a world under `/pause -w`.
+        !self.no_activity() && (self.unseen_lines > 0 || !self.pending_lines.is_empty())
+    }
+
+    /// Nothing this world shows counts as activity: a hidden shell world (`is_hidden`), or
+    /// one under `/pause -w` (`activity_paused`). Every activity gate asks this; the
+    /// cycling and list gates ask `is_hidden` alone, so a paused world still cycles and
+    /// lists.
+    pub(crate) fn no_activity(&self) -> bool {
+        self.is_hidden() || self.activity_paused
+    }
+
+    /// Whether More pages this world: more-mode is on (`more_mode_enabled`, the setting)
+    /// and the world isn't under `/pause -w`. Every "does More hold this world" asks this.
+    pub(crate) fn pages(&self, more_mode_enabled: bool) -> bool {
+        more_mode_enabled && !self.activity_paused
     }
 
     /// A shell world with Hide on (`WorldSettings::hidden`, user request 2026-11-19): left
@@ -6581,6 +6674,17 @@ pub struct App {
     /// Clients that have a link mode of their own (`UpdateViewState.links`): a `/links` the
     /// server runs for one goes back to it, as a `/split` does.
     pub ws_client_links: std::collections::HashSet<u64>,
+    /// Clients that take `InputEntered` (`UpdateViewState.input_sync`): the shared input
+    /// area's lines are sent to these alone (`App::record_input_line`).
+    pub ws_client_input_sync: std::collections::HashSet<u64>,
+    /// The shared input area's sent lines (user request 2026-11-30): the last
+    /// `INPUT_LOG_MAX` lines entered in any interface, oldest first, a masked one empty.
+    /// `InitialState.input_sent`; kept by the reload state. The console's own
+    /// `input.sent` is what its input area shows of them, trimmed to its height.
+    pub(crate) input_log: std::collections::VecDeque<String>,
+    /// The line the console master's Enter just took (what stays above, empty when masked),
+    /// shared once its history is settled (`flush_input_share`, after `^old^new`).
+    pub(crate) input_share: Option<String>,
     /// The console's link mode (src/linkmode.rs): the command link the keyboard has chosen.
     pub(crate) link_mode: Option<linkmode::LinkSel>,
     /// Counts down the keys after one that left link mode, so the link-mode key pressed to
@@ -6693,6 +6797,9 @@ pub struct App {
     /// Remote console only: the server takes `RequestInfo` (its `InitialState.info_report`):
     /// `/info` prints the server's report, then this console's own section.
     pub server_info_report: bool,
+    /// Remote console only: the server keeps the input area every interface shares (its
+    /// `InitialState.input_sync`): each line entered here is reported (`InputEntered`).
+    pub server_input_sync: bool,
     /// The server can run a shell world (its `InitialState.shell_worlds` in the remote
     /// console; this build's `shell-worlds` feature on the master). World editors leave
     /// the Shell type out otherwise.
@@ -7017,6 +7124,9 @@ impl App {
             ws_client_other_view_dims: std::collections::HashMap::new(),
             ws_client_splits: std::collections::HashSet::new(),
             ws_client_links: std::collections::HashSet::new(),
+            ws_client_input_sync: std::collections::HashSet::new(),
+            input_log: std::collections::VecDeque::new(),
+            input_share: None,
             link_mode: None,
             link_mode_esc: 0,
             link_mode_left_at: None,
@@ -7060,6 +7170,7 @@ impl App {
             remote_reachability_json: String::new(),
             server_expands_line: false,
             server_info_report: false,
+            server_input_sync: false,
             server_shell_worlds: cfg!(feature = "shell-worlds"),
             server_picture_upload: false,
             link_key: crate::linkmark::new_key(),
@@ -7317,6 +7428,7 @@ impl App {
             tabs_profiles: Some(self.settings.tabs_profiles.iter().map(|(k, v)| (k.clone(), v.name().to_string())).collect()),
             icon_bar_profiles: Some(self.settings.icon_bar_profiles.iter().map(|(k, v)| (k.clone(), v.name().to_string())).collect()),
             screen_reader_profiles: Some(self.settings.screen_reader_profiles.clone()),
+            color_offset_profiles: Some(self.settings.color_offset_profiles.clone()),
             announce_screen_reader: self.settings.announce_screen_reader,
             status_panel: Some(self.settings.status_panel),
             update_newest: self.update_newest_shown(),
@@ -7352,7 +7464,15 @@ impl App {
         self.settings.separator_style = SeparatorStyle::from_name(&settings.separator_style);
         self.settings.gui_theme = theme::normalize_theme_name(&settings.gui_theme);
         self.settings.gui_transparency = settings.gui_transparency;
+        // Color Offset: the shared one, and this attached console's own, kept by the server
+        // under its key (src/contrast.rs).
+        let drawn = self.settings.console_color_offset();
         self.settings.color_offset_percent = settings.color_offset_percent;
+        self.settings.color_offset_profiles = settings.color_offset_profiles.clone().unwrap_or_default();
+        self.settings.console_color_offset = self.settings.color_offset_profiles.get(REMOTE_CONSOLE_REVEAL_KEY).copied();
+        if self.settings.console_color_offset() != drawn {
+            self.needs_output_redraw = true;
+        }
         self.settings.wrapspace = settings.wrapspace;
         self.settings.wrap_columns = settings.wrap_columns;
         self.settings.clock_format = settings.clock_format.clone();
@@ -7538,6 +7658,24 @@ impl App {
         world.scroll_to_bottom();
         self.needs_terminal_clear = true;
         self.needs_output_redraw = true;
+    }
+
+    /// F4 / `/limit` run again over the current world's lines, borrowed: every key used to
+    /// clone the whole buffer first, a million lines a keystroke.
+    pub(crate) fn refresh_filter(&mut self) {
+        let idx = self.current_world_index.min(self.worlds.len().saturating_sub(1));
+        if let Some(world) = self.worlds.get(idx) {
+            self.filter_popup.update_filter(&world.output_lines);
+        }
+    }
+
+    /// F5's search run again over the current world's lines, borrowed (as `refresh_filter`).
+    pub(crate) fn refresh_search(&mut self) {
+        let idx = self.current_world_index.min(self.worlds.len().saturating_sub(1));
+        let show_tags = self.show_tags;
+        if let Some(world) = self.worlds.get(idx) {
+            self.search_popup.update_search(&world.output_lines, show_tags);
+        }
     }
 
     pub fn current_world(&self) -> &World {
@@ -8597,7 +8735,7 @@ impl App {
 
     /// Open the new setup popup for global settings
     fn open_setup_popup_new(&mut self) {
-        use popup::definitions::setup::{add_import_button, add_screen_reader_fields, add_status_line_field, add_update_newest_field, create_setup_popup, SETUP_FIELD_MORE_MODE};
+        use popup::definitions::setup::{add_color_offset_field, add_import_button, add_screen_reader_fields, add_status_line_field, add_update_newest_field, create_setup_popup, SETUP_FIELD_MORE_MODE};
 
         let world_switching = match self.settings.world_switch_mode {
             WorldSwitchMode::UnseenFirst => "unseen_first",
@@ -8633,6 +8771,7 @@ impl App {
         );
         add_screen_reader_fields(&mut def, self.settings.screen_reader, self.settings.announce_screen_reader);
         add_status_line_field(&mut def, self.settings.status_panel);
+        add_color_offset_field(&mut def, self.settings.console_color_offset());
         if let Some(on) = self.update_newest_shown() {
             add_update_newest_field(&mut def, on);
         }
@@ -9126,7 +9265,7 @@ impl App {
                             world.scroll_offset = world.output_lines.len().saturating_sub(1);
                         }
 
-                        if world_index != self.current_world_index && !world.is_hidden() {
+                        if world_index != self.current_world_index && !world.no_activity() {
                             world.unseen_lines += line_count;
                         }
                         // Only a world in one of this console's panes changes its output.
@@ -9433,6 +9572,19 @@ impl App {
             // console's mirrored World, same pattern as GmcpUserToggled above -
             // render_input/render_input_area read World::echo_masked directly, so
             // needs_output_redraw is enough to mask/unmask on the next paint.
+            // A line entered in another interface (the shared input area): into this
+            // console's history and, unless Clear Input on Send, above the line being typed,
+            // which is left as it is. Its own lines come back too, and are skipped.
+            WsMessage::InputEntered { origin, kept, history } => {
+                if origin != crate::remote_client::input_origin() {
+                    if let Some(line) = history {
+                        self.input.history.push(line);
+                    }
+                    if !self.settings.clear_input_on_send {
+                        self.input.push_sent(crate::input::SentEntry::new(kept));
+                    }
+                }
+            }
             WsMessage::EchoMaskChanged { world_index, masked } => {
                 if world_index < self.worlds.len() {
                     self.worlds[world_index].protocol.echo_masked = masked;
@@ -9852,8 +10004,11 @@ impl App {
                         w.settings.status_panel = status_panel;
                         self.needs_output_redraw = true;
                     }
-                    w.settings.pueblo_enabled = settings.pueblo_enabled.unwrap_or(true);
+                    // Absent from a server before Pueblo, which answers no banner: off.
+                    w.settings.pueblo_enabled = settings.pueblo_enabled.unwrap_or(false);
                     w.settings.hidden = settings.hidden.unwrap_or(false);
+                    // `/pause -w`: this mirror counts no unseen lines for it (no_activity).
+                    w.activity_paused = settings.activity_paused;
                     // Hide Input takes the console's input and status rows away.
                     let hide_input = settings.hide_input.unwrap_or(false);
                     if w.settings.hide_input != hide_input {
@@ -10185,6 +10340,8 @@ impl App {
         world.mirrored_stats = w.stats;
         // The separator bar's 📝 (World::has_notes); the notes themselves stay the server's.
         world.mirrored_has_notes = w.settings.has_notes;
+        // `/pause -w` (World::no_activity): this mirror counts no unseen lines for it.
+        world.activity_paused = w.settings.activity_paused;
         // auto_reconnect_secs/on_web: without this, World::is_reconnecting() (and the
         // amber separator dot it drives) could never fire on the SSH remote console mirror
         // - auto_reconnect_secs would silently sit at WorldSettings::default()'s 0 until the
@@ -10213,8 +10370,8 @@ impl App {
             mccp2_enabled: w.settings.mccp2_enabled,
             // Absent from a server before the switch: shown.
             status_panel: w.settings.status_panel.unwrap_or(true),
-            // Absent from a server before Pueblo: on, its default.
-            pueblo_enabled: w.settings.pueblo_enabled.unwrap_or(true),
+            // Absent from a server before Pueblo, which answers no banner: off.
+            pueblo_enabled: w.settings.pueblo_enabled.unwrap_or(false),
             // Absent from a server before Hide: not hidden.
             hidden: w.settings.hidden.unwrap_or(false),
             // Absent from a server before Hide Input: the input shows.
@@ -10448,91 +10605,75 @@ impl App {
         (before_wseq, until_ms)
     }
 
-    /// Resolve the output buffer a /recall should read from, from `opts.world` -
-    /// independent of `opts.source` (see `RecallWorld`'s doc comment), so `-i -wmud`
-    /// and `-wmud` (no `-i`) both read the same world's buffer and only differ in which
-    /// lines `execute_recall_with_source` keeps from it.
-    /// For `RecallWorld::Named`, looks the world up by name (case-insensitive, matches
-    /// reader_name too). For `RecallWorld::Current`, uses `fallback_idx` (the current or
-    /// arriving world). Returns an error string if the named world does not exist.
-    pub fn recall_source_lines(
-        &self,
-        opts: &tf::RecallOptions,
-        fallback_idx: usize,
-    ) -> Result<Vec<OutputLine>, String> {
-        // -D searches the archive AND the live buffer, oldest first. The archive holds
-        // everything that has scrolled out of memory; the live buffer holds what hasn't been
-        // written back yet plus this session's client-side output. Searching only one of them
-        // silently hides half the history the user is asking about.
-        if opts.archive {
-            if !self.settings.scrollback_enabled {
-                return Err("Archive is off — enable \"Archive Input/Output\" in Setup first".to_string());
-            }
-            let idx = match &opts.world {
-                tf::RecallWorld::Named(name) => self
-                    .find_world_index(name)
-                    .ok_or_else(|| format!("No world named '{}'", name))?,
-                tf::RecallWorld::Current => fallback_idx,
-            };
-            let live: Vec<OutputLine> = self
-                .worlds
-                .get(idx)
-                .map(|w| w.output_lines.clone())
-                .unwrap_or_default();
-            let world_name = self.worlds.get(idx).map(|w| w.name.as_str());
-            let db_path = clay_config_path("scrollback.db");
-            if !db_path.exists() {
-                // The live half still works; only the archive half is missing.
-                return Ok(in_history(live));
-            }
-            let (before_wseq, until_ms) = Self::archive_cut(&live);
-            let pattern = opts.pattern.as_deref().unwrap_or("*");
-            // Carry the REAL match style through. Passing a bare `use_regex` bool
-            // collapsed Simple into Glob, so `-D -msimple rc` asked the archive for
-            // an anchored match and got nothing — the rows never reached the
-            // substring filter that would have matched them.
-            let kind = match opts.match_style {
+    /// The world a /recall reads from, from `opts.world` - independent of `opts.source` (see
+    /// `RecallWorld`'s doc comment), so `-i -wmud` and `-wmud` (no `-i`) both read the same
+    /// world's buffer and only differ in which lines `execute_recall_with_source` keeps from
+    /// it. `RecallWorld::Named` looks the world up by name (case-insensitive, matches
+    /// reader_name too); `RecallWorld::Current` is `fallback_idx` (the current or arriving
+    /// world). `-D` first needs the archive on.
+    fn recall_world(&self, opts: &tf::RecallOptions, fallback_idx: usize) -> Result<usize, String> {
+        if opts.archive && !self.settings.scrollback_enabled {
+            return Err("Archive is off — enable \"Archive Input/Output\" in Setup first".to_string());
+        }
+        match &opts.world {
+            tf::RecallWorld::Named(name) => self
+                .find_world_index(name)
+                .ok_or_else(|| format!("No world named '{}'", name)),
+            tf::RecallWorld::Current if fallback_idx < self.worlds.len() => Ok(fallback_idx),
+            tf::RecallWorld::Current => Err("No world to recall from".to_string()),
+        }
+    }
+
+    /// `/recall -D`'s archive half as a query to run: cut where world `idx`'s live buffer
+    /// begins (`archive_cut`), with the REAL match style - passing a bare `use_regex` bool
+    /// once collapsed Simple into Glob, so `-D -msimple rc` asked the archive for an anchored
+    /// match and got nothing. `None` when there is no archive file (the live half alone).
+    /// Matched as the live half is (`show_tags`: F2 as the whole /recall reads it): the MUD
+    /// tag off while F2 is, and `-v`'s inversion - the archive handing back only matches
+    /// once lost every tagged line to an anchored glob, and every line to `-v` (user report
+    /// 2026-12-02).
+    fn archive_recall(&self, opts: &tf::RecallOptions, idx: usize, show_tags: bool) -> Option<ArchiveRecall> {
+        let db_path = clay_config_path("scrollback.db");
+        if !db_path.exists() {
+            return None;
+        }
+        let world = self.worlds.get(idx)?;
+        let (before_wseq, until_ms) = Self::archive_cut(&world.output_lines);
+        Some(ArchiveRecall {
+            db_path,
+            world: world.name.clone(),
+            pattern: opts.pattern.clone().unwrap_or_else(|| "*".to_string()),
+            kind: match opts.match_style {
                 tf::RecallMatchStyle::Simple => scrollback::PatternKind::Simple,
                 tf::RecallMatchStyle::Glob => scrollback::PatternKind::Glob,
                 tf::RecallMatchStyle::Regexp => scrollback::PatternKind::Regex,
-            };
-            let results = scrollback::query(&db_path, &scrollback::ArchiveQuery {
-                world: world_name,
-                pattern,
-                kind,
-                before_wseq,
-                since_ms: None,
-                until_ms,
-                limit: 10_000,
-                // Take the most recent matches. The old ascending scan kept the
-                // OLDEST 10k, silently hiding recent history on a large archive.
-                newest_first: true,
-                // -ao matches the MUD's own text of a rewritten line, as the live half does.
-                original: opts.show_original,
-            });
-            // `archive_sourced` is what makes these render with 🛢️ instead of ✨ once
-            // emit_recall re-emits them; the live half keeps its own provenance.
-            let mut lines: Vec<OutputLine> = results.into_iter().enumerate().map(|(i, sl)| {
-                let ts = std::time::UNIX_EPOCH + std::time::Duration::from_millis(sl.ts_ms as u64);
-                let mut line = OutputLine::new_with_timestamp(sl.text, ts, i as u64);
-                line.archive_sourced = true;
-                line.archive_seq = sl.wseq;
-                line.original = sl.original;
-                line
-            }).collect();
-            // The cut above is computed first, from every live line: dropping TF's `G`
-            // lines before it could only move it to an older line and list some twice.
-            lines.extend(in_history(live));
-            return Ok(lines);
-        }
+            },
+            before_wseq,
+            until_ms,
+            original: opts.show_original,
+            strip_tag: !show_tags,
+            // With no pattern the live half matches every line, -v or not.
+            inverse: opts.inverse_match && opts.pattern.is_some(),
+        })
+    }
 
-        let idx = match &opts.world {
-            tf::RecallWorld::Named(name) => self
-                .find_world_index(name)
-                .ok_or_else(|| format!("No world named '{}'", name))?,
-            tf::RecallWorld::Current => fallback_idx,
-        };
-        Ok(in_history(self.worlds[idx].output_lines.clone()))
+    /// What a /recall searches, oldest first and without copying the world's buffer:
+    /// `archive` (the `-D` half, already read) and then world `idx`'s live lines, those in
+    /// TF's history only (not a `G` - nohistory - line: TF never recorded those). The archive's cut was computed from every live
+    /// line, so dropping TF's `G` lines here can't make the halves overlap.
+    fn recall_lines<'a>(&'a self, archive: &'a [OutputLine], idx: usize) -> Vec<&'a OutputLine> {
+        let live = self.worlds.get(idx).map(|w| w.output_lines.as_slice()).unwrap_or(&[]);
+        let mut lines = Vec::with_capacity(archive.len() + live.len());
+        lines.extend(archive.iter());
+        lines.extend(live.iter().filter(|l| !l.hist.nohistory));
+        lines
+    }
+
+    /// The matches of a /recall of world `idx`, its archive half (`-D`) given, with F2 as
+    /// it was when that half was read (`show_tags`), so both halves are matched alike.
+    fn recall_matches_with(&self, opts: &tf::RecallOptions, idx: usize, archive: &[OutputLine], show_tags: bool) -> Vec<(String, bool)> {
+        let lines = self.recall_lines(archive, idx);
+        crate::actions::execute_recall_with_source(opts, &lines, show_tags)
     }
 
     /// Called as the console draws, the master console and the SSH console alike: when it
@@ -11568,71 +11709,125 @@ impl App {
 
     /// `WsMessage::GrepArchive` handling, shared by both server handlers: `clay --grep=host
     /// -D` searching this Clay's archive. Each world Clay holds is cut at its oldest live line
-    /// (`archive_cut`, as `/recall -D`), since the client searches the live lines itself; a
-    /// world only the archive still has is searched whole. The newest `PER_WORLD` matches of
-    /// each, oldest first, sent `CHUNK` at a time.
+    /// (`archive_cut`, as `/recall -D`), since its live lines are searched apart (`GrepLive`,
+    /// or the client's own backfill); a world only the archive still has is searched whole.
+    /// The newest `PER_WORLD` matches of each, oldest first, sent a chunk at a time.
     /// `original` (`clay --grep -o`): a line a `/substitute` rewrote is matched and sent as
     /// the MUD sent it.
+    ///
+    /// The pattern is compiled once and the cuts taken here; the archive is read on a
+    /// blocking thread (user request 2026-11-30: a long scan held up every world and client),
+    /// whose result comes back as `AppEvent::GrepArchiveDone`. Without an event channel or
+    /// a runtime (tests) it is read here.
     pub(crate) fn handle_grep_archive(&mut self, client_id: u64, request_id: u64, world: Option<String>, regex: String, original: bool) {
-        const PER_WORLD: usize = 10_000;
-        const CHUNK: usize = 1000;
-        let refuse = |app: &mut Self, error: String| {
-            app.ws_send_to_client(client_id, WsMessage::GrepArchiveLines { request_id, lines: Vec::new(), done: true, error: Some(error) });
-        };
         let db_path = clay_config_path("scrollback.db");
         if !self.policy.user_paths || !self.settings.scrollback_enabled || !db_path.exists() {
-            refuse(self, "this Clay keeps no archive (\"Archive Input/Output\" is off in its Setup)".to_string());
+            self.send_grep_hits(client_id, request_id, Err("this Clay keeps no archive (\"Archive Input/Output\" is off in its Setup)".to_string()));
             return;
         }
-        if regex::Regex::new(&regex).is_err() {
-            refuse(self, format!("invalid pattern '{regex}'"));
+        let Some(re) = scrollback::pattern_regex(&regex, scrollback::PatternKind::Regex) else {
+            self.send_grep_hits(client_id, request_id, Err(format!("invalid pattern '{regex}'")));
             return;
-        }
+        };
         let wanted = |name: &str| world.as_deref().is_none_or(|w| w.eq_ignore_ascii_case(name));
-        // The worlds Clay holds, each with its cut; then every other name the archive has.
-        let mut searches: Vec<(String, Option<i64>, Option<i64>)> = self.worlds.iter()
+        // The worlds Clay holds, each with its cut; the job adds every other name the archive has.
+        let held: Vec<(String, Option<i64>, Option<i64>)> = self.worlds.iter()
             .filter(|w| !w.is_activity && wanted(&w.name))
             .map(|w| {
                 let (wseq, ms) = Self::archive_cut(&w.output_lines);
                 (w.name.clone(), wseq, ms)
             })
             .collect();
-        for name in scrollback::world_names(&db_path) {
-            if wanted(&name) && !searches.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
-                searches.push((name, None, None));
+        let job = move || grep_archive_hits(&db_path, world.as_deref(), held, &re, &regex, original);
+        match self.event_tx.clone().filter(|_| tokio::runtime::Handle::try_current().is_ok()) {
+            Some(tx) => {
+                tokio::task::spawn_blocking(move || {
+                    let hits = job();
+                    let _ = tx.blocking_send(AppEvent::GrepArchiveDone { client_id, request_id, hits: Ok(hits) });
+                });
+            }
+            None => {
+                let hits = job();
+                self.send_grep_hits(client_id, request_id, Ok(hits));
             }
         }
-        let mut hits: Vec<websocket::GrepArchiveHit> = Vec::new();
-        for (name, before_wseq, until_ms) in &searches {
-            // The newest PER_WORLD, given back oldest first.
-            let rows = scrollback::query(&db_path, &scrollback::ArchiveQuery {
-                world: Some(name),
-                pattern: &regex,
-                kind: scrollback::PatternKind::Regex,
-                before_wseq: *before_wseq,
-                since_ms: None,
-                until_ms: *until_ms,
-                limit: PER_WORLD,
-                newest_first: true,
-                original,
-            });
-            hits.extend(rows.into_iter().map(|r| websocket::GrepArchiveHit {
-                world: name.clone(),
-                ts_ms: r.ts_ms,
-                text: match r.original {
-                    Some(o) if original => o,
-                    _ => r.text,
-                }.replace('\r', ""),
-            }));
-        }
-        let mut chunks = hits.chunks(CHUNK).peekable();
-        if chunks.peek().is_none() {
-            self.ws_send_to_client(client_id, WsMessage::GrepArchiveLines { request_id, lines: Vec::new(), done: true, error: None });
+    }
+
+    /// `WsMessage::GrepLive` handling, shared by both server handlers: `clay --grep=host`
+    /// matching this Clay's live lines here, so only the matches cross the network (user
+    /// request 2026-11-30; it used to download every line with `RequestScrollback`). The
+    /// lines are those InitialState and RequestScrollback give a client - each world's
+    /// `output_lines` but the Activity world's, none paged in from the archive, not a line
+    /// still being received - from the MUD only (gagged ones too, as the client matched them), as the client is sent them
+    /// (`wire_text`: no `\r`); matched as `GrepArchive` matches, the pattern compiled once and
+    /// each line stripped into one buffer. Each world's matches in buffer order.
+    pub(crate) fn handle_grep_live(&mut self, client_id: u64, request_id: u64, world: Option<String>, regex: String, original: bool) {
+        let Some(re) = scrollback::pattern_regex(&regex, scrollback::PatternKind::Regex) else {
+            self.send_grep_hits(client_id, request_id, Err(format!("invalid pattern '{regex}'")));
             return;
+        };
+        let wanted = |name: &str| world.as_ref().is_none_or(|w| w.to_lowercase() == name.to_lowercase());
+        let mut plain = String::new();
+        let mut hits: Vec<websocket::GrepArchiveHit> = Vec::new();
+        for w in self.worlds.iter().filter(|w| !w.is_activity && wanted(&w.name)) {
+            // A line still being received (a prompt) is left out, as InitialState leaves it.
+            let partial = !w.partial_line.is_empty() && !w.partial_in_pending;
+            let complete = &w.output_lines[..w.output_lines.len() - usize::from(partial && !w.output_lines.is_empty())];
+            for line in complete.iter().filter(|l| l.from_server && !l.from_archive && !l.is_input) {
+                let text = match &line.original {
+                    Some(o) if original => o.as_str(),
+                    _ => line.text.as_str(),
+                };
+                let text: std::borrow::Cow<str> = if text.contains('\r') { text.replace('\r', "").into() } else { text.into() };
+                if !re.is_match(util::strip_ansi_reuse(&text, &mut plain)) {
+                    continue;
+                }
+                let ts_ms = line.timestamp.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                hits.push(websocket::GrepArchiveHit { world: w.name.clone(), ts_ms, text: text.into_owned() });
+            }
         }
-        while let Some(chunk) = chunks.next() {
-            let done = chunks.peek().is_none();
-            self.ws_send_to_client(client_id, WsMessage::GrepArchiveLines { request_id, lines: chunk.to_vec(), done, error: None });
+        self.send_grep_hits(client_id, request_id, Ok(hits));
+    }
+
+    /// The answer to a `GrepArchive` or `GrepLive`: the hits `GREP_CHUNK` lines a message,
+    /// the last one `done` (an empty answer is one empty `done`), or an error alone. An answer
+    /// of more than `GREP_QUEUED_AT_ONCE` messages goes out at the pace the client takes it:
+    /// queued at once, it would overrun the client's channel (`WS_CLIENT_CHANNEL_CAPACITY`),
+    /// whose overflow is dropped - `done` with it, leaving `clay --grep` waiting.
+    pub(crate) fn send_grep_hits(&mut self, client_id: u64, request_id: u64, hits: Result<Vec<websocket::GrepArchiveHit>, String>) {
+        const GREP_CHUNK: usize = 1000;
+        const GREP_QUEUED_AT_ONCE: usize = 32;
+        let messages: Vec<WsMessage> = match hits {
+            Err(error) => vec![WsMessage::GrepArchiveLines { request_id, lines: Vec::new(), done: true, error: Some(error) }],
+            Ok(hits) if hits.is_empty() => vec![WsMessage::GrepArchiveLines { request_id, lines: Vec::new(), done: true, error: None }],
+            Ok(hits) => {
+                let count = hits.len().div_ceil(GREP_CHUNK);
+                let mut hits = hits.into_iter();
+                (0..count).map(|i| WsMessage::GrepArchiveLines {
+                    request_id,
+                    lines: hits.by_ref().take(GREP_CHUNK).collect(),
+                    done: i + 1 == count,
+                    error: None,
+                }).collect()
+            }
+        };
+        if messages.len() > GREP_QUEUED_AT_ONCE {
+            let sender = self.ws_server.as_ref().and_then(|server| {
+                server.clients.read().unwrap().get(&client_id).map(|client| client.tx.clone())
+            });
+            if let (Ok(runtime), Some(tx)) = (tokio::runtime::Handle::try_current(), sender) {
+                runtime.spawn(async move {
+                    for msg in messages {
+                        if tx.send(websocket::Outbound::Message(Box::new(msg))).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                return;
+            }
+        }
+        for msg in messages {
+            self.ws_send_to_client(client_id, msg);
         }
     }
 
@@ -12548,6 +12743,7 @@ impl App {
             pueblo_enabled: Some(world.settings.pueblo_enabled),
             hidden: Some(world.settings.hidden),
             hide_input: Some(world.settings.hide_input),
+            activity_paused: world.activity_paused,
             world_type: world.settings.world_type.name().to_string(),
             prompt_wait_ms: world.settings.prompt_wait_ms,
             tf_type: world.settings.tf_type.clone(),
@@ -12610,6 +12806,108 @@ impl App {
         self.broadcast_activity();
         // TF's copy of the worlds (`/listsockets`, `%nactive`) knows it too.
         self.sync_tf_world_info();
+    }
+
+    /// `/pause -w <world>` (user request 2026-11-30): the one way `World::activity_paused`
+    /// changes. `set`: `None` toggles. On, the world's unseen count goes, and whatever More
+    /// holds of it is let go everywhere - the server's held lines as the console's
+    /// `flush_output` key releases them, then a shown mark at its newest line, so every
+    /// client lets go of what it holds too (`note_shown_through`). Off, More counts from
+    /// here. Every client hears it in the world's settings (`WorldSettingsMsg`), first, so
+    /// none holds a line after the release. `Err` is a refusal; `Ok(None)` changed nothing.
+    pub(crate) fn set_world_activity_paused(&mut self, idx: usize, set: Option<bool>) -> Result<Option<String>, String> {
+        let Some(world) = self.worlds.get(idx) else { return Err("No such world.".to_string()) };
+        if world.is_activity {
+            return Err("The Activity world can't be paused.".to_string());
+        }
+        if world.settings.world_type == WorldType::Shell {
+            return Err(format!("{} is a shell world: it has no More, and Hide in Edit World keeps it out of activity.", world.name));
+        }
+        let on = set.unwrap_or(!world.activity_paused);
+        let name = world.name.clone();
+        if world.activity_paused == on {
+            return Ok(None);
+        }
+        self.worlds[idx].activity_paused = on;
+        self.broadcast_world_settings(idx);
+        if on {
+            let world = &mut self.worlds[idx];
+            if world.unseen_lines > 0 || world.first_unseen_at.is_some() {
+                world.unseen_lines = 0;
+                world.first_unseen_at = None;
+                self.ws_broadcast(WsMessage::UnseenUpdate { world_index: idx, count: 0 });
+            }
+            if !self.worlds[idx].pending_lines.is_empty() {
+                let released = self.worlds[idx].release_all_pending();
+                self.broadcast_released_lines(idx, &released, None);
+                self.announce_release(idx, &released);
+            }
+            let world = &mut self.worlds[idx];
+            world.paused = false;
+            world.lines_since_pause = 0;
+            world.visual_line_offset = 0;
+            self.note_shown_through(idx, u64::MAX);
+            self.needs_output_redraw = true;
+        } else {
+            self.worlds[idx].lines_since_pause = 0;
+        }
+        self.broadcast_activity();
+        Ok(Some(if on {
+            format!("{name} is paused: no activity or More. /pause -w {name} again, or a line typed to it, ends it.")
+        } else {
+            format!("{name} is no longer paused.")
+        }))
+    }
+
+    /// `/pause -w [<world>] [on|off]` from any interface: `world` by name, else `asker_world`
+    /// (the world it was typed in). The reply, or the refusal, as one line.
+    pub(crate) fn pause_world_command(&mut self, world: Option<&str>, set: Option<bool>, asker_world: usize) -> String {
+        let idx = match world {
+            Some(name) => match self.find_world_index(name) {
+                Some(idx) => idx,
+                None => return format!("No world named {name}."),
+            },
+            None => asker_world,
+        };
+        let name = self.worlds.get(idx).map(|w| w.name.clone()).unwrap_or_default();
+        match self.set_world_activity_paused(idx, set) {
+            Ok(Some(reply)) => reply,
+            Ok(None) if set == Some(true) => format!("{name} is already paused."),
+            Ok(None) => format!("{name} isn't paused."),
+            Err(refusal) => refusal,
+        }
+    }
+
+    /// A line the user typed is for world `idx` (`/pause -w`'s other end, user request
+    /// 2026-11-30: "or the user types a command that gets sent to the world"): a world under
+    /// `/pause -w` is paused no longer, and says so there. Called at every typed-line entry
+    /// (the console's Enter, both handlers' `NotACommand` and `//` text, a `%sub` typed
+    /// line, a game link), before the SEND hook - never from `send_to_world`, which every
+    /// action, trigger and `/quote` send goes through too.
+    /// A client's typed `command` (a `SendCommand`, at a handler's outer entry, never its
+    /// re-dispatch) is text for world `idx` under `/pause -w`, so it ends that pause: not
+    /// blank, and a line that isn't a command (`///x` sends `/x`; an action's bare name is
+    /// the action's command, not text).
+    pub(crate) fn client_line_ends_pause(&self, idx: usize, command: &str) -> bool {
+        let Some(world) = self.worlds.get(idx).filter(|w| w.activity_paused) else { return false };
+        if command.trim().is_empty() {
+            return false;
+        }
+        match tfrun::typed_slash_form(command) {
+            tfrun::TypedSlashForm::SendText(_) => true,
+            tfrun::TypedSlashForm::Line(line) => {
+                !line.starts_with('/') && rewrite_slashless_action(line, &self.settings.actions, &world.name).is_none()
+            }
+        }
+    }
+
+    pub(crate) fn typed_line_for(&mut self, idx: usize, is_daemon_mode: bool) {
+        if !self.worlds.get(idx).is_some_and(|w| w.activity_paused) {
+            return;
+        }
+        if let Ok(Some(reply)) = self.set_world_activity_paused(idx, Some(false)) {
+            self.emit_client_text(idx, &reply, is_daemon_mode);
+        }
     }
 
     /// Edit World's Hide Input (`WorldSettings::hide_input`, a shell world's): the one way
@@ -13009,6 +13307,7 @@ impl App {
             pueblo_enabled: Some(self.worlds[world_index].settings.pueblo_enabled),
             hidden: Some(self.worlds[world_index].settings.hidden),
             hide_input: Some(self.worlds[world_index].settings.hide_input),
+            activity_paused: self.worlds[world_index].activity_paused,
             // Read back from the world's own settings rather than the raw incoming
             // params: world_type and the Slack/Discord fields may have been left
             // unchanged above (empty incoming value), so the broadcast must reflect
@@ -13128,7 +13427,7 @@ impl App {
         taskbar_alert: Option<bool>,
         more: websocket::SettingsAdditions,
     ) {
-        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest } = more;
+        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile } = more;
         self.settings.more_mode_enabled = more_mode_enabled;
         self.settings.spell_check_enabled = spell_check_enabled;
         self.settings.temp_convert_enabled = temp_convert_enabled;
@@ -13142,7 +13441,18 @@ impl App {
         // GUI theme is stored for sending back to GUI clients
         self.settings.gui_theme = theme::normalize_theme_name(&gui_theme);
         self.settings.gui_transparency = gui_transparency.clamp(0.3, 1.0);
+        // Color Offset (src/contrast.rs): the shared one, which a client that keeps its own
+        // sends back as it was sent (an older client's is its edit), and the sender's own.
+        let console_drawn = self.settings.console_color_offset();
         self.settings.color_offset_percent = color_offset_percent.min(100);
+        if let Some(choice) = color_offset_profile {
+            if let (true, Ok(percent)) = (valid_interface_key(&choice.key), choice.value.parse::<u8>()) {
+                self.settings.color_offset_profiles.insert(choice.key, percent.min(100));
+            }
+        }
+        if self.settings.console_color_offset() != console_drawn {
+            self.needs_output_redraw = true;
+        }
         // No clamp on wrapspace itself — wrap_ansi_line/visual_line_count clamp the
         // effective indent internally against whatever width is in play. Rewrap
         // already-visible output immediately (mirrors a terminal resize) only when
@@ -14106,16 +14416,22 @@ impl App {
     }
 
     /// Run a /recall against `world_idx`'s history (or the -w/-g/-D source in
-    /// `opts`) and return the matches. Shared by `emit_recall` and the
-    /// `/quote` backtick-recall paths (which need matches but must not
-    /// display them — they feed a command list instead).
+    /// `opts`) and return the matches. Shared by `emit_recall` (without an event channel)
+    /// and the `/quote` backtick-recall paths (which need matches at once and must not
+    /// display them — they feed a command list instead), so `-D` reads the archive here, on
+    /// the caller's thread.
     pub(crate) fn recall_matches(
         &self,
         opts: &tf::RecallOptions,
         world_idx: usize,
     ) -> Result<Vec<(String, bool)>, String> {
-        let lines = self.recall_source_lines(opts, world_idx)?;
-        Ok(crate::actions::execute_recall_with_source(opts, &lines, self.show_tags))
+        let idx = self.recall_world(opts, world_idx)?;
+        let show_tags = self.show_tags;
+        let archive = match opts.archive.then(|| self.archive_recall(opts, idx, show_tags)).flatten() {
+            Some(query) => query.lines(),
+            None => Vec::new(),
+        };
+        Ok(self.recall_matches_with(opts, idx, &archive, show_tags))
     }
 
     /// Render a /recall (or the /N shorthand, which is rewritten to /recall
@@ -14123,12 +14439,60 @@ impl App {
     /// broadcast to every attached interface (console, remote console, web,
     /// GUI). `world_idx` is both the default history source (overridden by
     /// -w/-g/-D inside `opts`) and the destination for the rendered output.
+    ///
+    /// `-D` reads scrollback.db on a blocking thread (user request 2026-11-30: a long scan
+    /// held up every world and client): the cut and the query are worked out here, the rows
+    /// come back as `AppEvent::RecallArchiveDone`, and `finish_archive_recall` joins them
+    /// to the live lines as they are then and prints the result.
     pub(crate) fn emit_recall(&mut self, opts: &tf::RecallOptions, world_idx: usize, is_daemon_mode: bool) {
+        if opts.archive {
+            if let Some(tx) = self.event_tx.clone().filter(|_| tokio::runtime::Handle::try_current().is_ok()) {
+                let idx = match self.recall_world(opts, world_idx) {
+                    Ok(idx) => idx,
+                    Err(e) => {
+                        self.emit_recall_matches(opts, world_idx, is_daemon_mode, Err(e));
+                        return;
+                    }
+                };
+                let show_tags = self.show_tags;
+                if let (Some(query), Some(dest)) = (self.archive_recall(opts, idx, show_tags), self.worlds.get(world_idx)) {
+                    let job = RecallArchiveJob {
+                        opts: opts.clone(),
+                        source: self.worlds[idx].name.clone(),
+                        dest: dest.name.clone(),
+                        is_daemon_mode,
+                        show_tags,
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let rows = query.lines();
+                        let _ = tx.blocking_send(AppEvent::RecallArchiveDone(Box::new(job), rows));
+                    });
+                    return;
+                }
+            }
+        }
+        let matches = self.recall_matches(opts, world_idx);
+        self.emit_recall_matches(opts, world_idx, is_daemon_mode, matches);
+    }
+
+    /// A `/recall -D` whose archive half has been read (`AppEvent::RecallArchiveDone`):
+    /// the worlds are found again by name (a world gone since drops the result), the rows go
+    /// before the live lines as they are now - the cut still holds, and lines that arrived
+    /// meanwhile are searched too - and the matches are printed as `emit_recall` prints them.
+    pub(crate) fn finish_archive_recall(&mut self, job: RecallArchiveJob, archive: Vec<OutputLine>) {
+        let find = |name: &str| self.worlds.iter().position(|w| w.name == name);
+        let (Some(idx), Some(dest)) = (find(&job.source), find(&job.dest)) else { return };
+        let matches = self.recall_matches_with(&job.opts, idx, &archive, job.show_tags);
+        self.emit_recall_matches(&job.opts, dest, job.is_daemon_mode, Ok(matches));
+    }
+
+    /// Print a /recall's matches (or its error) into `world_idx`.
+    fn emit_recall_matches(&mut self, opts: &tf::RecallOptions, world_idx: usize, is_daemon_mode: bool, matches: Result<Vec<(String, bool)>, String>) {
         // A -D result mixes archive rows with live-buffer rows, so provenance is per match,
-        // not per block. Matches come out in buffer order (recall_source_lines puts the whole
+        // not per block. Matches come out in buffer order (recall_lines puts the whole
         // archive half first), so the flags form contiguous runs — emit one homogeneous block
         // per run instead of widening ServerData with a parallel per-line array.
-        let matches: Vec<(String, bool)> = match self.recall_matches(opts, world_idx) {
+        let matches: Vec<(String, bool)> = match matches {
             Ok(matches) => {
                 if matches.is_empty() {
                     let pattern_str = opts.pattern.as_deref().unwrap_or("*");
@@ -15336,6 +15700,64 @@ impl App {
         }
     }
 
+    /// Record whether `client_id` takes `InputEntered` (`UpdateViewState.input_sync`).
+    pub(crate) fn note_client_input_sync(&mut self, client_id: u64, input_sync: bool) {
+        if input_sync {
+            self.ws_client_input_sync.insert(client_id);
+        } else {
+            self.ws_client_input_sync.remove(&client_id);
+        }
+    }
+
+    /// A line entered in an input area (user request 2026-11-30: one input area for every
+    /// interface, kept here): `sender` a client (`InputEntered`), `None` the console
+    /// master (`flush_input_share`). Kept in `input_log` and, for a client's line, the
+    /// history every interface recalls from (`input.history`; the console's Enter already
+    /// put its own there) and the console's input area; then sent to every client that
+    /// takes it, the sender too - `origin` says whose it is, and each window ignores its
+    /// own. A line entered while the sender's world masks echo is never kept or passed on,
+    /// whatever the sender says: an empty row, no history.
+    pub(crate) fn record_input_line(&mut self, sender: Option<u64>, origin: String, kept: String, history: Option<String>) {
+        let world = match sender {
+            Some(client_id) => self.ws_client_worlds.get(&client_id).map(|v| v.world_index),
+            None => Some(self.current_world_index),
+        };
+        let masked = world.and_then(|w| self.worlds.get(w)).is_some_and(|w| w.protocol.echo_masked);
+        let (kept, history) = if masked {
+            (String::new(), None)
+        } else {
+            (crate::input::SentEntry::new(kept).text, history.filter(|h| !h.is_empty()))
+        };
+        self.input_log.push_back(kept.clone());
+        while self.input_log.len() > INPUT_LOG_MAX {
+            self.input_log.pop_front();
+        }
+        if sender.is_some() {
+            if let Some(h) = &history {
+                self.input.history.push(h.clone());
+            }
+            // Every app event asks the console for a draw, so the line shows at the next.
+            if self.console_tui && !self.settings.clear_input_on_send {
+                self.input.push_sent(crate::input::SentEntry::new(kept.clone()));
+            }
+        }
+        let msg = WsMessage::InputEntered { origin, kept, history };
+        let takers: Vec<u64> = self.ws_client_input_sync.iter().copied().collect();
+        for client_id in takers {
+            self.ws_send_to_client(client_id, msg.clone());
+        }
+    }
+
+    /// The console master's Enter, shared once the loop turn that took it has run its
+    /// `^old^new` (so history holds what TF keeps): what stays above, and the line as
+    /// `input.last_recorded` says history took it. Called once per turn of the console's
+    /// loop; nothing to do unless `take_input_line` ran.
+    pub(crate) fn flush_input_share(&mut self) {
+        let Some(kept) = self.input_share.take() else { return };
+        let history = self.input.last_recorded.take();
+        self.record_input_line(None, CONSOLE_INPUT_ORIGIN.to_string(), kept, history);
+    }
+
     /// A `/links` the server runs for a client (an action, a macro, a TF key binding - a
     /// typed one never leaves the client): link mode is the client's own, so it goes back
     /// to it to do. A client that never said `links` would send it straight back, so it is
@@ -15671,6 +16093,7 @@ impl App {
             self.ws_client_other_view_dims.remove(&client_id);
             self.ws_client_splits.remove(&client_id);
             self.ws_client_links.remove(&client_id);
+            self.ws_client_input_sync.remove(&client_id);
             self.map_forget_client(client_id);
             self.ws_client_owner_ids.remove(&client_id);
             self.ws_client_interface.remove(&client_id);
@@ -16185,6 +16608,9 @@ impl App {
                 self.worlds[world_idx].trigger_partial_line = line.to_string();
                 has_partial = true;
             } else {
+                // Every complete line from the MUD, before anything gags or rewrites it, to
+                // the /quote -i commands reading this world (nothing while none runs).
+                self.feed_quotes(&world_name_for_triggers, line);
                 // The game's Pueblo banner, answered once per connection.
                 if is_mud && self.worlds[world_idx].pueblo.wants_lines(self.worlds[world_idx].settings.pueblo_enabled) {
                     self.pueblo_note_line(world_idx, line);
@@ -16565,7 +16991,7 @@ impl App {
             // tells them of every other unseen line: nothing more will arrive from a world
             // that just disconnected to carry the count.
             // A hidden shell world's "Disconnected." is no activity either.
-            if !watched && !self.worlds[world_idx].is_hidden() {
+            if !watched && !self.worlds[world_idx].no_activity() {
                 if self.worlds[world_idx].unseen_lines == 0 {
                     self.worlds[world_idx].first_unseen_at = Some(std::time::Instant::now());
                 }
@@ -16900,6 +17326,14 @@ impl App {
             }
             AppEvent::PictureUploaded { client_id, id, name, result } => {
                 self.apply_picture_upload(client_id, id, name, result);
+                None
+            }
+            AppEvent::RecallArchiveDone(job, archive) => {
+                self.finish_archive_recall(*job, archive);
+                None
+            }
+            AppEvent::GrepArchiveDone { client_id, request_id, hits } => {
+                self.send_grep_hits(client_id, request_id, hits);
                 None
             }
             AppEvent::UpdateLine { line, reply_to } => {
@@ -17450,7 +17884,7 @@ impl App {
             let seq = self.worlds[world_idx].next_seq;
             self.worlds[world_idx].next_seq += 1;
             self.worlds[world_idx].output_lines.push(OutputLine::new_client(mccp2_msg.to_string(), seq));
-            if !self.world_watched(world_idx) && !self.worlds[world_idx].is_hidden() {
+            if !self.world_watched(world_idx) && !self.worlds[world_idx].no_activity() {
                 if self.worlds[world_idx].unseen_lines == 0 {
                     self.worlds[world_idx].first_unseen_at = Some(std::time::Instant::now());
                 }
@@ -17516,6 +17950,8 @@ impl App {
             self.worlds[world_index].clear_prompt_after_send();
             self.set_world_prompt(world_index, String::new());
         }
+        // A link's command is the user's own line, as a typed one: it ends `/pause -w`.
+        self.typed_line_for(world_index, !self.console_tui);
         Ok(())
     }
 
@@ -18632,6 +19068,29 @@ impl App {
         self.web_port_override.unwrap_or(self.settings.http_port)
     }
 
+    /// What this Clay calls itself to its clients (`InitialState.server_id`): this
+    /// machine's host name and its web port, and on `clay_multi` the user's instance too.
+    /// A client keys its world cache by it, so one server is one cache however it was
+    /// reached (localhost, an address, a name, an SSH tunnel). A restart keeps it, and
+    /// a cached world from before one is told apart by its `seq_epoch`. Empty for a
+    /// `clay_web` visitor, whose every visit is a new Clay with nothing worth keeping.
+    pub(crate) fn server_id(&self) -> String {
+        if !self.policy.user_paths {
+            return String::new();
+        }
+        static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let host = HOST.get_or_init(|| {
+            let host = crate::util::system_host_name().trim().to_lowercase();
+            if host.is_empty() { "clay".to_string() } else { host }
+        });
+        let mut id = format!("{host}:{}", self.web_port());
+        if !instance::is_main() {
+            id.push('/');
+            id.push_str(&instance::label());
+        }
+        id
+    }
+
     /// The port this process's web listener has, if it has one: what a reload or crash
     /// successor may have to wait for (`platform::pass_web_port_to_successor`); Android has
     /// no reload, so no relauncher asks there.
@@ -19418,6 +19877,10 @@ impl App {
         // The client's input line was sent and is empty now: that is what TF's keyboard
         // functions see, and what they change goes back to the client.
         let saved_keyboard = self.client_keyboard.replace(tf::KeyboardBufferState::default());
+        // Text typed to a world under `/pause -w` ends the pause (before any SEND hook).
+        if self.client_line_ends_pause(world_index, command) {
+            self.typed_line_for(world_index, false);
+        }
         let result = match self.client_line_for_tf(world_index, command) {
             Some(line) => {
                 self.tf_echo_line(world_index, "kecho", "kprefix", command);
@@ -19690,6 +20153,13 @@ impl App {
             Command::Pause => {
                 let msg = self.pause_other_interfaces(Some(client_id));
                 self.emit_client_text(world_index, &msg, false);
+            }
+            Command::PauseWorld { world, set } => {
+                let msg = self.pause_world_command(world.as_deref(), set, world_index);
+                self.emit_client_text(world_index, &msg, false);
+            }
+            Command::PauseUsage => {
+                self.emit_client_text(world_index, PAUSE_USAGE, false);
             }
             Command::BanList => self.ws_ban_list(client_id, world_index),
             Command::Unban { host } => self.ws_unban(client_id, world_index, host),
@@ -19989,7 +20459,9 @@ impl App {
                 self.emit_tf_error(world_index, &format!("QUOTE: {}: Operation not permitted", shell.command), false);
                 return None;
             }
-            match self.start_quote_source(id, *shell) {
+            // -i reads the quote's world, by name as its process keeps it.
+            let world = self.worlds.get(target_idx).map(|w| w.name.clone());
+            match self.start_quote_source(id, *shell, world) {
                 Ok(Some(all)) => lines = all,
                 Ok(None) => {}
                 Err(e) => {
@@ -20242,9 +20714,10 @@ impl App {
             WsMessage::OtherViews { worlds, dims } => {
                 self.handle_other_views(client_id, worlds, dims);
             }
-            WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits, links } => {
+            WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits, links, input_sync } => {
                 self.note_client_splits(client_id, splits);
                 self.note_client_links(client_id, links);
+                self.note_client_input_sync(client_id, input_sync);
                 // A remote client is reporting its view state (for more-mode threshold calculation)
                 if world_index < self.worlds.len() {
                     // Preserve existing dimensions and paused state when updating view state
@@ -20302,7 +20775,7 @@ impl App {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
             }
-            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest } => {
+            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile } => {
                 self.update_global_settings(
                     client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                     world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -20313,7 +20786,7 @@ impl App {
                     ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                     zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                     log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest },
+                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile },
                 );
             }
             WsMessage::UpdateActions { actions } => {
@@ -20627,6 +21100,12 @@ impl App {
             }
             WsMessage::GrepArchive { request_id, world, regex, original } => {
                 self.handle_grep_archive(client_id, request_id, world, regex, original);
+            }
+            WsMessage::GrepLive { request_id, world, regex, original } => {
+                self.handle_grep_live(client_id, request_id, world, regex, original);
+            }
+            WsMessage::InputEntered { origin, kept, history } => {
+                self.record_input_line(Some(client_id), origin, kept, history);
             }
             WsMessage::ToggleWorldGmcp { world_index } => self.toggle_world_gmcp(world_index),
             // The map (src/map): one shared method each, as handler B does.
@@ -21025,6 +21504,7 @@ impl App {
                     pueblo_enabled: Some(world.settings.pueblo_enabled),
                     hidden: Some(world.settings.hidden),
                     hide_input: Some(world.settings.hide_input),
+                    activity_paused: world.activity_paused,
                     world_type: world.settings.world_type.name().to_string(),
                     prompt_wait_ms: world.settings.prompt_wait_ms,
                     tf_type: world.settings.tf_type.clone(),
@@ -21119,11 +21599,23 @@ impl App {
             // The archive and the map are a Clay's own files: none for a visitor.
             history_on_demand: self.policy.user_paths,
             grep_archive: self.policy.user_paths,
+            // Anyone who may ask for scrollback may have it matched here instead.
+            grep_live: self.policy.parse_commands,
             map: self.policy.user_paths,
             resume_session: true,
             shown_through: true,
             info_report: true,
             link_key: self.link_key,
+            server_id: self.server_id(),
+            // The one input area every interface shares; a clay_web visitor's page has its own.
+            input_sync: self.policy.parse_commands,
+            input_sent: if self.policy.parse_commands { self.input_log.iter().cloned().collect() } else { Vec::new() },
+            input_history: if self.policy.parse_commands {
+                let h = &self.input.history;
+                h[h.len().saturating_sub(INPUT_HISTORY_SENT)..].to_vec()
+            } else {
+                Vec::new()
+            },
             web_front: !self.policy.parse_commands,
             server_sound: self.policy.sound_here,
             change_password: self.policy.change_password,
@@ -21181,10 +21673,13 @@ impl App {
     /// row. An empty line takes a row too.
     pub(crate) fn take_input_line(&mut self, record_history: bool) -> String {
         let line = self.input.take_input(record_history);
+        let text = if self.current_world().protocol.echo_masked { String::new() } else { line.clone() };
         if !self.settings.clear_input_on_send {
-            let text = if self.current_world().protocol.echo_masked { String::new() } else { line.clone() };
-            self.input.push_sent(crate::input::SentEntry::new(text));
+            self.input.push_sent(crate::input::SentEntry::new(text.clone()));
         }
+        // Every interface's input area gets it too (`flush_input_share`, once this turn's
+        // `^old^new` has settled what history keeps).
+        self.input_share = Some(text);
         line
     }
 
@@ -21703,8 +22198,9 @@ impl App {
     /// renderer word-wraps at a prefix-reduced width, so it consistently under-counted long
     /// lines and scrolled past rows that were on screen.
     fn scroll_output_up_rows(&mut self, rows: usize) -> bool {
-        let more_mode = self.settings.more_mode_enabled;
         let world_idx = self.current_world_index;
+        // A world under `/pause -w` is never paused by scrolling, as with more-mode off.
+        let more_mode = self.worlds[world_idx].pages(self.settings.more_mode_enabled);
 
         if self.worlds[world_idx].output_lines.is_empty() {
             return false;
@@ -21900,6 +22396,124 @@ impl App {
     }
 }
 
+/// `GrepArchive`'s search (`App::handle_grep_archive`), a blocking read of scrollback.db:
+/// each world in `held` from its cut, then every other world the archive has that `world`
+/// names (all of them when `None`) whole; the newest 10,000 matches of each, oldest first.
+/// One connection and one compiled pattern for every world.
+fn grep_archive_hits(
+    db_path: &std::path::Path,
+    world: Option<&str>,
+    mut searches: Vec<(String, Option<i64>, Option<i64>)>,
+    re: &regex::Regex,
+    pattern: &str,
+    original: bool,
+) -> Vec<websocket::GrepArchiveHit> {
+    const PER_WORLD: usize = 10_000;
+    let Some(conn) = scrollback::open_for_query(db_path) else { return Vec::new() };
+    for name in scrollback::world_names_with(&conn) {
+        let wanted = world.is_none_or(|w| w.eq_ignore_ascii_case(&name));
+        if wanted && !searches.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
+            searches.push((name, None, None));
+        }
+    }
+    let mut hits = Vec::new();
+    for (name, before_wseq, until_ms) in &searches {
+        // The newest PER_WORLD, given back oldest first.
+        let rows = scrollback::query_with(&conn, &scrollback::ArchiveQuery {
+            world: Some(name),
+            pattern,
+            kind: scrollback::PatternKind::Regex,
+            before_wseq: *before_wseq,
+            since_ms: None,
+            until_ms: *until_ms,
+            limit: PER_WORLD,
+            newest_first: true,
+            original,
+            // --grep matches the whole line, its live half too (`handle_grep_live`).
+            strip_tag: false,
+            inverse: false,
+            regex: Some(re),
+        });
+        hits.extend(rows.into_iter().map(|r| websocket::GrepArchiveHit {
+            world: name.clone(),
+            ts_ms: r.ts_ms,
+            text: match r.original {
+                Some(o) if original => o,
+                _ => r.text,
+            }.replace('\r', ""),
+        }));
+    }
+    hits
+}
+
+/// `/recall -D`'s query of scrollback.db, worked out on the event loop (`App::archive_recall`)
+/// and run wherever the caller likes: `lines` is a blocking read.
+pub(crate) struct ArchiveRecall {
+    db_path: PathBuf,
+    world: String,
+    pattern: String,
+    kind: scrollback::PatternKind,
+    before_wseq: Option<i64>,
+    until_ms: Option<i64>,
+    original: bool,
+    strip_tag: bool,
+    inverse: bool,
+}
+
+impl ArchiveRecall {
+    /// The newest 10,000 matching rows (the old ascending scan kept the OLDEST 10k,
+    /// silently hiding recent history on a large archive), oldest first, as lines marked
+    /// `archive_sourced` - what makes them render with 🛢️ instead of ✨ once printed.
+    pub(crate) fn lines(&self) -> Vec<OutputLine> {
+        let results = scrollback::query(&self.db_path, &scrollback::ArchiveQuery {
+            world: Some(&self.world),
+            pattern: &self.pattern,
+            kind: self.kind,
+            before_wseq: self.before_wseq,
+            since_ms: None,
+            until_ms: self.until_ms,
+            limit: 10_000,
+            newest_first: true,
+            // -ao matches the MUD's own text of a rewritten line, as the live half does.
+            original: self.original,
+            strip_tag: self.strip_tag,
+            inverse: self.inverse,
+            regex: None,
+        });
+        results.into_iter().enumerate().map(|(i, sl)| {
+            let ts = std::time::UNIX_EPOCH + std::time::Duration::from_millis(sl.ts_ms as u64);
+            let mut line = OutputLine::new_with_timestamp(sl.text, ts, i as u64);
+            line.archive_sourced = true;
+            line.archive_seq = sl.wseq;
+            line.original = sl.original;
+            line
+        }).collect()
+    }
+}
+
+/// A `/recall -D` waiting for its archive half (`AppEvent::RecallArchiveDone`): the worlds
+/// by name, since indices can move while the archive is read.
+pub struct RecallArchiveJob {
+    opts: tf::RecallOptions,
+    /// The world searched.
+    source: String,
+    /// The world the result is printed in.
+    dest: String,
+    is_daemon_mode: bool,
+    /// F2 when the archive half was asked for: the live half is matched by it too.
+    show_tags: bool,
+}
+
+/// How many lines entered the shared input area keeps (`App::input_log`): as many as the
+/// tallest input area has rows, so every interface's fills.
+pub(crate) const INPUT_LOG_MAX: usize = 15;
+
+/// How many history lines a client is sent at connect (`InitialState.input_history`).
+pub(crate) const INPUT_HISTORY_SENT: usize = 1000;
+
+/// The console master's `InputEntered.origin`: every client's is a token of its own.
+pub(crate) const CONSOLE_INPUT_ORIGIN: &str = "console";
+
 /// What Clay says in a MUD world when its connection is made: once per connection, from
 /// `App::handle_connection_success` and nowhere else.
 pub(crate) const CONNECTED_LINE: &str = "Connected!";
@@ -22013,6 +22627,12 @@ pub enum AppEvent {
     /// An Import Picture upload finished (src/picture.rs): for client `client_id` (0 = the
     /// master console), its upload `id`. Handled in `App::preprocess_event` for every loop.
     PictureUploaded { client_id: u64, id: u64, name: String, result: Result<picture::Uploaded, String> },
+    /// A `/recall -D`'s archive half, read on a blocking thread (`App::emit_recall`): the
+    /// rest is done by `App::finish_archive_recall`. Handled in `App::preprocess_event`.
+    RecallArchiveDone(Box<RecallArchiveJob>, Vec<OutputLine>),
+    /// A `GrepArchive`'s matches (or why there are none), read on a blocking thread
+    /// (`App::handle_grep_archive`), for `client_id`. Handled in `App::preprocess_event`.
+    GrepArchiveDone { client_id: u64, request_id: u64, hits: Result<Vec<websocket::GrepArchiveHit>, String> },
     // Result from a background /import attempt: requesting client_id, target addr, and
     // Ok((settings_dat, theme_dat, keybindings_dat)) or the failure reason. See
     // handle_import_result and plan `i-d-like-to-make-snuggly-rain.md`.
@@ -22235,6 +22855,9 @@ pub(crate) struct SetupSettings {
     pub(crate) announce_screen_reader: bool,
     /// Status Line (`Settings::status_panel`), one setting for the instance.
     pub(crate) status_panel: bool,
+    /// Color Offset (`Settings::color_offset_percent`), one setting for the instance;
+    /// `None` when the popup had no row for it.
+    pub(crate) color_offset: Option<i64>,
     /// "/update to newest" (`Settings::update_newest`), one setting for the instance;
     /// `None` when the popup had no row for it (`App::update_newest_shown`).
     pub(crate) update_newest: Option<bool>,
@@ -22563,6 +23186,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             screen_reader: state.get_bool(popup::definitions::setup::SETUP_FIELD_SCREEN_READER).unwrap_or(false),
             announce_screen_reader: state.get_bool(popup::definitions::setup::SETUP_FIELD_ANNOUNCE_SCREEN_READER).unwrap_or(false),
             status_panel: state.get_bool(popup::definitions::setup::SETUP_FIELD_STATUS_LINE).unwrap_or(true),
+            color_offset: state.get_number(popup::definitions::setup::SETUP_FIELD_COLOR_OFFSET),
             update_newest: state.get_bool(popup::definitions::setup::SETUP_FIELD_UPDATE_NEWEST),
         }
     }
@@ -24362,7 +24986,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     mcp_enabled: state.get_bool(WORLD_FIELD_MCP_ENABLED).unwrap_or(true),
                     mccp2_enabled: state.get_bool(WORLD_FIELD_MCCP2_ENABLED).unwrap_or(true),
                     status_panel: state.get_bool(WORLD_FIELD_STATUS_LINE).unwrap_or(true),
-                    pueblo_enabled: state.get_bool(WORLD_FIELD_PUEBLO).unwrap_or(true),
+                    pueblo_enabled: state.get_bool(WORLD_FIELD_PUEBLO).unwrap_or(false),
                     hidden: state.get_bool(WORLD_FIELD_HIDE).unwrap_or(false),
                     hide_input: state.get_bool(WORLD_FIELD_HIDE_INPUT).unwrap_or(false),
                     // Text field parsed on save (same convention as port/auto-reconnect);
@@ -25276,6 +25900,7 @@ async fn main() -> io::Result<()> {
         }
         let regex = remote_client::grep_regex(grep_pattern.as_deref().unwrap_or("*"), grep_use_regex);
         let mut results = scrollback::query(&db_path, &scrollback::ArchiveQuery {
+            regex: None,
             world: grep_world_filter.as_deref(),
             pattern: &regex,
             kind: scrollback::PatternKind::Regex,
@@ -25286,6 +25911,8 @@ async fn main() -> io::Result<()> {
             // The newest matches, so a large archive doesn't hide the recent ones.
             newest_first: true,
             original: grep_original,
+            strip_tag: false,
+            inverse: false,
         });
         // Every world's wseq counts on its own: time is the one order across worlds.
         results.sort_by_key(|l| l.ts_ms);
@@ -25911,7 +26538,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
             app.worlds[world_idx].output_lines.push(OutputLine::new_client(tls_msg.to_string(), seq));
             // Unseen unless somebody watches it (one rule, `world_watched`), or it is a
             // hidden shell world.
-            if !app.world_watched(world_idx) && !app.worlds[world_idx].is_hidden() {
+            if !app.world_watched(world_idx) && !app.worlds[world_idx].no_activity() {
                 if app.worlds[world_idx].unseen_lines == 0 {
                     app.worlds[world_idx].first_unseen_at = Some(std::time::Instant::now());
                 }
@@ -26752,6 +27379,12 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                                 }
                             }
 
+                            // A line typed to the world ends its `/pause -w` (with %sub on too,
+                            // and before any SEND hook takes it); a bare Enter doesn't.
+                            if !cmd.trim().is_empty() && (send_as_text || !cmd.starts_with('/')) {
+                                let idx = app.current_world_index;
+                                app.typed_line_for(idx, false);
+                            }
                             if !send_as_text && (cmd.starts_with('/') || app.tf_engine.sub_mode() != tf::SubMode::Off) {
                                 // Unified command system - route through the TF parser and apply
                                 // everything the line did, in order (see tfrun): TF hands back a
@@ -27198,6 +27831,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     AppEvent::TtsLine { .. } => {}
                     AppEvent::UpdateLine { .. } => {}
                     AppEvent::PictureUploaded { .. } => {}
+                    AppEvent::RecallArchiveDone(..) => {}
+                    AppEvent::GrepArchiveDone { .. } => {}
                     AppEvent::ImportResult(client_id, addr, result) => {
                         app.handle_import_result(client_id, addr, result);
                     }
@@ -27591,6 +28226,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 AppEvent::TtsLine { .. } => {}
                 AppEvent::UpdateLine { .. } => {}
                 AppEvent::PictureUploaded { .. } => {}
+                AppEvent::RecallArchiveDone(..) => {}
+                AppEvent::GrepArchiveDone { .. } => {}
                 AppEvent::ImportResult(client_id, addr, result) => {
                     app.handle_import_result(client_id, addr, result);
                 }
@@ -27791,6 +28428,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
             needs_draw = true;
         }
 
+        // A line the console's Enter took this turn goes to every interface's input area,
+        // its history settled by the turn's `^old^new` (App::flush_input_share).
+        app.flush_input_share();
         // Shell worlds (src/shell): read each live PTY's screen and send any change to
         // viewers now, every iteration - the loop woke on the Wakeup that produced it, so
         // the echo/output appears at once rather than on a timer.

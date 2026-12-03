@@ -478,6 +478,12 @@ pub enum WsMessage {
         /// own. `serde(default)` = false (an older server).
         #[serde(default)]
         grep_archive: bool,
+        /// `true` = this server takes `GrepLive` (`clay --grep=host`: it matches its own live
+        /// lines and sends only those, rather than the client downloading every line with
+        /// `RequestScrollback` to match them itself). False for a clay_web visitor, whose
+        /// `Policy::message_refusal` refuses it. `serde(default)` = false (an older server).
+        #[serde(default)]
+        grep_live: bool,
         /// `true` = this server has the map (src/map) and takes `MapWatch`, `MapRoute`,
         /// `MapStop` and `MapSearch`. Gated as `other_views` is; a multiuser server says
         /// false. `serde(default)` = false.
@@ -501,6 +507,28 @@ pub enum WsMessage {
         /// one whose random source failed - means there are none and it must not be sent.
         #[serde(default)]
         link_key: u64,
+        /// What this server calls itself (`App::server_id`: its host name and web port, plus
+        /// the user's instance on clay_multi), the same however it was reached and across a
+        /// restart. Clients key their world cache by it, so `localhost`, an address and a
+        /// name for one server share one. Empty for a clay_web visitor (nothing to cache)
+        /// and from an older server, where a client keys by the name it connected with.
+        #[serde(default)]
+        server_id: String,
+        /// `true` = this server keeps the one input area every interface shares (user
+        /// request 2026-11-30): a client reports each line entered with `InputEntered` and
+        /// is sent everyone's. False for a clay_web visitor. `serde(default)` = false (an
+        /// older server, where each interface keeps its own as before).
+        #[serde(default)]
+        input_sync: bool,
+        /// The lines sent that stay above the one being typed (TF's `%cleardone` off), the
+        /// last `App::INPUT_LOG_MAX` entered in any interface, oldest first; a masked line is
+        /// an empty one. A client with `input_sync` replaces its own with these.
+        #[serde(default)]
+        input_sent: Vec<String>,
+        /// The command history every interface recalls from (Up/Down, `^old^new`), the
+        /// last 1,000, oldest first; never a line typed at a password prompt.
+        #[serde(default)]
+        input_history: Vec<String>,
         /// This server is a clay_web page: no commands, one world, a Reconnect overlay.
         /// `serde(default)` = false (any other server).
         #[serde(default)]
@@ -835,7 +863,25 @@ pub enum WsMessage {
     /// (`ExecuteLocalCommand`); an older client sends false.
     /// `links`: this client has a link mode of its own (`/links`), so a `/links` the server
     /// runs for it is sent back for it to do (`App::ws_links_is_the_clients`).
-    UpdateViewState { world_index: usize, visible_lines: usize, #[serde(default)] visible_columns: Option<usize>, #[serde(default)] splits: bool, #[serde(default)] links: bool },
+    /// `input_sync`: this client takes `InputEntered` (the shared input area): only such
+    /// a client is sent it, as an older one would report every one it can't read.
+    UpdateViewState { world_index: usize, visible_lines: usize, #[serde(default)] visible_columns: Option<usize>, #[serde(default)] splits: bool, #[serde(default)] links: bool, #[serde(default)] input_sync: bool },
+    /// (both ways) A line entered in an input area (user request 2026-11-30: every
+    /// interface's input area is the main instance's). A client sends it for each line it
+    /// takes out of its input - one it answers itself (`/split`, `/window --grep`)
+    /// included - when `InitialState.input_sync` says the server takes it; the server keeps
+    /// it (`App::record_input_line`) and sends it to every client that said
+    /// `UpdateViewState.input_sync`, the sender included, and the console master shows it.
+    /// `origin` is the window that typed it: each ignores its own (a native `/window`
+    /// shares its main window's connection, so the sender's other windows need it).
+    /// `kept` is what stays above the next line (empty for a masked line); `history` is
+    /// the line as its history recorded it (`None`: nothing - empty, masked, or a failed
+    /// `^old^new`; a `^old^new` that matched records the line it made).
+    InputEntered {
+        origin: String,
+        #[serde(default)] kept: String,
+        #[serde(default)] history: Option<String>,
+    },
     /// Update client's output dimensions (for NAWS - report smallest across all instances)
     UpdateDimensions { width: u16, height: u16 },
     RequestState,  // Request full state resync
@@ -1125,6 +1171,12 @@ pub enum WsMessage {
         /// split) = unchanged.
         #[serde(default)]
         screen_reader_profile: Option<InterfaceChoice>,
+        /// This client's own Color Offset (0-100, as text), under its interface key (user
+        /// request 2026-12-02: each interface's screen differs). `None` (an older client,
+        /// one with none of its own, or a server before the split) = unchanged; such a
+        /// client edits the shared `color_offset_percent` instead.
+        #[serde(default)]
+        color_offset_profile: Option<InterfaceChoice>,
         /// "MUDs: Screen Reader" (`Settings::announce_screen_reader`), one global setting.
         /// `None` (an older client) = unchanged.
         #[serde(default)]
@@ -1480,8 +1532,22 @@ pub enum WsMessage {
         /// rewrote. A 1.7.38 server ignores it and matches the text as shown.
         #[serde(default, skip_serializing_if = "is_false")] original: bool,
     },
-    // (server -> client) A part of the answer to GrepArchive, oldest first within a world;
-    // the last has `done`. `error`: no archive to search (the client still searches the live
+    // (client -> server) `clay --grep=host`: the live lines matching `regex` (as GrepArchive
+    // matches), of `world` or of every world - each world's `output_lines` but the Activity
+    // world's, from the MUD, none paged in from the archive: what InitialState and
+    // RequestScrollback would have given the client to match itself. Answered with
+    // GrepArchiveLines (this `request_id`), each world's lines in buffer order. Sent only to a
+    // server whose InitialState.grep_live says it takes it.
+    GrepLive {
+        request_id: u64,
+        #[serde(default)] world: Option<String>,
+        regex: String,
+        /// `clay --grep -o`: match and send the MUD's own text of a line a `/substitute`
+        /// rewrote.
+        #[serde(default, skip_serializing_if = "is_false")] original: bool,
+    },
+    // (server -> client) A part of the answer to GrepArchive (or GrepLive), oldest first
+    // within a world; the last has `done`. `error`: no archive to search (the client still searches the live
     // lines).
     GrepArchiveLines {
         request_id: u64,
@@ -2167,6 +2233,12 @@ pub struct WorldSettingsMsg {
     /// `None` from a server before it: the input shows, and the editors have no row.
     #[serde(default)]
     pub hide_input: Option<bool>,
+    /// `World::activity_paused` (`/pause -w <world>`): no activity and no More for this
+    /// world, the clients' paging and Taskbar Alert included. Runtime state, not a setting:
+    /// no editor shows it and `UpdateWorldSettings` has no such field. `false` from a
+    /// server before it.
+    #[serde(default)]
+    pub activity_paused: bool,
     /// Mirrors `WorldSettings::world_type` (`WorldType::name()`) so the web/GUI
     /// editor can show/select MUD, MUD - Timed Prompt, Slack, or Discord - closing
     /// the pre-existing three-interface-rule gap where world type was console-only.
@@ -2256,6 +2328,7 @@ pub struct SettingsAdditions {
     pub status_panel: Option<bool>,
     pub icon_bar_profile: Option<InterfaceChoice>,
     pub update_newest: Option<bool>,
+    pub color_offset_profile: Option<InterfaceChoice>,
 }
 
 /// One interface's own choice of a per-interface setting, by name: its key
@@ -2364,6 +2437,28 @@ impl GlobalSettingsMsg {
     pub fn icon_bar_profile_update(&self, key: &str) -> Option<InterfaceChoice> {
         let value = self.icon_bar_profiles.as_ref()?.get(key)?;
         Some(InterfaceChoice { key: key.to_string(), value: value.clone() })
+    }
+
+    /// Interface `key`'s Color Offset: its own, else the shared one.
+    pub fn color_offset_for(&self, key: &str) -> u8 {
+        self.color_offset_profiles.as_ref().and_then(|p| p.get(key)).copied().unwrap_or(self.color_offset_percent).min(100)
+    }
+
+    /// Set interface `key`'s own Color Offset; on a server before the split, the shared one.
+    pub fn set_color_offset_for(&mut self, key: &str, percent: u8) {
+        match &mut self.color_offset_profiles {
+            Some(profiles) => {
+                profiles.insert(key.to_string(), percent.min(100));
+            }
+            None => self.color_offset_percent = percent.min(100),
+        }
+    }
+
+    /// The `UpdateGlobalSettings.color_offset_profile` for interface `key`: its own, once the
+    /// server keeps them and it has one.
+    pub fn color_offset_profile_update(&self, key: &str) -> Option<InterfaceChoice> {
+        let percent = self.color_offset_profiles.as_ref()?.get(key)?;
+        Some(InterfaceChoice { key: key.to_string(), value: percent.to_string() })
     }
 
     /// Whether interface `key` is in Screen Reader mode: its own choice, else off.
@@ -2568,6 +2663,11 @@ pub struct GlobalSettingsMsg {
     /// from a server before Screen Reader mode: the client then has none to show.
     #[serde(default)]
     pub screen_reader_profiles: Option<std::collections::BTreeMap<String, bool>>,
+    /// Each interface's own Color Offset (0-100), by its key; a key without one uses the
+    /// shared `color_offset_percent`, which a client that knows profiles never changes.
+    /// `None` from a server before the split: the client then edits the shared value.
+    #[serde(default)]
+    pub color_offset_profiles: Option<std::collections::BTreeMap<String, u8>>,
     /// "MUDs: Screen Reader": tell MUDs a screen reader is in use (MTTS). Global.
     #[serde(default)]
     pub announce_screen_reader: bool,

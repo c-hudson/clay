@@ -43,6 +43,9 @@ pub struct Editor {
     temp_skip: Option<String>,
     /// The last change was a deletion (it may have undone a conversion).
     pub last_was_delete: bool,
+    /// The line the last `remember` put in history, `None` when it put none: what this
+    /// window reports to the shared input area for the line just entered.
+    pub last_remembered: Option<String>,
 }
 
 fn is_word_char(c: char) -> bool {
@@ -431,13 +434,33 @@ impl Editor {
 
     /// After a command is sent: remembered, unless it was typed at a password prompt.
     pub fn remember(&mut self, cmd: &str, masked: bool) {
+        self.last_remembered = None;
         if !cmd.is_empty() && !masked {
-            self.history.push(cmd.to_string());
-            if self.history.len() > HISTORY_MAX {
-                self.history.remove(0);
-            }
+            self.push_history(cmd.to_string());
+            self.last_remembered = Some(cmd.to_string());
         }
         self.history_index = None;
+    }
+
+    /// A line onto the end of history, the oldest going past `HISTORY_MAX`. A walk through
+    /// history in progress stays on the line it shows (the shared input area adds lines
+    /// entered elsewhere while one may be under way).
+    pub fn push_history(&mut self, line: String) {
+        self.history.push(line);
+        if self.history.len() > HISTORY_MAX {
+            self.history.remove(0);
+            self.history_index = self.history_index.map(|i| i.saturating_sub(1));
+        }
+    }
+
+    /// The history every interface shares, as the server keeps it (at each InitialState):
+    /// it replaces this window's own; a walk through it starts again from the end. The
+    /// line being typed is not touched.
+    pub fn replace_history(&mut self, history: Vec<String>) {
+        let skip = history.len().saturating_sub(HISTORY_MAX);
+        self.history = history.into_iter().skip(skip).collect();
+        self.history_index = None;
+        self.search = None;
     }
 
     fn show(&mut self, text: String) {
@@ -772,6 +795,31 @@ mod tests {
         let mut e = ed("f(a[b])", 1);
         e.goto_matching_bracket();
         assert_eq!(e.cursor, 6);
+    }
+
+    /// The shared input area (user request 2026-11-30): `remember` says what it put in
+    /// history, a line entered elsewhere joins the end without moving a walk in progress,
+    /// and the server's history replaces this window's, the typed line left alone.
+    #[test]
+    fn the_shared_history_joins_without_touching_the_line_being_typed() {
+        let mut e = Editor::default();
+        e.remember("north", false);
+        assert_eq!(e.last_remembered.as_deref(), Some("north"));
+        e.remember("secret", true);
+        assert_eq!(e.last_remembered, None, "a password is never history");
+        e.remember("", false);
+        assert_eq!(e.last_remembered, None);
+        e.remember("south", false);
+        e.history_prev(1);
+        assert_eq!(e.text, "south");
+        e.push_history("west".into());
+        e.history_prev(1);
+        assert_eq!(e.text, "north", "the walk went on from where it was");
+        e.text = "half typed".into();
+        e.replace_history(vec!["a".into(), "b".into()]);
+        assert_eq!(e.text, "half typed");
+        e.history_prev(1);
+        assert_eq!(e.text, "b", "a walk starts again from the newest");
     }
 
     #[test]

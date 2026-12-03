@@ -404,7 +404,7 @@ async fn reconstruct_connections(app: &mut App, event_tx: &mpsc::Sender<AppEvent
         let seq = app.worlds[world_idx].next_seq;
         app.worlds[world_idx].next_seq += 1;
         app.worlds[world_idx].output_lines.push(OutputLine::new_client(tls_msg.to_string(), seq));
-        if !app.world_watched(world_idx) && !app.worlds[world_idx].is_hidden() {
+        if !app.world_watched(world_idx) && !app.worlds[world_idx].no_activity() {
             if app.worlds[world_idx].unseen_lines == 0 {
                 app.worlds[world_idx].first_unseen_at = Some(std::time::Instant::now());
             }
@@ -960,6 +960,8 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                     AppEvent::TtsLine { .. } => {}
                     AppEvent::UpdateLine { .. } => {}
                     AppEvent::PictureUploaded { .. } => {}
+                    AppEvent::RecallArchiveDone(..) => {}
+                    AppEvent::GrepArchiveDone { .. } => {}
                     AppEvent::ImportResult(client_id, addr, result) => {
                         app.handle_import_result(client_id, addr, result);
                     }

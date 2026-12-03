@@ -3269,20 +3269,8 @@ pub(crate) fn process_cpu_time_secs() -> f64 {
 /// The local host's name, for the `gethostname()` function. Real tf
 /// returns an empty string if the host name isn't available; Clay does the
 /// same on any error or on a platform without a hostname syscall binding.
-#[cfg(unix)]
 fn get_hostname() -> String {
-    let mut buf = [0u8; 256];
-    unsafe {
-        if libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            return String::from_utf8_lossy(&buf[..end]).into_owned();
-        }
-    }
-    String::new()
-}
-#[cfg(not(unix))]
-fn get_hostname() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_default()
+    crate::util::system_host_name()
 }
 
 /// Format a local time for the `ftime()` function, supporting real TF's

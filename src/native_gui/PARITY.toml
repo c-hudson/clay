@@ -290,6 +290,14 @@ feature = "handle PendingReleased"
 note = "local more-mode lets go of its held lines up to through_seq (a count only from an older server); counts afresh"
 
 [[item]]
+id = "msg:InputEntered"
+section = "input"
+phase = 2
+status = "done"
+feature = "handle InputEntered"
+note = "a line entered in another interface or window (the shared input area): above the line being typed and into history (ui input_view.rs input_entered_elsewhere, measured at the next frame via InputState::arriving_sent); this window's own is skipped by its core (input_origin)"
+
+[[item]]
 id = "msg:ShownThrough"
 section = "output"
 phase = 2
@@ -2508,6 +2516,14 @@ feature = "local more-mode: pause at visible-2 lines, queue, release by keys/bad
 note = "ui/more.rs + the server's pending_count; keys, badge, wheel past the bottom"
 
 [[item]]
+id = "ui:output.pause-world"
+section = "output"
+phase = 0
+status = "done"
+feature = "/pause -w <world>: a world More never holds (its held lines let go when it starts) and whose text asks for no Taskbar Alert, from WorldSettingsMsg.activity_paused"
+note = "core World::activity_paused; ui/mod.rs follow_world (arrivals' enabled, release_all), actions.rs pause_output/note_user_scroll; client.rs live_text; app.js worldActivityPaused"
+
+[[item]]
 id = "ui:output.scroll"
 section = "output"
 phase = 2
@@ -2769,7 +2785,7 @@ section = "navigation"
 phase = 2
 status = "done"
 feature = "world cache: keep recent lines per world across restarts (epoch-checked)"
-note = "~/.clay/native-gui-cache/<server>.json: capped at remote_initial_lines, epoch and seq ranges kept; hydrated at the first InitialState like an in-memory buffer, never a resume list"
+note = "~/.clay/native-gui-cache/server-<InitialState.server_id>.json (else the connected name, from an older server; that file is read once and deleted after the first save): capped at remote_initial_lines, epoch and seq ranges kept; hydrated at the first InitialState like an in-memory buffer, never a resume list; files not written for 30 days are swept at start, as app.js sweeps its IndexedDB copy"
 
 [[item]]
 id = "ui:keys.dispatch"
@@ -3444,12 +3460,28 @@ feature = "wire GrepArchive"
 note = "sent only by the command line's clay --grep=host -D (remote_client::run_grep_client); no GUI sends it"
 
 [[item]]
+id = "wire:InputEntered"
+section = "wire"
+phase = 0
+status = "done"
+feature = "wire InputEntered"
+note = "the shared input area (user request 2026-11-30): core client.rs report_input_line sends this window's lines, skips its own coming back (input_origin) and hands the rest to ui input_view.rs input_entered_elsewhere; InitialState's input_sent/input_history arrive as Effect::InputArea (adopt_input_area)"
+
+[[item]]
+id = "wire:GrepLive"
+section = "wire"
+phase = 0
+status = "waived"
+feature = "wire GrepLive"
+note = "sent only by the command line's clay --grep=host (remote_client::run_grep_client), answered with GrepArchiveLines; no GUI sends it"
+
+[[item]]
 id = "wire:GrepArchiveLines"
 section = "wire"
 phase = 0
 status = "waived"
 feature = "wire GrepArchiveLines"
-note = "the answer to the command line's GrepArchive; no GUI asks for it"
+note = "the answer to the command line's GrepArchive and GrepLive; no GUI asks for it"
 
 [[item]]
 id = "wire:PictureUpload"

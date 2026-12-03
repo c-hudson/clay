@@ -66,6 +66,12 @@ pub const SETUP_FIELD_PREFERRED_INTERFACE: FieldId = FieldId(35);
 /// release of any kind, where it otherwise takes the newest stable one. One setting for
 /// the instance (user request 2026-11-23, the label as the user wrote it).
 pub const SETUP_FIELD_UPDATE_NEWEST: FieldId = FieldId(36);
+/// Color Offset (`Settings::color_offset_percent`, src/contrast.rs): text too close to its
+/// background is drawn lighter or darker, 0 (off) to 100. One setting for the instance,
+/// the GUIs' and the web page's too; the console has it since 2026-12-02 (user report:
+/// a dark blue line unreadable in the GUI and the console alike). See
+/// [`add_color_offset_field`].
+pub const SETUP_FIELD_COLOR_OFFSET: FieldId = FieldId(37);
 /// The setting's label, in every interface's General settings (app.js and the native
 /// GUI's Settings are pinned to it by a test).
 pub const UPDATE_NEWEST_LABEL: &str = "/update to newest";
@@ -457,6 +463,13 @@ pub fn add_screen_reader_fields(def: &mut PopupDefinition, screen_reader: bool, 
     let at = def.fields.iter().position(|f| f.id == SETUP_FIELD_TEXT_REVEAL).map_or(def.fields.len(), |i| i + 1);
     def.fields.insert(at, Field::new(SETUP_FIELD_SCREEN_READER, "Screen Reader", FieldKind::toggle(screen_reader)));
     def.fields.insert(at + 1, Field::new(SETUP_FIELD_ANNOUNCE_SCREEN_READER, "MUDs: Screen Reader", FieldKind::toggle(announce)));
+}
+
+/// The Color Offset row (`Settings::color_offset_percent`), after Wrap Space. Added to the
+/// popup `create_setup_popup` built, by both consoles.
+pub fn add_color_offset_field(def: &mut PopupDefinition, percent: u8) {
+    let at = def.fields.iter().position(|f| f.id == SETUP_FIELD_WRAPSPACE).map_or(def.fields.len(), |i| i + 1);
+    def.fields.insert(at, Field::new(SETUP_FIELD_COLOR_OFFSET, "Color Offset", FieldKind::number_range(percent.min(100) as i64, 0, 100)));
 }
 
 /// The Status Line row (`Settings::status_panel`), after ANSI Music. Added to the popup

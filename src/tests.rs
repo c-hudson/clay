@@ -10337,6 +10337,7 @@ third
             pueblo_enabled: Some(false),
             hidden: Some(false),
             hide_input: Some(false),
+            activity_paused: false,
             world_type: "mud_timed_prompt".to_string(),
             prompt_wait_ms: 2500,
             tf_type: String::new(),
@@ -11009,6 +11010,16 @@ third
 
     #[allow(clippy::too_many_arguments)]
     fn call_update_global_settings_clearing(app: &mut App, gui_transparency: f32, color_offset_percent: u8, input_height: u16, font_size: f32, ws_password: &str, clear_input_on_send: Option<bool>, taskbar_alert: Option<bool>) {
+        call_update_global_settings_full(app, gui_transparency, color_offset_percent, input_height, font_size, ws_password, clear_input_on_send, taskbar_alert, Default::default());
+    }
+
+    /// A client's save as `call_update_global_settings` makes it, with these `SettingsAdditions`.
+    fn call_update_global_settings_additions(app: &mut App, color_offset_percent: u8, more: crate::websocket::SettingsAdditions) {
+        call_update_global_settings_full(app, 1.0, color_offset_percent, 3, 14.0, "", None, None, more);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_update_global_settings_full(app: &mut App, gui_transparency: f32, color_offset_percent: u8, input_height: u16, font_size: f32, ws_password: &str, clear_input_on_send: Option<bool>, taskbar_alert: Option<bool>, more: crate::websocket::SettingsAdditions) {
         app.update_global_settings(
             0, true, true, true,
             "unseen".to_string(), false, false, true,
@@ -11020,7 +11031,7 @@ third
             String::new(), String::new(), ws_password.to_string(),
             false, true, false, None,
             "off".to_string(), "off".to_string(), String::new(), false, false, clear_input_on_send, true,
-            "none".to_string(), "app_tablet".to_string(), None, None, None, None, None, taskbar_alert, Default::default(),
+            "none".to_string(), "app_tablet".to_string(), None, None, None, None, None, taskbar_alert, more,
         );
     }
 
@@ -11605,6 +11616,336 @@ third
             NewPopupAction::SetupSaved(settings) => assert_eq!(settings.update_newest, None),
             _ => panic!("S saves the Setup popup"),
         }
+    }
+
+    /// Color Offset in the console (user report 2026-12-02: a dark blue line unreadable in
+    /// the GUI and the console): a `/setup` row after Wrap Space whose Save carries the
+    /// value, and the console's lines drawn by src/contrast.rs - colours only, so a line
+    /// takes the same rows.
+    #[test]
+    fn the_console_has_color_offset() {
+        use crate::popup::definitions::setup::{SETUP_FIELD_COLOR_OFFSET, SETUP_FIELD_WRAPSPACE};
+        let mut app = App::new();
+        app.settings.color_offset_percent = 30;
+        app.open_setup_popup_new();
+        let state = app.popup_manager.current_mut().expect("the Setup popup");
+        let ids: Vec<_> = state.definition.fields.iter().map(|f| f.id).collect();
+        let at = ids.iter().position(|id| *id == SETUP_FIELD_COLOR_OFFSET).expect("the row");
+        assert_eq!(ids[at - 1], SETUP_FIELD_WRAPSPACE);
+        assert_eq!(state.definition.fields[at].label, "Color Offset");
+        assert_eq!(state.get_number(SETUP_FIELD_COLOR_OFFSET), Some(30));
+        if let Some(popup::FieldKind::Number { value, .. }) = state.field_mut(SETUP_FIELD_COLOR_OFFSET).map(|f| &mut f.kind) {
+            *value = 60;
+        }
+        let save = crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('s'), crossterm::event::KeyModifiers::NONE);
+        match handle_new_popup_key(&mut app, save) {
+            NewPopupAction::SetupSaved(settings) => assert_eq!(settings.color_offset, Some(60)),
+            _ => panic!("S saves the Setup popup"),
+        }
+
+        let krin = "\x1b[38;2;0;0;160mKrin says, \"how did he get a non-breaking space in there?\"\x1b[0m";
+        let line = OutputLine::new(krin.to_string(), 0);
+        let now = crate::CachedNow::new();
+        let mut settings = Settings::default();
+        let off = crate::rendering::expand_for_display(&line, false, &settings, &now).unwrap();
+        assert_eq!(off, krin, "off: as the MUD sent it");
+        let rows_off = crate::rendering::display_rows(&line, 40, false, &settings, &now);
+        settings.color_offset_percent = 50;
+        let on = crate::rendering::expand_for_display(&line, false, &settings, &now).unwrap();
+        let want = crate::contrast::adjust([0, 0, 160], [0, 0, 0], 50);
+        assert!(on.contains(&format!("\x1b[38;2;{};{};{}m", want[0], want[1], want[2])), "{on:?}");
+        assert_eq!(crate::rendering::display_rows(&line, 40, false, &settings, &now), rows_off);
+        // The console's own value is what it draws with, the shared one only until it has one.
+        settings.console_color_offset = Some(0);
+        assert_eq!(crate::rendering::expand_for_display(&line, false, &settings, &now).unwrap(), krin);
+        // A change of the shared value reaches a console with none of its own, which repaints.
+        app.needs_output_redraw = false;
+        let mut msg = app.build_global_settings_msg();
+        msg.color_offset_percent = 80;
+        app.apply_global_settings(&msg);
+        assert!(app.settings.console_color_offset() == 80 && app.needs_output_redraw);
+    }
+
+    /// Color Offset is kept per interface (user request 2026-12-02: "the setting can be
+    /// different for the gui, tui, web, android"; screens and terminals draw colours
+    /// differently): each client's own under its interface key, the master console's in
+    /// `console_color_offset`, the shared value for an interface that never chose.
+    #[test]
+    fn color_offset_is_kept_per_interface() {
+        use crate::websocket::{InterfaceChoice, SettingsAdditions};
+        let choice = |key: &str, percent: u8| SettingsAdditions {
+            color_offset_profile: Some(InterfaceChoice { key: key.into(), value: percent.to_string() }),
+            ..Default::default()
+        };
+        let mut app = App::new();
+        app.settings.color_offset_percent = 20;
+        app.needs_output_redraw = false;
+        // Each client sends back the shared value as it was sent, and its own beside it.
+        call_update_global_settings_additions(&mut app, 20, choice("native-linux", 70));
+        call_update_global_settings_additions(&mut app, 20, choice("app-android", 10));
+        call_update_global_settings_additions(&mut app, 20, choice("console-remote", 40));
+        // Not an interface's key: refused (the master console's own is its own field).
+        call_update_global_settings_additions(&mut app, 20, choice("console", 90));
+        call_update_global_settings_additions(&mut app, 20, choice("native-linux-x", 90));
+        let want: std::collections::BTreeMap<String, u8> =
+            [("app-android", 10), ("console-remote", 40), ("native-linux", 70)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(app.settings.color_offset_profiles, want);
+        assert_eq!(app.settings.color_offset_percent, 20);
+        assert!(!app.needs_output_redraw, "another interface's choice doesn't repaint the console");
+        assert_eq!(app.settings.console_color_offset(), 20, "none of its own yet: the shared one");
+
+        // Each client reads its own; one that never chose, the shared value.
+        let msg = app.build_global_settings_msg();
+        assert_eq!(msg.color_offset_for("native-linux"), 70);
+        assert_eq!(msg.color_offset_for("app-android"), 10);
+        assert_eq!(msg.color_offset_for("browser-windows"), 20);
+        assert_eq!(msg.color_offset_profile_update("browser-windows"), None, "nothing of its own to send");
+
+        // The console's own changes no other interface's.
+        app.settings.console_color_offset = Some(55);
+        let msg = app.build_global_settings_msg();
+        assert_eq!((msg.color_offset_for("native-linux"), msg.color_offset_for("browser-windows")), (70, 20));
+        assert_eq!(app.settings.console_color_offset(), 55);
+
+        // An older client edits the shared value: the console, having its own, keeps it.
+        call_update_global_settings_additions(&mut app, 35, SettingsAdditions::default());
+        assert_eq!((app.settings.color_offset_percent, app.settings.console_color_offset()), (35, 55));
+        assert!(!app.needs_output_redraw);
+
+        // An attached SSH console draws with its own, kept by the server under its key.
+        let mut remote = App::new();
+        remote.apply_global_settings(&app.build_global_settings_msg());
+        assert_eq!(remote.settings.console_color_offset(), 40);
+        // A GUI's stepper edits its own, or the shared value on a server before the split.
+        let mut msg = app.build_global_settings_msg();
+        msg.set_color_offset_for("browser-windows", 65);
+        assert_eq!((msg.color_offset_for("browser-windows"), msg.color_offset_percent), (65, 35));
+        msg.color_offset_profiles = None;
+        msg.set_color_offset_for("browser-windows", 15);
+        assert_eq!((msg.color_offset_for("browser-windows"), msg.color_offset_percent), (15, 15));
+    }
+
+    /// The web page draws ░▒▓ with src/shade.rs's patterns (user report 2026-12-02): each
+    /// style.css mask is `shade::tile_url`'s tile at its period, and app.js names the shades
+    /// and keeps the dot size by `shade::dot_px`'s rule.
+    #[test]
+    fn app_js_draws_shades_by_the_same_pattern() {
+        let css = include_str!("web/style.css");
+        for shade in crate::shade::Shade::ALL {
+            let (w, h) = crate::shade::period(shade);
+            let url = crate::shade::tile_url(shade);
+            let rule = format!(
+                ".blk-shade-{} {{\n    -webkit-mask-image: url(\"{url}\");\n    mask-image: url(\"{url}\");\n    -webkit-mask-size: calc(var(--shade-dot, 1px) * {w}) calc(var(--shade-dot, 1px) * {h});\n    mask-size: calc(var(--shade-dot, 1px) * {w}) calc(var(--shade-dot, 1px) * {h});\n}}",
+                shade.name()
+            );
+            assert!(css.contains(&rule), "style.css lacks {rule}: keep it in step with src/shade.rs");
+        }
+        let js = include_str!("web/app.js");
+        for part in [
+            "m['░'] = shade('light');",
+            "m['▒'] = shade('medium');",
+            "m['▓'] = shade('dark');",
+            "<span class=\"blk-shade blk-shade-' + layers.shade",
+            "const dot = (Math.max(1, Math.round(dpr)) / dpr) + 'px';",
+        ] {
+            assert!(js.contains(part), "app.js no longer has {part:?}: keep it in step with src/shade.rs");
+        }
+        assert!(!js.contains("style=\"opacity:' + layers.shade"), "the flat opacity overlay is back");
+    }
+
+    /// The console draws no underline under block, shade or box-drawing art (user report
+    /// 2026-12-02: ANSI art with SGR 4 on its `░░` and `▄▄` columns showed a line along
+    /// every row), as the GUIs don't: `ESC[24m` before such a run, the underline put back as
+    /// it was set after it. Underlined text and spaces keep theirs.
+    #[test]
+    fn the_console_underlines_box_drawing_but_no_block_or_shade_art() {
+        use crate::rendering::no_underline_on_blocks as nu;
+        // The report's column: SGR 4 with 256 colours, shades, then a reset.
+        assert_eq!(nu("\x1b[4m\x1b[38;5;243m\x1b[48;5;247m░░\x1b[0m"), "\x1b[4m\x1b[38;5;243m\x1b[48;5;247m\x1b[24m░░\x1b[0m");
+        // Text after the art gets its underline back.
+        assert_eq!(nu("\x1b[4mab▄▄cd\x1b[0m"), "\x1b[4mab\x1b[24m▄▄\x1b[4mcd\x1b[0m");
+        // As it was set: a double underline stays double.
+        assert_eq!(nu("\x1b[21m▀x"), "\x1b[21m\x1b[24m▀\x1b[21mx");
+        // Box drawing keeps its underline (a brick wall's mortar line between rows, as the
+        // 8bit client draws it); a shade beside it doesn't.
+        assert!(matches!(nu("\x1b[4m\x1b[38;5;242m\x1b[48;5;52m┴┬┴┬\x1b[0m"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(nu("\x1b[4m┴▒┬"), "\x1b[4m┴\x1b[24m▒\x1b[4m┬");
+        // A code of the line's own inside the art that sets the underline again: ours again.
+        assert_eq!(nu("\x1b[4m▄\x1b[4;31m▄x"), "\x1b[4m\x1b[24m▄\x1b[4;31m\x1b[24m▄\x1b[4mx");
+        // A colour change inside the art leaves ours standing.
+        assert_eq!(nu("\x1b[4m▄\x1b[31m▄"), "\x1b[4m\x1b[24m▄\x1b[31m▄\x1b[4m");
+        // Nothing to do: no underline (the 4 of 38;5;4 is a colour), or no art (the captcha's spaces).
+        for s in ["\x1b[38;5;4m░░ x", "\x1b[4;1;33;40m      \x1b[0m", "plain ▄▄", "\x1b[4mtext\x1b[0m"] {
+            assert!(matches!(nu(s), std::borrow::Cow::Borrowed(_)), "{s:?}");
+        }
+        // An OSC 8 link of Clay's own is copied through whole.
+        assert_eq!(nu("\x1b[4m\x1b]8;;http://x/\x07▄\x1b]8;;\x07"), "\x1b[4m\x1b]8;;http://x/\x07\x1b[24m▄\x1b]8;;\x07\x1b[4m");
+        // A stray ESC before a multi-byte character is stepped over, not split.
+        assert_eq!(nu("\x1b[4m\x1bé▄"), "\x1b[4m\x1bé\x1b[24m▄\x1b[4m");
+        // And it is the console's display path, rows unchanged.
+        let line = OutputLine::new("\x1b[4m\x1b[38;5;243m\x1b[48;5;247m░░▄▄\x1b[0m".to_string(), 0);
+        let (settings, now) = (Settings::default(), crate::CachedNow::new());
+        let shown = crate::rendering::expand_for_display(&line, false, &settings, &now).unwrap();
+        assert!(shown.contains("\x1b[24m░░▄▄"), "{shown:?}");
+        assert_eq!(crate::rendering::display_rows(&line, 3, false, &settings, &now), 2);
+    }
+
+    /// An underlined run of spaces on a background is underlined in the web page, as the
+    /// native GUI's cell pass (ui/output.rs) and a terminal draw it (user report 2026-12-02:
+    /// a picture drawn in underlined spaces on black showed nothing), and so is a
+    /// box-drawing cell (a brick wall's mortar line); a block or shade cell never is. A bar
+    /// along the cell's foot, as thick as the native
+    /// `Underline` (a fourteenth of the text size). A text-decoration on a cell draws
+    /// nothing in Firefox (clipped at the row's foot) or Blink (transparent fill).
+    #[test]
+    fn app_js_underlines_a_cell() {
+        let css = include_str!("web/style.css");
+        let rule = css.split(".ansi-underline > .blk-sp::after,\n.ansi-underline > .bx::after {").nth(1).expect("style.css lost the space and box cells' underline");
+        let rule = &rule[..rule.find('}').unwrap()];
+        for part in ["content: '';", "position: absolute;", "left: 0;", "right: 0;", "bottom: 0;", "height: max(1px, calc(1em / 14));", "background-color: currentColor;"] {
+            assert!(rule.contains(part), "the cell underline rule lacks {part:?}");
+        }
+        assert!(!rule.contains("text-decoration"), "a cell's underline is a bar, never a text-decoration");
+        assert!(!css.contains(".ansi-underline > .blk::after"), "block and shade cells are underlined again");
+        let js = include_str!("web/app.js");
+        assert!(js.contains("if (!layers) return '<span class=\"blk blk-sp\" style=\"' + style + '\">' + text + '</span>';"), "cellSpan no longer marks a space cell");
+        let native = include_str!("native_gui/ui/output.rs");
+        assert!(native.contains("if run.underline && matches!(cell, Cell::Space | Cell::Box(_)) {"), "the native GUI's cell pass no longer underlines space and box cells alone");
+        assert!(native.contains("let thickness = (f32::from(m.font_size) / 14.0).max(1.0);"), "the native underline's thickness changed: change style.css's cell bar with it");
+    }
+
+    /// The game's underline is on the row's last pixels in both GUIs, as the 8bit client
+    /// draws it (user report 2026-12-02: ANSI City's underlined `■` windows); a link's stays
+    /// where the font puts it.
+    #[test]
+    fn an_underline_is_on_the_rows_foot_in_both_guis() {
+        let native = include_str!("native_gui/ui/output.rs");
+        for part in [
+            "foot: m.row - thickness - half_leading - m.ascent,",
+            "let foot_thickness = (ul.thickness * scale).round().max(1.0) / scale;",
+            "(snap(top + m.row) - foot_thickness, foot_thickness)",
+            "(baseline + ul.offset, ul.thickness)",
+            "let (y, thickness) = underline_at(run.link, vr.top, baseline);",
+        ] {
+            assert!(native.contains(part), "output.rs no longer has {part:?}");
+        }
+        assert_eq!(native.matches("let (y, thickness) = underline_at(run.link, vr.top, baseline);").count(), 2, "the text and the cells' underlines are drawn in one place");
+        assert!(!native.contains("px(baseline + ul.offset)"), "an underline is drawn at the font's place again");
+        let css = include_str!("web/style.css");
+        let rule = css.split("    #output .ansi-underline, #split-output .ansi-underline {").nth(1).expect("style.css lost the foot underline");
+        let rule = &rule[..rule.find('}').unwrap()];
+        for part in [
+            "--ul-h: max(1px, calc(1em / 14));",
+            "text-decoration: none;",
+            "background-image: linear-gradient(currentColor, currentColor);",
+            "background-position: 0 calc(50% + 0.5lh - var(--ul-h) / 2);",
+            "background-size: 100% var(--ul-h);",
+        ] {
+            assert!(rule.contains(part), "the foot underline rule lacks {part:?}");
+        }
+        for part in [
+            "background-image: linear-gradient(currentColor, currentColor), linear-gradient(var(--bg), var(--bg));",
+            "background-position: 0 calc(50% + 0.5lh - var(--ul-h) / 2), 0 50%;",
+            "background-size: 100% var(--ul-h), 100% 1lh;",
+            "#output .ansi-underline > .blk:not(.blk-sp):not(.bx),",
+        ] {
+            assert!(css.contains(part), "style.css lacks {part:?}");
+        }
+    }
+
+    /// An ANSI background is painted exactly one row tall in both GUIs, as a terminal
+    /// paints it (user report 2026-12-02: over the font's full height it covered the `_`
+    /// of the row above). The web page paints `--bg` as a one-`lh` band.
+    #[test]
+    fn a_background_is_one_row_tall_in_both_guis() {
+        let css = include_str!("web/style.css");
+        for (i, name) in ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"].iter().enumerate() {
+            for (n, prefix) in [(i, ""), (i + 8, "bright-")] {
+                let rule = format!(".ansi-bg-{prefix}{name} {{ --bg: var(--theme-ansi-{n},");
+                assert!(css.contains(&rule), "style.css lacks {rule}");
+            }
+        }
+        assert!(!css.contains(".ansi-bg-black { background-color"), "a background class paints its own colour again");
+        let band = css.split("@supports (height: 1lh) {\n    [class*=\"ansi-bg-\"] {").nth(1).expect("style.css lost the one-row band");
+        let band = &band[..band.find('}').unwrap()];
+        for part in ["background-color: transparent;", "background-image: linear-gradient(var(--bg), var(--bg));", "background-position: 0 50%;", "background-size: 100% 1lh;", "background-repeat: no-repeat;"] {
+            assert!(band.contains(part), "the band rule lacks {part:?}");
+        }
+        assert!(css.contains("    background-color: var(--bg, transparent);"), ".blk no longer paints --bg");
+        let js = include_str!("web/app.js");
+        assert!(js.contains("const bgStyle = effBgStyle ? effBgStyle.replace('background-color:', '--bg:') : '';"));
+        assert!(js.contains("const allClasses = effBgStyle ? effClasses.concat('ansi-bg-rgb') : effClasses;"));
+        let native = include_str!("native_gui/ui/output.rs");
+        assert!(native.contains("window.paint_quad(fill(row_box(left + line.x[s] - x0, line.x[e] - line.x[s], vr.top, m.row), hsla(bg)));"), "the native background left its row");
+    }
+
+    /// A row of the output is the font's own height, ascent plus descent, in both GUIs, as
+    /// a terminal makes its cells (user ruling 2026-12-02: rows one text size tall left
+    /// DejaVu Sans Mono's `_` wholly below its row, under the next row's background).
+    #[test]
+    fn a_row_is_the_fonts_height_in_both_guis() {
+        let native = include_str!("native_gui/ui/output.rs");
+        assert!(native.contains("        row: ascent + descent,\n"), "native metrics_for's row is no longer the font's height");
+        assert!(native.contains("    (ascent + descent).max(1.0)\n"), "native row_height is no longer the font's height");
+        let split = include_str!("native_gui/ui/split.rs");
+        assert!(!split.contains("self.text_size().max(1.0)"), "a split pane measures rows by the text size again");
+        let js = include_str!("web/app.js");
+        assert!(js.contains("ratio = (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent) / size;"), "app.js outputRowRefresh no longer measures the font's height");
+        assert!(js.contains("document.documentElement.style.setProperty('--output-lh', value);"));
+        let css = include_str!("web/style.css");
+        for sel in ["#output, #split-output {", "#output .line, #split-output .line {", "#output .tf-textdiv, #split-output .tf-textdiv {"] {
+            let rule = css.split(sel).nth(1).unwrap_or_else(|| panic!("style.css lost {sel}"));
+            let rule = &rule[..rule.find('}').unwrap()];
+            assert!(rule.contains("line-height: var(--output-lh, 1.0);"), "{sel} no longer takes the measured row");
+        }
+    }
+
+    /// app.js `adjustFgForContrast` is src/contrast.rs `adjust` ported: the same target,
+    /// luminance, direction and search, against the theme's background read once per theme.
+    #[test]
+    fn app_js_adjusts_contrast_by_the_same_rule() {
+        let rust = include_str!("contrast.rs");
+        for part in [
+            "1.0 + 3.5 * percent.min(100) as f64 / 100.0",
+            "if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }",
+            "0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])",
+            "let toward = if ratio(1.0, lb) >= ratio(0.0, lb) { 255.0 } else { 0.0 };",
+            "for _ in 0..12 {",
+        ] {
+            assert!(rust.contains(part), "contrast.rs no longer has {part:?}: change app.js with it");
+        }
+        let js = include_str!("web/app.js");
+        for part in [
+            "const target = 1 + 3.5 * Math.min(offsetPercent, 100) / 100;",
+            "return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);",
+            "return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);",
+            "const toward = contrastRatio(1, lb) >= contrastRatio(0, lb) ? 255 : 0;",
+            "for (let i = 0; i < 12; i++) {",
+            "const lb = contrastLuminance(bgRgb || themeBgForContrast());",
+            "        themeBgKept = null;",
+            // Per interface: its own under fontProfileKey, else the shared one sent back as
+            // it came; saving alone makes no profile.
+            "return Math.min(100, own !== undefined ? own : colorOffsetShared);",
+            "colorOffsetProfiles = settings.color_offset_profiles ? Object.assign({}, settings.color_offset_profiles) : null;",
+            "color_offset_percent: colorOffsetShared,",
+            "color_offset_profile: (colorOffsetProfiles && fontProfileKey in colorOffsetProfiles) ? { key: fontProfileKey, value: String(colorOffsetProfiles[fontProfileKey]) } : null,",
+            "if (fontProfileKey in colorOffsetProfiles || setupColorOffset !== colorOffsetShared) colorOffsetProfiles[fontProfileKey] = setupColorOffset;",
+        ] {
+            assert!(js.contains(part), "app.js no longer has {part:?}: keep adjustFgForContrast and contrast::adjust in step");
+        }
+        assert!(!js.contains("const threshold = Math.floor((150 * offsetPercent) / 100);"), "the old RGB-distance rule is back");
+        // A picture's strokes keep the line's colour (user report 2026-12-02), in every interface.
+        assert!(rust.contains(r"('\u{2500}'..='\u{25FF}').contains(&c)"), "contrast::is_picture_char changed: change app.js with it");
+        for part in [
+            r"const PICTURE_CHAR = /[─-◿]/;",
+            r"const PICTURE_RUN = /([─-◿]+)/;",
+            "if (adjustedFgStyle !== effFgStyle && PICTURE_CHAR.test(rawText)) {",
+            "piece === '' ? '' : span(piece, k % 2 === 1 ? effFgStyle : adjustedFgStyle)).join('');",
+        ] {
+            assert!(js.contains(part), "app.js no longer has {part:?}: Color Offset must leave picture characters alone");
+        }
+        let native = include_str!("native_gui/core/style.rs");
+        assert!(native.contains("if crate::contrast::is_picture_char(c) {\n            run.fg = eff.fg;"), "the native styler adjusts picture characters again");
     }
 
     /// `/update`'s flags, in any order (they were read from the first argument only).
@@ -12260,6 +12601,28 @@ third
         assert_eq!(crate::server_version_detail("", ""), None);
     }
 
+    /// A Clay names itself to its clients by its host name and web port (their world cache
+    /// is keyed by it); a clay_web visitor's Clay names nothing.
+    #[test]
+    fn initial_state_names_the_server() {
+        let mut app = App::new();
+        app.settings.http_port = 9123;
+        let crate::websocket::WsMessage::InitialState { server_id, .. } = app.build_initial_state(0) else { panic!("InitialState") };
+        let host = crate::util::system_host_name().trim().to_lowercase();
+        let host = if host.is_empty() { "clay".to_string() } else { host };
+        assert_eq!(server_id, format!("{host}:9123"));
+        app.web_port_override = Some(9124);
+        let crate::websocket::WsMessage::InitialState { server_id, .. } = app.build_initial_state(0) else { panic!("InitialState") };
+        assert_eq!(server_id, format!("{host}:9124"), "the port it is actually on");
+        app.policy = crate::instance::Policy::visitor();
+        let crate::websocket::WsMessage::InitialState { server_id, .. } = app.build_initial_state(0) else { panic!("InitialState") };
+        assert_eq!(server_id, "");
+        // An older server's InitialState has no id at all, and still parses.
+        let json = serde_json::to_string(&App::new().build_initial_state(0)).unwrap().replacen("\"server_id\":", "\"server_id_gone\":", 1);
+        let crate::websocket::WsMessage::InitialState { server_id, .. } = serde_json::from_str(&json).unwrap() else { panic!("InitialState") };
+        assert_eq!(server_id, "");
+    }
+
     /// An `InitialState` from a server before `server_version_detail` still parses.
     #[test]
     fn initial_state_without_version_detail_parses() {
@@ -12283,10 +12646,15 @@ third
             map: false,
             history_on_demand: false,
             grep_archive: false,
+            grep_live: false,
             resume_session: false,
             shown_through: false,
             info_report: false,
             link_key: 0,
+            server_id: String::new(),
+            input_sync: false,
+            input_sent: Vec::new(),
+            input_history: Vec::new(),
             shell_worlds: true,
             emoji_json: String::new(),
             emoji_categories_json: String::new(),
@@ -14610,6 +14978,168 @@ third
             app.pause_other_interfaces(Some(3)),
             "Paused on: Console, 192.168.1.20, 192.168.1.20"
         );
+    }
+
+    /// `/pause -w [<world>] [on|off]` (user request 2026-11-30) parses apart from the bare
+    /// `/pause`; anything else is the usage line, never the bare `/pause`.
+    #[test]
+    fn pause_w_parses() {
+        let world = |w: &str| Some(w.to_string());
+        assert!(matches!(parse_command("/pause"), Command::Pause));
+        for (line, want_world, want_set) in [
+            ("/pause -w 8bit", world("8bit"), None),
+            ("/pause -w8bit", world("8bit"), None),
+            ("/pause -w", None, None),
+            ("/pause -w 8bit on", world("8bit"), Some(true)),
+            ("/pause -w8bit OFF", world("8bit"), Some(false)),
+            ("/pause -w on", None, Some(true)),
+            ("/pause -w off", None, Some(false)),
+        ] {
+            match parse_command(line) {
+                Command::PauseWorld { world, set } => assert_eq!((world, set), (want_world, want_set), "{line}"),
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+        for line in ["/pause 8bit", "/pause -q", "/pause -w 8bit maybe", "/pause -w 8bit on now"] {
+            assert!(matches!(parse_command(line), Command::PauseUsage), "{line}");
+        }
+    }
+
+    fn two_worlds_for_pause_w() -> App {
+        let mut app = App::new();
+        app.worlds.clear();
+        for name in ["A", "B"] {
+            let mut w = World::new(name);
+            w.showing_splash = false;
+            app.worlds.push(w);
+        }
+        app.current_world_index = 0;
+        app.settings.more_mode_enabled = true;
+        app
+    }
+
+    /// A world under `/pause -w` raises no activity - no unseen count, no first-unseen
+    /// time, no ACTIVITY hook - and More never holds it, while its lines still arrive,
+    /// unviewed (so ▶ still marks them). The same text in a world not paused does both.
+    #[test]
+    fn a_paused_world_raises_no_activity_and_is_never_held() {
+        let text: String = (0..60).map(|i| format!("line {i}\r\n")).collect();
+        for paused in [false, true] {
+            let mut app = two_worlds_for_pause_w();
+            app.tf_engine.execute("/def -hACTIVITY acthook = /set act_fired=1");
+            if paused {
+                assert!(app.set_world_activity_paused(1, Some(true)).unwrap().is_some());
+            }
+            app.process_server_data(1, text.as_bytes(), 24, 80, false);
+            let w = &app.worlds[1];
+            let fired = app.tf_engine.get_var("act_fired").is_some();
+            if paused {
+                assert_eq!(w.unseen_lines, 0, "no unseen count");
+                assert!(w.first_unseen_at.is_none() && w.pending_since.is_none());
+                assert!(w.pending_lines.is_empty() && !w.paused, "never held");
+                assert_eq!(w.output_lines.len(), 60, "every line arrived");
+                assert!(w.output_lines.iter().all(|l| !l.viewed), "unviewed: ▶ still marks them");
+                assert!(!w.has_activity());
+                assert_eq!(app.activity_count(), 0);
+                assert!(!fired, "no ACTIVITY hook");
+            } else {
+                assert!(w.unseen_lines > 0 && w.paused && !w.pending_lines.is_empty(), "the control pages and counts");
+                assert_eq!(app.activity_count(), 1);
+                assert!(fired, "the control fires ACTIVITY");
+            }
+        }
+    }
+
+    /// Turning it on drops the unseen count and lets go of what More holds, everywhere:
+    /// the held lines are released and broadcast with a shown mark, and every client hears
+    /// the flag in the world's settings. Again toggles it off; `on`/`off` set it; an
+    /// unknown world, the Activity world and a shell world are refused.
+    #[test]
+    fn pause_w_turning_on_releases_and_tells_everyone() {
+        let mut app = two_worlds_for_pause_w();
+        let text: String = (0..60).map(|i| format!("line {i}\r\n")).collect();
+        app.process_server_data(1, text.as_bytes(), 24, 80, false);
+        assert!(app.worlds[1].unseen_lines > 0 && !app.worlds[1].pending_lines.is_empty());
+        app.ws_broadcast_log.lock().unwrap().clear();
+
+        let reply = app.pause_world_command(Some("b"), None, 0);
+        assert_eq!(reply, "B is paused: no activity or More. /pause -w B again, or a line typed to it, ends it.");
+        let w = &app.worlds[1];
+        assert!(w.activity_paused && w.unseen_lines == 0 && w.pending_lines.is_empty() && !w.paused);
+        assert_eq!(w.output_lines.len(), 60);
+        let log = app.ws_broadcast_log.lock().unwrap().clone();
+        let settings_at = log.iter().position(|m| matches!(m,
+            WsMessage::WorldSettingsUpdated { world_index: 1, settings, .. } if settings.activity_paused));
+        let released_at = log.iter().position(|m| matches!(m,
+            WsMessage::PendingReleased { world_index: 1, through_seq: Some(_), .. }));
+        assert!(settings_at.is_some() && released_at.is_some(), "{log:?}");
+        assert!(settings_at < released_at, "the flag goes first, so no client holds after the release");
+        assert!(log.iter().any(|m| matches!(m, WsMessage::UnseenUpdate { world_index: 1, count: 0 })));
+        // The release's mark is the newest line: every client lets go of everything.
+        let newest = app.worlds[1].output_lines.last().map(|l| l.seq);
+        assert!(log.iter().any(|m| matches!(m, WsMessage::PendingReleased { world_index: 1, through_seq, .. } if *through_seq == newest)));
+        // With nothing held on the server, a shown mark at the newest line does it (a client
+        // with a smaller window may hold lines the server never did).
+        let mut quiet = two_worlds_for_pause_w();
+        quiet.process_server_data(1, b"one\r\ntwo\r\n", 24, 80, false);
+        let newest = quiet.worlds[1].output_lines.last().map(|l| l.seq).unwrap();
+        quiet.ws_broadcast_log.lock().unwrap().clear();
+        quiet.pause_world_command(Some("B"), None, 0);
+        assert!(quiet.ws_broadcast_log.lock().unwrap().iter().any(|m| matches!(m,
+            WsMessage::ShownThrough { world_index: 1, seq } if *seq == newest)));
+
+        assert_eq!(app.pause_world_command(Some("B"), Some(true), 0), "B is already paused.");
+        assert_eq!(app.pause_world_command(Some("B"), None, 0), "B is no longer paused.");
+        assert!(!app.worlds[1].activity_paused);
+        assert_eq!(app.pause_world_command(Some("B"), Some(false), 0), "B isn't paused.");
+        let reply = app.pause_world_command(None, Some(true), 1);
+        assert!(reply.starts_with("B is paused"), "{reply}");
+        assert!(app.worlds[1].activity_paused, "-w alone is the asker's world");
+        assert_eq!(app.pause_world_command(Some("nowhere"), None, 0), "No world named nowhere.");
+        let mut shell = World::new("sh");
+        shell.settings.world_type = crate::WorldType::Shell;
+        app.worlds.push(shell);
+        assert!(app.pause_world_command(Some("sh"), None, 0).contains("shell world"));
+        app.ensure_activity_world();
+        let act = app.worlds.iter().position(|w| w.is_activity).expect("the Activity world");
+        assert_eq!(app.pause_world_command(None, None, act), "The Activity world can't be paused.");
+    }
+
+    /// A line typed to the paused world ends the pause, through either handler, even when
+    /// it isn't sent (no connection here); a `/command`, a bare Enter and a line sent by
+    /// anything else (`send_to_world`: actions, triggers, `/quote`) don't. `/pause -w`
+    /// itself goes through both handlers.
+    #[tokio::test]
+    async fn pause_w_ends_on_a_typed_line_only() {
+        for handler_b in [false, true] {
+            let mut app = two_worlds_for_pause_w();
+            app.console_tui = !handler_b;
+            let server = WebSocketServer::new("", 0, "*", None, false, BanList::new());
+            let _rx = tts_test_client(&server, 7);
+            app.ws_server = Some(server);
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
+            let typed = |line: &str| WsMessage::SendCommand { world_index: 1, command: line.into() };
+            let mut said = Vec::new();
+            for line in ["/pause -w", "/echo still", "", "   "] {
+                if handler_b {
+                    crate::daemon::handle_daemon_ws_message(&mut app, 7, typed(line), &event_tx).await;
+                } else {
+                    let _ = app.handle_ws_client_msg(7, typed(line), &event_tx);
+                }
+                assert!(app.worlds[1].activity_paused, "B={handler_b}: {line:?} leaves it paused");
+                said.extend(app.worlds[1].output_lines.iter().map(|l| l.text.clone()));
+            }
+            assert!(said.iter().any(|t| t.starts_with("B is paused")), "B={handler_b}: {said:?}");
+            app.send_to_world(1, "+trivia answer".into());
+            assert!(app.worlds[1].activity_paused, "B={handler_b}: a sent line isn't a typed one");
+            if handler_b {
+                crate::daemon::handle_daemon_ws_message(&mut app, 7, typed("look"), &event_tx).await;
+            } else {
+                let _ = app.handle_ws_client_msg(7, typed("look"), &event_tx);
+            }
+            assert!(!app.worlds[1].activity_paused, "B={handler_b}: a typed line ends it");
+            assert!(app.worlds[1].output_lines.iter().any(|l| l.text == "B is no longer paused."), "B={handler_b}");
+        }
     }
 
     /// `ResumeSession` (user report 2026-11-04: a GUI kept its PAUSED badge though it was
@@ -17665,6 +18195,493 @@ third
         app.handle_grep_archive(client_id, 3, None, regex, false);
         let (hits, error) = grep_archive_reply(&mut rx);
         assert!(hits.is_empty() && error.is_some_and(|e| e.contains("Archive Input/Output")));
+    }
+
+    // -- Searching (user request 2026-11-30) ---------------------------------------------
+
+    fn initial_grep_live(app: &App) -> bool {
+        match app.build_initial_state(0) {
+            WsMessage::InitialState { grep_live, .. } => grep_live,
+            _ => panic!("not an InitialState"),
+        }
+    }
+
+    /// The next event `want` takes, within ten seconds.
+    async fn next_event(events: &mut tokio::sync::mpsc::Receiver<AppEvent>, want: impl Fn(&AppEvent) -> bool) -> AppEvent {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await
+                .expect("an event in time").expect("channel open");
+            if want(&event) {
+                return event;
+            }
+        }
+    }
+
+    fn grep_reply_from_gui(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsMessage>) -> (Vec<crate::websocket::GrepArchiveHit>, Option<String>, u64) {
+        let mut hits = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let WsMessage::GrepArchiveLines { lines, done, error, request_id } = msg {
+                hits.extend(lines);
+                if done {
+                    return (hits, error, request_id);
+                }
+            }
+        }
+        panic!("no last GrepArchiveLines");
+    }
+
+    /// `clay --grep=host` against a server that says `grep_live`: the server matches the
+    /// lines the client used to download - each world's live lines from the MUD, gagged ones
+    /// too, none paged in from the archive, not the Activity world's - as `--grep` matches
+    /// (a glob anywhere in the line, any case, without escape codes), each world in order.
+    #[test]
+    fn grep_live_matches_the_lines_the_client_used_to_download() {
+        let mut app = App::new();
+        app.worlds = vec![World::new("Alpha"), World::new("Beta")];
+        let mut push = |w: usize, text: &str, f: &dyn Fn(&mut OutputLine)| {
+            let seq = app.worlds[w].next_seq;
+            app.worlds[w].next_seq += 1;
+            let mut line = OutputLine::new(text.to_string(), seq);
+            f(&mut line);
+            app.worlds[w].output_lines.push(line);
+        };
+        push(0, "a dragon roars", &|_| {});
+        push(0, "\x1b[1;31mthe DRAGON\x1b[0m flees\r", &|_| {});
+        push(0, "a gagged dragon", &|l| l.gagged = true);
+        push(0, "Clay's own dragon line", &|l| l.from_server = false);
+        push(0, "a dragon paged in from the archive", &|l| l.from_archive = true);
+        push(0, "the goblin waves", &|l| l.original = Some("the dragon waves".to_string()));
+        push(1, "dragon in beta", &|_| {});
+        app.worlds.push(World::new("Activity"));
+        app.worlds[2].is_activity = true;
+        app.worlds[2].output_lines.push(OutputLine::new("Alpha a dragon roars".to_string(), 0));
+        let (client_id, mut rx) = phase_c_register_client(&mut app);
+        while rx.try_recv().is_ok() {}
+
+        let regex = crate::remote_client::grep_regex("dragon", false);
+        app.handle_grep_live(client_id, 2, None, regex.clone(), false);
+        let (hits, error) = grep_archive_reply(&mut rx);
+        assert_eq!(error, None);
+        let texts: Vec<(String, String)> = hits.iter().map(|h| (h.world.clone(), h.text.clone())).collect();
+        let pair = |w: &str, t: &str| (w.to_string(), t.to_string());
+        assert_eq!(texts, vec![
+            pair("Alpha", "a dragon roars"),
+            pair("Alpha", "\x1b[1;31mthe DRAGON\x1b[0m flees"),
+            pair("Alpha", "a gagged dragon"),
+            pair("Beta", "dragon in beta"),
+        ], "the MUD's lines, any case, `\\r` gone as on the wire, gagged ones too; each world in order");
+        let ts = app.worlds[0].output_lines[0].timestamp.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        assert_eq!(hits[0].ts_ms, ts);
+
+        // -w (any case) and -o.
+        app.handle_grep_live(client_id, 3, Some("ALPHA".into()), crate::remote_client::grep_regex("*waves", false), true);
+        let (hits, _) = grep_archive_reply(&mut rx);
+        assert_eq!(hits.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), vec!["the dragon waves"], "-o: the MUD's own text");
+        app.handle_grep_live(client_id, 4, Some("alpha".into()), crate::remote_client::grep_regex("*waves", false), false);
+        let (hits, _) = grep_archive_reply(&mut rx);
+        assert_eq!(hits.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), vec!["the goblin waves"]);
+
+        // A line still arriving (a prompt) isn't one, as InitialState leaves it out.
+        let seq = app.worlds[1].next_seq;
+        app.worlds[1].next_seq += 1;
+        app.worlds[1].output_lines.push(OutputLine::new("dragon prompt> ".to_string(), seq));
+        app.worlds[1].partial_line = "dragon prompt> ".to_string();
+        app.handle_grep_live(client_id, 6, Some("beta".into()), regex.clone(), false);
+        let (hits, _) = grep_archive_reply(&mut rx);
+        assert_eq!(hits.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), vec!["dragon in beta"]);
+
+        app.handle_grep_live(client_id, 5, None, "([".to_string(), false);
+        let (hits, error) = grep_archive_reply(&mut rx);
+        assert!(hits.is_empty() && error.is_some_and(|e| e.contains("invalid pattern")));
+    }
+
+    /// Both server handlers take `GrepLive`; a clay_web visitor is told it can't (and its
+    /// InitialState says so).
+    #[tokio::test]
+    async fn both_handlers_take_grep_live_and_a_visitor_is_refused_it() {
+        let msg = || WsMessage::GrepLive { request_id: 9, world: None, regex: "hello".into(), original: false };
+        // Handler A (the console master's).
+        let mut app = App::new();
+        app.worlds = vec![World::new("w")];
+        app.worlds[0].output_lines.push(OutputLine::new("hello there".into(), 0));
+        let (client_id, mut rx) = phase_c_register_client(&mut app);
+        while rx.try_recv().is_ok() {}
+        let (event_tx, _events) = tokio::sync::mpsc::channel::<AppEvent>(10);
+        let _ = app.handle_ws_client_msg(client_id, msg(), &event_tx);
+        let (hits, _) = grep_archive_reply(&mut rx);
+        assert_eq!(hits.len(), 1);
+        assert!(initial_grep_live(&app), "a Clay offers it");
+
+        // Handler B (-D, the GUI masters, --local-server), to the embedded GUI's channel.
+        let mut app = App::new();
+        app.worlds = vec![World::new("w")];
+        app.worlds[0].output_lines.push(OutputLine::new("hello there".into(), 0));
+        let (gui_tx, mut gui_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.gui_tx = Some(gui_tx);
+        crate::daemon::handle_daemon_ws_message(&mut app, 0, msg(), &event_tx).await;
+        let (hits, _, id) = grep_reply_from_gui(&mut gui_rx);
+        assert_eq!((hits.len(), id), (1, 9));
+
+        let visitor = crate::instance::Policy::visitor();
+        assert!(visitor.message_refusal(&msg()).is_some(), "a visitor may not");
+        app.policy = visitor;
+        assert!(!initial_grep_live(&app), "and is not told it may");
+    }
+
+    /// A big answer is paced to the client rather than queued at once: more messages than the
+    /// client's channel holds would be dropped, `done` among them, and `clay --grep` would
+    /// wait for ever.
+    #[tokio::test]
+    async fn a_grep_answer_bigger_than_the_clients_channel_arrives_whole() {
+        let mut app = App::new();
+        app.worlds = vec![World::new("w")];
+        let (client_id, _) = phase_c_register_client(&mut app);
+        // A client channel of 4 messages, so 40 overrun it as 1,040 would the real one.
+        let (small_tx, mut rx) = tokio::sync::mpsc::channel::<crate::websocket::Outbound>(4);
+        app.ws_server.as_ref().unwrap().clients.write().unwrap().get_mut(&client_id).unwrap().tx = small_tx;
+        let hit = |i: i64| crate::websocket::GrepArchiveHit { world: "w".into(), ts_ms: i, text: format!("line {i}") };
+        let n = 40_000;
+        app.send_grep_hits(client_id, 4, Ok((0..n).map(hit).collect()));
+        let mut got = Vec::new();
+        loop {
+            let out = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await
+                .expect("the answer keeps coming").expect("open");
+            if let crate::websocket::Outbound::Message(msg) = out {
+                if let WsMessage::GrepArchiveLines { lines, done, request_id, .. } = *msg {
+                    assert_eq!(request_id, 4);
+                    got.extend(lines.into_iter().map(|h| h.ts_ms));
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(got, (0..n).collect::<Vec<_>>(), "every line, in order, the last message `done`");
+
+        // A small answer goes at once: 2,500 lines in three messages; none is one empty `done`.
+        app.send_grep_hits(client_id, 5, Ok((0..2_500).map(hit).collect()));
+        let mut sizes = Vec::new();
+        while let Ok(crate::websocket::Outbound::Message(msg)) = rx.try_recv() {
+            if let WsMessage::GrepArchiveLines { lines, done, .. } = *msg {
+                sizes.push((lines.len(), done));
+            }
+        }
+        assert_eq!(sizes, vec![(1000, false), (1000, false), (500, true)]);
+        app.send_grep_hits(client_id, 6, Ok(Vec::new()));
+        let (hits, error) = grep_archive_reply(&mut rx);
+        assert!(hits.is_empty() && error.is_none());
+    }
+
+    /// `/recall -D` and `GrepArchive` read the archive off the event loop: nothing is printed
+    /// or sent until the read comes back as an `AppEvent`, which every loop hands to
+    /// `preprocess_event`; a world gone by then drops a /recall's result.
+    #[tokio::test]
+    async fn archive_searches_come_back_as_events() {
+        let name = "RecallOffLoop";
+        let wseqs = seed_history_archive(name, 20, |_| false);
+        let mut app = App::new();
+        app.settings.scrollback_enabled = true;
+        app.settings.more_mode_enabled = false;
+        app.worlds = vec![World::new(name), World::new("Elsewhere")];
+        for (seq, w) in wseqs[15..].iter().enumerate() {
+            let mut l = OutputLine::new(format!("archived {}", 15 + seq), seq as u64);
+            l.archive_seq = Some(*w);
+            app.worlds[0].output_lines.push(l);
+            app.worlds[0].next_seq = seq as u64 + 1;
+        }
+        let (event_tx, mut events) = tokio::sync::mpsc::channel::<AppEvent>(10);
+        app.event_tx = Some(event_tx);
+        let opts = tf::RecallOptions {
+            pattern: Some("archived 1*".to_string()),
+            match_style: tf::RecallMatchStyle::Glob,
+            archive: true,
+            ..tf::RecallOptions::default()
+        };
+        let before = app.worlds[0].output_lines.len();
+        app.emit_recall(&opts, 0, false);
+        assert_eq!(app.worlds[0].output_lines.len(), before, "nothing until the archive is read");
+        let event = next_event(&mut events, |e| matches!(e, AppEvent::RecallArchiveDone(..))).await;
+        assert!(app.preprocess_event(event).is_none(), "consumed for every loop");
+        let printed: Vec<String> = app.worlds[0].output_lines[before..].iter().map(|l| crate::util::strip_ansi_codes(&l.text)).collect();
+        let want: Vec<String> = std::iter::once(1).chain(10..20).map(|i| format!("archived {i}")).collect();
+        assert!(printed.iter().zip(&want).all(|(p, w)| p.ends_with(w.as_str())) && printed.len() == want.len(),
+            "archive 1 and 10-14, then live 15-19, once each: {printed:?}");
+        assert!(app.worlds[0].output_lines[before].archive_sourced && !app.worlds[0].output_lines[before + 10].archive_sourced);
+
+        // The world removed while the archive is read: the result is dropped.
+        app.emit_recall(&opts, 0, false);
+        let event = next_event(&mut events, |e| matches!(e, AppEvent::RecallArchiveDone(..))).await;
+        app.worlds.remove(0);
+        let lines_before = app.worlds[0].output_lines.len();
+        assert!(app.preprocess_event(event).is_none());
+        assert_eq!(app.worlds[0].output_lines.len(), lines_before, "printed nowhere");
+
+        // GrepArchive: the reply is sent when the event is handled.
+        let (client_id, mut rx) = phase_c_register_client(&mut app);
+        while rx.try_recv().is_ok() {}
+        app.handle_grep_archive(client_id, 1, Some(name.into()), crate::remote_client::grep_regex("archived 1", false), false);
+        assert!(rx.try_recv().is_err(), "nothing sent before the read is done");
+        let event = next_event(&mut events, |e| matches!(e, AppEvent::GrepArchiveDone { .. })).await;
+        assert!(app.preprocess_event(event).is_none());
+        let (hits, error) = grep_archive_reply(&mut rx);
+        assert_eq!(error, None);
+        assert_eq!(hits.len(), 11, "archived 1 and 10-19, the world being gone from Clay: searched whole");
+    }
+
+    /// `/recall -D` matches its archive half as it matches the live half (user report
+    /// 2026-12-02: `/recall -D /100 wedge says, "*"` found far fewer lines than
+    /// `*wedge says, "*"`): with F2 off the MUD tag (a MUSH's nospoof `[wedge(#6353)] `) is
+    /// off the line it is matched against, with F2 on it is on, in both halves; and `-v`
+    /// keeps the archive's lines that DON'T match (it kept none: the archive handed back only
+    /// the matches, which -v then dropped).
+    #[test]
+    fn recall_d_matches_the_archive_as_the_live_lines() {
+        let name = "RecallTagged";
+        let archived = [
+            "[wedge(#6353)] wedge says, \"one\"",
+            "[wedge(#6353)] wedge waves.",
+            "\x1b[36m[wedge(#6353)] wedge says, \"two\"\x1b[0m",
+        ];
+        let live = ["[wedge(#6353)] wedge says, \"three\"", "[wedge(#6353)] wedge nods."];
+        let wseqs: Vec<i64> = {
+            let mut sdb = crate::scrollback::ScrollbackDb::open(&clay_config_path("scrollback.db")).expect("open archive");
+            let tx = sdb.sender();
+            let wseqs = archived.iter().chain(&live).enumerate().map(|(i, text)| {
+                let (wid, wseq) = tx.alloc_wseq(&format!("uuid-{name}"), name).expect("alloc");
+                let mut e = crate::scrollback::ArchiveEntry::new(name.into(), 1_000_000 + i as i64, text.to_string(), false);
+                e.wid = Some(wid);
+                e.wseq = Some(wseq);
+                assert!(tx.send(e));
+                wseq
+            }).collect();
+            sdb.flush_and_close();
+            wseqs
+        };
+        let mut app = App::new();
+        app.settings.scrollback_enabled = true;
+        app.worlds = vec![World::new(name)];
+        for (seq, (text, wseq)) in live.iter().zip(&wseqs[archived.len()..]).enumerate() {
+            let mut l = OutputLine::new(text.to_string(), seq as u64);
+            l.archive_seq = Some(*wseq);
+            app.worlds[0].output_lines.push(l);
+        }
+        let recall = |app: &App, pattern: &str, inverse: bool| -> Vec<(String, bool)> {
+            let opts = tf::RecallOptions {
+                pattern: Some(pattern.to_string()),
+                match_style: tf::RecallMatchStyle::Glob,
+                archive: true,
+                inverse_match: inverse,
+                ..tf::RecallOptions::default()
+            };
+            app.recall_matches(&opts, 0).unwrap().into_iter()
+                .map(|(text, from_archive)| (crate::util::strip_ansi_codes(&text), from_archive))
+                .collect()
+        };
+        let says = vec![
+            ("wedge says, \"one\"".to_string(), true),
+            ("wedge says, \"two\"".to_string(), true),
+            ("wedge says, \"three\"".to_string(), false),
+        ];
+        app.show_tags = false;
+        assert_eq!(recall(&app, "wedge says, \"*\"", false), says, "F2 off: the tag is off in both halves");
+        assert_eq!(recall(&app, "*wedge says, \"*\"", false), says);
+        assert_eq!(recall(&app, "wedge says, \"*\"", true), vec![
+            ("wedge waves.".to_string(), true),
+            ("wedge nods.".to_string(), false),
+        ], "-v keeps what doesn't match, from both halves");
+        app.show_tags = true;
+        assert_eq!(recall(&app, "wedge says, \"*\"", false), Vec::new(), "F2 on: the tag is on in both halves");
+        assert_eq!(recall(&app, "*] wedge says, \"*\"", false).len(), 3, "the tag is matched in both halves");
+    }
+
+    /// /recall builds display text only for the lines it shows; line numbers, times and
+    /// `-A/-B` context must come out as they did when it built them for every line.
+    #[test]
+    fn recall_context_numbers_and_times_are_the_shown_lines_own() {
+        let texts = ["a1", "b", "c", "a2", "d", "e", "f", "g", "a3"];
+        let lines: Vec<OutputLine> = texts.iter().enumerate().map(|(i, t)| OutputLine::new(t.to_string(), i as u64)).collect();
+        let opts = tf::RecallOptions {
+            pattern: Some("a*".to_string()),
+            match_style: tf::RecallMatchStyle::Glob,
+            show_line_numbers: true,
+            context_before: 1,
+            context_after: 1,
+            ..tf::RecallOptions::default()
+        };
+        let refs: Vec<&OutputLine> = lines.iter().collect();
+        let out = crate::actions::execute_recall(&opts, &refs, false);
+        assert_eq!(out, vec!["1: a1", "2: b", "3: c", "4: a2", "5: d", "--", "8: g", "9: a3"]);
+        assert_eq!(out, crate::actions::execute_recall(&opts, &lines, false), "owned or borrowed, the same");
+        let opts = tf::RecallOptions { show_timestamps: true, timestamp_format: Some("%H".to_string()), context_before: 0, context_after: 0, inverse_match: true, ..opts };
+        let out = crate::actions::execute_recall(&opts, &lines, false);
+        assert_eq!(out.len(), 6);
+        assert!(out.iter().all(|l| l.contains(": [") && !l.contains(": [] ")), "{out:?}");
+    }
+
+    // -- The shared input area (user request 2026-11-30) ----------------------------------
+
+    /// Clients 1..=n on one server, each with its outbound queue.
+    fn register_clients(app: &mut App, n: u64) -> Vec<tokio::sync::mpsc::Receiver<crate::websocket::Outbound>> {
+        use crate::websocket::{WsClientInfo, WebSocketServer, RemoteClientType};
+        let server = WebSocketServer::new("", 0, "*", None, false, BanList::new());
+        let mut queues = Vec::new();
+        for client_id in 1..=n {
+            let (tx, rx) = tokio::sync::mpsc::channel::<crate::websocket::Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
+            server.clients.write().unwrap().insert(client_id, WsClientInfo {
+                authenticated: true,
+                tx,
+                current_world: None,
+                username: None,
+                received_initial_state: true,
+                client_type: RemoteClientType::Web,
+                viewport_height: 24,
+                ip_address: "127.0.0.1".to_string(),
+                connected_at: std::time::Instant::now(),
+                last_activity: std::time::Instant::now(),
+                paused: false,
+                acked_seq: std::collections::HashMap::new(),
+                audit_prev_acked: std::collections::HashMap::new(),
+                audit_fired_at: std::collections::HashMap::new(),
+                audit_stall_ticks: std::collections::HashMap::new(),
+                push: None,
+                needs_resync: std::collections::HashSet::new(),
+            });
+            queues.push(rx);
+        }
+        app.ws_server = Some(server);
+        queues
+    }
+
+    /// Every `InputEntered` in a client's queue: (origin, kept, history).
+    fn input_lines_sent(rx: &mut tokio::sync::mpsc::Receiver<crate::websocket::Outbound>) -> Vec<(String, String, Option<String>)> {
+        let mut out = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            if let crate::websocket::Outbound::Message(msg) = item {
+                if let WsMessage::InputEntered { origin, kept, history } = *msg {
+                    out.push((origin, kept, history));
+                }
+            }
+        }
+        out
+    }
+
+    fn view_state(world_index: usize, input_sync: bool) -> WsMessage {
+        WsMessage::UpdateViewState { world_index, visible_lines: 20, visible_columns: Some(80), splits: true, links: true, input_sync }
+    }
+
+    /// A line entered in one interface is kept by the main instance - its lines and the
+    /// history every interface recalls from - and sent to every client that takes it, the
+    /// sender too (its other windows; each skips its own origin), never to one that doesn't.
+    /// A line entered at a password prompt is an empty row and no history, whatever the
+    /// sender said. Both server handlers.
+    #[tokio::test]
+    async fn a_line_entered_in_one_interface_reaches_every_other() {
+        for handler_b in [false, true] {
+            let mut app = App::new();
+            app.worlds = vec![World::new("mud")];
+            app.settings.clear_input_on_send = false;
+            let mut queues = register_clients(&mut app, 3);
+            let (event_tx, _events) = tokio::sync::mpsc::channel::<AppEvent>(10);
+            let deliver = |app: &mut App, client_id: u64, msg: WsMessage| {
+                if handler_b {
+                    futures::executor::block_on(crate::daemon::handle_daemon_ws_message(app, client_id, msg, &event_tx));
+                } else {
+                    let _ = app.handle_ws_client_msg(client_id, msg, &event_tx);
+                }
+            };
+            // Clients 1 and 2 take the shared input area; 3 is older.
+            deliver(&mut app, 1, view_state(0, true));
+            deliver(&mut app, 2, view_state(0, true));
+            deliver(&mut app, 3, view_state(0, false));
+            for q in queues.iter_mut() {
+                while q.try_recv().is_ok() {}
+            }
+            let line = |origin: &str, kept: &str, history: Option<&str>| WsMessage::InputEntered {
+                origin: origin.into(), kept: kept.into(), history: history.map(str::to_string),
+            };
+            deliver(&mut app, 1, line("web-a", "north", Some("north")));
+            let want = vec![("web-a".to_string(), "north".to_string(), Some("north".to_string()))];
+            assert_eq!(input_lines_sent(&mut queues[0]), want, "the sender too (handler B: {handler_b})");
+            assert_eq!(input_lines_sent(&mut queues[1]), want);
+            assert!(input_lines_sent(&mut queues[2]).is_empty(), "never to a client that doesn't take it");
+            assert_eq!(app.input_log.iter().collect::<Vec<_>>(), ["north"]);
+            assert_eq!(app.input.history, ["north"]);
+
+            // At a password prompt: an empty row, no history, whatever the client said.
+            app.worlds[0].protocol.echo_masked = true;
+            deliver(&mut app, 2, line("native-b", "hunter2", Some("hunter2")));
+            assert_eq!(input_lines_sent(&mut queues[0]), vec![("native-b".to_string(), String::new(), None)]);
+            assert_eq!(app.input.history, ["north"], "a password is never history");
+            assert_eq!(app.input_log.back().map(String::as_str), Some(""));
+            app.worlds[0].protocol.echo_masked = false;
+
+            // The record a client is sent at its next InitialState.
+            for i in 0..20 {
+                deliver(&mut app, 1, line("web-a", &format!("say {i}"), Some(&format!("say {i}"))));
+            }
+            match app.build_initial_state(0) {
+                WsMessage::InitialState { input_sync, input_sent, input_history, .. } => {
+                    assert!(input_sync);
+                    assert_eq!(input_sent.len(), crate::INPUT_LOG_MAX, "the last lines, as many as the tallest input area");
+                    assert_eq!(input_sent.last().map(String::as_str), Some("say 19"));
+                    assert_eq!(input_history.len(), 21);
+                    assert_eq!(input_history.first().map(String::as_str), Some("north"));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// The console master shows a client's line above its own typed line (which it leaves
+    /// alone), and shares its own Enter once that turn's `^old^new` has settled history.
+    #[test]
+    fn the_console_master_shows_and_shares_lines_entered() {
+        let mut app = App::new();
+        app.worlds = vec![World::new("mud")];
+        app.settings.clear_input_on_send = false;
+        app.console_tui = true;
+        let mut queues = register_clients(&mut app, 1);
+        app.note_client_input_sync(1, true);
+        app.input.buffer = "half typed".to_string();
+        app.input.cursor_position = 4;
+        app.record_input_line(Some(1), "web-a".into(), "look".into(), Some("look".into()));
+        assert_eq!(app.input.sent.back().map(|e| e.text.as_str()), Some("look"));
+        assert_eq!((app.input.buffer.as_str(), app.input.cursor_position), ("half typed", 4), "the typed line is left alone");
+        let _ = input_lines_sent(&mut queues[0]);
+
+        // The console's own Enter: `^oo^ooo` resolves against history, and the resolved
+        // line is what every interface's history gets.
+        app.input.buffer = "^oo^ooo".to_string();
+        let taken = app.take_input_line(true);
+        assert_eq!(app.input.substitute_history(&taken), crate::input::HistorySub::Substituted("loook".into()));
+        app.flush_input_share();
+        assert_eq!(input_lines_sent(&mut queues[0]), vec![(crate::CONSOLE_INPUT_ORIGIN.to_string(), "^oo^ooo".to_string(), Some("loook".to_string()))]);
+        app.flush_input_share();
+        assert!(input_lines_sent(&mut queues[0]).is_empty(), "once");
+
+        // A failed one: kept on screen, nothing in history.
+        app.input.buffer = "^zz^y".to_string();
+        let taken = app.take_input_line(true);
+        assert_eq!(app.input.substitute_history(&taken), crate::input::HistorySub::NoMatch);
+        app.flush_input_share();
+        assert_eq!(input_lines_sent(&mut queues[0]), vec![(crate::CONSOLE_INPUT_ORIGIN.to_string(), "^zz^y".to_string(), None)]);
+    }
+
+    /// A clay_web visitor's page has its own input area: not offered, and refused.
+    #[test]
+    fn a_visitor_has_no_shared_input_area() {
+        let mut app = App::new();
+        app.worlds = vec![World::new("mud")];
+        app.policy = crate::instance::Policy::visitor();
+        app.input.history = vec!["secret".into()];
+        match app.build_initial_state(0) {
+            WsMessage::InitialState { input_sync, input_sent, input_history, .. } => {
+                assert!(!input_sync && input_sent.is_empty() && input_history.is_empty());
+            }
+            _ => unreachable!(),
+        }
+        let msg = WsMessage::InputEntered { origin: "x".into(), kept: String::new(), history: None };
+        assert!(app.policy.message_refusal(&msg).is_some());
     }
 
     #[test]
@@ -23715,11 +24732,25 @@ third
     fn test_client_connect_sends_auto_login_once() {
         // connect_daemon_world no longer sends the login for a client connect;
         // handle_connection_success does, exactly once.
+        // Pueblo off (the default): the login goes out at once.
         let mut app = client_connect_app(Encoding::Utf8);
+        assert!(!app.worlds[0].settings.pueblo_enabled, "Pueblo is off by default");
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
         app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
-        // Held a moment for a Pueblo banner; the wait is over.
+        match rx.try_recv() {
+            Ok(WriteCommand::Text(t)) => assert_eq!(t, "connect bob pw"),
+            other => panic!("expected the auto-login, got {:?}", other.map(|_| ())),
+        }
+        app.finish_due_fansi_logins(std::time::Instant::now() + crate::pueblo::LOGIN_HOLD_MAX);
+        assert!(rx.try_recv().is_err(), "sent once");
+
+        // Pueblo on: held a moment for a Pueblo banner; the wait is over.
+        let mut app = client_connect_app(Encoding::Utf8);
+        app.worlds[0].settings.pueblo_enabled = true;
+        let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
+        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+            Ok((tx, None, false, None, None)));
         assert!(rx.try_recv().is_err(), "the login waits for the game's first words");
         app.finish_due_fansi_logins(std::time::Instant::now() + crate::pueblo::LOGIN_HOLD_MAX);
         match rx.try_recv() {
@@ -24516,7 +25547,7 @@ fn the_webview_page_asks_its_host_for_the_taskbar_and_notifications() {
     let js = include_str!("web/app.js");
     assert!(js.contains("if (!window.WEBVIEW_MODE || popupWindowMode || grepMode || noteMode) return;"));
     assert!(js.contains("const liveText = isFromServer && !isGapFill && !world.is_activity && !isHiddenWorld(world);"), "a hidden shell world raises no alert");
-    assert!(js.contains("if (liveText && !msg.gagged && msg.data) noteTaskbarAlert();"), "live, shown text only");
+    assert!(js.contains("if (liveText && !msg.gagged && msg.data && !worldActivityPaused(world)) noteTaskbarAlert();"), "live, shown text only, never a world under /pause -w");
     assert!(js.contains("if (!taskbarAlert || taskbarAlertSent || document.hasFocus()) return;"));
     assert!(js.contains("desktopHostSend('badge:' + serverActivityCount);"));
     assert!(js.contains("desktopHostSend('notify:' + JSON.stringify({ title: msg.title || 'Clay', message: msg.message || '' }));"));
@@ -25524,8 +26555,9 @@ fn the_archive_keeps_the_original() {
         drop(sdb);
     }
     let query = |pattern: &str, original: bool| crate::scrollback::query(&db_path, &crate::scrollback::ArchiveQuery {
+        regex: None,
         world: Some("test"), pattern, kind: crate::scrollback::PatternKind::Glob, before_wseq: None,
-        since_ms: None, until_ms: None, limit: 10, newest_first: true, original,
+        since_ms: None, until_ms: None, limit: 10, newest_first: true, original, strip_tag: false, inverse: false,
     });
     let mut hits = Vec::new();
     for _ in 0..100 {
@@ -26051,6 +27083,38 @@ fn app_js_leaves_a_hidden_shell_world_out_like_the_server() {
     assert!(include_str!("web/index.html").contains("<div id=\"world-edit-hide-toggle\" class=\"toggle\"></div>"));
 }
 
+/// `/pause -w` in the web page (user request 2026-11-30): it reads the flag from the
+/// world's settings as the server sends it (`WorldSettingsMsg::activity_paused`), never
+/// pages or pauses such a world, lets go of what it holds when the flag comes on, and
+/// counts no activity or Taskbar Alert for it - the server's `World::pages` and
+/// `World::no_activity`, ported.
+#[test]
+fn app_js_pauses_a_worlds_activity_like_the_server() {
+    let js = include_str!("web/app.js");
+    for part in [
+        "return !!(w && w.settings && w.settings.activity_paused === true);",
+        "const pages = moreModeEnabled && !(heldWorld && (heldWorld.is_activity || worldActivityPaused(heldWorld)));",
+        "if (!wasPaused && worldActivityPaused(w)) releasePausedWorldHolds(msg.world_index);",
+        "if (m.held.length > 0) showHeldLines(worldIndex, m.held.length, false);",
+        "if (worldActivityPaused(w)) return false;",
+        "if (liveText && !msg.gagged && msg.data && !worldActivityPaused(world)) noteTaskbarAlert();",
+        "if (moreModeEnabled && !worldActivityPaused(worlds[currentWorldIndex]) && !moreNow().paused && !followBottom && !isAtBottom()) {",
+        "if (!worldActivityPaused(worlds[currentWorldIndex])) moreNow().paused = true;",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    assert_eq!(js.matches("> (worlds[msg.world_index].pending_count || 0) && !worldActivityPaused(worlds[msg.world_index])) noteTaskbarAlert();").count(), 2);
+    let msg = serde_json::to_value(crate::websocket::WorldSettingsMsg {
+        activity_paused: true,
+        ..serde_json::from_value(serde_json::json!({
+            "hostname": "", "port": "", "user": "", "password": "", "use_ssl": false, "log_enabled": false,
+            "encoding": "utf8", "auto_connect_type": "Connect", "keep_alive_type": "NOP", "keep_alive_cmd": "",
+            "gmcp_packages": "", "has_password": false, "auto_reconnect_secs": "0", "has_notes": false,
+        })).expect("a settings message")
+    }).expect("serializes");
+    assert_eq!(msg["activity_paused"], serde_json::json!(true), "the name app.js reads");
+}
+
 /// Hide Input (user request 2026-11-27): a live shell world with it on takes every row of
 /// the console - no status bar, no input - and gives them back with the switch off, for
 /// another world on screen, while split, and when its shell exits (so /connect can be
@@ -26462,4 +27526,111 @@ fn app_js_keeps_more_in_step_by_position() {
     ] {
         assert!(js.contains(part), "app.js no longer has {part:?}");
     }
+}
+
+/// Search speed in memory (user request 2026-11-30): `/recall`, F4 and F5 over a world
+/// of a million lines. Run with `cargo test --release -- --ignored --nocapture
+/// bench_search`; compare runs made back to back.
+#[test]
+#[ignore]
+fn bench_search_in_memory() {
+    use crate::util::bench_text::{line, median_ms};
+    const N: usize = 1_000_000;
+    let mut app = App::new();
+    app.worlds.clear();
+    let mut world = World::new("bench");
+    for i in 0..N {
+        let seq = world.next_seq;
+        world.next_seq += 1;
+        world.output_lines.push(OutputLine::new(line(i as u64), seq));
+    }
+    app.worlds.push(world);
+    app.current_world_index = 0;
+
+    let recall = |app: &App, name: &str, opts: tf::RecallOptions| {
+        let (ms, n) = median_ms(|| app.recall_matches(&opts, 0).map(|m| m.len()).unwrap_or(0));
+        eprintln!("bench_search {name:<28} {ms:>9.1} ms  ({n} lines)");
+    };
+    let glob = |p: &str| tf::RecallOptions {
+        range: tf::RecallRange::All,
+        pattern: Some(p.to_string()),
+        match_style: tf::RecallMatchStyle::Glob,
+        ..tf::RecallOptions::default()
+    };
+    recall(&app, "/recall *dragon*", glob("*dragon*"));
+    recall(&app, "/recall *the*", glob("*the*"));
+    recall(&app, "/recall 10", tf::RecallOptions { range: tf::RecallRange::Last(10), ..tf::RecallOptions::default() });
+    recall(&app, "/recall -t -A2 *dragon*", tf::RecallOptions {
+        show_timestamps: true,
+        context_after: 2,
+        ..glob("*dragon*")
+    });
+    recall(&app, "/recall -mregexp dragon", tf::RecallOptions {
+        match_style: tf::RecallMatchStyle::Regexp,
+        ..glob("dragon")
+    });
+
+    // F4 and F5 as a keystroke runs them (until 2026-11-30 each cloned the buffer first).
+    app.filter_popup.filter_text = "*dragon*".to_string();
+    app.filter_popup.style = tf::TfMatchMode::Glob;
+    let (ms, n) = median_ms(|| {
+        app.refresh_filter();
+        app.filter_popup.filtered_indices.len()
+    });
+    eprintln!("bench_search {:<28} {ms:>9.1} ms  ({n} lines)", "F4 *dragon* (a keystroke)");
+    app.filter_popup.filter_text = "dragon".to_string();
+    app.filter_popup.style = tf::TfMatchMode::Simple;
+    let (ms, n) = median_ms(|| {
+        app.refresh_filter();
+        app.filter_popup.filtered_indices.len()
+    });
+    eprintln!("bench_search {:<28} {ms:>9.1} ms  ({n} lines)", "/limit -msimple dragon");
+    app.search_popup.search_text = "dragon".to_string();
+    app.show_tags = false;
+    let (ms, n) = median_ms(|| {
+        app.refresh_search();
+        app.search_popup.match_indices.len()
+    });
+    eprintln!("bench_search {:<28} {ms:>9.1} ms  ({n} lines)", "F5 dragon (a keystroke)");
+
+    let lines = &app.worlds[0].output_lines;
+    let (ms, n) = median_ms(|| lines.iter().map(|l| crate::util::strip_ansi_codes(&l.text).len()).sum::<usize>());
+    eprintln!("bench_search {:<28} {ms:>9.1} ms  ({n} bytes)", "strip_ansi_codes x1M");
+}
+
+/// F4 and F5 call `matchesFilter` for every line; its test is built once per pattern
+/// (user request 2026-11-30: it built a RegExp, or lower-cased the pattern, per line).
+#[test]
+fn app_js_builds_the_filter_test_once_per_pattern() {
+    let js = include_str!("web/app.js");
+    let body = &js[js.find("function matchesFilter(text, pattern) {").expect("matchesFilter")..];
+    let body = &body[..body.find("\n    }").expect("its end")];
+    assert!(body.contains("filterTesterOf(pattern)(text)"), "matchesFilter goes through the cached test: {body}");
+    assert!(!body.contains("filterWildcardToRegex"), "and compiles nothing itself");
+    assert!(js.contains("if (pattern !== filterTesterPattern) {"), "the test is rebuilt only for a new pattern");
+}
+
+/// The shared input area in the web page and the Android app (user request 2026-11-30):
+/// the page says it takes the lines (`UpdateViewState.input_sync`), reports each line it
+/// enters only to a server that keeps one, skips its own coming back, and takes the
+/// server's record at each InitialState without touching the line being typed.
+#[test]
+fn app_js_shares_its_input_area_through_the_server() {
+    let js = include_str!("web/app.js");
+    let body = |name: &str| {
+        let at = js.find(&format!("function {name}(")).unwrap_or_else(|| panic!("{name}"));
+        let rest = &js[at..];
+        &rest[..rest.find("\n    }\n").expect("its end")]
+    };
+    assert!(js.contains("links: true,\n                // And takes the shared input area's lines (InputEntered).\n                input_sync: true"));
+    let report = body("reportInputLine");
+    assert!(report.contains("if (!serverInputSync || WEB_FRONT) return;") && report.contains("type: 'InputEntered', origin: inputOrigin"));
+    assert!(body("inputEnteredElsewhere").contains("if (msg.origin === inputOrigin) return;"));
+    let adopt = body("adoptInputArea");
+    assert!(adopt.contains("serverInputSync = !!msg.input_sync && !WEB_FRONT;") && adopt.contains("commandHistory = (msg.input_history || []).slice(-1000);"));
+    assert!(!adopt.contains("elements.input.value"), "the line being typed is left alone");
+    assert!(body("sendCommand").contains("reportInputLine(line.text, historyPushes !== pushes ? lastPushed : null);"));
+    assert!(js.contains("case 'InputEntered':\n                // A line entered in another interface"));
+    assert!(js.contains("adoptInputArea(msg);"));
+    assert_eq!(js.matches("commandHistory.push(").count(), 1, "every history push goes through pushHistory");
 }

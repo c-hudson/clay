@@ -13,7 +13,7 @@ paths:
 
 Design record for Pueblo support (user request 2026-11-25, "impliment pueblo"), with that day's rulings. Claude Code loads this file when one of the paths above is read or edited; CLAUDE.md keeps the one-sentence rule. User docs: `docs/markdown/14-telnet.md` "Pueblo", `05-commands.md` "/links".
 
-**The rulings (2026-11-25).** Console: "Keyboard link mode" (a key and `/links` highlight the links on screen, Tab/arrows move, Enter sends, Esc leaves; the console still does not take the mouse). Pictures: "pictures are shown inline in the gui / web interface. The console just has a link that can be clicked on." Default: on, with a per-world switch in every world editor. By the all-interfaces rule, link mode and `/links` are in every interface, and the GUIs also click and tap.
+**The rulings (2026-11-25).** Console: "Keyboard link mode" (a key and `/links` highlight the links on screen, Tab/arrows move, Enter sends, Esc leaves; the console still does not take the mouse). Pictures: "pictures are shown inline in the gui / web interface. The console just has a link that can be clicked on." Default: on, with a per-world switch in every world editor (default off since 2026-12-02: the next section). By the all-interfaces rule, link mode and `/links` are in every interface, and the GUIs also click and tap.
 
 ## What the servers do (read from their source, 2026-11-25)
 
@@ -93,7 +93,7 @@ Each interface's own, as `/split` is: `Command::Links`, app.js `INTERNAL_COMMAND
 
 ## The per-world switch
 
-`WorldSettings::pueblo_enabled`, default on; settings.dat `pueblo_enabled=false` only when off; **`Option<bool>` on the wire** in `UpdateWorldSettings` and `WorldSettingsMsg` (`None` = unchanged), never `mcp_enabled`'s plain bool with a default of true, which an older client's Save would switch back on. The console editor's field is `WORLD_FIELD_PUEBLO` (MUD worlds). `/info` has a Pueblo row (`info::pueblo_row`). clay_web fixes it off (`WebDat::apply`, pinned).
+`WorldSettings::pueblo_enabled`, **default off** (user request 2026-12-02: off for a new world and for every world created before the switch, the row moved beside Use SSL in every editor; it was on), so settings.dat writes `pueblo_enabled=true` only when on and a world without the line - from before Pueblo, or one 1.8.2 saved while it was on by default - loads off; a missing `WorldSettingsMsg.pueblo_enabled` (a server before Pueblo, which answers no banner) reads off too. **`Option<bool>` on the wire** in `UpdateWorldSettings` and `WorldSettingsMsg` (`None` = unchanged), never `mcp_enabled`'s plain bool with a default of true, which an older client's Save would switch back on. The console editor's field is `WORLD_FIELD_PUEBLO` (MUD worlds). `/info` has a Pueblo row (`info::pueblo_row`). clay_web fixes it off (`WebDat::apply`, pinned).
 
 ## Pictures in the GUIs
 

@@ -1521,6 +1521,14 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             let msg = app.pause_other_interfaces(None);
             app.add_output(&msg);
         }
+        Command::PauseWorld { world, set } => {
+            let current = app.current_world_index;
+            let msg = app.pause_world_command(world.as_deref(), set, current);
+            app.add_output(&msg);
+        }
+        Command::PauseUsage => {
+            app.add_output(crate::PAUSE_USAGE);
+        }
         Command::BanList => {
             // Show current banned hosts. Format matches the WS/daemon copies
             // (main.rs, daemon.rs) exactly, including the Type column this
@@ -1846,8 +1854,7 @@ fn open_limit(app: &mut App, pattern: String, invert: bool, attrs_only: bool, st
     app.filter_popup.filter_text = pattern;
     app.filter_popup.cursor = app.filter_popup.filter_text.len();
     app.filter_popup.visible = true;
-    let output_lines = app.current_world().output_lines.clone();
-    app.filter_popup.update_filter(&output_lines);
+    app.refresh_filter();
     app.needs_output_redraw = true;
 }
 

@@ -208,6 +208,10 @@ async fn handle_daemon_client_message(
     }
     // A line the client typed that TF takes first, as at the console (App::client_line_for_tf).
     if let WsMessage::SendCommand { world_index, ref command } = msg {
+        // Text typed to a world under `/pause -w` ends the pause (before any SEND hook).
+        if app.client_line_ends_pause(world_index, command) {
+            app.typed_line_for(world_index, true);
+        }
         if let Some(line) = app.client_line_for_tf(world_index, command) {
             app.auto_resume_if_user_action(client_id, &msg);
             app.tf_echo_line(world_index, "kecho", "kprefix", command);
@@ -513,6 +517,13 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 Command::Pause => {
                     let msg = app.pause_other_interfaces(Some(client_id));
                     app.emit_client_text(world_index, &msg, true);
+                }
+                Command::PauseWorld { world, set } => {
+                    let msg = app.pause_world_command(world.as_deref(), set, world_index);
+                    app.emit_client_text(world_index, &msg, true);
+                }
+                Command::PauseUsage => {
+                    app.emit_client_text(world_index, crate::PAUSE_USAGE, true);
                 }
                 Command::BanList => app.ws_ban_list(client_id, world_index),
                 Command::Unban { host } => app.ws_unban(client_id, world_index, host),
@@ -863,7 +874,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 app.shell_mouse(world_index, &kind, button, col, row, ctrl, alt, shift);
             }
         }
-        WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest } => {
+        WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile } => {
             app.update_global_settings(
                 client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                 world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -874,7 +885,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                 zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                 log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                crate::websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest },
+                crate::websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile },
             );
         }
         WsMessage::ToggleWorldGmcp { world_index } => app.toggle_world_gmcp(world_index),
@@ -1157,9 +1168,10 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::Ping => {
             app.ws_send_to_client(client_id, WsMessage::Pong);
         }
-        WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits, links } => {
+        WsMessage::UpdateViewState { world_index, visible_lines, visible_columns, splits, links, input_sync } => {
             app.note_client_splits(client_id, splits);
             app.note_client_links(client_id, links);
+            app.note_client_input_sync(client_id, input_sync);
             // Track client's view state for more-mode threshold calculation
             if world_index < app.worlds.len() {
                 let dimensions = app.ws_client_worlds.get(&client_id).and_then(|s| s.dimensions);
@@ -1252,6 +1264,12 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         }
         WsMessage::GrepArchive { request_id, world, regex, original } => {
             app.handle_grep_archive(client_id, request_id, world, regex, original);
+        }
+        WsMessage::GrepLive { request_id, world, regex, original } => {
+            app.handle_grep_live(client_id, request_id, world, regex, original);
+        }
+        WsMessage::InputEntered { origin, kept, history } => {
+            app.record_input_line(Some(client_id), origin, kept, history);
         }
         WsMessage::RequestWorldState { world_index } => {
             app.handle_request_world_state(client_id, world_index);

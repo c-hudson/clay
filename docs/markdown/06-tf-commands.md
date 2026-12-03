@@ -96,12 +96,21 @@ second; `-<time>` to change it, `-0` for all at once), or one per prompt with
 runs beside Clay, its lines quoted as it prints them, so a long one (a build) holds
 nothing up, and `/kill` stops the command too; with `-S`, Clay waits for it, as TF does.
 
+`-i` (Clay's own) gives a background `!command` the world's lines on its standard input:
+every complete line the world (`-w`, else the current one) receives from the MUD, one
+per line, as the MUD sent it - before any trigger gags or rewrites it - with escape
+codes removed unless `-A`. A program can then read the game and answer it, its lines
+sent like any quote's; the MUD's text never becomes part of a command line. A program
+that stops reading loses lines rather than slowing Clay down; when the quote ends
+(`/kill`, a `/reload`) its input closes.
+
 ```
 /quote -S '"/tmp/lines.txt"        Send each line of the file, now
 /quote say '"/tmp/lines.txt"       Run "say <line>" for each line, one a second
 /quote think `"/version"           Send "think <the /version text>"
 /quote -S -decho !ls -la           Show the output of a shell command
 /quote -P /send `/echo n%;/echo w   Send "n", then "w" at the next prompt
+/quote -0 -i -wmud !~/bin/bot       ~/bin/bot reads mud's lines; what it prints is sent
 ```
 
 ## Processes

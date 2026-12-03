@@ -96,6 +96,25 @@ pub fn is_loopback_host(host: &str) -> bool {
     h.parse::<std::net::IpAddr>().map(|ip| crate::websocket::is_loopback_ip(&ip)).unwrap_or(false)
 }
 
+/// This machine's host name as the system reports it, empty when there is none (TF's
+/// `gethostname()`, and `App::server_id`).
+#[cfg(unix)]
+pub fn system_host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is ours and its length is passed; gethostname writes at most that.
+    unsafe {
+        if libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+    }
+    String::new()
+}
+#[cfg(not(unix))]
+pub fn system_host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
 /// This running program's id, the same all its life and for each of its windows
 /// (`AuthRequest.instance_id`): what tells two GUIs on one machine apart, which share
 /// their `client_uid`.
@@ -211,32 +230,74 @@ pub fn get_binary_name() -> String {
         .unwrap_or_else(|| "client".to_string())
 }
 
-/// Strip ANSI escape codes from a string
+/// Strip ANSI escape codes from a string: ESC and the character after it, or ESC `[` up to
+/// and including the first alphabetic character or `~` (a run of ESCs is one ESC; the end
+/// of the text ends a sequence). Every per-line search goes through `strip_ansi_reuse`
+/// instead, which doesn't allocate for a line with no escape code.
 pub fn strip_ansi_codes(s: &str) -> String {
-    let mut result = String::new();
-    let mut in_escape = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            in_escape = true;
-            continue;
-        }
-        if in_escape {
-            if c == '[' {
-                // CSI sequence - skip until terminator
-                while let Some(&next) = chars.peek() {
-                    chars.next();
-                    if next.is_alphabetic() || next == '~' {
-                        break;
+    let mut out = String::with_capacity(s.len());
+    push_ansi_stripped(s, &mut out);
+    out
+}
+
+/// `strip_ansi_codes` for a loop over many lines: `s` itself when it holds no escape code,
+/// else `buf` (cleared first) filled with the stripped text. A search over a million lines
+/// then allocates nothing per line.
+pub fn strip_ansi_reuse<'a>(s: &'a str, buf: &'a mut String) -> &'a str {
+    if !s.contains('\x1b') {
+        return s;
+    }
+    buf.clear();
+    push_ansi_stripped(s, buf);
+    buf
+}
+
+/// Appends `s` without its escape codes, copying the runs between them whole. Recognises a
+/// sequence exactly as the char-by-char version did (kept as the test oracle).
+fn push_ansi_stripped(s: &str, out: &mut String) {
+    let mut rest = s;
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&rest[..at]);
+        let mut chars = rest[at + 1..].chars();
+        let mut used = at + 1;
+        loop {
+            match chars.next() {
+                // ESC last: nothing follows to keep.
+                None => return,
+                // A run of ESCs is one: the last of them starts the sequence.
+                Some('\x1b') => used += 1,
+                Some('[') => {
+                    used += 1;
+                    for c in chars.by_ref() {
+                        used += c.len_utf8();
+                        if c.is_alphabetic() || c == '~' {
+                            break;
+                        }
                     }
+                    break;
+                }
+                Some(c) => {
+                    used += c.len_utf8();
+                    break;
                 }
             }
-            in_escape = false;
-            continue;
         }
-        result.push(c);
+        rest = &rest[used..];
     }
-    result
+    out.push_str(rest);
+}
+
+/// `hay.to_lowercase().contains(needle_lower)`, for a needle already lower-cased once per
+/// search, without allocating when both are ASCII (where lower-casing is byte for byte, so
+/// the answer is the same).
+pub fn contains_ignore_case(hay: &str, needle_lower: &str) -> bool {
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let (hay, needle) = (hay.as_bytes(), needle_lower.as_bytes());
+        needle.is_empty()
+            || hay.windows(needle.len()).any(|w| w.iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    } else {
+        hay.to_lowercase().contains(needle_lower)
+    }
 }
 
 /// The part of `s` (a line with escape codes) that `strip_ansi_codes(s)[start..end]` is,
@@ -611,67 +672,53 @@ pub fn get_current_time_12hr() -> String {
 
 /// Strip MUD tags from a line (tags like [channel:] or [channel(player)])
 pub fn strip_mud_tag(text: &str) -> String {
-    // First, find any leading whitespace
-    let trimmed = text.trim_start();
-    let leading_ws_len = text.len() - trimmed.len();
-    let leading_ws = &text[..leading_ws_len];
+    strip_mud_tag_cow(text).into_owned()
+}
 
+/// `strip_mud_tag` borrowing the line whenever it has no tag to take off (nearly always),
+/// for the per-line searches. A tag is `[name(content)...]` or `[name:]`, then a space,
+/// at the start of the line or after its leading escape codes; an indented line has none.
+pub fn strip_mud_tag_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     // Don't strip tags from indented lines - real MUD tags are never indented
-    if leading_ws_len > 0 {
-        return text.to_string();
+    if text.starts_with(char::is_whitespace) {
+        return Cow::Borrowed(text);
     }
-
-    // Check if line starts with [ (possibly after ANSI codes)
-    let mut chars = trimmed.chars().peekable();
-    let mut ansi_prefix = String::new();
+    let mut chars = text.char_indices().peekable();
     let mut in_ansi = false;
-
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            ansi_prefix.push(c);
+    while let Some((i, c)) = chars.next() {
+        if c == '\x1b' && chars.peek().map(|&(_, n)| n) == Some('[') {
             in_ansi = true;
         } else if in_ansi {
-            ansi_prefix.push(c);
             if c.is_ascii_alphabetic() {
                 in_ansi = false;
             }
         } else if c == '[' {
-            // Found the start of a potential tag
-            // Match two specific MUD tag patterns:
+            // Found the start of a potential tag. Two patterns:
             //   [name(content)optional] - paren group inside brackets
             //   [name:] - colon immediately before closing bracket
-            let rest: String = chars.collect();
-            if let Some(end) = rest.find(']') {
-                let tag = &rest[..end];
-                let is_tag = if let Some(paren_start) = tag.find('(') {
-                    // Pattern 1: [name(content)optional]
-                    // Must have content before '(', non-empty content inside parens,
-                    // and a closing ')'
-                    if let Some(paren_end) = tag[paren_start..].find(')') {
-                        paren_start > 0 && paren_end > 1
-                    } else {
-                        false
-                    }
-                } else {
-                    // Pattern 2: [name:]
-                    // Must end with ':' and have content before it
-                    tag.len() > 1 && tag.ends_with(':')
-                };
-                if is_tag {
-                    let after_tag = &rest[end + 1..];
-                    // Perl patterns require a space after '] '
-                    if let Some(after_space) = after_tag.strip_prefix(' ') {
-                        return format!("{}{}{}", leading_ws, ansi_prefix, after_space);
-                    }
+            let rest = &text[i + 1..];
+            let Some(end) = rest.find(']') else { return Cow::Borrowed(text) };
+            let tag = &rest[..end];
+            let is_tag = match tag.find('(') {
+                // Content before '(', non-empty content inside the parens, and a ')'.
+                Some(paren_start) => tag[paren_start..].find(')').is_some_and(|paren_end| paren_start > 0 && paren_end > 1),
+                // Ends with ':' and has content before it.
+                None => tag.len() > 1 && tag.ends_with(':'),
+            };
+            // Perl patterns require a space after '] '; the escape codes before the tag stay.
+            if is_tag {
+                if let Some(after_space) = rest[end + 1..].strip_prefix(' ') {
+                    return Cow::Owned(format!("{}{}", &text[..i], after_space));
                 }
             }
-            return text.to_string();
+            return Cow::Borrowed(text);
         } else {
-            // Not a tag start, return original
-            return text.to_string();
+            // Not a tag start
+            return Cow::Borrowed(text);
         }
     }
-    text.to_string()
+    Cow::Borrowed(text)
 }
 
 /// Truncate a string to max_len, adding "..." if truncated
@@ -1754,6 +1801,135 @@ mod tests {
         assert_eq!(truncate_str("hello", 3), "hel");
     }
 
+    // --- strip_ansi_codes / strip_mud_tag against the char-by-char versions they replaced ---
+
+    /// `strip_ansi_codes` as it was until 2026-11-30, char by char: the oracle.
+    fn strip_ansi_codes_reference(s: &str) -> String {
+        let mut result = String::new();
+        let mut in_escape = false;
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                in_escape = true;
+                continue;
+            }
+            if in_escape {
+                if c == '[' {
+                    while let Some(&next) = chars.peek() {
+                        chars.next();
+                        if next.is_alphabetic() || next == '~' {
+                            break;
+                        }
+                    }
+                }
+                in_escape = false;
+                continue;
+            }
+            result.push(c);
+        }
+        result
+    }
+
+    /// `strip_mud_tag` as it was until 2026-11-30: the oracle.
+    fn strip_mud_tag_reference(text: &str) -> String {
+        let trimmed = text.trim_start();
+        let leading_ws_len = text.len() - trimmed.len();
+        let leading_ws = &text[..leading_ws_len];
+        if leading_ws_len > 0 {
+            return text.to_string();
+        }
+        let mut chars = trimmed.chars().peekable();
+        let mut ansi_prefix = String::new();
+        let mut in_ansi = false;
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                ansi_prefix.push(c);
+                in_ansi = true;
+            } else if in_ansi {
+                ansi_prefix.push(c);
+                if c.is_ascii_alphabetic() {
+                    in_ansi = false;
+                }
+            } else if c == '[' {
+                let rest: String = chars.collect();
+                if let Some(end) = rest.find(']') {
+                    let tag = &rest[..end];
+                    let is_tag = if let Some(paren_start) = tag.find('(') {
+                        if let Some(paren_end) = tag[paren_start..].find(')') {
+                            paren_start > 0 && paren_end > 1
+                        } else {
+                            false
+                        }
+                    } else {
+                        tag.len() > 1 && tag.ends_with(':')
+                    };
+                    if is_tag {
+                        let after_tag = &rest[end + 1..];
+                        if let Some(after_space) = after_tag.strip_prefix(' ') {
+                            return format!("{}{}{}", leading_ws, ansi_prefix, after_space);
+                        }
+                    }
+                }
+                return text.to_string();
+            } else {
+                return text.to_string();
+            }
+        }
+        text.to_string()
+    }
+
+    /// Strings from an alphabet full of the cases that matter: ESC, `[`, terminators
+    /// (ASCII, `~`, a Greek and a CJK letter - `is_alphabetic` is Unicode), non-terminators
+    /// (digits, `;`, a combining mark), tags' `(`, `)`, `:`, `]`, spaces and tabs.
+    fn tricky_strings() -> Vec<String> {
+        const ALPHABET: &[char] = &['a', 'm', 'Z', '[', ']', '\x1b', '~', '1', ';', ' ', '\t', '(', ')', ':', 'Ω', '中', '\u{0301}', 'é', '\u{a0}'];
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        (0..200_000)
+            .map(|_| {
+                let len = (next() % 14) as usize;
+                (0..len).map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize]).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn strip_ansi_codes_answers_as_the_char_by_char_version_did() {
+        let mut buf = String::new();
+        for s in tricky_strings() {
+            let want = strip_ansi_codes_reference(&s);
+            assert_eq!(strip_ansi_codes(&s), want, "for {s:?}");
+            assert_eq!(strip_ansi_reuse(&s, &mut buf), want, "reused, for {s:?}");
+        }
+    }
+
+    #[test]
+    fn strip_mud_tag_answers_as_the_char_by_char_version_did() {
+        for s in tricky_strings() {
+            assert_eq!(strip_mud_tag(&s), strip_mud_tag_reference(&s), "for {s:?}");
+        }
+        for s in ["[Public:] Hello", "\x1b[31m[Chat(Bob)] Hi", "[a:]b", "[x(y)] z", " [Public:] x"] {
+            assert_eq!(strip_mud_tag(s), strip_mud_tag_reference(s), "for {s:?}");
+        }
+    }
+
+    #[test]
+    fn contains_ignore_case_answers_as_lowercasing_does() {
+        for s in tricky_strings().iter().step_by(7) {
+            for needle in ["", "a", "m;", "ω", "中a", "Z", "\u{a0}"] {
+                let lower = needle.to_lowercase();
+                assert_eq!(contains_ignore_case(s, &lower), s.to_lowercase().contains(&lower), "{s:?} / {needle:?}");
+            }
+        }
+        assert!(contains_ignore_case("You see a DRAGON here", "dragon"));
+        assert!(!contains_ignore_case("You see a drake", "dragon"));
+    }
+
     // --- strip_mud_tag ---
 
     #[test]
@@ -2248,5 +2424,63 @@ mod client_ip_tests {
         assert_eq!(normalize_client_ip("fe80::1"), "fe80::1");
         assert_eq!(normalize_client_ip(" 10.0.0.1 "), "10.0.0.1");
         assert_eq!(normalize_client_ip("not-an-ip"), "not-an-ip");
+    }
+}
+
+/// Text for the search benches (`cargo test --release -- --ignored --nocapture
+/// bench_search`): deterministic MUD-ish lines of 8 to 15 words, about half with one word
+/// coloured, one in fifty behind a `[chat:]` MUD tag, "dragon" in about one in a thousand.
+#[cfg(test)]
+pub(crate) mod bench_text {
+    const WORDS: &[&str] = &[
+        "the", "a", "you", "see", "north", "south", "goblin", "sword", "shield", "tells",
+        "says", "room", "door", "gold", "coins", "in", "of", "and", "to", "with", "is",
+        "are", "small", "large", "dark", "bright", "forest", "path", "river", "stone",
+        "orc", "troll", "potion", "bag", "hp", "mana", "exits", "east", "west", "up",
+        "down", "here", "there", "cloak", "ring", "wizard", "guard", "market", "inn", "ale",
+    ];
+
+    fn next(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    pub(crate) fn line(i: u64) -> String {
+        let mut s = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let n = 8 + next(&mut s) % 8;
+        let mut out = String::with_capacity(100);
+        if next(&mut s).is_multiple_of(50) {
+            out.push_str("[chat:] ");
+        }
+        let colour_at = next(&mut s).is_multiple_of(2).then(|| next(&mut s) % n);
+        let dragon_at = next(&mut s).is_multiple_of(1000).then(|| next(&mut s) % n);
+        for w in 0..n {
+            if w > 0 {
+                out.push(' ');
+            }
+            let word = if Some(w) == dragon_at { "dragon" } else { WORDS[(next(&mut s) % WORDS.len() as u64) as usize] };
+            if Some(w) == colour_at {
+                out.push_str("\x1b[1;33m");
+                out.push_str(word);
+                out.push_str("\x1b[0m");
+            } else {
+                out.push_str(word);
+            }
+        }
+        out
+    }
+
+    /// The median of three runs of `f`, in milliseconds, and its last result.
+    pub(crate) fn median_ms<T>(mut f: impl FnMut() -> T) -> (f64, T) {
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let out = f();
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            last = Some(out);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (times[1], last.expect("three runs"))
     }
 }

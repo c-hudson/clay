@@ -241,7 +241,7 @@ fn the_web_world_editor_has_the_pueblo_switch() {
     assert!(HTML.contains(r#"id="world-edit-pueblo-field""#) && HTML.contains(r#"<div id="world-edit-pueblo-toggle" class="toggle"></div>"#));
     assert!(HTML.contains(r#"<span class="setting-label">Pueblo</span>"#));
     has(JS, "const puebloKnown = typeof world.settings?.pueblo_enabled === 'boolean';", "no switch for an older server");
-    has(JS, "elements.worldEditPuebloToggle.classList.toggle('active', world.settings?.pueblo_enabled !== false);", "default on");
+    has(JS, "elements.worldEditPuebloToggle.classList.toggle('active', world.settings?.pueblo_enabled === true);", "default off");
     has(JS, "pueblo_enabled: elements.worldEditPuebloField.style.display === 'none' ? null : elements.worldEditPuebloToggle.classList.contains('active'),", "sent back only when shown");
     let ids = JS[JS.find("const WORLD_EDIT_MUD_FIELD_IDS = [").unwrap()..].split("];").next().unwrap();
     assert!(ids.contains("'worldEditPuebloField'"), "a MUD world's field");

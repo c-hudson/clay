@@ -8,6 +8,7 @@ paths:
   - "src/actions.rs"
   - "src/apploop.rs"
   - "src/web/app.js"
+  - "src/native_gui/ui/find.rs"
   - "Cargo.toml"
 ---
 # CPU performance: what was measured, and the rules that came of it
@@ -50,3 +51,25 @@ Console, one line per packet at 2,000 a second: 273 → 47 µs a packet, 58 MB o
 **Tried and taken out again: inserting the shown world's lines once a frame instead of once a message** (a `frameBatch` that `endAppendBatch` parked and the scroll frame flushed, with a `flushFrameBatch()` in front of every other writer of the output's lines). Built, checked for order and completeness in headless Firefox, and measured after the bar and palette fixes: nothing at 200 lines a second (2,236 ms against 2,179), 6% at 1,000, 3% on a burst. The browser already lays out once a frame once nothing reads the layout in between, so what remained was per frame, not per line. Not worth a standing rule that every new writer must flush first; don't redo it without a profile that says otherwise.
 
 **Measured and left alone** (noise, or not worth its risk): decode's four passes; TF hooks and `sync_tf_world_info`; the session log; the per-client JSON copy; `ActivityUpdate` per packet on the wire (it shares the socket write with the text; sending it only when a client's count changed needs per-client state); `waitpid` per loop turn; more-mode holding and releasing; `InitialState`'s buffer scans (18 ms at a million lines); the web page's F4/F5 typing and more-mode release; the native GUI's per-frame walks; thin LTO (1-5%). **Not done:** the native GUI's idle wake-ups (about 68 a second, cause not profiled); the server's uncapped line buffer (268 MB per million lines: memory, a past decision); the web page's ResizeObserver invalidating its view metrics on every append (cheap once the bar and the insert are per frame, and skipping it risks a stale `UpdateViewState`).
+
+**Searching (2026-11-30; user request: "speed up the searching via --grep or /recall ... make sure the regexp is compiled once instead of on each line"; out of scope by ruling: storing the output in the database again).** Measured with the `#[ignore]`d `bench_search_in_memory` (tests.rs: a million 80-column lines, half coloured) and `bench_search_archive` (scrollback.rs: a million rows over three worlds, kept in `$CLAY_BENCH_DIR`, never /tmp): `CLAY_BENCH_DIR=~/.cache/claude-scratch/clay/bench CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test --release --target-dir ~/.cache/claude-scratch/clay/bench-target bench_search -- --ignored --nocapture --test-threads=1` (its own target dir, so the release `target/` is untouched). Medians of three, ms:
+
+| Search | before | after |
+|---|---|---|
+| F4 `*dragon*`, one keystroke | 149,997 | 125 |
+| `/limit -msimple dragon`, F5 `dragon` | 349, 346 | 110, 112 |
+| `/recall *dragon*`, `*the*` | 490, 541 | 151, 210 |
+| `/recall 10` | 103 | 3.6 |
+| `/recall -t -A2 *dragon*` | 895 | 144 |
+| `/recall -mregexp dragon` | 433 | 91 |
+| archive, one world (`--grep=host -D`, `/recall -D`) | 359, 386 | 232, 254 |
+| archive, every world (`clay --grep -D`) | 830 | 239 |
+| `GrepArchive`, three worlds | 745 | 496 |
+| `strip_ansi_codes`, a million lines | 199 | 49 |
+
+- **A pattern is compiled once per search, never per line or per frame.** The console's F4 / `/limit` built a `Regex` for every line on every keystroke (Glob, F4's default, and Regexp): 150 s a keystroke on a million lines. Now `FilterPopup::matcher` → `LineMatcher`, once per `update_filter`; the native GUI's Find and Search build `find::Matcher` once per walk (`visible_lines` called `matches_filter` per line per frame); app.js keeps the last pattern's test (`filterTesterOf`, pinned by `app_js_builds_the_filter_test_once_per_pattern`). A substring test lower-cases its needle once and uses `util::contains_ignore_case` (no allocation while both are ASCII, the same answer as `to_lowercase().contains`).
+- **Nothing copies a world's buffer to search it.** Every console F4/F5 key path cloned `output_lines` first (to dodge the borrow checker): `App::refresh_filter`/`refresh_search` borrow the fields apart. `/recall` cloned the buffer for every call, `/recall 10` and `/quote #` included: `recall_lines` collects pointers (`execute_recall_with_source` is generic over `Borrow<OutputLine>`).
+- **Display text is built only for what is shown.** `execute_recall_with_source` made every searched line's display string (mud tag, `»`, `-t`'s local time, `#`) and then kept the matches: a first pass now decides the matches, a second builds the shown lines and their `-A/-B/-C` context.
+- **Strip into a reused buffer.** `util::strip_ansi_reuse(s, &mut buf)` returns `s` itself when there's no escape code, else the buffer; `util::strip_mud_tag_cow` borrows when there's no tag; `strip_ansi_codes` copies the runs between escapes (4x faster, and it runs once per line on the server's trigger path too). Both rewrites are checked against the old char-by-char versions, kept as test oracles, on 200,000 generated strings. The native `find::plain` borrows when it can.
+- **The archive** (`.claude/rules/archive.md`): rows read borrowed and copied out only on a match; one compile and one connection for every world; every world walks `id` instead of sorting the table by `wseq`; one world names its index. `PRAGMA mmap_size` (256 MB) was measured and left out: 4-10% here, inside the run-to-run noise, and a mapping is a question of its own on 32-bit Termux and Windows. Not done: one scan for a `GrepArchive` of every world (a world's rows are scattered through the table, so three per-world index walks cost twice one table scan; it would need each world's cut and limit applied in one pass).
+- **Off the loop and over the network**: `/recall -D` and `GrepArchive` read the archive on a blocking thread, `clay --grep=host` has the server match its live lines (`GrepLive`) instead of downloading every line, and a large grep answer is paced to the client (all in archive.md).

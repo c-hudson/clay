@@ -2,7 +2,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::tf;
-use crate::util::{strip_ansi_codes, strip_mud_tag};
+use crate::util::{strip_ansi_codes, strip_ansi_reuse, strip_mud_tag, strip_mud_tag_cow};
 use crate::OutputLine;
 
 /// Match type for action patterns
@@ -616,7 +616,7 @@ pub fn wildcard_to_regex(pattern: &str) -> String {
 pub const RECALL_TIME_FORMAT: &str = "%m/%d/%y %H:%M:%S";
 
 /// Execute recall command with options, returning the list of matching lines
-pub fn execute_recall(opts: &tf::RecallOptions, output_lines: &[OutputLine], show_tags: bool) -> Vec<String> {
+pub fn execute_recall<L: std::borrow::Borrow<OutputLine>>(opts: &tf::RecallOptions, output_lines: &[L], show_tags: bool) -> Vec<String> {
     execute_recall_with_source(opts, output_lines, show_tags)
         .into_iter()
         .map(|(text, _)| text)
@@ -627,7 +627,13 @@ pub fn execute_recall(opts: &tf::RecallOptions, output_lines: &[OutputLine], sho
 /// (`OutputLine::archive_sourced`). `/recall -D` searches the archive and the live buffer
 /// together, so a single result block can contain both, and the caller needs to know which
 /// is which to pick the 🛢️ or ✨ prefix.
-pub fn execute_recall_with_source(opts: &tf::RecallOptions, output_lines: &[OutputLine], show_tags: bool) -> Vec<(String, bool)> {
+///
+/// `output_lines` is whatever holds the lines (`&[OutputLine]`, or `&[&OutputLine]` so the
+/// App can search a world's buffer without copying it). Two passes: the first decides which
+/// lines match, stripping each into one reused buffer; only the lines shown (the matches and
+/// their `-A/-B/-C` context) are then made into display text - building it for every line
+/// searched, `-t`'s local-time formatting included, was most of a /recall's work.
+pub fn execute_recall_with_source<L: std::borrow::Borrow<OutputLine>>(opts: &tf::RecallOptions, output_lines: &[L], show_tags: bool) -> Vec<(String, bool)> {
     use tf::{RecallMatchStyle, RecallRange};
 
     // Build regex from pattern based on match style
@@ -690,14 +696,16 @@ pub fn execute_recall_with_source(opts: &tf::RecallOptions, output_lines: &[Outp
     // an explicit x-y <range>'s own bounds). `is_match` is precomputed here too so it can
     // drive both plain (no -A/-B/-C) and context-expanded selection below without
     // rerunning the regex.
-    struct EligibleLine {
-        display: String,
-        archived: bool,
+    struct EligibleLine<'a> {
+        line: &'a OutputLine,
+        /// Its index in `output_lines`, for `#`.
+        abs_idx: usize,
         is_match: bool,
     }
 
     let mut eligible: Vec<EligibleLine> = Vec::new();
-    let lines_to_check = &output_lines[start_idx..end_idx];
+    // The range is clamped as slicing would clamp it (`Previous` past the end is empty).
+    let lines_to_check = output_lines.get(start_idx..end_idx).unwrap_or(&[]);
     // /recall -a<attrs>: the display attributes to take off a line's own (`g`, showing
     // gagged lines, is `show_gagged`).
     // `o` (-ao) is Clay's own letter, which TF's attribute grammar refuses.
@@ -715,8 +723,11 @@ pub fn execute_recall_with_source(opts: &tf::RecallOptions, output_lines: &[Outp
         )),
         _ => None,
     };
+    // The text each line is matched against, stripped into this one buffer.
+    let mut plain_buf = String::new();
 
     for (rel_idx, line) in lines_to_check.iter().enumerate() {
+        let line: &OutputLine = line.borrow();
         let abs_idx = start_idx + rel_idx;
         if let Some((from, to)) = time_window {
             if line.timestamp < from || line.timestamp > to {
@@ -769,24 +780,30 @@ pub fn execute_recall_with_source(opts: &tf::RecallOptions, output_lines: &[Outp
             }
         }
 
-        // -ao: a line a /substitute rewrote is matched and shown as the MUD sent it;
-        // otherwise as it is shown, rewritten (F2 changes neither).
-        let source_text: &str = if opts.show_original { line.original_text() } else { &line.text };
-        // Match against visible text only: when show_tags (F2) is off, strip MUD tags too
-        let plain = if show_tags {
-            strip_ansi_codes(source_text)
-        } else {
-            strip_ansi_codes(&strip_mud_tag(source_text))
-        };
         let is_match = match &regex {
             Some(Ok(re)) => {
-                let matched = re.is_match(&plain);
+                // -ao: a line a /substitute rewrote is matched as the MUD sent it; otherwise
+                // as it is shown, rewritten (F2 changes neither). Visible text only: when
+                // show_tags (F2) is off, without its MUD tag too.
+                let source_text: &str = if opts.show_original { line.original_text() } else { &line.text };
+                let untagged = if show_tags {
+                    std::borrow::Cow::Borrowed(source_text)
+                } else {
+                    strip_mud_tag_cow(source_text)
+                };
+                let matched = re.is_match(strip_ansi_reuse(&untagged, &mut plain_buf));
                 if opts.inverse_match { !matched } else { matched }
             }
             Some(Err(_)) => false, // Invalid regex
             None => true, // No pattern = match all
         };
 
+        eligible.push(EligibleLine { line, abs_idx, is_match });
+    }
+
+    // A shown line's text, as /recall prints it.
+    let display = |line: &OutputLine, abs_idx: usize| -> String {
+        let source_text: &str = if opts.show_original { line.original_text() } else { &line.text };
         // -a<attrs> (besides g): TF shows the line without those of its own attributes.
         // The attributes kept are the shown text's, so an original is shown as it came.
         let text = match (&suppress, &line.tf_attrs) {
@@ -826,13 +843,12 @@ pub fn execute_recall_with_source(opts: &tf::RecallOptions, output_lines: &[Outp
         if opts.show_line_numbers {
             display_line = format!("{}: {}", abs_idx + 1, display_line);
         }
-
-        // shows_archive_prefix(), not archive_sourced alone: the live buffer can
-        // already hold archive text that Page Up prepended (from_archive), and it must
-        // report as archived here or the same line renders 🛢️ in the buffer and ✨ in
-        // the recall of it.
-        eligible.push(EligibleLine { display: display_line, archived: line.shows_archive_prefix(), is_match });
-    }
+        display_line
+    };
+    // shows_archive_prefix(), not archive_sourced alone: the live buffer can already hold
+    // archive text that Page Up prepended (from_archive), and it must report as archived
+    // here or the same line renders 🛢️ in the buffer and ✨ in the recall of it.
+    let shown = |l: &EligibleLine| (display(l.line, l.abs_idx), l.line.shows_archive_prefix());
 
     let mut match_positions: Vec<usize> = eligible.iter()
         .enumerate()
@@ -848,7 +864,7 @@ pub fn execute_recall_with_source(opts: &tf::RecallOptions, output_lines: &[Outp
 
     if opts.context_before == 0 && opts.context_after == 0 {
         return match_positions.into_iter()
-            .map(|pos| (eligible[pos].display.clone(), eligible[pos].archived))
+            .map(|pos| shown(&eligible[pos]))
             .collect();
     }
 
@@ -877,7 +893,7 @@ pub fn execute_recall_with_source(opts: &tf::RecallOptions, output_lines: &[Outp
             result.push(("--".to_string(), false));
         }
         for line in &eligible[start..=end] {
-            result.push((line.display.clone(), line.archived));
+            result.push(shown(line));
         }
     }
     result

@@ -311,7 +311,8 @@ Summary: `^Q`/`^R` stay at their Clay meanings; `Tab` keeps paging/more-mode pri
 `Shift-Up/Down`, `Alt-Up/Down` and `^+`/`^-`/`^0` (the native GUI's window zoom) are
 Clay-only additions; `/recall -D`, `/world -e`,
 `/watchdog -w<world>`, `/trigger -d`, `/repeat -p<priority>`, long-form `/def -a"gag"`,
-`/quote -A`, and `/tfhelp` are Clay-only extras kept alongside TF's own behavior;
+`/quote -A`, `/quote -i` (a background `!command` reads the world's lines on its
+standard input), and `/tfhelp` are Clay-only extras kept alongside TF's own behavior;
 `/limit`/`/unlimit`/`/relimit` and `/xtitle` are console-only (no remote-filter wire
 message exists yet); the `expand_line` key action is a no-op on the plain web/GUI client
 (no safe wire path for a server to substitute a remote client's own input line).
