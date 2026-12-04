@@ -67,8 +67,14 @@ Plays C major scale at 120 BPM, quarter notes, starting at octave 4.
 
 ### Enable ANSI Music
 
-1. Open `/setup`
-2. Enable "ANSI Music"
+ANSI Music is a setting of each world, off for every world until you turn it on (earlier
+versions had one switch in Settings, which an upgrade doesn't carry over):
+
+1. Open the world's editor: `/worlds -e <world>`, or Edit World in the GUI and web menus
+2. Turn on "ANSI Music" (a MUD world's option, under Pueblo) and save
+
+With it off, Clay still takes the music sequences out of that world's text; it just
+doesn't play them.
 
 ### Test Audio
 
@@ -142,14 +148,14 @@ Audio uses CoreAudio automatically.
 
 The musl/`--no-default-features` build in the **Installation** chapter is TUI-only and
 deliberately excludes `native-audio` — that build never plays sound locally, no matter
-what `/setup`'s ANSI Music toggle says.
+what a world's ANSI Music switch says.
 
 ## Troubleshooting
 
 ### No Sound in Web Interface
 
 1. Check browser allows audio (click somewhere first)
-2. Verify ANSI Music is enabled in `/setup`
+2. Verify ANSI Music is on in the world's editor (`/worlds -e <world>`)
 3. Check browser console for errors
 4. Try different browser
 
@@ -157,7 +163,7 @@ what `/setup`'s ANSI Music toggle says.
 
 1. Verify the binary was built with the `native-audio` feature (on by default unless
    `--no-default-features` was used)
-2. Check ANSI Music is enabled in `/setup`
+2. Check ANSI Music is on in the world's editor (`/worlds -e <world>`)
 3. Verify ALSA is working: `aplay /usr/share/sounds/alsa/Front_Center.wav`
 4. Check PulseAudio/PipeWire is running
 

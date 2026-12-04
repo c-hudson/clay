@@ -24,10 +24,13 @@ Set up either secure (recommended) or non-secure WebSocket:
 - Enable "WS Nonsecure"
 - Set "WS NS port" (default: 9003)
 
-**SSH Pipe** (under Port, off by default): On lets anyone logged in to this machine as
-the account running Clay - for example over SSH - use Clay without the Clay password
-(`--console --ssh`, `--gui --ssh`, the Android app's SSH mode). It works with the web
-server disabled. See the Remote Console chapter, "No Clay password: the SSH Pipe".
+**SSH Pipe** (an On/Off switch under Port, off by default): On lets anyone logged in to
+this machine as the account running Clay use Clay without the Clay password - `clay`,
+`clay --gui` and `clay --console` started here attach to it, and over SSH so do
+`--gui=host --ssh`, `--console=host --ssh` and the Android app's SSH Connection Type. It
+works with the web server disabled: with Port set to Disabled the page shows only Port,
+SSH Pipe and Remote Lines, the rest being the web server's. See the Remote Console
+chapter, "SSH Tunnel (--ssh)".
 
 ### 2. Enable HTTP Server
 
@@ -176,7 +179,7 @@ Access via hamburger menu or `/actions`:
 Access via the hamburger menu or `/setup`. The dialog is the desktop GUI's Settings
 window drawn in the browser: a sidebar of icon-and-label tiles on the left (General,
 Web, Font, then the Theme, Keybind and Action editors, which open their own pages; the
-Android app adds Clay Server), and the section's settings grouped in rounded cards on
+Android app and the WebView GUI add Remote Server), and the section's settings grouped in rounded cards on
 the right. On a phone the dialog fills the screen and the sidebar becomes a strip of
 icons along the top. The Worlds and Actions dialogs use the same cards, and every
 colour comes from the theme chosen in Settings (the Interface chapter lists them).
@@ -186,7 +189,7 @@ import replaces what it shows, so a Save afterwards would put the old values bac
 opens the Import dialog, the same one as `/import`. The console's `/setup` has the same
 button.
 
-**Android: Allow Other Devices.** With Clay Server's Run Mode set to **Run on This
+**Android: Allow Other Devices.** With Remote Server's Run Mode set to **Run on This
 Phone**, the Clay on the phone accepts only the phone itself (the app, and other apps such
 as Termux at `127.0.0.1`). **Allow Other Devices** lets computers and phones on the same
 network connect to it too. It is off by default, and turning it on asks you to confirm
@@ -394,15 +397,16 @@ internet then. Use option 4 or 5 instead.
 
 ### 4. SSH tunnel
 
-If you can log in to any SSH host that can reach the Clay machine (the Clay
-machine itself, or a box on its LAN), other Clays need no open port at all:
+If you can log in over SSH to the Clay machine as the account that runs Clay, and
+its SSH Pipe is on (Settings > Web), other Clays need no open port at all and no
+Clay password:
 
 ```bash
 clay --gui=user@host --ssh
 ```
 
 See the **Remote Console** chapter, "SSH Tunnel", for the details and the
-Android app's SSH mode.
+Android app's SSH Connection Type.
 
 ### 5. Mesh VPN (Tailscale, WireGuard, ZeroTier)
 

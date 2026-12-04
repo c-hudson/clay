@@ -221,6 +221,8 @@ impl WebDat {
         ws.status_panel = false;
         // Pueblo is not offered to a visitor (as GMCP is not).
         ws.pueblo_enabled = false;
+        // A visitor's page plays the game's ANSI music, as it did with the old global switch.
+        ws.ansi_music = true;
         app.worlds.retain(|w| w.is_activity);
         app.worlds.insert(0, world);
     }
@@ -318,7 +320,6 @@ mod tests {
         assert!(s.more_mode_enabled);
         assert_eq!(s.wrapspace, 0);
         assert!(s.spell_check_enabled);
-        assert!(s.ansi_music_enabled, "the browser plays it; the server never does for a visitor");
         assert!(!s.temp_convert_enabled);
         assert!(!s.status_panel);
         assert_eq!((s.input_height_phone, s.input_height_tablet, s.input_height_desktop), (3, 3, 3));
@@ -342,6 +343,7 @@ mod tests {
         assert!(ws.has_connection_settings());
         assert!(!ws.status_panel);
         assert!(!ws.pueblo_enabled);
+        assert!(ws.ansi_music, "the browser plays it; the server never does for a visitor");
         assert_eq!(ws.keep_alive_type, KeepAliveType::Nop);
         assert!(ws.msp_enabled && ws.mcp_enabled && ws.mccp2_enabled);
         assert_eq!(ws.prompt_wait_ms, 1000);

@@ -91,6 +91,7 @@ pub mod sizepopup;
 pub mod keptwindow;
 pub mod contrast;
 pub mod sshpipe;
+pub mod interface_settings;
 pub mod shade;
 pub mod clientconf;
 pub mod selfupdate;
@@ -2248,7 +2249,6 @@ pub struct Settings {
     temp_convert_enabled: bool,  // Temperature conversion (e.g., 32F -> 32F (0C))
     world_switch_mode: WorldSwitchMode,
     debug_enabled: bool,    // Debug logging to ~/.clay/debug.log
-    ansi_music_enabled: bool, // Enable ANSI music playback (web/GUI only)
     theme: Theme,           // Console theme
     // How the console separator bar is drawn: TinyFugue underscores, or the
     // web interface's flat status-bar coloring. Console/TUI only.
@@ -2334,8 +2334,6 @@ pub struct Settings {
     pub(crate) web_front_max_sessions: usize,
     // User-defined actions/triggers
     actions: Vec<Action>,
-    // TLS proxy for connection preservation over hot reload
-    tls_proxy_enabled: bool,
     // Editor side for split-screen editor (left or right)
     editor_side: EditorSide,
     // The console's own text-reveal effect (src/reveal.rs); the other interfaces' are in
@@ -2375,13 +2373,6 @@ pub struct Settings {
     /// Settings (user ruling 2026-11-02). A world's own switch is `WorldSettings::status_panel`;
     /// the display shows only while both are on (`App::status_display_wanted`). Default on.
     pub status_panel: bool,
-    /// Settings' "/update to newest" (user request 2026-11-23): every update command -
-    /// `/update`, `/update -f`, `clay --upgrade` - takes the newest release of any kind,
-    /// as if `--newest` were typed (`selfupdate::UpdateWant::with_setting`), where it
-    /// otherwise takes the newest stable one (`X.Y.0`). One setting for the instance, in
-    /// every interface's General settings; an attached client applies the server's to its
-    /// own half too. Default off.
-    pub update_newest: bool,
     /// Web Settings' SSH Pipe (user request 2026-12-03, default off; src/sshpipe.rs): a way
     /// in that only the account running this Clay can open, so an SSH login as that
     /// account needs no Clay password. One setting for the instance, beside the web
@@ -2512,9 +2503,6 @@ impl Settings {
         s.websocket_allow_list = String::new();
         s.websocket_whitelisted_host = None;
         s.debug_enabled = false;
-        // The TLS proxy exists for the hot reload a server never does, and its socket path
-        // (clay-tls-<pid>-<world>) would be one and the same for every visitor.
-        s.tls_proxy_enabled = false;
         s
     }
 }
@@ -2527,7 +2515,6 @@ impl Default for Settings {
             temp_convert_enabled: false,  // Disabled by default
             world_switch_mode: WorldSwitchMode::UnseenFirst,
             debug_enabled: false,
-            ansi_music_enabled: true,  // ANSI music enabled by default
             theme: Theme::Dark,
             separator_style: SeparatorStyle::Web,
             gui_theme: "dark".to_string(),
@@ -2568,7 +2555,6 @@ impl Default for Settings {
             web_key_pem: String::new(),
             websocket_auth_key: None,
             actions: Vec::new(),
-            tls_proxy_enabled: false,
             editor_side: EditorSide::Left,
             text_reveal: TextReveal::Off,
             text_reveal_profiles: std::collections::BTreeMap::new(),
@@ -2582,7 +2568,6 @@ impl Default for Settings {
             screen_reader_profiles: std::collections::BTreeMap::new(),
             announce_screen_reader: false,
             status_panel: true,
-            update_newest: false,
             ssh_pipe: false,
             icon_bar: IconBarMode::AppTablet,
             icon_bar_profiles: std::collections::BTreeMap::new(),
@@ -2761,6 +2746,11 @@ pub struct WorldSettings {
     /// off, for a new world and for one saved before 2026-12-02 (user ruling that day; it
     /// was on), so settings.dat writes it only when on.
     pub pueblo_enabled: bool,
+    /// Edit World's ANSI Music (user request 2026-12-03, replacing the global switch): the
+    /// world's ANSI music sequences are played (src/ansi_music.rs) instead of left as text.
+    /// Off by default - a world saved before it starts off too - so settings.dat writes it
+    /// only when on.
+    pub ansi_music: bool,
     /// Edit World's Hide, shown for a Shell world only (user request 2026-11-19): the world
     /// is left out of world cycling, every list of connected worlds and every activity
     /// count; `/sh` (and its name, and the World Selector) still reach it. Meaningful only
@@ -2824,6 +2814,7 @@ impl Default for WorldSettings {
             mccp2_enabled: true,
             status_panel: true,
             pueblo_enabled: false,
+            ansi_music: false,
             hidden: false,
             hide_input: false,
             prompt_wait_ms: DEFAULT_PROMPT_WAIT_MS,
@@ -6959,11 +6950,12 @@ pub struct App {
     /// going away; the console restarts itself (attached again) once its own update is
     /// over, whatever that update's result.
     pub update_server_reloading: bool,
-    /// Remote client mode: the server sent no "/update to newest"
-    /// (`GlobalSettingsMsg.update_newest` `None`: one from before the setting, or a login
-    /// that may not update it), so `/setup` shows no row for it and a save sends none.
-    /// Always true in a Clay of its own.
-    pub update_newest_known: bool,
+    /// Remote client mode: what the server last said of two settings it no longer has
+    /// (the TLS proxy is always used, ANSI Music is per world, both since 2026-12-03), sent
+    /// back as they came in every `UpdateGlobalSettings`, whose fields an older server
+    /// still requires and would otherwise take as a change.
+    pub echo_tls_proxy: bool,
+    pub echo_ansi_music: bool,
     /// Remote client mode: the server sent no SSH Pipe (`GlobalSettingsMsg.ssh_pipe`
     /// `None`: one from before it, or one that can't have it), so Web Settings shows no row
     /// for it and a save sends none. Always true in a Clay of its own.
@@ -7259,7 +7251,8 @@ impl App {
             ws_client_tx: None, // Set when running as remote client (--console mode)
             pending_update: None,
             update_flow: None,
-            update_newest_known: true,
+            echo_tls_proxy: true,
+            echo_ansi_music: true,
             ssh_pipe_known: true,
             ssh_pipe_server: None,
             pending_note_open: None,
@@ -7425,7 +7418,8 @@ impl App {
             world_switch_mode: self.settings.world_switch_mode.name().to_string(),
             debug_enabled: self.settings.debug_enabled,
             show_tags: self.show_tags,
-            ansi_music_enabled: self.settings.ansi_music_enabled,
+            // Per world since 2026-12-03: an older client plays whatever music arrives.
+            ansi_music_enabled: true,
             console_theme: self.settings.theme.name().to_string(),
             separator_style: self.settings.separator_style.name().to_string(),
             gui_theme: self.settings.gui_theme.clone(),
@@ -7459,7 +7453,8 @@ impl App {
             ws_cert_file: self.settings.websocket_cert_file.clone(),
             ws_key_file: self.settings.websocket_key_file.clone(),
             tls_configured: !self.settings.websocket_cert_file.is_empty() && !self.settings.websocket_key_file.is_empty(),
-            tls_proxy_enabled: self.settings.tls_proxy_enabled,
+            // Always used since 2026-12-03; an older client's switch shows it on.
+            tls_proxy_enabled: true,
             // Always on (the Console Mouse setting is gone); still sent, because an older
             // client reads a missing field as off.
             mouse_enabled: true,
@@ -7487,7 +7482,8 @@ impl App {
             color_offset_profiles: Some(self.settings.color_offset_profiles.clone()),
             announce_screen_reader: self.settings.announce_screen_reader,
             status_panel: Some(self.settings.status_panel),
-            update_newest: self.update_newest_shown(),
+            // Gone since 2026-12-03 (`/update --newest` asks): an older client shows no switch.
+            update_newest: None,
             ssh_pipe: self.ssh_pipe_shown(),
             theme_colors_json: self.gui_theme_colors().to_json(),
             keybindings_json: self.keybindings.to_json(),
@@ -7516,7 +7512,7 @@ impl App {
         self.show_tags = settings.show_tags;
         self.settings.debug_enabled = settings.debug_enabled;
         self.apply_debug_setting();
-        self.settings.ansi_music_enabled = settings.ansi_music_enabled;
+        self.echo_ansi_music = settings.ansi_music_enabled;
         self.settings.theme = Theme::from_name(&settings.console_theme);
         self.settings.separator_style = SeparatorStyle::from_name(&settings.separator_style);
         self.settings.gui_theme = theme::normalize_theme_name(&settings.gui_theme);
@@ -7585,7 +7581,7 @@ impl App {
         // Keep the shared auth-key mirror in sync (same invariant as persistence.rs load).
         *self.ws_auth_key_shared.write().unwrap() =
             self.settings.websocket_auth_key.as_ref().map(|ak| ak.key.clone());
-        self.settings.tls_proxy_enabled = settings.tls_proxy_enabled;
+        self.echo_tls_proxy = settings.tls_proxy_enabled;
         self.settings.zwj_enabled = settings.zwj_enabled;
         self.settings.new_indicator = NewIndicator::from_wire(&settings.new_indicator, settings.new_line_indicator);
         self.settings.tabs = TabsMode::from_name(&settings.tabs);
@@ -7610,10 +7606,6 @@ impl App {
             self.settings.status_panel = status_panel;
             self.needs_output_redraw = true;
         }
-        // Settings' "/update to newest" (absent: no switch here, and this console's own
-        // /update takes the stable release).
-        self.update_newest_known = settings.update_newest.is_some();
-        self.settings.update_newest = settings.update_newest.unwrap_or(false);
         // Web Settings' SSH Pipe (absent: a server that can't have it - no row).
         self.ssh_pipe_known = settings.ssh_pipe.is_some();
         self.settings.ssh_pipe = settings.ssh_pipe.unwrap_or(false);
@@ -8795,7 +8787,7 @@ impl App {
 
     /// Open the new setup popup for global settings
     fn open_setup_popup_new(&mut self) {
-        use popup::definitions::setup::{add_color_offset_field, add_import_button, add_screen_reader_fields, add_status_line_field, add_update_newest_field, create_setup_popup, SETUP_FIELD_MORE_MODE};
+        use popup::definitions::setup::{add_color_offset_field, add_import_button, add_screen_reader_fields, add_status_line_field, create_setup_popup, SETUP_FIELD_MORE_MODE};
 
         let world_switching = match self.settings.world_switch_mode {
             WorldSwitchMode::UnseenFirst => "unseen_first",
@@ -8810,10 +8802,8 @@ impl App {
             self.settings.debug_enabled,
             self.input_height as i64,
             &self.settings.gui_theme,
-            self.settings.tls_proxy_enabled,
             self.settings.editor_side.name(),
             self.settings.zwj_enabled,
-            self.settings.ansi_music_enabled,
             &self.settings.new_indicator.name(),
             self.settings.tts_mode.name(),
             self.settings.tts_speak_mode.name(),
@@ -8829,12 +8819,9 @@ impl App {
             &self.settings.text_reveal.name(),
             self.settings.separator_style.name(),
         );
-        add_screen_reader_fields(&mut def, self.settings.screen_reader, self.settings.announce_screen_reader);
+        add_screen_reader_fields(&mut def, interface_settings::ScreenReaderChoice::of(self.settings.screen_reader, self.settings.announce_screen_reader));
         add_status_line_field(&mut def, self.settings.status_panel);
         add_color_offset_field(&mut def, self.settings.console_color_offset());
-        if let Some(on) = self.update_newest_shown() {
-            add_update_newest_field(&mut def, on);
-        }
         // This machine's Preferred Interface (src/clientconf.rs), whichever Clay the console
         // is attached to: what it shows is kept, so Save writes only a change.
         let shown = clientconf::shown_preference(&clientconf::ClientConf::load());
@@ -8879,18 +8866,7 @@ impl App {
         // port, path, password, certificate, allow list and reachability are the operator's.
         let key_only = !self.is_master && self.remote_multiuser;
         if key_only {
-            use popup::definitions::web::*;
-            for id in [WEB_FIELD_PORT, WEB_FIELD_CUSTOM_PORT, WEB_FIELD_SSH_PIPE, WEB_FIELD_CUSTOM_CERT, WEB_FIELD_WS_PASSWORD, WEB_FIELD_WS_ALLOW_LIST,
-                       WEB_FIELD_WS_CERT_FILE, WEB_FIELD_WS_KEY_FILE, WEB_FIELD_WEB_PATH, WEB_FIELD_REMOTE_LINES, WEB_FIELD_VALIDATION_MSG] {
-                if let Some(field) = def.get_field_mut(id) {
-                    field.visible = false;
-                }
-            }
-            for id in [WEB_BTN_SAVE, WEB_BTN_REMOTE_ACCESS] {
-                if let Some(button) = def.get_button_mut(id) {
-                    button.enabled = false;
-                }
-            }
+            popup::definitions::web::mark_key_only(&mut def);
         }
         self.popup_manager.open(def);
 
@@ -8954,6 +8930,7 @@ impl App {
             mccp2_enabled: world.settings.mccp2_enabled,
             status_panel: world.settings.status_panel,
             pueblo_enabled: world.settings.pueblo_enabled,
+            ansi_music: world.settings.ansi_music,
             hidden: world.settings.hidden,
             hide_input: world.settings.hide_input,
             prompt_wait_ms: world.settings.prompt_wait_ms,
@@ -9712,7 +9689,7 @@ impl App {
                             self.add_output(&selfupdate::server_too_old());
                             flow.want()
                         }
-                        None => want.with_setting(self.settings.update_newest),
+                        None => want,
                     };
                     self.pending_update = Some(want);
                 } else {
@@ -10067,6 +10044,8 @@ impl App {
                     }
                     // Absent from a server before Pueblo, which answers no banner: off.
                     w.settings.pueblo_enabled = settings.pueblo_enabled.unwrap_or(false);
+                    // Absent from a server before per-world ANSI Music: off.
+                    w.settings.ansi_music = settings.ansi_music.unwrap_or(false);
                     w.settings.hidden = settings.hidden.unwrap_or(false);
                     // `/pause -w`: this mirror counts no unseen lines for it (no_activity).
                     w.activity_paused = settings.activity_paused;
@@ -10194,8 +10173,9 @@ impl App {
             // Sound and speech the server sends this console play on this console's machine,
             // as the master console plays its own: ANSI music, the MUD's GMCP media (for the
             // world on screen, F9 not off) and spoken text.
+            // The server sends music only for a world that has it on (Edit World).
             WsMessage::AnsiMusic { notes, .. } => {
-                if self.settings.ansi_music_enabled && !notes.is_empty() {
+                if !notes.is_empty() {
                     self.play_ansi_music_console(&notes);
                 }
             }
@@ -10433,6 +10413,7 @@ impl App {
             status_panel: w.settings.status_panel.unwrap_or(true),
             // Absent from a server before Pueblo, which answers no banner: off.
             pueblo_enabled: w.settings.pueblo_enabled.unwrap_or(false),
+            ansi_music: w.settings.ansi_music.unwrap_or(false),
             // Absent from a server before Hide: not hidden.
             hidden: w.settings.hidden.unwrap_or(false),
             // Absent from a server before Hide Input: the input shows.
@@ -12802,6 +12783,7 @@ impl App {
             mccp2_enabled: world.settings.mccp2_enabled,
             status_panel: Some(world.settings.status_panel),
             pueblo_enabled: Some(world.settings.pueblo_enabled),
+            ansi_music: Some(world.settings.ansi_music),
             hidden: Some(world.settings.hidden),
             hide_input: Some(world.settings.hide_input),
             activity_paused: world.activity_paused,
@@ -12826,13 +12808,6 @@ impl App {
 
     /// Is world `idx`'s status display (GMCP `Char.*`/MSDP) wanted? Settings' Status Panel and
     /// the world's own (Edit World) both on. `/stats` lists the data whatever they say.
-    /// Settings' "/update to newest" as an interface's Settings shows it, or `None` for no
-    /// switch at all: a login that may not update this Clay (a clay_multi user, a clay_web
-    /// visitor), and an attached console whose server sent none.
-    pub(crate) fn update_newest_shown(&self) -> Option<bool> {
-        (self.policy.server_wide && self.update_newest_known).then_some(self.settings.update_newest)
-    }
-
     /// Whether this Clay can have the SSH Pipe at all (src/sshpipe.rs): never an instance
     /// of clay_multi/clay_web (`Policy::ssh_pipe`: one account for every user) nor the
     /// Android app's own server, and only where there are sockets or named pipes.
@@ -13294,6 +13269,7 @@ impl App {
         hidden: Option<bool>,
         pueblo_enabled: Option<bool>,
         hide_input: Option<bool>,
+        ansi_music: Option<bool>,
     ) -> Option<String> {
         // The Activity world has no settings (every editor refuses to open it).
         if world_index >= self.worlds.len() || self.worlds[world_index].is_activity {
@@ -13354,6 +13330,10 @@ impl App {
         // the next banner is answered (`PuebloState::note_line`).
         if let Some(on) = pueblo_enabled {
             self.worlds[world_index].settings.pueblo_enabled = on;
+        }
+        // None: a client from before per-world ANSI Music - leave it.
+        if let Some(on) = ansi_music {
+            self.worlds[world_index].settings.ansi_music = on;
         }
         // None: a client from before the Status Panel switch - leave it.
         if let Some(on) = status_panel {
@@ -13445,6 +13425,7 @@ impl App {
             mccp2_enabled,
             status_panel: Some(self.worlds[world_index].settings.status_panel),
             pueblo_enabled: Some(self.worlds[world_index].settings.pueblo_enabled),
+            ansi_music: Some(self.worlds[world_index].settings.ansi_music),
             hidden: Some(self.worlds[world_index].settings.hidden),
             hide_input: Some(self.worlds[world_index].settings.hide_input),
             activity_paused: self.worlds[world_index].activity_paused,
@@ -13518,7 +13499,8 @@ impl App {
         world_switch_mode: String,
         show_tags: bool,
         debug_enabled: bool,
-        ansi_music_enabled: bool,
+        // Per world since 2026-12-03 (Edit World): an older client still sends it.
+        _ansi_music_enabled: bool,
         console_theme: String,
         gui_theme: String,
         gui_transparency: f32,
@@ -13546,7 +13528,8 @@ impl App {
         ws_cert_file: String,
         ws_key_file: String,
         ws_password: String,
-        tls_proxy_enabled: bool,
+        // Always used since 2026-12-03: an older client still sends it.
+        _tls_proxy_enabled: bool,
         zwj_enabled: bool,
         new_line_indicator: bool,
         new_indicator: Option<String>,
@@ -13567,7 +13550,7 @@ impl App {
         taskbar_alert: Option<bool>,
         more: websocket::SettingsAdditions,
     ) {
-        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe } = more;
+        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, apply_all } = more;
         self.settings.more_mode_enabled = more_mode_enabled;
         self.settings.spell_check_enabled = spell_check_enabled;
         self.settings.temp_convert_enabled = temp_convert_enabled;
@@ -13575,7 +13558,6 @@ impl App {
         self.show_tags = show_tags;
         self.settings.debug_enabled = debug_enabled;
         self.apply_debug_setting();
-        self.settings.ansi_music_enabled = ansi_music_enabled;
         // Console theme affects the TUI on the server
         self.settings.theme = Theme::from_name(&console_theme);
         // GUI theme is stored for sending back to GUI clients
@@ -13667,7 +13649,6 @@ impl App {
         if !ws_key_file.is_empty() {
             self.settings.websocket_key_file = ws_key_file;
         }
-        self.settings.tls_proxy_enabled = tls_proxy_enabled;
         } // policy.web_fields
         self.settings.zwj_enabled = zwj_enabled;
         // The style by name from a client that knows styles; an older client sends only
@@ -13701,13 +13682,6 @@ impl App {
             if self.settings.status_panel != on {
                 self.settings.status_panel = on;
                 self.needs_output_redraw = true;
-            }
-        }
-        // Settings' "/update to newest": the server's own, so only its operator's
-        // (`policy.server_wide`; a clay_multi user is shown no switch and can set none).
-        if let Some(on) = update_newest {
-            if self.policy.server_wide {
-                self.settings.update_newest = on;
             }
         }
         // Web Settings' SSH Pipe: started or stopped at once (`set_ssh_pipe` asks whether
@@ -13774,6 +13748,11 @@ impl App {
             self.settings.taskbar_alert = alert;
         }
         self.settings.keyboard_always_visible = keyboard_always_visible;
+        // Settings' " [All]": what the sender marked takes its value in every interface. Only
+        // from a client that named its interface (an older one sends none of these).
+        if let Some(from) = self.ws_client_interface.get(&client_id).cloned() {
+            self.apply_to_all_interfaces(&apply_all, Some(&from));
+        }
         // Save settings to persist changes. Tag the (debug-mode-only) audit log
         // with which kind of client pushed this, so a future settings-loss report
         // can be traced back to its source (web/gui/console/android).
@@ -13786,6 +13765,129 @@ impl App {
             settings: settings_msg,
             input_height: self.input_height,
         });
+    }
+
+    /// Settings' " [All]" (Ctrl+click on a per-interface setting; user request 2026-12-03):
+    /// each of `names` (`interface_settings::ALL`) takes the value `from` has - a client's
+    /// own, by its interface key, or the console's (`None`) - in every interface: the
+    /// console's own, the shared value an interface with none of its own uses, and each
+    /// interface's own. For a setting with no shared value (Text Reveal, text-to-speech,
+    /// Screen Reader: Off until chosen) and the icon bar place, every interface Clay knows of
+    /// gets one - those with a choice of their own in any setting, and those connected now.
+    /// Input Height is sent for every device class by the sender itself; the console's
+    /// own spreads here. The caller saves and broadcasts.
+    pub(crate) fn apply_to_all_interfaces(&mut self, names: &[String], from: Option<&str>) {
+        use interface_settings as is;
+        if names.is_empty() {
+            return;
+        }
+        let from = from.filter(|k| valid_interface_key(k));
+        let s = &self.settings;
+        let mut known: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        known.extend(s.text_reveal_profiles.keys().cloned());
+        known.extend(s.tts_profiles.keys().cloned());
+        known.extend(s.screen_reader_profiles.keys().cloned());
+        known.extend(s.tabs_profiles.keys().cloned());
+        known.extend(s.icon_bar_profiles.keys().cloned());
+        known.extend(s.color_offset_profiles.keys().cloned());
+        known.extend(s.font_profiles.keys().cloned());
+        known.extend(self.ws_client_interface.values().filter(|k| valid_interface_key(k)).cloned());
+        let mut done: Vec<&str> = Vec::new();
+        for name in names {
+            let name = name.as_str();
+            if done.contains(&name) {
+                continue;
+            }
+            done.push(name);
+            match name {
+                is::TEXT_REVEAL => {
+                    let v = from.map_or(self.settings.text_reveal, |k| self.settings.text_reveal_for(k));
+                    if self.settings.text_reveal != v {
+                        self.settings.text_reveal = v;
+                        self.needs_output_redraw = true;
+                    }
+                    for k in &known {
+                        self.settings.text_reveal_profiles.insert(k.clone(), v);
+                    }
+                }
+                is::TTS => {
+                    let p = from.map_or_else(|| self.settings.console_tts(), |k| self.settings.tts_profile_for(k));
+                    let was_kokoro = self.local_kokoro_voice().is_some();
+                    self.settings.tts_mode = p.mode;
+                    self.settings.tts_speak_mode = p.speak_mode;
+                    self.settings.tts_voice = p.voice.clone();
+                    for k in &known {
+                        self.settings.tts_profiles.insert(k.clone(), p.clone());
+                    }
+                    self.note_kokoro_selected(was_kokoro);
+                }
+                is::SCREEN_READER => {
+                    let on = from.map_or(self.settings.screen_reader, |k| self.settings.screen_reader_for(k));
+                    if self.settings.screen_reader != on {
+                        self.settings.screen_reader = on;
+                        self.needs_output_redraw = true;
+                    }
+                    for k in &known {
+                        self.settings.screen_reader_profiles.insert(k.clone(), on);
+                    }
+                }
+                is::TABS => {
+                    let v = from.map_or(self.settings.tabs, |k| self.settings.tabs_for(k));
+                    self.settings.tabs = v;
+                    for v2 in self.settings.tabs_profiles.values_mut() {
+                        *v2 = v;
+                    }
+                }
+                is::ICON_BAR => {
+                    // The shared icon bar is the older which-interfaces switch, not a place:
+                    // a place spreads only from an interface that has one.
+                    if let Some(place) = from.and_then(|k| self.settings.icon_bar_profiles.get(k).copied()) {
+                        for k in &known {
+                            self.settings.icon_bar_profiles.insert(k.clone(), place);
+                        }
+                    }
+                }
+                is::COLOR_OFFSET => {
+                    let v = from.map_or(self.settings.console_color_offset(), |k| {
+                        self.settings.color_offset_profiles.get(k).copied().unwrap_or(self.settings.color_offset_percent)
+                    }).min(100);
+                    if self.settings.console_color_offset() != v {
+                        self.needs_output_redraw = true;
+                    }
+                    self.settings.color_offset_percent = v;
+                    if self.settings.console_color_offset.is_some() {
+                        self.settings.console_color_offset = Some(v);
+                    }
+                    for v2 in self.settings.color_offset_profiles.values_mut() {
+                        *v2 = v;
+                    }
+                }
+                is::FONT => {
+                    let shared = self.settings.shared_font();
+                    let p = from.and_then(|k| self.settings.font_profiles.get(k).cloned()).unwrap_or(shared).clamped();
+                    self.settings.font_name = p.name.clone();
+                    self.settings.web_font_size_phone = p.size_phone;
+                    self.settings.web_font_size_tablet = p.size_tablet;
+                    self.settings.web_font_size_desktop = p.size_desktop;
+                    self.settings.web_font_weight = p.weight;
+                    self.settings.web_font_line_height = p.line_height;
+                    self.settings.web_font_letter_spacing = p.letter_spacing;
+                    self.settings.web_font_word_spacing = p.word_spacing;
+                    for v2 in self.settings.font_profiles.values_mut() {
+                        *v2 = p.clone();
+                    }
+                }
+                // A client sends its own height for every device class; the console's goes to
+                // each of them here.
+                is::INPUT_HEIGHT if from.is_none() => {
+                    let h = self.input_height.clamp(1, 15);
+                    self.settings.input_height_phone = h;
+                    self.settings.input_height_tablet = h;
+                    self.settings.input_height_desktop = h;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Auto-resume a paused client session when it takes a real user action — mirrors "exit
@@ -16640,12 +16742,13 @@ impl App {
             Encoding::Utf8.decode(bytes)
         };
 
-        // Extract ANSI music sequences FIRST, before any other processing
-        let (data, music_sequences) = if self.settings.ansi_music_enabled {
-            ansi_music::extract_music(&decoded_data)
-        } else {
-            (decoded_data, Vec::new())
-        };
+        // Extract ANSI music sequences FIRST, before any other processing. They leave the text
+        // in every world (as they did while the one global switch was on, its default), and
+        // are played only for a world with ANSI Music on (Edit World, off by default).
+        let (data, mut music_sequences) = ansi_music::extract_music(&decoded_data);
+        if !self.worlds[world_idx].settings.ansi_music {
+            music_sequences.clear();
+        }
 
         // Broadcast music to WebSocket clients (web/GUI play audio)
         for notes in &music_sequences {
@@ -17716,7 +17819,9 @@ impl App {
         self.worlds[idx].connection_id += 1;
         let connection_id = self.worlds[idx].connection_id;
         let diag = self.worlds[idx].protocol.new_diag();
-        let tls_proxy_enabled = self.settings.tls_proxy_enabled;
+        // TLS worlds always go through the proxy where this Clay may start processes (not a
+        // clay_multi user or a clay_web visitor, whose server never hot reloads).
+        let tls_proxy_enabled = self.policy.processes;
         let gmcp_enabled = self.policy.gmcp;
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
@@ -19199,7 +19304,6 @@ impl App {
         {
             let event_tx = event_tx.clone();
             let label = Self::update_label(reply_to);
-            let want = want.with_setting(self.settings.update_newest);
             tokio::spawn(async move {
                 let line_tx = event_tx.clone();
                 let result = check_and_download_update(want, move |version| async move {
@@ -21013,7 +21117,7 @@ impl App {
             WsMessage::SelectiveFlush { world_index } => {
                 self.selective_flush(world_index);
             }
-            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input } => {
+            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input, ansi_music } => {
                 // A refused rename (not one word, or Activity) keeps the old name: say why.
                 if let Some(refusal) = self.update_world_settings(
                     world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -21022,12 +21126,12 @@ impl App {
                     world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace,
                     discord_token, discord_guild, discord_channel, discord_dm_user, chat,
                     keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden,
-                    pueblo_enabled, hide_input,
+                    pueblo_enabled, hide_input, ansi_music,
                 ) {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
             }
-            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe } => {
+            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, apply_all } => {
                 self.update_global_settings(
                     client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                     world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -21038,7 +21142,7 @@ impl App {
                     ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                     zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                     log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe },
+                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, apply_all },
                 );
             }
             WsMessage::UpdateActions { actions } => {
@@ -21754,6 +21858,7 @@ impl App {
                     mccp2_enabled: world.settings.mccp2_enabled,
                     status_panel: Some(world.settings.status_panel),
                     pueblo_enabled: Some(world.settings.pueblo_enabled),
+                    ansi_music: Some(world.settings.ansi_music),
                     hidden: Some(world.settings.hidden),
                     hide_input: Some(world.settings.hide_input),
                     activity_paused: world.activity_paused,
@@ -23084,10 +23189,8 @@ pub(crate) struct SetupSettings {
     pub(crate) debug: bool,
     pub(crate) input_height: i64,
     pub(crate) gui_theme: String,
-    pub(crate) tls_proxy: bool,
     pub(crate) editor_side: String,
     pub(crate) zwj_enabled: bool,
-    pub(crate) ansi_music: bool,
     /// `NewIndicator` by name: the style of the new-text marker.
     pub(crate) new_indicator: String,
     pub(crate) tts_mode: String,
@@ -23114,9 +23217,8 @@ pub(crate) struct SetupSettings {
     /// Color Offset (`Settings::color_offset_percent`), one setting for the instance;
     /// `None` when the popup had no row for it.
     pub(crate) color_offset: Option<i64>,
-    /// "/update to newest" (`Settings::update_newest`), one setting for the instance;
-    /// `None` when the popup had no row for it (`App::update_newest_shown`).
-    pub(crate) update_newest: Option<bool>,
+    /// The rows marked " [All]" (`interface_settings` names): set for every interface.
+    pub(crate) apply_all: Vec<String>,
 }
 
 /// Settings from the web popup. The auth key is NOT included here — it's
@@ -23234,6 +23336,8 @@ pub(crate) struct WorldEditorSettings {
     pub(crate) status_panel: bool,
     /// Pueblo (`WorldSettings::pueblo_enabled`).
     pub(crate) pueblo_enabled: bool,
+    /// ANSI Music (`WorldSettings::ansi_music`).
+    pub(crate) ansi_music: bool,
     /// A shell world's Hide (`WorldSettings::hidden`).
     pub(crate) hidden: bool,
     pub(crate) hide_input: bool,
@@ -23295,9 +23399,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
     use popup::definitions::setup::{
         SETUP_FIELD_MORE_MODE, SETUP_FIELD_SPELL_CHECK, SETUP_FIELD_TEMP_CONVERT,
         SETUP_FIELD_WORLD_SWITCHING, SETUP_FIELD_DEBUG,
-        SETUP_FIELD_INPUT_HEIGHT, SETUP_FIELD_GUI_THEME, SETUP_FIELD_TLS_PROXY,
-        SETUP_FIELD_EDITOR_SIDE, SETUP_FIELD_ZWJ, SETUP_FIELD_ANSI_MUSIC,
-        SETUP_FIELD_NEW_LINE_INDICATOR, SETUP_FIELD_TTS, SETUP_FIELD_TTS_SPEAK_MODE, SETUP_FIELD_TTS_VOICE,
+        SETUP_FIELD_INPUT_HEIGHT, SETUP_FIELD_GUI_THEME,
+        SETUP_FIELD_EDITOR_SIDE, SETUP_FIELD_ZWJ,
+        SETUP_FIELD_NEW_LINE_INDICATOR, SETUP_FIELD_TTS, SETUP_FIELD_TTS_SPEAK_MODE,
         SETUP_FIELD_SCROLLBACK, SETUP_FIELD_LOG_INPUT, SETUP_FIELD_WRAPSPACE, SETUP_FIELD_KEYBOARD_VISIBLE,
         SETUP_FIELD_TABS, SETUP_FIELD_ICON_BAR, SETUP_FIELD_PICTURE_HOST, SETUP_FIELD_CLEAR_INPUT, SETUP_FIELD_TEXT_REVEAL, SETUP_FIELD_SEPARATOR_STYLE,
         SETUP_BTN_SAVE, SETUP_BTN_CANCEL, SETUP_BTN_IMPORT,
@@ -23335,7 +23439,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         WORLD_FIELD_KEEP_ALIVE_GAG, WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,
         WORLD_FIELD_GMCP_PACKAGES, WORLD_FIELD_AUTO_RECONNECT, WORLD_FIELD_PROMPT_WAIT_MS,
         WORLD_FIELD_MSP_ENABLED, WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_TF_TYPE,
-        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT,
+        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT,
         WORLD_FIELD_SLACK_TOKEN, WORLD_FIELD_SLACK_CHANNEL, WORLD_FIELD_SLACK_WORKSPACE,
         WORLD_FIELD_DISCORD_TOKEN, WORLD_FIELD_DISCORD_GUILD, WORLD_FIELD_DISCORD_CHANNEL, WORLD_FIELD_DISCORD_DM_USER,
         WORLD_FIELD_DISCORD_CHANNELS, WORLD_FIELD_SLACK_APP_TOKEN, WORLD_FIELD_SLACK_CHANNELS,
@@ -23400,6 +23504,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
     let is_modify_key = popup_id == Some(popup::PopupId("modify_key"));
     let is_reveal_speed = popup_id == Some(popup::PopupId("reveal_speed"));
     let is_glow_scheme = popup_id == Some(popup::PopupId("glow_scheme"));
+    let is_tts_voice = popup_id == Some(popup::definitions::tts_voice::TTS_VOICE_POPUP_ID);
     let is_remote_access = popup_id == Some(popup::PopupId("remote_access"));
     let is_connections = popup_id == Some(popup::PopupId("connections"));
     let is_actions_list = popup_id == Some(popup::PopupId("actions_list"));
@@ -23413,6 +23518,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
     // The Setup popup's settings, as Save gives them (also the Text Reveal prompt's OK when
     // that Save asked for the number first).
     fn setup_settings(state: &popup::PopupState) -> SetupSettings {
+        // One select for this console's own Screen Reader mode and "tell the MUDs".
+        let screen_reader = interface_settings::ScreenReaderChoice::from_name(
+            state.get_selected(popup::definitions::setup::SETUP_FIELD_SCREEN_READER).unwrap_or("off"));
         SetupSettings {
             more_mode: state.get_bool(SETUP_FIELD_MORE_MODE).unwrap_or(true),
             spell_check: state.get_bool(SETUP_FIELD_SPELL_CHECK).unwrap_or(true),
@@ -23423,15 +23531,13 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             input_height: state.get_number(SETUP_FIELD_INPUT_HEIGHT).unwrap_or(3),
             gui_theme: state.get_selected(SETUP_FIELD_GUI_THEME)
                 .unwrap_or("dark").to_string(),
-            tls_proxy: state.get_bool(SETUP_FIELD_TLS_PROXY).unwrap_or(false),
             editor_side: state.get_selected(SETUP_FIELD_EDITOR_SIDE)
                 .unwrap_or("left").to_string(),
             zwj_enabled: state.get_bool(SETUP_FIELD_ZWJ).unwrap_or(false),
-            ansi_music: state.get_bool(SETUP_FIELD_ANSI_MUSIC).unwrap_or(true),
             new_indicator: state.get_selected(SETUP_FIELD_NEW_LINE_INDICATOR).unwrap_or("none").to_string(),
-            tts_mode: state.get_selected(SETUP_FIELD_TTS).unwrap_or("off").to_string(),
+            tts_mode: popup::definitions::setup::tts_engine_choice(state).0,
             tts_speak_mode: state.get_selected(SETUP_FIELD_TTS_SPEAK_MODE).unwrap_or("all").to_string(),
-            tts_voice: state.get_text(SETUP_FIELD_TTS_VOICE).unwrap_or(kokoro::DEFAULT_VOICE).to_string(),
+            tts_voice: popup::definitions::setup::tts_engine_choice(state).1,
             scrollback: state.get_bool(SETUP_FIELD_SCROLLBACK).unwrap_or(false),
             // Read regardless of the field's current visibility: if Archive
             // Input/Output was just unchecked in this same edit (hiding Log
@@ -23446,11 +23552,11 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             picture_host: state.get_selected(SETUP_FIELD_PICTURE_HOST).unwrap_or("catbox").to_string(),
             text_reveal: state.get_selected(SETUP_FIELD_TEXT_REVEAL).unwrap_or("off").to_string(),
             separator_style: state.get_selected(SETUP_FIELD_SEPARATOR_STYLE).unwrap_or("web").to_string(),
-            screen_reader: state.get_bool(popup::definitions::setup::SETUP_FIELD_SCREEN_READER).unwrap_or(false),
-            announce_screen_reader: state.get_bool(popup::definitions::setup::SETUP_FIELD_ANNOUNCE_SCREEN_READER).unwrap_or(false),
+            screen_reader: screen_reader.local(),
+            announce_screen_reader: screen_reader.mud(),
             status_panel: state.get_bool(popup::definitions::setup::SETUP_FIELD_STATUS_LINE).unwrap_or(true),
             color_offset: state.get_number(popup::definitions::setup::SETUP_FIELD_COLOR_OFFSET),
-            update_newest: state.get_bool(popup::definitions::setup::SETUP_FIELD_UPDATE_NEWEST),
+            apply_all: popup::definitions::setup::apply_all_names(state),
         }
     }
 
@@ -23764,6 +23870,21 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             // Check if current field is a text field
             let is_text_field = state.selected_field().map(|f| f.kind.is_text()).unwrap_or(false);
 
+            // " [All]" (user request 2026-12-03): Ctrl (Cmd on a Mac) with Left/Right changes a
+            // row kept per interface and marks it, so Save sets it for every interface;
+            // Ctrl+Space marks or unmarks the value as it stands; a plain change unmarks it.
+            let all_key = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+            let all_field = match state.selected {
+                popup::ElementSelection::Field(id) if !state.editing && popup::definitions::setup::is_per_interface(id) => Some(id),
+                _ => None,
+            };
+            if let (Some(id), true, Char(' ')) = (all_field, all_key, key.code) {
+                let on = !popup::definitions::setup::is_marked_all(state, id);
+                popup::definitions::setup::mark_all(state, id, on);
+                return NewPopupAction::None;
+            }
+            let all_before = all_field.and_then(|id| popup::definitions::setup::field_value(state, id));
+
             match key.code {
                 Esc => {
                     if state.editing {
@@ -23784,6 +23905,12 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                             app.popup_manager.close();
                             return NewPopupAction::Command("/import".to_string());
                         }
+                    } else if state.selected == popup::ElementSelection::Field(SETUP_FIELD_TTS)
+                        && popup::definitions::setup::tts_engine_custom_picked(state)
+                    {
+                        // Enter on TTS Engine's Custom entry opens the voice window (every
+                        // Kokoro voice); on any other entry it cycles.
+                        popup::definitions::tts_voice::open_tts_voice_picker(&mut app.popup_manager);
                     } else if state.selected == popup::ElementSelection::Field(SETUP_FIELD_NEW_LINE_INDICATOR)
                         && popup::definitions::setup::new_indicator_custom_picked(state)
                     {
@@ -23906,6 +24033,66 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     }
                 }
                 _ => {}
+            }
+            if let (Some(id), Some(state)) = (all_field, app.popup_manager.current_mut()) {
+                if state.definition.id == popup::PopupId("setup")
+                    && popup::definitions::setup::field_value(state, id) != all_before
+                {
+                    popup::definitions::setup::mark_all(state, id, all_key);
+                }
+            }
+            return NewPopupAction::None;
+        }
+
+        // TTS Engine's voice window over /setup (tts_voice.rs): Enter or OK puts the
+        // highlighted voice on the Setup select, Esc and Cancel change nothing.
+        if is_tts_voice {
+            use popup::definitions::tts_voice::{TTS_VOICE_BTN_CANCEL, TTS_VOICE_BTN_OK, TTS_VOICE_FIELD_LIST, picked_voice};
+            enum Pick { Ok, Cancel, None }
+            let action = match key.code {
+                Esc => Pick::Cancel,
+                Enter | Char(' ') => {
+                    if state.is_button_focused(TTS_VOICE_BTN_CANCEL) { Pick::Cancel } else { Pick::Ok }
+                }
+                Up => {
+                    state.select_field(TTS_VOICE_FIELD_LIST);
+                    state.list_select_up();
+                    Pick::None
+                }
+                Down => {
+                    state.select_field(TTS_VOICE_FIELD_LIST);
+                    state.list_select_down();
+                    Pick::None
+                }
+                PageUp => {
+                    state.select_field(TTS_VOICE_FIELD_LIST);
+                    for _ in 0..10 { state.list_select_up(); }
+                    Pick::None
+                }
+                PageDown => {
+                    state.select_field(TTS_VOICE_FIELD_LIST);
+                    for _ in 0..10 { state.list_select_down(); }
+                    Pick::None
+                }
+                Tab => { state.cycle_field_buttons(); Pick::None }
+                BackTab => { state.cycle_field_buttons_rev(); Pick::None }
+                Char(c) => match state.find_button_by_shortcut(c) {
+                    Some(id) if id == TTS_VOICE_BTN_OK => Pick::Ok,
+                    Some(id) if id == TTS_VOICE_BTN_CANCEL => Pick::Cancel,
+                    _ => Pick::None,
+                },
+                _ => Pick::None,
+            };
+            match action {
+                Pick::Ok => {
+                    let voice = picked_voice(state);
+                    app.popup_manager.close();
+                    if let (Some(voice), Some(setup)) = (voice, app.popup_manager.current_mut()) {
+                        popup::definitions::setup::set_tts_engine_voice(setup, &voice);
+                    }
+                }
+                Pick::Cancel => app.popup_manager.close(),
+                Pick::None => {}
             }
             return NewPopupAction::None;
         }
@@ -24063,7 +24250,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         .unwrap_or(100),
                     ssh_pipe: state.definition.get_field(popup::definitions::web::WEB_FIELD_SSH_PIPE)
                         .filter(|f| f.visible)
-                        .map(|_| state.get_selected(popup::definitions::web::WEB_FIELD_SSH_PIPE) == Some("on")),
+                        .and_then(|f| match f.kind { popup::FieldKind::Toggle { value } => Some(value), _ => None }),
                 }
             };
 
@@ -24509,11 +24696,12 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             return NewPopupAction::None;
         }
 
-        // The Server popup (a bare /server; src/clientconf.rs): text fields only, as
-        // /import's. Save writes this machine's client.dat - never settings.dat or the
-        // Clay this console is attached to.
+        // The Remote Server popup (a bare /server; src/clientconf.rs): text fields and the
+        // Connection Type, whose rows it shows. Save writes this machine's client.dat -
+        // never settings.dat or the Clay this console is attached to.
         if is_server {
-            use popup::definitions::server::{page_of, SERVER_BTN_CANCEL, SERVER_BTN_SAVE};
+            use popup::definitions::server::{page_of, update_server_visibility, SERVER_BTN_CANCEL, SERVER_BTN_SAVE};
+            let on_select = state.selected_field().is_some_and(|f| matches!(f.kind, popup::FieldKind::Select { .. }));
             match key.code {
                 Esc => {
                     if state.editing {
@@ -24528,11 +24716,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     } else if state.is_button_focused(SERVER_BTN_SAVE) {
                         let page = page_of(state);
                         let mut conf = clientconf::ClientConf::load();
+                        // Saved without a word (user request 2026-12-03): the popup closing says it.
                         match conf.set_server_page(&page).and_then(|()| conf.save()) {
-                            Ok(()) => {
-                                app.popup_manager.close();
-                                app.add_output(&clientconf::saved_message(&conf));
-                            }
+                            Ok(()) => app.popup_manager.close(),
                             Err(e) => {
                                 state.error = Some(e);
                                 state.error_at = Some(std::time::Instant::now());
@@ -24540,6 +24726,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         }
                     } else if state.is_button_focused(SERVER_BTN_CANCEL) {
                         app.popup_manager.close();
+                    } else if on_select {
+                        state.toggle_current();
+                        update_server_visibility(state);
                     } else if !state.is_on_button() {
                         state.start_edit();
                     }
@@ -24553,10 +24742,14 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     state.next_item();
                 }
                 Left => {
-                    if state.editing { state.cursor_left(); } else if state.is_on_button() { state.prev_button(); }
+                    if state.editing { state.cursor_left(); }
+                    else if state.is_on_button() { state.prev_button(); }
+                    else if on_select { state.decrease_current(); update_server_visibility(state); }
                 }
                 Right => {
-                    if state.editing { state.cursor_right(); } else if state.is_on_button() { state.next_button(); }
+                    if state.editing { state.cursor_right(); }
+                    else if state.is_on_button() { state.next_button(); }
+                    else if on_select { state.increase_current(); update_server_visibility(state); }
                 }
                 Tab => {
                     if state.editing { state.commit_edit(); }
@@ -24581,6 +24774,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                 Char(c) => {
                     if state.editing {
                         state.insert_char(c);
+                    } else if c == ' ' && on_select {
+                        state.toggle_current();
+                        update_server_visibility(state);
                     } else if let Some(btn_id) = state.find_button_by_shortcut(c) {
                         if btn_id == SERVER_BTN_CANCEL {
                             app.popup_manager.close();
@@ -25253,6 +25449,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     mccp2_enabled: state.get_bool(WORLD_FIELD_MCCP2_ENABLED).unwrap_or(true),
                     status_panel: state.get_bool(WORLD_FIELD_STATUS_LINE).unwrap_or(true),
                     pueblo_enabled: state.get_bool(WORLD_FIELD_PUEBLO).unwrap_or(false),
+                    ansi_music: state.get_bool(WORLD_FIELD_ANSI_MUSIC).unwrap_or(false),
                     hidden: state.get_bool(WORLD_FIELD_HIDE).unwrap_or(false),
                     hide_input: state.get_bool(WORLD_FIELD_HIDE_INPUT).unwrap_or(false),
                     // Text field parsed on save (same convention as port/auto-reconnect);
@@ -25701,6 +25898,10 @@ async fn main() -> io::Result<()> {
     let mut native_gui_snapshot: Option<String> = None;
     let mut native_gui_verify: Option<u64> = None;
     let mut ssh_mode = false;
+    // `--local`: attach to the Clay running here through its pipe, or fail. `--standalone`:
+    // a Clay of its own, whatever is running or saved (clientconf::resolve_attach).
+    let mut local_flag = false;
+    let mut standalone_flag = false;
     let mut ssh_proxy_mode = false;
     #[allow(unused_variables)]
     let mut ssh_proxy_target: Option<String> = None;
@@ -25755,6 +25956,8 @@ async fn main() -> io::Result<()> {
                 "--gui" => gui_arg = Some(None),
                 "--web-gui" => web_gui_arg = Some(None),
                 "--ssh" => ssh_mode = true,
+                "--local" => local_flag = true,
+                "--standalone" => standalone_flag = true,
                 "--ssh-proxy" => ssh_proxy_mode = true,
                 "--dump" => dump_mode = true,
                 _ if arg.starts_with("--dump=") => { dump_mode = true; dump_out_dir = Some(arg[7..].to_string()); },
@@ -25878,7 +26081,7 @@ async fn main() -> io::Result<()> {
     // console elsewhere. When that can't run here and the other can, the other
     // (platform::restart_ui), said in the output. A server mode or an attached Clay restarts
     // as it was.
-    let restarting_master = (is_reload_arg || is_crash_arg)
+    let restarting_master = (is_reload_arg || is_crash_arg) && !local_flag
         && !daemon_mode && !multiuser_mode && !local_server_mode
         && ![&console_arg, &gui_arg, &web_gui_arg].iter().any(|a| matches!(a, Some(Some(_))));
     if restarting_master {
@@ -25908,27 +26111,94 @@ async fn main() -> io::Result<()> {
         }
     }
 
-    // A start that names no interface (a bare `clay`, the desktop launcher): this
-    // machine's Preferred Interface and default server, from ~/.clay/client.dat
-    // (src/clientconf.rs, user request 2026-11-21). A command line that names one is taken
-    // as it is: `--gui` and `--console` are always a standalone Clay (user ruling, the
-    // same day), and a restart names the interface it was in.
-    let names_its_mode = console_arg.is_some() || gui_arg.is_some() || web_gui_arg.is_some()
-        || is_reload_arg || is_crash_arg || daemon_mode || multiuser_mode || web_front_mode
-        || local_server_mode || ssh_mode || ssh_proxy_mode || grep_mode || dump_mode
-        || tls_proxy_config.is_some() || native_gui_snapshot.is_some() || native_gui_verify.is_some();
-    if !names_its_mode && !cfg!(any(feature = "multiuser", feature = "web-front")) {
+    // A start whose command line names no host - a bare `clay`, the desktop launcher,
+    // `clay --gui`, `clay --console` (user rulings 2026-11-21 and 2026-12-03): the Clay
+    // running here through its pipe when there is one (src/sshpipe.rs; nothing said when
+    // there isn't), else this machine's default server from ~/.clay/client.dat (Direct, or
+    // SSH to its SSH Pipe), else a Clay of its own (clientconf::resolve_attach), in the
+    // interface named or else the Preferred Interface. `--local` is the pipe or an error,
+    // `--standalone` a Clay of its own. A host on the command line is used as given, and a
+    // restart names the interface it was in.
+    let mut local_attach = false;
+    let host_given = [&console_arg, &gui_arg, &web_gui_arg].iter().any(|a| matches!(a, Some(Some(_))));
+    let named_count = [&console_arg, &gui_arg, &web_gui_arg].iter().filter(|a| a.is_some()).count();
+    // The native GUI's snapshot and verify tools attach too: `--local` takes them to the
+    // Clay running here.
+    let gui_tool = native_gui_snapshot.is_some() || native_gui_verify.is_some();
+    // A restart (`--reload`, `--crash`) keeps the flags it was started with: `--local`
+    // attaches again (an attached console's crash restart), `--standalone` is the Clay it
+    // was.
+    let restart = is_reload_arg || is_crash_arg;
+    let server_or_tool = daemon_mode || multiuser_mode || web_front_mode
+        || local_server_mode || ssh_proxy_mode || grep_mode || dump_mode || tls_proxy_config.is_some();
+    let other_mode = server_or_tool || gui_tool || restart;
+    if local_flag || standalone_flag {
+        let what = if local_flag { "--local" } else { "--standalone" };
+        let clash = if host_given { Some("a host (--console=, --gui=, --web-gui=)") }
+            else if ssh_mode { Some("--ssh") }
+            else if server_or_tool || (gui_tool && !local_flag) { Some("a server or one-shot mode") }
+            else if cfg!(any(feature = "multiuser", feature = "web-front")) { Some("a server build") }
+            else { None };
+        if let Some(clash) = clash {
+            eprintln!("Error: {what} can't be used with {clash}. Use -h for help.");
+            std::process::exit(1);
+        }
+    }
+    if local_flag && (gui_tool || restart) {
+        local_attach = true;
+    }
+    if !host_given && !other_mode && !ssh_mode && named_count <= 1 && !cfg!(any(feature = "multiuser", feature = "web-front")) {
         let conf = clientconf::ClientConf::load();
-        if let Some((interface, host)) = clientconf::resolve_start(&conf, clientconf::Can::at_start(), tf_given) {
-            debug_log(true, &format!("STARTUP: client.dat: {} {}", interface.name(),
-                host.as_deref().map(|h| format!("attached to {h}")).unwrap_or_else(|| "standalone".to_string())));
-            if let Some(h) = &host {
-                clientconf::note_resolved_attach(interface.flag(), h);
+        let named = if console_arg.is_some() { Some(clientconf::Interface::Tui) }
+            else if gui_arg.is_some() { Some(clientconf::Interface::Gui) }
+            else if web_gui_arg.is_some() { Some(clientconf::Interface::WebGui) }
+            else { None };
+        let ask = clientconf::StartAsk { named, local: local_flag, standalone: standalone_flag, tf_given };
+        // The pipe is looked for only where the answer depends on it.
+        let pipe = if standalone_flag || (tf_given && !local_flag) {
+            Err(String::new())
+        } else {
+            match sshpipe::open_local().await {
+                Ok(_probe) => Ok(()),
+                Err(e) => {
+                    if let sshpipe::LocalPipe::Problem(why) = &e {
+                        debug_log(true, &format!("STARTUP: the pipe here can't be used: {why}"));
+                    }
+                    Err(e.message())
+                }
             }
-            match interface {
-                clientconf::Interface::Tui => console_arg = Some(host),
-                clientconf::Interface::Gui => gui_arg = Some(host),
-                clientconf::Interface::WebGui => web_gui_arg = Some(host),
+        };
+        match clientconf::resolve_attach(ask, &conf, clientconf::Can::at_start(), pipe) {
+            Ok((interface, how)) => {
+                debug_log(true, &format!("STARTUP: {} {}", interface.map_or("default", |i| i.name()), match &how {
+                    clientconf::How::Local => "attached to the Clay running here".to_string(),
+                    clientconf::How::Server(via) => format!("attached to {}", clientconf::via_label(via)),
+                    clientconf::How::Standalone => "standalone".to_string(),
+                }));
+                if let Some(interface) = interface {
+                    clientconf::note_resolved_attach(interface, &how);
+                    let host = match &how {
+                        clientconf::How::Local => {
+                            local_attach = true;
+                            None
+                        }
+                        clientconf::How::Server(clientconf::Via::Direct(addr)) => Some(addr.clone()),
+                        clientconf::How::Server(clientconf::Via::Ssh(t)) => {
+                            ssh_mode = true;
+                            Some(t.spec())
+                        }
+                        clientconf::How::Standalone => None,
+                    };
+                    match interface {
+                        clientconf::Interface::Tui => console_arg = Some(host),
+                        clientconf::Interface::Gui => gui_arg = Some(host),
+                        clientconf::Interface::WebGui => web_gui_arg = Some(host),
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("clay: {e}");
+                std::process::exit(1);
             }
         }
     }
@@ -25975,10 +26245,10 @@ async fn main() -> io::Result<()> {
             .or_else(|| native_gui_verify.map(|_| None))
             .or_else(|| (!other_mode && !ssh_mode && platform::gui_can_open()).then_some(None));
         if let Some(target) = target {
-            if target.is_none() {
+            if target.is_none() && !local_attach {
                 platform::note_running_ui("--gui");
             }
-            return native_gui::run(target, native_gui_snapshot, native_gui_verify, ssh_mode);
+            return native_gui::run(target, native_gui_snapshot, native_gui_verify, ssh_mode, local_attach);
         }
     }
     #[cfg(not(feature = "native-gui"))]
@@ -26092,10 +26362,10 @@ async fn main() -> io::Result<()> {
         eprintln!("Error: --ssh requires --console=<target>, --gui=<target> or --web-gui=<target>.");
         std::process::exit(1);
     }
-    // Catch a [user@]host:clayport:sshport address typed without --ssh early, with a
-    // clear message - otherwise it falls through into the direct-connect path and fails
-    // with a low-level, confusing error (an '@'/extra ':' isn't valid in a plain
-    // host[:port] address).
+    // Catch a [user@]host[:sshport] address typed without --ssh early, with a clear
+    // message - otherwise it falls through into the direct-connect path and fails with a
+    // low-level, confusing error (an '@'/extra ':' isn't valid in a plain host[:port]
+    // address).
     if !ssh_mode {
         let addr_to_check = match (&console_arg, &web_gui_arg) {
             (Some(Some(addr)), _) => Some(addr.as_str()),
@@ -26104,7 +26374,7 @@ async fn main() -> io::Result<()> {
         };
         if let Some(addr) = addr_to_check {
             if ssh::looks_like_ssh_target(addr) {
-                eprintln!("Error: '{addr}' looks like an SSH target ([user@]host:clayport:sshport). Did you forget --ssh?");
+                eprintln!("Error: '{addr}' looks like an SSH target ([user@]host[:sshport]). Did you forget --ssh?");
                 std::process::exit(1);
             }
         }
@@ -26146,16 +26416,9 @@ async fn main() -> io::Result<()> {
     #[cfg(not(target_os = "android"))]
     if let Some(ref config_path) = tls_proxy_config {
         if let Ok(contents) = std::fs::read_to_string(config_path) {
-            let lines: Vec<&str> = contents.lines().collect();
-            if lines.len() >= 2 {
-                let host_port: Vec<&str> = lines[0].splitn(2, ':').collect();
-                if host_port.len() == 2 {
-                    let host = host_port[0];
-                    let port = host_port[1];
-                    let socket_path = PathBuf::from(lines[1]);
-                    let _ = std::fs::remove_file(config_path);
-                    run_tls_proxy_async(host, port, &socket_path).await;
-                }
+            if let Some(config) = platform::TlsProxyConfig::parse(&contents) {
+                let _ = std::fs::remove_file(config_path);
+                run_tls_proxy_async(&config).await;
             }
         }
         return Ok(());
@@ -26254,7 +26517,7 @@ async fn main() -> io::Result<()> {
         #[cfg(feature = "ssh-transport")]
         {
             let target = ssh_proxy_target.as_deref().unwrap_or_else(|| {
-                eprintln!("Error: --ssh-proxy requires --target=<[user@]host:clayport:sshport>.");
+                eprintln!("Error: --ssh-proxy requires --target=<[user@]host[:sshport]>.");
                 std::process::exit(1);
             });
             let listen_port = ssh_proxy_listen_port.unwrap_or_else(|| {
@@ -26311,7 +26574,7 @@ async fn main() -> io::Result<()> {
     // Exit immediately if the WebView GUI was asked for but the webview-gui feature is not compiled in
     let use_gui = use_gui && cfg!(feature = "webview-gui");
     // The main Clay's interface, for its restarts (platform::restart_args).
-    if remote_addr.is_none() {
+    if remote_addr.is_none() && !local_attach {
         platform::note_running_ui(if use_gui { "--web-gui" } else { "--console" });
     }
     if has_gui_flag && !use_gui {
@@ -26364,6 +26627,20 @@ async fn main() -> io::Result<()> {
     crashlog::restart_on_panic();
 
     // Dispatch based on (interface, connection_mode)
+    if local_attach {
+        // Attached to the Clay running here, through its pipe.
+        crashlog::record_ending_signals();
+        if use_gui {
+            #[cfg(feature = "webview-gui")]
+            {
+                crashlog::session("web-gui attached to the Clay running here");
+                return webview_gui::run_remote_webgui("localhost", None, true);
+            }
+        } else {
+            crashlog::session("console attached to the Clay running here");
+            return remote_client::run_console_client("localhost", None, true).await;
+        }
+    }
     match (use_gui, remote_addr) {
         // Remote GUI: connect to a running Clay instance via WebSocket
         (true, Some(ref addr)) => {
@@ -26371,7 +26648,7 @@ async fn main() -> io::Result<()> {
             {
                 crashlog::session(&format!("web-gui attached to {addr}"));
                 crashlog::record_ending_signals();
-                return webview_gui::run_remote_webgui(addr, ssh_target);
+                return webview_gui::run_remote_webgui(addr, ssh_target, false);
             }
             #[cfg(not(feature = "webview-gui"))]
             {
@@ -26396,7 +26673,7 @@ async fn main() -> io::Result<()> {
         (false, Some(ref addr)) => {
             crashlog::session(&format!("console attached to {addr}"));
             crashlog::record_ending_signals();
-            return remote_client::run_console_client(addr, ssh_target).await;
+            return remote_client::run_console_client(addr, ssh_target, false).await;
         }
         // Master console: default TUI mode (falls through to existing code below)
         (false, None) => {}

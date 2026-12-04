@@ -877,7 +877,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 app.shell_mouse(world_index, &kind, button, col, row, ctrl, alt, shift);
             }
         }
-        WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe } => {
+        WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, apply_all } => {
             app.update_global_settings(
                 client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                 world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -888,7 +888,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                 zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                 log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                crate::websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest, color_offset_profile, ssh_pipe },
+                crate::websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, apply_all },
             );
         }
         WsMessage::ToggleWorldGmcp { world_index } => app.toggle_world_gmcp(world_index),
@@ -1286,7 +1286,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::DeleteWorld { world_index } => {
             app.delete_world(world_index);
         }
-        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input } => {
+        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input, ansi_music } => {
             // A refused rename (not one word, or Activity) keeps the old name: say why.
             if let Some(refusal) = app.update_world_settings(
                 world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -1295,7 +1295,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace,
                 discord_token, discord_guild, discord_channel, discord_dm_user, chat,
                 keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden,
-                pueblo_enabled, hide_input,
+                pueblo_enabled, hide_input, ansi_music,
             ) {
                 app.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
             }
@@ -1364,7 +1364,12 @@ pub(crate) async fn connect_via_tls_proxy(
 ) -> Result<(mpsc::Sender<WriteCommand>, u32, std::path::PathBuf), String> {
     let (proxy_pid, proxy_path) = {
         let (w, h, p) = (world_name.to_string(), host.to_string(), port.to_string());
-        tokio::task::spawn_blocking(move || spawn_tls_proxy(&w, &h, &p))
+        // `host` may be `primary,fallback` (`split_host_list`): the proxy tries both, as the
+        // direct connect does.
+        tokio::task::spawn_blocking(move || {
+            let (primary, fallback) = split_host_list(&h);
+            spawn_tls_proxy(&w, &crate::platform::TlsProxyConfig::new(&primary, fallback.as_deref(), &p))
+        })
             .await
             .map_err(|e| format!("Failed to spawn TLS proxy: {}", e))?
             .map_err(|e| format!("Failed to spawn TLS proxy: {}", e))?
@@ -1564,6 +1569,19 @@ pub(crate) async fn connect_tcp(
 }
 
 /// Try each address `host` resolves to (IPv4 first), recording every failure.
+/// The TLS proxy's connect (`platform::run_tls_proxy_async`, a process with nothing to report
+/// to): the direct connect's order - every address of `host`, IPv4 first, then those of
+/// `fallback` - and the host that answered, for its TLS name and certificate pin.
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn connect_for_tls_proxy(host: &str, fallback: Option<&str>, port: &str) -> Option<(TcpStream, String)> {
+    let mut failures = Vec::new();
+    if let Some(stream) = connect_host(host, port, &mut failures).await {
+        return Some((stream, host.to_string()));
+    }
+    let fallback = fallback?;
+    connect_host(fallback, port, &mut failures).await.map(|stream| (stream, fallback.to_string()))
+}
+
 async fn connect_host(host: &str, port: &str, failures: &mut Vec<AddrFailure>) -> Option<TcpStream> {
     let mut addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host(format!("{}:{}", host, port)).await {
         Ok(addrs) => addrs.collect(),

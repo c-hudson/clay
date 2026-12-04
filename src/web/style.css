@@ -1803,7 +1803,6 @@ body.desktop-input #menu-dropdown .menu-item[data-action="emoji_picker"] { displ
    default server - Host, Port, Username, Password, Auth Key and nothing of the app's own. */
 #settings-clay-server.cs-desktop .cs-android-only { display: none !important; }
 #settings-clay-server:not(.cs-desktop) .cs-desktop-only { display: none !important; }
-#cs-desktop-note { padding: 6px 0 2px; font-size: 0.78em; opacity: 0.85; text-align: left; }
 
 /* ─── Size popup ───
    The output's size in characters (80x24), in the middle of the window while it is
@@ -2121,7 +2120,8 @@ body.device-phone .settings-two-column > .settings-column {
     font-size: 9.5px;
     font-weight: 700;
     line-height: 1.1;
-    white-space: nowrap;
+    /* A two-word label (Remote Server) wraps under its icon, as in the native GUI. */
+    text-align: center;
 }
 
 .side-tile:hover {
@@ -4330,6 +4330,19 @@ body.device-phone .settings-two-column > .settings-column:first-child {
 
 .font-family-item:hover {
     background: var(--theme-bg-hover, rgba(255, 255, 255, 0.1));
+}
+
+/* Settings' " [All]" (app.js showApplyAllMarks): a stepper's value, and the chosen font,
+   say the setting is set for every interface on Save. A select's chosen entry says it in
+   its own text. */
+.apply-all::after {
+    content: ' [All]';
+}
+#font-family-list.apply-all::after {
+    content: none;
+}
+#font-family-list.apply-all .font-family-item.selected::after {
+    content: ' [All]';
 }
 
 .font-family-item.selected {

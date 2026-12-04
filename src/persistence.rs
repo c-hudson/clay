@@ -450,7 +450,6 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     writeln!(file, "world_switch_mode={}", app.settings.world_switch_mode.name())?;
     // Note: show_tags is now a temporary in-memory setting (F2 or /tag), not persisted
     writeln!(file, "debug_enabled={}", app.settings.debug_enabled)?;
-    writeln!(file, "ansi_music_enabled={}", app.settings.ansi_music_enabled)?;
     writeln!(file, "input_height={}", app.input_height)?;
     writeln!(file, "input_height_phone={}", app.settings.input_height_phone)?;
     writeln!(file, "input_height_tablet={}", app.settings.input_height_tablet)?;
@@ -522,7 +521,6 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     if let Some(ref ak) = app.settings.websocket_auth_key {
         writeln!(file, "websocket_auth_key={}|{}", secret(&ak.key), ak.created_at)?;
     }
-    writeln!(file, "tls_proxy_enabled={}", app.settings.tls_proxy_enabled)?;
     writeln!(file, "editor_side={}", app.settings.editor_side.name())?;
     writeln!(file, "text_reveal={}", app.settings.text_reveal.name())?;
     for (key, value) in &app.settings.text_reveal_profiles {
@@ -556,7 +554,6 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     }
     writeln!(file, "announce_screen_reader={}", app.settings.announce_screen_reader)?;
     writeln!(file, "status_panel={}", app.settings.status_panel)?;
-    writeln!(file, "update_newest={}", app.settings.update_newest)?;
     writeln!(file, "ssh_pipe={}", app.settings.ssh_pipe)?;
     writeln!(file, "icon_bar={}", app.settings.icon_bar.name())?;
     for (key, place) in &app.settings.icon_bar_profiles {
@@ -648,6 +645,9 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
         // only when off), so written only when on: a world without the line is off.
         if world.settings.pueblo_enabled {
             writeln!(file, "pueblo_enabled=true")?;
+        }
+        if world.settings.ansi_music {
+            writeln!(file, "ansi_music=true")?;
         }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
@@ -1102,9 +1102,8 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                     "debug_enabled" => {
                         app.settings.debug_enabled = value == "true";
                     }
-                    "ansi_music_enabled" => {
-                        app.settings.ansi_music_enabled = value == "true";
-                    }
+                    // Retired 2026-12-03: the TLS proxy is always used, ANSI Music is per world.
+                    "ansi_music_enabled" => {}
                     "separator_style" => {
                         app.settings.separator_style = SeparatorStyle::from_name(value);
                     }
@@ -1278,9 +1277,8 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         app.settings.web_path = sanitize_web_path(value);
                     }
                     "port_map_enabled" => app.settings.port_map_enabled = value == "true",
-                    "tls_proxy_enabled" => {
-                        app.settings.tls_proxy_enabled = value == "true";
-                    }
+                    // Retired 2026-12-03: the TLS proxy is always used, ANSI Music is per world.
+                    "tls_proxy_enabled" => {}
                     // Legacy: the spell checker's dictionary is the system's now
                     "dictionary_path" => {}
                     "editor_side" => {
@@ -1369,7 +1367,8 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         crate::telnet::set_announce_screen_reader(app.settings.announce_screen_reader);
                     }
                     "status_panel" => app.settings.status_panel = value == "true",
-                    "update_newest" => app.settings.update_newest = value == "true",
+                    // Retired 2026-12-03: `/update --newest` asks instead.
+                    "update_newest" => {}
                     "ssh_pipe" => app.settings.ssh_pipe = value == "true",
                     "icon_bar" => {
                         app.settings.icon_bar = crate::IconBarMode::from_name(value);
@@ -1405,6 +1404,7 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         "mccp2_enabled" => world.settings.mccp2_enabled = value == "true",
                         "status_panel" => world.settings.status_panel = value == "true",
                         "pueblo_enabled" => world.settings.pueblo_enabled = value == "true",
+                        "ansi_music" => world.settings.ansi_music = value == "true",
                         "hidden" => world.settings.hidden = value == "true",
                         "hide_input" => world.settings.hide_input = value == "true",
                         "prompt_wait_ms" => {
@@ -1696,7 +1696,6 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     writeln!(file, "temp_convert={}", app.settings.temp_convert_enabled)?;
     writeln!(file, "world_switch_mode={}", app.settings.world_switch_mode.name())?;
     writeln!(file, "debug_enabled={}", app.settings.debug_enabled)?;
-    writeln!(file, "ansi_music_enabled={}", app.settings.ansi_music_enabled)?;
     writeln!(file, "show_tags={}", app.show_tags)?;
     if app.console_paused {
         writeln!(file, "console_paused=true")?;
@@ -1784,7 +1783,6 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     if !app.settings.web_key_pem.is_empty() {
         writeln!(file, "web_key_pem={}", encrypt_password(&BASE64.encode(app.settings.web_key_pem.as_bytes())))?;
     }
-    writeln!(file, "tls_proxy_enabled={}", app.settings.tls_proxy_enabled)?;
     writeln!(file, "editor_side={}", app.settings.editor_side.name())?;
     writeln!(file, "text_reveal={}", app.settings.text_reveal.name())?;
     for (key, value) in &app.settings.text_reveal_profiles {
@@ -1820,7 +1818,6 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     writeln!(file, "status_panel={}", app.settings.status_panel)?;
     // The link marks in the lines kept below carry this key (src/linkmark.rs).
     writeln!(file, "link_key={}", app.link_key)?;
-    writeln!(file, "update_newest={}", app.settings.update_newest)?;
     writeln!(file, "ssh_pipe={}", app.settings.ssh_pipe)?;
     writeln!(file, "icon_bar={}", app.settings.icon_bar.name())?;
     for (key, place) in &app.settings.icon_bar_profiles {
@@ -2146,6 +2143,9 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
         // only when off), so written only when on: a world without the line is off.
         if world.settings.pueblo_enabled {
             writeln!(file, "pueblo_enabled=true")?;
+        }
+        if world.settings.ansi_music {
+            writeln!(file, "ansi_music=true")?;
         }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
@@ -2699,9 +2699,8 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                     "debug_enabled" => {
                         app.settings.debug_enabled = value == "true";
                     }
-                    "ansi_music_enabled" => {
-                        app.settings.ansi_music_enabled = value == "true";
-                    }
+                    // Retired 2026-12-03: the TLS proxy is always used, ANSI Music is per world.
+                    "ansi_music_enabled" => {}
                     "separator_style" => {
                         app.settings.separator_style = SeparatorStyle::from_name(value);
                     }
@@ -2873,9 +2872,8 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                         app.settings.web_path = sanitize_web_path(value);
                     }
                     "port_map_enabled" => app.settings.port_map_enabled = value == "true",
-                    "tls_proxy_enabled" => {
-                        app.settings.tls_proxy_enabled = value == "true";
-                    }
+                    // Retired 2026-12-03: the TLS proxy is always used, ANSI Music is per world.
+                    "tls_proxy_enabled" => {}
                     "editor_side" => {
                         app.settings.editor_side = EditorSide::from_name(value);
                     }
@@ -2967,7 +2965,8 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             app.link_key = key;
                         }
                     }
-                    "update_newest" => app.settings.update_newest = value == "true",
+                    // Retired 2026-12-03: `/update --newest` asks instead.
+                    "update_newest" => {}
                     "ssh_pipe" => app.settings.ssh_pipe = value == "true",
                     "icon_bar" => {
                         app.settings.icon_bar = crate::IconBarMode::from_name(value);
@@ -3103,6 +3102,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             "mccp2_enabled" => tw.settings.mccp2_enabled = value == "true",
                             "status_panel" => tw.settings.status_panel = value == "true",
                             "pueblo_enabled" => tw.settings.pueblo_enabled = value == "true",
+                            "ansi_music" => tw.settings.ansi_music = value == "true",
                             "hidden" => tw.settings.hidden = value == "true",
                             "hide_input" => tw.settings.hide_input = value == "true",
                             "prompt_wait_ms" => {
@@ -3520,7 +3520,6 @@ mod tests {
             temp_convert_enabled: true,        // default: false
             world_switch_mode: WorldSwitchMode::Alphabetical, // default: UnseenFirst
             debug_enabled: true,               // default: false
-            ansi_music_enabled: false,         // default: true
             theme: Theme::Light,               // default: Dark
             separator_style: SeparatorStyle::TinyFugue, // default: Web
             gui_theme: "light-new".to_string(), // default: "dark"
@@ -3583,7 +3582,6 @@ mod tests {
                     a
                 },
             ],
-            tls_proxy_enabled: true,           // default: false
             editor_side: EditorSide::Right,    // default: Left
             text_reveal: TextReveal::Fast,     // default: Off
             zwj_enabled: true,                 // default: false
@@ -3620,7 +3618,6 @@ mod tests {
             console_color_offset: Some(60),    // default: None
             announce_screen_reader: true,      // default: false
             status_panel: false,               // default: true
-            update_newest: true,               // default: false
             ssh_pipe: true,                    // default: false
             icon_bar: IconBarMode::All,        // default: AppTablet
             icon_bar_profiles: [
@@ -3691,6 +3688,7 @@ mod tests {
             msp_enabled: false,                            // default: true
             status_panel: false,                           // default: true
             pueblo_enabled: true,                          // default: false
+            ansi_music: true,                              // default: false
             hidden: true,                                  // default: false
             hide_input: true,                              // default: false
             mcp_enabled: false,                            // default: true
@@ -3708,7 +3706,6 @@ mod tests {
         assert_eq!(a.temp_convert_enabled, b.temp_convert_enabled, "{context}: temp_convert_enabled");
         assert_eq!(a.world_switch_mode.name(), b.world_switch_mode.name(), "{context}: world_switch_mode");
         assert_eq!(a.debug_enabled, b.debug_enabled, "{context}: debug_enabled");
-        assert_eq!(a.ansi_music_enabled, b.ansi_music_enabled, "{context}: ansi_music_enabled");
         assert_eq!(a.theme.name(), b.theme.name(), "{context}: theme");
         assert_eq!(a.separator_style.name(), b.separator_style.name(), "{context}: separator_style");
         assert_eq!(a.gui_theme, b.gui_theme, "{context}: gui_theme");
@@ -3757,7 +3754,6 @@ mod tests {
             assert_eq!(aa.gui_shortcut, bb.gui_shortcut, "{context}: action[{i}].gui_shortcut");
             assert_eq!(aa.suppress_blanks, bb.suppress_blanks, "{context}: action[{i}].suppress_blanks");
         }
-        assert_eq!(a.tls_proxy_enabled, b.tls_proxy_enabled, "{context}: tls_proxy_enabled");
         assert_eq!(a.editor_side.name(), b.editor_side.name(), "{context}: editor_side");
         assert_eq!(a.text_reveal, b.text_reveal, "{context}: text_reveal");
         assert_eq!(a.zwj_enabled, b.zwj_enabled, "{context}: zwj_enabled");
@@ -3778,7 +3774,6 @@ mod tests {
         assert_eq!(a.console_color_offset, b.console_color_offset, "{context}: console_color_offset");
         assert_eq!(a.announce_screen_reader, b.announce_screen_reader, "{context}: announce_screen_reader");
         assert_eq!(a.status_panel, b.status_panel, "{context}: status_panel");
-        assert_eq!(a.update_newest, b.update_newest, "{context}: update_newest");
         assert_eq!(a.ssh_pipe, b.ssh_pipe, "{context}: ssh_pipe");
         assert_eq!(a.icon_bar, b.icon_bar, "{context}: icon_bar");
         assert_eq!(a.picture_host, b.picture_host, "{context}: picture_host");
@@ -3821,6 +3816,7 @@ mod tests {
         assert_eq!(a.msp_enabled, b.msp_enabled, "{context}: msp_enabled");
         assert_eq!(a.status_panel, b.status_panel, "{context}: status_panel");
         assert_eq!(a.pueblo_enabled, b.pueblo_enabled, "{context}: pueblo_enabled");
+        assert_eq!(a.ansi_music, b.ansi_music, "{context}: ansi_music");
         assert_eq!(a.hidden, b.hidden, "{context}: hidden");
         assert_eq!(a.hide_input, b.hide_input, "{context}: hide_input");
         assert_eq!(a.mcp_enabled, b.mcp_enabled, "{context}: mcp_enabled");
@@ -4510,7 +4506,7 @@ mod tests {
             "discord".to_string(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), "Guild".to_string(), "#dev".to_string(), String::new(),
             Some(chat), None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
         let s = &app.worlds[0].settings;
         assert_eq!(s.discord_channel, "#dev");
@@ -5248,7 +5244,6 @@ pattern=foo
         assert_ne!(non_default.temp_convert_enabled, default.temp_convert_enabled, "temp_convert_enabled should differ");
         assert_ne!(non_default.world_switch_mode.name(), default.world_switch_mode.name(), "world_switch_mode should differ");
         assert_ne!(non_default.debug_enabled, default.debug_enabled, "debug_enabled should differ");
-        assert_ne!(non_default.ansi_music_enabled, default.ansi_music_enabled, "ansi_music_enabled should differ");
         assert_ne!(non_default.theme.name(), default.theme.name(), "theme should differ");
         assert_ne!(non_default.separator_style.name(), default.separator_style.name(), "separator_style should differ");
         assert_ne!(non_default.gui_theme, default.gui_theme, "gui_theme should differ");
@@ -5279,7 +5274,6 @@ pattern=foo
         assert_ne!(non_default.web_key_pem, default.web_key_pem, "web_key_pem should differ");
         assert!(non_default.websocket_auth_key.is_some(), "websocket_auth_key should be Some");
         assert!(!non_default.actions.is_empty(), "actions should be non-empty");
-        assert_ne!(non_default.tls_proxy_enabled, default.tls_proxy_enabled, "tls_proxy_enabled should differ");
         assert_ne!(non_default.editor_side.name(), default.editor_side.name(), "editor_side should differ");
         assert_ne!(non_default.text_reveal, default.text_reveal, "text_reveal should differ");
         assert_ne!(non_default.zwj_enabled, default.zwj_enabled, "zwj_enabled should differ");
@@ -5299,7 +5293,6 @@ pattern=foo
         assert_ne!(non_default.console_color_offset, default.console_color_offset, "console_color_offset should differ");
         assert_ne!(non_default.announce_screen_reader, default.announce_screen_reader, "announce_screen_reader should differ");
         assert_ne!(non_default.status_panel, default.status_panel, "status_panel should differ");
-        assert_ne!(non_default.update_newest, default.update_newest, "update_newest should differ");
         assert_ne!(non_default.ssh_pipe, default.ssh_pipe, "ssh_pipe should differ");
         assert_ne!(non_default.icon_bar, default.icon_bar, "icon_bar should differ");
         assert_ne!(non_default.icon_bar_profiles, default.icon_bar_profiles, "icon_bar_profiles should differ");
@@ -5353,6 +5346,7 @@ pattern=foo
         assert_ne!(non_default.msp_enabled, default.msp_enabled, "msp_enabled should differ");
         assert_ne!(non_default.status_panel, default.status_panel, "status_panel should differ");
         assert_ne!(non_default.pueblo_enabled, default.pueblo_enabled, "pueblo_enabled should differ");
+        assert_ne!(non_default.ansi_music, default.ansi_music, "ansi_music should differ");
         assert_ne!(non_default.mcp_enabled, default.mcp_enabled, "mcp_enabled should differ");
         assert_ne!(non_default.mccp2_enabled, default.mccp2_enabled, "mccp2_enabled should differ");
         assert_ne!(non_default.prompt_wait_ms, default.prompt_wait_ms, "prompt_wait_ms should differ");

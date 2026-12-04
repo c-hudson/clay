@@ -47,6 +47,82 @@ impl TtsMode {
         [("off", "Off"), ("local", "Local"), ("kokoro", "Kokoro"), ("edge", "Edge")];
 }
 
+/// The TTS Engine select (user request 2026-12-03: "Change the TTS setting to TTS Engine and
+/// combine the Kokoro Voice setting with it", "Kokoro -- af_heart" and a Custom entry that
+/// opens a larger window with every voice). One list for every interface: the console's
+/// popup, the native GUI's Pick and app.js (`ttsEngineOptions`, pinned to this by a test).
+/// A value is the mode's name, Kokoro's with its voice after a colon.
+pub mod engine {
+    use super::TtsMode;
+    use crate::kokoro::DEFAULT_VOICE;
+
+    /// The Custom entry before a voice is chosen: picking it opens the voice window.
+    pub const CUSTOM: &str = "kokoro:custom";
+    /// Between an engine and its voice in a label.
+    pub const SEP: &str = " -- ";
+
+    /// The select's value for a TTS profile's mode and voice.
+    pub fn value(mode: TtsMode, voice: &str) -> String {
+        match mode {
+            TtsMode::Kokoro => format!("kokoro:{}", crate::kokoro::normalize_voice(voice)),
+            other => other.name().to_string(),
+        }
+    }
+
+    /// The Custom entry for `voice` (a profile's voice, whatever its mode): that voice when
+    /// it isn't Kokoro's default, else the bare entry that opens the window.
+    pub fn custom_entry(voice: &str) -> (String, String) {
+        let voice = crate::kokoro::normalize_voice(voice);
+        if voice == DEFAULT_VOICE {
+            (CUSTOM.to_string(), format!("Kokoro{SEP}Custom..."))
+        } else {
+            (format!("kokoro:{voice}"), format!("Kokoro{SEP}{voice}"))
+        }
+    }
+
+    /// The entries in order: Off, Local, Edge, then - where Kokoro can speak (`kokoro`) -
+    /// "Kokoro -- af_heart" and the Custom entry.
+    pub fn options(voice: &str, kokoro: bool) -> Vec<(String, String)> {
+        let mut options: Vec<(String, String)> = [TtsMode::Off, TtsMode::Local, TtsMode::Edge].iter()
+            .map(|m| (m.name().to_string(), TtsMode::OPTIONS.iter().find(|(v, _)| *v == m.name()).map_or("", |(_, l)| *l).to_string()))
+            .collect();
+        if kokoro {
+            options.push((format!("kokoro:{DEFAULT_VOICE}"), format!("Kokoro{SEP}{DEFAULT_VOICE}")));
+            options.push(custom_entry(voice));
+        }
+        options
+    }
+
+    /// What a value says: the mode, and Kokoro's voice - `None` for the bare Custom entry,
+    /// whose voice the window is to choose. An unknown value is Off.
+    pub fn parse(value: &str) -> (TtsMode, Option<String>) {
+        match value.trim().split_once(':') {
+            Some((mode, voice)) if mode.eq_ignore_ascii_case("kokoro") => {
+                if value.trim().eq_ignore_ascii_case(CUSTOM) || crate::kokoro::voice_id(voice).is_none() {
+                    (TtsMode::Kokoro, None)
+                } else {
+                    (TtsMode::Kokoro, Some(voice.trim().to_ascii_lowercase()))
+                }
+            }
+            _ => (TtsMode::from_name(value), None),
+        }
+    }
+
+    /// Whether a value is the Custom entry (bare, or with its chosen voice): Enter on it, or
+    /// picking it, opens the voice window.
+    pub fn is_custom(value: &str) -> bool {
+        value == CUSTOM || matches!(parse(value), (TtsMode::Kokoro, Some(v)) if v != DEFAULT_VOICE)
+    }
+
+    /// Which of `options` holds `mode`/`voice`: Kokoro where it can't speak shows as Local,
+    /// the engine that speaks for it there.
+    pub fn index(options: &[(String, String)], mode: TtsMode, voice: &str) -> usize {
+        let want = value(mode, voice);
+        let at = |v: &str| options.iter().position(|(o, _)| o == v);
+        at(&want).or_else(|| (mode == TtsMode::Kokoro).then(|| at("local")).flatten()).unwrap_or(0)
+    }
+}
+
 /// TTS speak mode — controls which lines are spoken
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum TtsSpeakMode {
@@ -588,6 +664,29 @@ pub fn command_name(backend: &TtsBackend) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The TTS Engine list (user request 2026-12-03): Off, Local, Edge, then Kokoro's
+    /// default voice and the Custom entry, which carries a chosen voice.
+    #[test]
+    fn the_tts_engine_list_holds_each_engine_and_kokoros_voice() {
+        let labels = |o: &[(String, String)]| o.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>();
+        let plain = engine::options("af_heart", true);
+        assert_eq!(labels(&plain), ["Off", "Local", "Edge", "Kokoro -- af_heart", "Kokoro -- Custom..."]);
+        let chosen = engine::options("bm_george", true);
+        assert_eq!(chosen[4], ("kokoro:bm_george".to_string(), "Kokoro -- bm_george".to_string()));
+        assert_eq!(labels(&engine::options("bm_george", false)), ["Off", "Local", "Edge"], "no Kokoro where it can't speak");
+        assert_eq!(engine::index(&chosen, TtsMode::Kokoro, "bm_george"), 4);
+        assert_eq!(engine::index(&chosen, TtsMode::Kokoro, "af_heart"), 3);
+        assert_eq!(engine::index(&engine::options("af_heart", false), TtsMode::Kokoro, "af_heart"), 1, "shown as Local");
+        assert_eq!(engine::parse("kokoro:bm_george"), (TtsMode::Kokoro, Some("bm_george".to_string())));
+        assert_eq!(engine::parse(engine::CUSTOM), (TtsMode::Kokoro, None));
+        assert_eq!(engine::parse("edge"), (TtsMode::Edge, None));
+        assert_eq!(engine::parse("nonsense"), (TtsMode::Off, None));
+        assert!(engine::is_custom(engine::CUSTOM) && engine::is_custom("kokoro:bm_george"));
+        assert!(!engine::is_custom("kokoro:af_heart") && !engine::is_custom("local"));
+        assert_eq!(engine::value(TtsMode::Kokoro, "nonsense"), "kokoro:af_heart");
+    }
+
 
     /// A backend that speaks to nobody: no local command, no Edge queue.
     fn silent() -> TtsBackend {

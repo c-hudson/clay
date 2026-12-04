@@ -123,7 +123,8 @@ impl Kit {
             .cursor_pointer()
             .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
             .child(svg().path(icon_path).size(px(20.0)).text_color(fg))
-            .child(div().font_family(self.fonts.ui.clone()).text_size(px(9.5)).font_weight(FontWeight::BOLD).line_height(relative(1.1)).child(label.into()))
+            // Centred: a label that wraps (Remote Server) stays under its icon.
+            .child(div().font_family(self.fonts.ui.clone()).text_size(px(9.5)).font_weight(FontWeight::BOLD).line_height(relative(1.1)).text_center().child(label.into()))
     }
 
     /// `.modal-content h2`: the title of the older dialogs, in the accent.
@@ -321,6 +322,9 @@ pub fn list_step(at: Option<usize>, len: usize, by: isize) -> Option<usize> {
 pub struct Pick {
     pub state: Entity<gpui_component::select::SelectState<Vec<SharedString>>>,
     values: Vec<String>,
+    labels: Vec<String>,
+    /// Settings' " [All]" (`set_marked`): the chosen entry says it.
+    marked: bool,
 }
 
 impl Pick {
@@ -333,7 +337,35 @@ impl Pick {
         let at = values.iter().position(|v| v.eq_ignore_ascii_case(value)).unwrap_or(0);
         let state = cx.new(|cx| gpui_component::select::SelectState::new(labels, Some(gpui_component::IndexPath::new(at)), window, cx));
         cx.subscribe(&state, |_, _, _: &gpui_component::select::SelectEvent<Vec<SharedString>>, cx| cx.notify()).detach();
-        Self { state, values }
+        Self { state, values, labels: options.iter().map(|(_, l)| l.to_string()).collect(), marked: false }
+    }
+
+    /// Whether the chosen entry is marked " [All]" (a per-interface setting Save sets for
+    /// every interface).
+    pub fn is_marked(&self) -> bool {
+        self.marked
+    }
+
+    /// Mark the chosen entry " [All]" (`on`) or take the mark off; it follows the choice
+    /// through `replace`.
+    pub fn set_marked(&mut self, on: bool, window: &mut Window, cx: &mut App) {
+        self.marked = on;
+        self.relabel(window, cx);
+    }
+
+    /// The labels again, the chosen one marked when `marked`, nothing emitted.
+    fn relabel(&self, window: &mut Window, cx: &mut App) {
+        let at = self.state.read(cx).selected_index(cx).map(|i| i.row);
+        let labels: Vec<SharedString> = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| SharedString::from(crate::interface_settings::marked(l, self.marked && Some(i) == at)))
+            .collect();
+        self.state.update(cx, |s, cx| {
+            s.set_items(labels, window, cx);
+            s.set_selected_index(at.map(gpui_component::IndexPath::new), window, cx);
+        });
     }
 
     pub fn value(&self, cx: &App) -> String {
@@ -345,11 +377,15 @@ impl Pick {
     pub fn replace(&mut self, options: &[(&str, &str)], value: &str, window: &mut Window, cx: &mut App) {
         let labels: Vec<SharedString> = options.iter().map(|(_, l)| SharedString::from(l.to_string())).collect();
         self.values = options.iter().map(|(v, _)| v.to_string()).collect();
+        self.labels = options.iter().map(|(_, l)| l.to_string()).collect();
         let at = self.values.iter().position(|v| v.eq_ignore_ascii_case(value)).unwrap_or(0);
         self.state.update(cx, |s, cx| {
             s.set_items(labels, window, cx);
             s.set_selected_index(Some(gpui_component::IndexPath::new(at)), window, cx);
         });
+        if self.marked {
+            self.relabel(window, cx);
+        }
     }
 
     /// The select, full width.

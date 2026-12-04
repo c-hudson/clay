@@ -1117,10 +1117,11 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                 (raw_host, None)
             };
 
-            // Check if using TLS proxy for connection preservation
-            // TLS proxy not available on Android
+            // A TLS world always goes through the proxy, which keeps it across a hot reload
+            // (2026-12-03: no longer a setting), wherever this Clay may start processes.
+            // Not on Android.
             #[cfg(not(target_os = "android"))]
-            let use_tls_proxy = use_ssl && app.settings.tls_proxy_enabled;
+            let use_tls_proxy = use_ssl && app.policy.processes;
             #[cfg(target_os = "android")]
             let use_tls_proxy = false;
 
@@ -1161,7 +1162,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             let proxy_settings = app.current_world().settings.clone();
 
             tokio::spawn(async move {
-                // TLS proxy first, when enabled: the proxy holds the TLS connection so it
+                // TLS proxy first, wherever one can run: the proxy holds the TLS connection so it
                 // survives hot reload. Done here, in the task, because starting the proxy
                 // waits for it to reach the MUD - seconds against a down host, and this
                 // used to run on the event loop and freeze the UI for all of it.
@@ -1169,8 +1170,14 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                 if use_tls_proxy {
                     // skip_auto_login: handle_connection_success sends it (it also covers
                     // FANSI detection and skip_auto_login, which the proxy helper doesn't).
+                    // The proxy is handed the fallback host too (`primary,fallback`), so it
+                    // tries both as the direct connect below does.
+                    let proxy_host = match &connect_fallback {
+                        Some(fallback) => format!("{connect_host},{fallback}"),
+                        None => connect_host.clone(),
+                    };
                     match crate::daemon::connect_via_tls_proxy(
-                        &world_name, &connect_host, &connect_port, &proxy_settings,
+                        &world_name, &proxy_host, &connect_port, &proxy_settings,
                         event_tx_connect.clone(), reader_conn_id, true, gmcp_enabled, Some(diag.clone()),
                     ).await {
                         Ok((cmd_tx, proxy_pid, proxy_path)) => {

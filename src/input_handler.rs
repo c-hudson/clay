@@ -804,7 +804,6 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                 // Note: show_tags is not in setup anymore - controlled by F2 or /tag
                 app.input_height = settings.input_height as u16;
                 app.settings.gui_theme = crate::theme::normalize_theme_name(&settings.gui_theme);
-                app.settings.tls_proxy_enabled = settings.tls_proxy;
                 app.settings.editor_side = EditorSide::from_name(&settings.editor_side);
                 app.settings.text_reveal = crate::TextReveal::from_name(&settings.text_reveal);
                 // Screen Reader mode changes what the console draws (no reveal, no clock).
@@ -818,9 +817,6 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                 if app.settings.status_panel != settings.status_panel {
                     app.settings.status_panel = settings.status_panel;
                     app.needs_output_redraw = true;
-                }
-                if let Some(on) = settings.update_newest {
-                    app.settings.update_newest = on;
                 }
                 // The console's own Color Offset (src/contrast.rs), kept apart from every other
                 // interface's: a terminal draws colours unlike a GUI.
@@ -836,7 +832,6 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     }
                 }
                 app.settings.zwj_enabled = settings.zwj_enabled;
-                app.settings.ansi_music_enabled = settings.ansi_music;
                 app.settings.new_indicator = crate::NewIndicator::from_name(&settings.new_indicator);
                 app.settings.keyboard_always_visible = settings.keyboard_always_visible;
                 app.settings.tabs = TabsMode::from_name(&settings.tabs);
@@ -872,6 +867,8 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     app.settings.wrapspace = new_wrapspace;
                     app.needs_output_redraw = true;
                 }
+                // The rows marked " [All]": this console's value in every interface.
+                app.apply_to_all_interfaces(&settings.apply_all, None);
                 // Save settings to disk
                 let _ = persistence::save_settings(app);
                 // Tell every attached client, as a client's own save does: a GUI's Settings
@@ -1171,6 +1168,7 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     app.worlds[idx].settings.first_command = settings.first_command;
                     app.worlds[idx].settings.status_panel = settings.status_panel;
                     app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
+                    app.worlds[idx].settings.ansi_music = settings.ansi_music;
                     // Hide, a shell world's, after its type (set above).
                     app.set_world_hidden(idx, settings.hidden);
                     app.set_world_hide_input(idx, settings.hide_input);

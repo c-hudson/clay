@@ -434,15 +434,21 @@ pub(crate) fn reload_options<'a>(args: impl IntoIterator<Item = &'a str>) -> (Op
 
 /// An attached Clay's command line with its interface switched to `kind` (`/reload
 /// --console|--gui` in a GUI or console attached to another Clay): `--console=host` becomes
-/// `--gui=host` or the other way round; the address, `--ssh` and the rest stay as they are.
+/// `--gui=host` or the other way round, and a bare flag (`--gui --local`, attached through
+/// this machine's pipe) the other bare flag; the address, `--ssh`, `--local` and the rest
+/// stay as they are.
 #[cfg(any(not(target_os = "android"), feature = "webview-gui"))]
 pub(crate) fn attached_switch_args(args: Vec<String>, kind: UiKind) -> Vec<String> {
     args.into_iter().map(|arg| {
         for flag in ["--console", "--gui", "--web-gui"] {
+            if UiKind::of_flag(flag) == kind {
+                continue;
+            }
+            if arg == flag {
+                return kind.flag().to_string();
+            }
             if let Some(addr) = arg.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
-                if UiKind::of_flag(flag) != kind {
-                    return format!("{}={addr}", kind.flag());
-                }
+                return format!("{}={addr}", kind.flag());
             }
         }
         arg
@@ -938,8 +944,10 @@ pub(crate) fn crash_restart() {
         use std::os::unix::process::CommandExt;
         // Without TinyFugue's startup options: the restarted process must not load the
         // rc or connect again (tfstartup::clay_args_only).
-        let mut args: Vec<String> = restart_args(crate::tfstartup::clay_args_only(std::env::args()
-            .skip(1)
+        // An attach a start with no host resolved to (the pipe, the default server) comes
+        // back attached the same way (clientconf::launch_args), never as a Clay of its own.
+        let mut args: Vec<String> = restart_args(crate::tfstartup::clay_args_only(crate::clientconf::launch_args()
+            .into_iter()
             .filter(|a| a != "--reload" && a != "--crash")
             .collect()), None);
         args.push("--crash".to_string());
@@ -1041,8 +1049,10 @@ pub(crate) fn crash_restart() {
     if let Ok((exe, _)) = get_executable_path() {
         // Without TinyFugue's startup options: the restarted process must not load the
         // rc or connect again (tfstartup::clay_args_only).
-        let mut args: Vec<String> = restart_args(crate::tfstartup::clay_args_only(std::env::args()
-            .skip(1)
+        // An attach a start with no host resolved to (the pipe, the default server) comes
+        // back attached the same way (clientconf::launch_args), never as a Clay of its own.
+        let mut args: Vec<String> = restart_args(crate::tfstartup::clay_args_only(crate::clientconf::launch_args()
+            .into_iter()
             .filter(|a| a != "--reload" && a != "--crash")
             .collect()), None);
         args.push("--crash".to_string());
@@ -1262,6 +1272,54 @@ pub(crate) fn get_proxy_config_path(socket_path: &Path) -> PathBuf {
     config_path
 }
 
+/// What a TLS proxy process connects to (`--tls-proxy=<file>`; the file keeps the address out
+/// of the process list): one `key=value` per line - `host`, `fallback` (the world's second
+/// host, when it has one), `port`, then the `socket` (a named pipe on Windows) it serves -
+/// so an IPv6 literal's colons need no care. A file from an older Clay - `host:port`, then
+/// the socket - still reads (a proxy started by one during an update).
+#[cfg(not(target_os = "android"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TlsProxyConfig {
+    pub host: String,
+    pub fallback: Option<String>,
+    pub port: String,
+    pub socket: PathBuf,
+}
+
+#[cfg(not(target_os = "android"))]
+impl TlsProxyConfig {
+    /// A config whose socket is filled in by the spawn.
+    pub fn new(host: &str, fallback: Option<&str>, port: &str) -> Self {
+        TlsProxyConfig { host: host.to_string(), fallback: fallback.map(str::to_string), port: port.to_string(), socket: PathBuf::new() }
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut text = format!("host={}\n", self.host);
+        if let Some(fallback) = &self.fallback {
+            text.push_str(&format!("fallback={fallback}\n"));
+        }
+        text.push_str(&format!("port={}\nsocket={}\n", self.port, self.socket.display()));
+        text
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.first().is_some_and(|l| l.starts_with("host=")) {
+            let value = |key: &str| lines.iter().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('='))).map(str::to_string);
+            let config = TlsProxyConfig {
+                host: value("host")?,
+                fallback: value("fallback").filter(|f| !f.is_empty()),
+                port: value("port")?,
+                socket: PathBuf::from(value("socket")?),
+            };
+            return (!config.host.is_empty() && !config.port.is_empty()).then_some(config);
+        }
+        // An older Clay's file: `host:port`, then the socket.
+        let (host, port) = lines.first()?.rsplit_once(':')?;
+        Some(TlsProxyConfig { host: host.to_string(), fallback: None, port: port.to_string(), socket: PathBuf::from(lines.get(1)?) })
+    }
+}
+
 /// Spawn a TLS proxy process for a world connection.
 /// Returns (proxy_pid, socket_path) on success.
 /// The proxy process handles the TLS connection to the MUD server and exposes
@@ -1269,8 +1327,7 @@ pub(crate) fn get_proxy_config_path(socket_path: &Path) -> PathBuf {
 #[cfg(all(unix, not(target_os = "android")))]
 pub(crate) fn spawn_tls_proxy(
     world_name: &str,
-    host: &str,
-    port: &str,
+    target: &TlsProxyConfig,
 ) -> io::Result<(u32, PathBuf)> {
     use std::process::{Command, Stdio};
     use std::io::Write;
@@ -1285,8 +1342,7 @@ pub(crate) fn spawn_tls_proxy(
     // Write connection info to config file (keeps host:port out of process list)
     {
         let mut file = std::fs::File::create(&config_path)?;
-        writeln!(file, "{}:{}", host, port)?;
-        writeln!(file, "{}", socket_path.display())?;
+        file.write_all(TlsProxyConfig { socket: socket_path.clone(), ..target.clone() }.to_text().as_bytes())?;
     }
 
     // Get the current executable path
@@ -1336,7 +1392,8 @@ pub(crate) fn spawn_tls_proxy(
 
 /// Async implementation of the TLS proxy main loop (runs in separate process via --tls-proxy)
 #[cfg(all(unix, not(target_os = "android")))]
-pub(crate) async fn run_tls_proxy_async(host: &str, port: &str, socket_path: &PathBuf) {
+pub(crate) async fn run_tls_proxy_async(config: &TlsProxyConfig) {
+    let (port, socket_path) = (config.port.as_str(), &config.socket);
     use tokio::net::UnixListener;
 
     // Ignore SIGUSR1 - the main clay process uses this for reload, but the proxy
@@ -1345,11 +1402,12 @@ pub(crate) async fn run_tls_proxy_async(host: &str, port: &str, socket_path: &Pa
         libc::signal(libc::SIGUSR1, libc::SIG_IGN);
     }
 
-    // Step 1: Connect to the MUD server with TLS
-    let tcp_stream = match TcpStream::connect(format!("{}:{}", host, port)).await {
-        Ok(s) => s,
-        Err(_) => return,
+    // Step 1: Connect to the MUD server with TLS: its every address, then the fallback host,
+    // as a direct connect would (`daemon::connect_for_tls_proxy`).
+    let Some((tcp_stream, connected_host)) = crate::daemon::connect_for_tls_proxy(&config.host, config.fallback.as_deref(), port).await else {
+        return;
     };
+    let host = connected_host.as_str();
 
     // Enable TCP keepalive to detect dead connections faster
     enable_tcp_keepalive(&tcp_stream);
@@ -1542,8 +1600,7 @@ pub(crate) fn get_proxy_config_path(pipe_path: &Path) -> PathBuf {
 #[cfg(windows)]
 pub(crate) fn spawn_tls_proxy(
     world_name: &str,
-    host: &str,
-    port: &str,
+    target: &TlsProxyConfig,
 ) -> io::Result<(u32, PathBuf)> {
     use std::process::{Command, Stdio};
     use std::io::Write;
@@ -1555,8 +1612,7 @@ pub(crate) fn spawn_tls_proxy(
 
     {
         let mut file = std::fs::File::create(&config_path)?;
-        writeln!(file, "{}:{}", host, port)?;
-        writeln!(file, "{}", pipe_path.display())?;
+        file.write_all(TlsProxyConfig { socket: pipe_path.clone(), ..target.clone() }.to_text().as_bytes())?;
     }
 
     let exe_path = std::env::current_exe()?;
@@ -1635,16 +1691,19 @@ pub(crate) fn spawn_tls_proxy(
 /// then accepts Named Pipe clients (one at a time) and relays data.
 /// Survives hot reload because it is a separate process.
 #[cfg(windows)]
-pub(crate) async fn run_tls_proxy_async(host: &str, port: &str, pipe_path: &Path) {
+pub(crate) async fn run_tls_proxy_async(config: &TlsProxyConfig) {
     use tokio::net::windows::named_pipe::{ServerOptions, PipeMode};
+    let (port, pipe_path) = (config.port.as_str(), config.socket.as_path());
 
-    debug_log(is_debug_enabled(), &format!("TLS-PROXY: starting for {}:{} pipe={}", host, port, pipe_path.display()));
+    debug_log(is_debug_enabled(), &format!("TLS-PROXY: starting for {}:{} pipe={}", config.host, port, pipe_path.display()));
 
-    // Step 1: Connect to the MUD server with TLS
-    let tcp_stream = match TcpStream::connect(format!("{}:{}", host, port)).await {
-        Ok(s) => s,
-        Err(e) => { debug_log(is_debug_enabled(), &format!("TLS-PROXY: TCP connect failed: {}", e)); return; }
+    // Step 1: Connect to the MUD server with TLS: its every address, then the fallback host,
+    // as a direct connect would (`daemon::connect_for_tls_proxy`).
+    let Some((tcp_stream, connected_host)) = crate::daemon::connect_for_tls_proxy(&config.host, config.fallback.as_deref(), port).await else {
+        debug_log(is_debug_enabled(), "TLS-PROXY: TCP connect failed");
+        return;
     };
+    let host = connected_host.as_str();
 
     enable_tcp_keepalive(&tcp_stream);
 
@@ -2691,10 +2750,14 @@ pub fn exec_relaunch(connect_addr: Option<&str>, use_gui: bool) -> io::Result<()
     // (switch case) even though the user didn't ask for an SSH tunnel to it. A `/server`
     // to an SSH-reachable target starts a fresh direct connection unless re-specified;
     // `/reload` (a separate code path using the full original argv) correctly preserves
-    // --ssh, since a reload should resume the same SSH-tunneled session.
+    // --ssh, since a reload should resume the same SSH-tunneled session. `--local` and
+    // `--standalone` go the same way, and a detach names `--standalone`: a bare
+    // `--console` would attach to this machine's running Clay or the default server
+    // (clientconf::resolve_attach), the very thing it is leaving.
     let mut args: Vec<String> = crate::tfstartup::clay_args_only(std::env::args().skip(1).filter(|a| {
         a != "--reload" && a != "--crash"
             && a != "--console" && a != "--gui" && a != "--web-gui" && a != "--ssh"
+            && a != "--local" && a != "--standalone"
             && !a.starts_with("--console=") && !a.starts_with("--gui=") && !a.starts_with("--web-gui=")
     }).collect());
     let mode_flag = match (use_gui, connect_addr) {
@@ -2704,6 +2767,9 @@ pub fn exec_relaunch(connect_addr: Option<&str>, use_gui: bool) -> io::Result<()
         (false, None) => "--console".to_string(),
     };
     args.push(mode_flag);
+    if connect_addr.is_none() {
+        args.push("--standalone".to_string());
+    }
 
     exec_relaunch_with_args(args, use_gui)
 }
@@ -2893,6 +2959,24 @@ mod tests {
         assert_eq!(run(None, None), (false, None, None), "neither named");
         assert_eq!(run(Some(None), None), (false, Some(None), None), "--gui alone");
         assert_eq!(run(Some(None), Some(None)), (false, Some(None), Some(None)), "both: left for main to refuse");
+    }
+
+    /// The TLS proxy's config (2026-12-03, when every TLS world began to use the proxy): the
+    /// fallback host and an IPv6 literal come through, and an older Clay's file still reads.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn the_tls_proxy_config_reads_back() {
+        use super::TlsProxyConfig;
+        let mut c = TlsProxyConfig::new("mud.example", Some("backup.example"), "4000");
+        c.socket = std::path::PathBuf::from("/run/user/1/clay-tls-1-x.sock");
+        assert_eq!(TlsProxyConfig::parse(&c.to_text()), Some(c.clone()));
+        let v6 = TlsProxyConfig { host: "2001:db8::1".into(), fallback: None, ..c.clone() };
+        assert_eq!(TlsProxyConfig::parse(&v6.to_text()), Some(v6));
+        let old = TlsProxyConfig::parse("mud.example:4000\n/tmp/clay-tls-1-x.sock\n").unwrap();
+        assert_eq!((old.host.as_str(), old.port.as_str(), old.fallback), ("mud.example", "4000", None));
+        assert_eq!(old.socket, std::path::PathBuf::from("/tmp/clay-tls-1-x.sock"));
+        assert_eq!(TlsProxyConfig::parse("host=\nport=1\nsocket=/x\n"), None);
+        assert_eq!(TlsProxyConfig::parse(""), None);
     }
 
     #[test]

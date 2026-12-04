@@ -250,8 +250,6 @@ Open the Global Settings popup.
 - Input height - The console's input area height (1-15); the GUI, the web page and the Android app each keep their own, set from their own Settings
 - Console Theme - Dark or Light
 - GUI Theme - Dark, Light, Dark - New or Light - New (see Themes in the Interface chapter)
-- TLS Proxy - Enable TLS connection preservation
-- ANSI Music - Enable music playback
 - Preferred Interface - What a bare `clay` on this machine starts in: TUI, GUI or Web GUI, only those it can run (kept on this machine, not the Clay you are attached to)
 
 ### /server
@@ -341,9 +339,7 @@ release. Any other number (1.8.1, 1.8.2) is an **alpha**: newer work, less tried
 | `/update -f` | The newest stable release, even when it is not newer. On an alpha this goes back to the stable version |
 | `/update -f --newest` | The newest release of either kind, even when it is not newer |
 
-The **/update to newest** setting (Settings, General; `/setup` in the console) makes every
-update a `--newest` one, `-f` and `clay --upgrade` included. Off, the default, updates stay
-on stable releases.
+Without `--newest`, updates stay on stable releases (`clay --upgrade --newest` likewise).
 
 Typed in the console (or in a GUI that runs Clay itself), it checks GitHub, downloads
 this platform's build, installs it over the running binary and hot-reloads, keeping your
@@ -474,7 +470,8 @@ Play a short tune (the Super Mario Bros theme) to verify that ANSI music plays.
 /testmusic
 ```
 
-Requires ANSI Music enabled in `/setup` and a connected web/GUI client.
+It plays whatever a world's ANSI Music switch says: on the web page or GUI that typed it,
+or on the console's machine in a build with sound.
 
 ### /notify
 Send a notification: the Android app's, and the desktop's in the native and WebView GUIs

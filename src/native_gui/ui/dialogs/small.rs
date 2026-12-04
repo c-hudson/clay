@@ -949,6 +949,146 @@ impl Render for GlowScheme {
     }
 }
 
+// ---- TTS Engine's Custom voice --------------------------------------------------------
+
+/// The voice picked.
+pub type OnVoice = Box<dyn Fn(String, &mut Window, &mut App)>;
+
+/// "Kokoro Voice" (`tts_voice::TITLE`; the console's tts_voice popup, app.js
+/// `showTtsVoiceDialog`): every Kokoro voice under its language, on `current`. A click or
+/// Enter picks one; Esc or Cancel leaves the choice as it was.
+pub struct TtsVoice {
+    main: WeakEntity<ClayView>,
+    focus: FocusHandle,
+    voices: Vec<(&'static str, &'static str)>,
+    selected: usize,
+    scroll: gpui::ScrollHandle,
+    /// Frames left to scroll the list to the chosen voice in, once it has been laid out:
+    /// GPUI spends a `scroll_to_item` asked before then doing nothing.
+    scroll_pending: u8,
+    ok: OnVoice,
+    cancel: OnCancel,
+}
+
+impl TtsVoice {
+    pub fn new(main: WeakEntity<ClayView>, current: &str, ok: OnVoice, cancel: OnCancel, cx: &mut Context<Self>) -> Self {
+        let voices = crate::popup::definitions::tts_voice::voice_rows();
+        let current = crate::kokoro::normalize_voice(current);
+        let selected = voices.iter().position(|(v, _)| *v == current).unwrap_or(0);
+        Self { main, focus: cx.focus_handle(), voices, selected, scroll: gpui::ScrollHandle::new(), scroll_pending: 8, ok, cancel }
+    }
+
+    /// Scroll the list to the chosen voice: its row's place among the list's children,
+    /// which hold a heading before each language's voices.
+    fn show_selected(&self) {
+        let mut child = 0;
+        let mut last_lang = "";
+        for (n, (_, lang)) in self.voices.iter().enumerate() {
+            if *lang != last_lang {
+                last_lang = lang;
+                child += 1;
+            }
+            if n == self.selected {
+                // The heading too, for a language's first voice.
+                let first_of_lang = n == 0 || self.voices[n - 1].1 != *lang;
+                self.scroll.scroll_to_item(if first_of_lang { child - 1 } else { child });
+                return;
+            }
+            child += 1;
+        }
+    }
+
+    fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((voice, _)) = self.voices.get(i) {
+            (self.ok)(voice.to_string(), window, cx);
+        }
+        cx.emit(DialogEvent::Close);
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.cancel)(window, cx);
+        cx.emit(DialogEvent::Close);
+    }
+}
+
+impl EventEmitter<DialogEvent> for TtsVoice {}
+impl Focusable for TtsVoice {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for TtsVoice {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.scroll_pending > 0 {
+            if self.scroll.bounds().size.height > px(0.0) {
+                self.scroll_pending = 0;
+                self.show_selected();
+            } else {
+                self.scroll_pending -= 1;
+            }
+            window.request_animation_frame();
+        }
+        let Some(k) = kit(&self.main, cx) else { return div().into_any_element() };
+        let t = k.t.clone();
+        let mono = k.fonts.primary.clone();
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut last_lang = "";
+        for (n, (voice, lang)) in self.voices.iter().enumerate() {
+            if *lang != last_lang {
+                last_lang = lang;
+                rows.push(div().px(px(12.0)).pt(px(6.0)).text_size(px(11.0)).text_color(t.muted).child(SharedString::from(*lang)).into_any_element());
+            }
+            let hover = t.hover;
+            let row = div()
+                .id(("tts-voice", n))
+                .px(px(20.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .font_family(mono.clone())
+                .child(SharedString::from(*voice))
+                .on_click(cx.listener(move |this, _, w, cx| this.choose(n, w, cx)));
+            rows.push(if n == self.selected { row.bg(t.accent).text_color(gpui::black()) } else { row.hover(move |s| s.bg(hover)) }.into_any_element());
+        }
+        let count = self.voices.len();
+        k.panel("tts-voice")
+            .track_focus(&self.focus)
+            .w(px(320.0))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
+                match ev.keystroke.key.as_str() {
+                    "escape" => this.dismiss(w, cx),
+                    "up" | "down" => {
+                        let by = if ev.keystroke.key == "up" { -1 } else { 1 };
+                        if let Some(at) = crate::native_gui::ui::kit::list_step(Some(this.selected), count, by) {
+                            this.selected = at;
+                            this.show_selected();
+                        }
+                        cx.notify();
+                    }
+                    "enter" => {
+                        let i = this.selected;
+                        this.choose(i, w, cx);
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(k.heading(crate::popup::definitions::tts_voice::TITLE))
+            .child(div().id("tts-voice-list").track_scroll(&self.scroll).overflow_y_scroll().max_h(px(360.0)).flex().flex_col().gap(px(1.0)).py(px(4.0)).children(rows))
+            .child(k.note("↑↓ select, Enter choose, Esc cancel"))
+            .child(
+                k.buttons()
+                    .child(k.button("tts-voice-cancel", "Cancel", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| this.dismiss(w, cx))))))
+                    .child(k.button("tts-voice-ok", "OK", Btn::Primary, Some(Box::new(cx.listener(|this, _, w, cx| {
+                        let i = this.selected;
+                        this.choose(i, w, cx);
+                    }))))),
+            )
+            .into_any_element()
+    }
+}
+
 // ---- Notes List ---------------------------------------------------------------------
 
 /// `/note -l` (the console's notes list, app.js `openNotesList`): the worlds with notes and

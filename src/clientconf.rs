@@ -8,18 +8,25 @@
 //! [client]
 //! preferred_interface=gui        tui | gui | web-gui; absent = Clay's own default
 //! default_server=host:port       absent = none
+//! connection=ssh                 ssh | direct; absent = direct
+//! ssh_user=name                  the SSH login (absent = this machine's user name)
+//! ssh_port=22                    absent = 22
 //! [server:host:port]
 //! username=...                   a clay_multi server's account
 //! password=ENC:...               encrypted as world passwords are (secure.key)
 //! auth_key=ENC:...
 //! ```
 //!
-//! **When it applies** (user rulings 2026-11-21): only to a start whose command line names
-//! no interface (a bare `clay`, the desktop launcher). `--gui` and `--console` are always
-//! a standalone Clay that connects to no other, and a host on the command line is used
-//! as given - with the login saved for it here, unless `CLAY_PASSWORD`/`CLAY_AUTH_KEY` say
-//! otherwise. A login is kept per server (`host:port`), so every attach to a server with
-//! one saved uses it: the default server, `--gui=host`, `/server host` and a relaunch.
+//! **When it applies** (user rulings 2026-11-21 and 2026-12-03): to a start whose command
+//! line names no host - a bare `clay`, the desktop launcher, `clay --gui`, `clay
+//! --console` - which takes, in order, this machine's running Clay through its pipe
+//! (src/sshpipe.rs; only while its SSH Pipe is on), else the default server here (Direct,
+//! or SSH to its pipe, by its Connection Type), else a standalone Clay ([`resolve_attach`]).
+//! `--local` is the pipe or an error, `--standalone` a Clay of its own. A host on the
+//! command line is used as given - with the login saved for it here, unless
+//! `CLAY_PASSWORD`/`CLAY_AUTH_KEY` say otherwise. A login is kept per server
+//! (`host:port`), so every Direct attach to a server with one saved uses it: the default
+//! server, `--gui=host`, `/server host` and a relaunch.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,6 +34,51 @@ use std::path::PathBuf;
 pub const FILE: &str = "client.dat";
 /// The port a server address without one means (as `--console=host` and `--gui=host`).
 pub const DEFAULT_PORT: u16 = 9000;
+/// The SSH port a default server reached over SSH has when none is given.
+pub const DEFAULT_SSH_PORT: u16 = 22;
+
+/// How the Remote Server page's default server is reached (its Connection Type).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Connection {
+    /// The Clay port, with the password or auth key saved for it.
+    #[default]
+    Direct,
+    /// SSH to the host, then its SSH Pipe (no Clay password).
+    Ssh,
+}
+
+impl Connection {
+    /// In select order (the user's "SSH or Direct").
+    pub const ALL: [Connection; 2] = [Connection::Ssh, Connection::Direct];
+
+    /// The name client.dat and the WebView page use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Connection::Direct => "direct",
+            Connection::Ssh => "ssh",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Connection::Direct => "Direct",
+            Connection::Ssh => "SSH",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Connection> {
+        Connection::ALL.into_iter().find(|c| s.trim().eq_ignore_ascii_case(c.name()))
+    }
+}
+
+/// How a client attaches to another Clay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// The Clay port at this address (`[ws[s]://]host[:port][/path]`).
+    Direct(String),
+    /// SSH to this target, then its SSH Pipe.
+    Ssh(crate::ssh::SshTarget),
+}
 
 /// The interfaces a Clay on this machine can start in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,27 +206,35 @@ pub fn valid_address(addr: &str) -> bool {
     !addr.is_empty() && addr.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:/[]%".contains(c))
 }
 
-/// What the Server page edits: the default server and its login.
+/// What the Remote Server page edits: the default server, how it is reached, and its login.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ServerPage {
     /// The host, with a web path after it when the server has one (`host/path`). Blank:
     /// no default server.
     pub host: String,
-    /// Blank is 9000.
+    pub connection: Connection,
+    /// Direct: the Clay port. Blank is 9000.
     pub port: String,
+    /// Direct: a clay_multi server's account.
     pub username: String,
     pub password: String,
     pub auth_key: String,
+    /// SSH: the login name (blank: this machine's user name) and port (blank: 22).
+    pub ssh_user: String,
+    pub ssh_port: String,
 }
 
 impl std::fmt::Debug for ServerPage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerPage")
             .field("host", &self.host)
+            .field("connection", &self.connection)
             .field("port", &self.port)
             .field("username", &self.username)
             .field("password", &redacted(&self.password))
             .field("auth_key", &redacted(&self.auth_key))
+            .field("ssh_user", &self.ssh_user)
+            .field("ssh_port", &self.ssh_port)
             .finish()
     }
 }
@@ -184,8 +244,11 @@ impl std::fmt::Debug for ServerPage {
 #[derive(Clone, Default)]
 pub struct ServerPageEdit {
     pub host: String,
+    pub connection: Connection,
     pub port: String,
     pub username: String,
+    pub ssh_user: String,
+    pub ssh_port: String,
     /// `None`: keep what is saved for this server. `Some`: this one ("" removes it).
     pub password: Option<String>,
     pub auth_key: Option<String>,
@@ -240,42 +303,75 @@ impl ServerPage {
         };
         Ok(Some(addr))
     }
+
+    /// The SSH target it names for an SSH connection, or `None` with no host: the host
+    /// alone (no port, no web path - the SSH Port field is the port), the SSH user or this
+    /// machine's user name, the SSH port or 22.
+    pub fn ssh_target(&self) -> Result<Option<crate::ssh::SshTarget>, String> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Ok(None);
+        }
+        if host.chars().any(char::is_whitespace) {
+            return Err("A host has no spaces.".to_string());
+        }
+        if !valid_address(host) || host.contains('/') || host.contains(':') {
+            return Err("An SSH host is a name or an address alone: its port goes in SSH Port.".to_string());
+        }
+        let user = self.ssh_user.trim();
+        if user.contains(['@', ':']) || !user.chars().all(|c| c.is_ascii_alphanumeric() || "._-$\\".contains(c)) {
+            return Err(format!("'{user}' is not an SSH user name."));
+        }
+        let typed_port = self.ssh_port.trim();
+        let ssh_port = if typed_port.is_empty() {
+            DEFAULT_SSH_PORT
+        } else {
+            match typed_port.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => return Err(format!("'{typed_port}' is not a port (1-65535).")),
+            }
+        };
+        let user = if user.is_empty() { crate::ssh::local_os_username() } else { user.to_string() };
+        Ok(Some(crate::ssh::SshTarget { user, host: host.to_string(), ssh_port }))
+    }
 }
 
 /// The Server page's help, in every interface that has one.
 pub const SERVER_PAGE_HELP: &[&str] = &[
-    "Server - this machine's default server",
+    "Remote Server - this machine's default server",
     "",
-    "A bare `clay` on this machine (no --console, --gui or",
-    "--web-gui; the desktop launcher too) attaches to this",
-    "Clay instead of running its own, in the Preferred",
-    "Interface (Settings > General). `clay --gui` and",
-    "`clay --console` always run this machine's own Clay.",
+    "`clay`, `clay --gui` and `clay --console` with no host",
+    "attach to the Clay already running on this machine",
+    "when its SSH Pipe is on, else to this server, else",
+    "run a Clay of their own (`--standalone` always does).",
     "",
-    "Host: the other Clay's address, with its web path",
-    "  after it if it has one (host/path). Blank: no",
+    "Host: the other Clay's name or address. Blank: no",
     "  default server.",
-    "Port: its web port (9000 when blank).",
-    "Username: only for a multiuser (clay_multi) server.",
-    "Password / Auth Key: its login. The key is tried",
-    "  first, then the password; without either Clay",
-    "  asks. Any attach to this server uses them, as",
-    "  `--gui=host` and `/server host` do.",
-    "",
-    "Kept on this machine (client.dat), the password and",
-    "key encrypted as world passwords are; never sent to",
-    "the Clay you are attached to.",
+    "Connection Type:",
+    "  Direct: Clay's web port, with its password or key.",
+    "    Port: its web port (9000 when blank); a web path",
+    "      goes after the host (host/path).",
+    "    Username: only for a multiuser (clay_multi) server.",
+    "    Password / Clay Auth Key: its login. The key is",
+    "      tried first, then the password; without either",
+    "      Clay asks.",
+    "  SSH: an SSH login to the host (ssh-agent or",
+    "    ~/.ssh keys), then that Clay's SSH Pipe: no Clay",
+    "    password. Its SSH Pipe must be on, and the SSH",
+    "    user must be the account that runs it.",
+    "    SSH User: blank is your user name here.",
+    "    SSH Port: blank is 22.",
 ];
 
 /// A bare `/server` where nothing starts Clay on this machine (a browser; app.js's copy is
 /// pinned to this one).
 pub const SERVER_PAGE_ELSEWHERE: &str = "A bare /server sets the default server of a machine that starts Clay, in its GUI or console; a browser starts no Clay, so it has none.";
 
-/// What a Save of the Server page says.
-pub fn saved_message(conf: &ClientConf) -> String {
-    match conf.default_server() {
-        Some(addr) => format!("Saved. A bare `clay` on this machine now attaches to {addr}."),
-        None => "Saved. No default server: a bare `clay` runs this machine's own Clay.".to_string(),
+/// A [`Via`] as a message names it.
+pub fn via_label(via: &Via) -> String {
+    match via {
+        Via::Direct(addr) => addr.clone(),
+        Via::Ssh(t) => format!("{} over SSH", t.spec()),
     }
 }
 
@@ -286,6 +382,11 @@ pub struct ClientConf {
     pub preferred: Option<Interface>,
     /// `host:port[/path]`, empty for none.
     pub default_server: String,
+    /// How the default server is reached.
+    pub connection: Connection,
+    /// The SSH login name and port for an SSH connection; empty for the defaults.
+    pub ssh_user: String,
+    pub ssh_port: String,
     /// Logins by `server_key`.
     pub servers: BTreeMap<String, ServerLogin>,
 }
@@ -327,6 +428,9 @@ impl ClientConf {
                 match k {
                     "preferred_interface" => conf.preferred = Interface::from_name(v),
                     "default_server" if valid_address(v) => conf.default_server = v.to_string(),
+                    "connection" => conf.connection = Connection::from_name(v).unwrap_or_default(),
+                    "ssh_user" if v.chars().all(|c| c.is_ascii_alphanumeric() || "._-$\\".contains(c)) => conf.ssh_user = v.to_string(),
+                    "ssh_port" if v.parse::<u16>().is_ok_and(|p| p > 0) => conf.ssh_port = v.to_string(),
                     _ => {}
                 }
             } else if let Some(server) = section.strip_prefix("server:").filter(|s| valid_address(s.trim())) {
@@ -351,6 +455,15 @@ impl ClientConf {
         }
         if !self.default_server.is_empty() {
             text.push_str(&format!("default_server={}\n", self.default_server));
+        }
+        if self.connection != Connection::Direct {
+            text.push_str(&format!("connection={}\n", self.connection.name()));
+        }
+        if !self.ssh_user.is_empty() {
+            text.push_str(&format!("ssh_user={}\n", self.ssh_user));
+        }
+        if !self.ssh_port.is_empty() {
+            text.push_str(&format!("ssh_port={}\n", self.ssh_port));
         }
         for (server, login) in &self.servers {
             if server.is_empty() || login.is_empty() {
@@ -411,9 +524,24 @@ impl ClientConf {
         Some(self.default_server.trim()).filter(|s| !s.is_empty())
     }
 
+    /// How the default server is reached, if one is set.
+    pub fn default_via(&self) -> Option<Via> {
+        let addr = self.default_server()?;
+        match self.connection {
+            Connection::Direct => Some(Via::Direct(addr.to_string())),
+            Connection::Ssh => self.server_page().ssh_target().ok().flatten().map(Via::Ssh),
+        }
+    }
+
     /// The Server page as this file has it.
     pub fn server_page(&self) -> ServerPage {
-        let Some(addr) = self.default_server() else { return ServerPage::default() };
+        let ssh = ServerPage {
+            connection: self.connection,
+            ssh_user: self.ssh_user.clone(),
+            ssh_port: if self.ssh_port.is_empty() { DEFAULT_SSH_PORT.to_string() } else { self.ssh_port.clone() },
+            ..ServerPage::default()
+        };
+        let Some(addr) = self.default_server() else { return ServerPage { port: DEFAULT_PORT.to_string(), ..ssh } };
         let (hostport, path) = match addr.find('/') {
             Some(i) => (&addr[..i], &addr[i..]),
             None => (addr, ""),
@@ -435,6 +563,7 @@ impl ClientConf {
             username: login.username,
             password: login.password,
             auth_key: login.auth_key,
+            ..ssh
         }
     }
 
@@ -444,6 +573,15 @@ impl ClientConf {
         let Some(addr) = page.address()? else {
             self.default_server.clear();
             return Ok(());
+        };
+        if page.connection == Connection::Ssh {
+            page.ssh_target()?;
+        }
+        self.connection = page.connection;
+        self.ssh_user = page.ssh_user.trim().to_string();
+        self.ssh_port = match page.ssh_port.trim() {
+            p if p.is_empty() || p == DEFAULT_SSH_PORT.to_string() => String::new(),
+            p => p.to_string(),
         };
         if page.username.chars().any(char::is_control) {
             return Err("A user name has no control characters.".to_string());
@@ -468,7 +606,15 @@ impl ClientConf {
     /// changes the host never moves one server's login to another - and `forget` drops
     /// what is saved for it first.
     pub fn set_server_page_edit(&mut self, edit: &ServerPageEdit) -> Result<(), String> {
-        let base = ServerPage { host: edit.host.clone(), port: edit.port.clone(), username: edit.username.clone(), ..Default::default() };
+        let base = ServerPage {
+            host: edit.host.clone(),
+            connection: edit.connection,
+            port: edit.port.clone(),
+            username: edit.username.clone(),
+            ssh_user: edit.ssh_user.clone(),
+            ssh_port: edit.ssh_port.clone(),
+            ..Default::default()
+        };
         let Some(addr) = base.address()? else {
             self.default_server.clear();
             return Ok(());
@@ -572,36 +718,92 @@ pub fn save_preference(conf: &mut ClientConf, shown: Interface, chosen: Interfac
     true
 }
 
-/// What a bare `clay` turns into: the interface, and the host to attach to (the default
-/// server) or `None` for this machine's own Clay. `None` overall: nothing is saved that
-/// changes the start (no preference, no default server), so main's own default decides.
-/// `local_only`: the command line names a TinyFugue world or option, which a local Clay
-/// runs.
-pub fn resolve_start(conf: &ClientConf, can: Can, local_only: bool) -> Option<(Interface, Option<String>)> {
-    let host = (!local_only).then(|| conf.default_server().map(str::to_string)).flatten();
-    if conf.preferred.is_none() && host.is_none() {
-        return None;
-    }
-    Some((pick_interface(conf.preferred, can), host))
+/// What a start with no host on its command line asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartAsk {
+    /// The interface it named (`--console`, `--gui`, `--web-gui`), if any.
+    pub named: Option<Interface>,
+    /// `--local`: this machine's running Clay through its pipe, or an error.
+    pub local: bool,
+    /// `--standalone`: a Clay of its own.
+    pub standalone: bool,
+    /// A TinyFugue world or option on the command line, which a Clay of its own runs.
+    pub tf_given: bool,
 }
 
-// The flag a bare start resolved to an attach (`--gui=host:port`), for an attached
-// relaunch: a start that came from the default server has no host on its command line.
-static RESOLVED_ATTACH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// How a start with no host on its command line runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum How {
+    /// Attached to this machine's running Clay through its pipe.
+    Local,
+    /// Attached to the default server.
+    Server(Via),
+    /// A Clay of its own.
+    Standalone,
+}
 
-/// Record that this start attached by the default server, as `flag=host`.
-pub fn note_resolved_attach(flag: &str, host: &str) {
-    let _ = RESOLVED_ATTACH.set(format!("{flag}={host}"));
+/// The interface (`None`: nothing named and no preference saved, so main's own default
+/// decides) and the way such a start runs (user rulings 2026-12-03): `--standalone` a Clay
+/// of its own; `--local` the pipe, else the error `pipe` carries; a TinyFugue world or
+/// option a Clay of its own; otherwise the pipe when there is one (`pipe`, found at start;
+/// no error when there isn't), else the default server, else a Clay of its own.
+pub fn resolve_attach(ask: StartAsk, conf: &ClientConf, can: Can, pipe: Result<(), String>) -> Result<(Option<Interface>, How), String> {
+    if ask.local && ask.standalone {
+        return Err("--local and --standalone can't be used together.".to_string());
+    }
+    if ask.local && ask.tf_given {
+        return Err("--local attaches to the Clay running here; a TinyFugue world or option needs a Clay of its own.".to_string());
+    }
+    let how = if ask.standalone || (ask.tf_given && !ask.local) {
+        How::Standalone
+    } else if ask.local {
+        pipe.map(|_| How::Local)?
+    } else if pipe.is_ok() {
+        How::Local
+    } else if let Some(via) = conf.default_via() {
+        How::Server(via)
+    } else {
+        How::Standalone
+    };
+    let iface = match ask.named {
+        Some(named) => Some(named),
+        None if conf.preferred.is_some() || how != How::Standalone => Some(pick_interface(conf.preferred, can)),
+        None => None,
+    };
+    Ok((iface, how))
+}
+
+// What a start with no host turned into (`--gui=host:port`, `--gui=user@host:22 --ssh`,
+// `--gui --local`), for an attached relaunch: such a start has no host on its command line,
+// and a relaunch must come back attached the same way.
+static RESOLVED_ATTACH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Record how this start attached when its command line named no host.
+pub fn note_resolved_attach(iface: Interface, how: &How) {
+    let args = match how {
+        How::Local => vec![iface.flag().to_string(), "--local".to_string()],
+        How::Server(Via::Direct(addr)) => vec![format!("{}={addr}", iface.flag())],
+        How::Server(Via::Ssh(t)) => vec![format!("{}={}", iface.flag(), t.spec()), "--ssh".to_string()],
+        How::Standalone => return,
+    };
+    let _ = RESOLVED_ATTACH.set(args);
 }
 
 /// This process's command line (without the program) for an attached relaunch: as it was
-/// started, plus the attach a bare start resolved to, so `/reload`, `/reload --console`
-/// and an update come back attached to the same server.
+/// started, with the attach a start with no host resolved to in place of its bare
+/// interface flag, so `/reload`, `/reload --console` and an update come back attached to
+/// the same Clay.
 pub fn launch_args() -> Vec<String> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(flag) = RESOLVED_ATTACH.get() {
-        if !args.iter().any(|a| a.starts_with("--console") || a.starts_with("--gui") || a.starts_with("--web-gui")) {
-            args.push(flag.clone());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    with_resolved(args, RESOLVED_ATTACH.get())
+}
+
+fn with_resolved(mut args: Vec<String>, resolved: Option<&Vec<String>>) -> Vec<String> {
+    if let Some(resolved) = resolved {
+        let has_host = args.iter().any(|a| a.starts_with("--console=") || a.starts_with("--gui=") || a.starts_with("--web-gui="));
+        if !has_host {
+            args.retain(|a| !matches!(a.as_str(), "--console" | "--gui" | "--web-gui" | "--local"));
+            args.extend(resolved.iter().cloned());
         }
     }
     args
@@ -649,6 +851,7 @@ mod tests {
             username: "alice".into(),
             password: "pw-secret".into(),
             auth_key: "key-secret".into(),
+            ..Default::default()
         }).unwrap();
         let text = conf.to_text();
         assert!(!text.contains("pw-secret") && !text.contains("key-secret"), "{text}");
@@ -766,19 +969,74 @@ mod tests {
         assert_eq!(pick_interface(None, ssh), Interface::Tui);
     }
 
+    /// A start with no host (user rulings 2026-12-03): the pipe, else the default server,
+    /// else a Clay of its own; `--local` the pipe or an error; `--standalone` its own.
     #[test]
-    fn a_bare_start_resolves_to_the_preference_and_the_default_server() {
+    fn a_start_with_no_host_takes_the_pipe_then_the_default_server() {
+        let no_pipe = || Err("no pipe".to_string());
+        let bare = StartAsk::default();
         let mut conf = ClientConf::default();
-        assert_eq!(resolve_start(&conf, ALL, false), None, "nothing saved: Clay's own default");
+        assert_eq!(resolve_attach(bare, &conf, ALL, no_pipe()), Ok((None, How::Standalone)), "nothing saved: Clay's own default");
+        assert_eq!(resolve_attach(bare, &conf, ALL, Ok(())), Ok((Some(Interface::Gui), How::Local)), "a Clay running here with its pipe");
         conf.preferred = Some(Interface::Tui);
-        assert_eq!(resolve_start(&conf, ALL, false), Some((Interface::Tui, None)));
+        assert_eq!(resolve_attach(bare, &conf, ALL, no_pipe()), Ok((Some(Interface::Tui), How::Standalone)));
         conf.default_server = "mud.example:9000".into();
-        assert_eq!(resolve_start(&conf, ALL, false), Some((Interface::Tui, Some("mud.example:9000".into()))));
+        let direct = How::Server(Via::Direct("mud.example:9000".into()));
+        assert_eq!(resolve_attach(bare, &conf, ALL, no_pipe()), Ok((Some(Interface::Tui), direct.clone())));
+        assert_eq!(resolve_attach(bare, &conf, ALL, Ok(())), Ok((Some(Interface::Tui), How::Local)), "the pipe first");
+        // `--gui`/`--console` with no host: the same order, in the interface named.
+        let gui = StartAsk { named: Some(Interface::Gui), ..bare };
+        assert_eq!(resolve_attach(gui, &conf, ALL, no_pipe()), Ok((Some(Interface::Gui), direct.clone())));
+        assert_eq!(resolve_attach(gui, &conf, ALL, Ok(())), Ok((Some(Interface::Gui), How::Local)));
         // A TinyFugue world on the command line: this machine's own Clay.
-        assert_eq!(resolve_start(&conf, ALL, true), Some((Interface::Tui, None)));
+        let tf = StartAsk { tf_given: true, ..bare };
+        assert_eq!(resolve_attach(tf, &conf, ALL, Ok(())), Ok((Some(Interface::Tui), How::Standalone)));
+        // --standalone: its own, whatever is running or saved.
+        let own = StartAsk { standalone: true, ..gui };
+        assert_eq!(resolve_attach(own, &conf, ALL, Ok(())), Ok((Some(Interface::Gui), How::Standalone)));
+        // --local: the pipe, or the reason there is none - never the default server.
+        let local = StartAsk { local: true, ..bare };
+        assert_eq!(resolve_attach(local, &conf, ALL, Ok(())), Ok((Some(Interface::Tui), How::Local)));
+        assert_eq!(resolve_attach(local, &conf, ALL, no_pipe()), Err("no pipe".to_string()));
+        assert!(resolve_attach(StartAsk { standalone: true, ..local }, &conf, ALL, Ok(())).is_err());
+        assert!(resolve_attach(StartAsk { tf_given: true, ..local }, &conf, ALL, Ok(())).is_err());
+        // An SSH default server.
+        conf.connection = Connection::Ssh;
+        conf.ssh_user = "alice".into();
+        conf.ssh_port = "2222".into();
+        let ssh = How::Server(Via::Ssh(crate::ssh::SshTarget { user: "alice".into(), host: "mud.example".into(), ssh_port: 2222 }));
+        assert_eq!(resolve_attach(bare, &conf, ALL, no_pipe()), Ok((Some(Interface::Tui), ssh)));
         conf.preferred = None;
-        assert_eq!(resolve_start(&conf, ALL, false), Some((Interface::Gui, Some("mud.example:9000".into()))));
-        assert_eq!(resolve_start(&conf, ALL, true), None);
+        assert_eq!(resolve_attach(tf, &conf, ALL, no_pipe()), Ok((None, How::Standalone)));
+    }
+
+    /// The Connection Type and the SSH login read and write back, and a file from before
+    /// them is Direct.
+    #[test]
+    fn the_connection_type_reads_back() {
+        let conf = ClientConf::parse("[client]\ndefault_server=mud.example:9000\n");
+        assert_eq!(conf.connection, Connection::Direct);
+        assert_eq!(conf.default_via(), Some(Via::Direct("mud.example:9000".into())));
+        let mut conf = ClientConf::default();
+        let page = ServerPage {
+            host: "mud.example".into(), connection: Connection::Ssh, port: "9000".into(),
+            ssh_user: "alice".into(), ssh_port: "2222".into(), ..Default::default()
+        };
+        conf.set_server_page(&page).unwrap();
+        let back = ClientConf::parse(&conf.to_text());
+        assert_eq!(back, conf);
+        assert_eq!(back.server_page().connection, Connection::Ssh);
+        assert_eq!((back.server_page().ssh_user.as_str(), back.server_page().ssh_port.as_str()), ("alice", "2222"));
+        assert_eq!(back.server_page().host, "mud.example");
+        // An SSH host is a host alone.
+        let bad = ServerPage { host: "mud.example/clay".into(), ..page.clone() };
+        assert!(conf.set_server_page(&bad).is_err());
+        let bad = ServerPage { ssh_port: "x".into(), ..page.clone() };
+        assert!(conf.set_server_page(&bad).is_err());
+        // The SSH port's default is kept as none.
+        conf.set_server_page(&ServerPage { ssh_port: "22".into(), ..page }).unwrap();
+        assert!(!conf.to_text().contains("ssh_port"));
+        assert_eq!(conf.server_page().ssh_port, "22");
     }
 
     #[test]
@@ -794,12 +1052,22 @@ mod tests {
     #[cfg(any(not(target_os = "android"), feature = "webview-gui"))]
     #[test]
     fn a_relaunch_keeps_the_attach_a_bare_start_resolved_to() {
-        note_resolved_attach("--gui", "mud.example:9000");
+        note_resolved_attach(Interface::Gui, &How::Server(Via::Direct("mud.example:9000".into())));
         let args = launch_args();
         assert_eq!(args.last().map(String::as_str), Some("--gui=mud.example:9000"));
         // `/reload --console` from it: the same server in the console.
         let switched = crate::platform::attached_switch_args(args, crate::platform::UiKind::Console);
         assert_eq!(switched.last().map(String::as_str), Some("--console=mud.example:9000"));
+        // `clay --gui` that found the pipe comes back through it; over SSH with --ssh.
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let local = vec!["--gui".to_string(), "--local".to_string()];
+        assert_eq!(with_resolved(s(&["--conf=x", "--gui"]), Some(&local)), s(&["--conf=x", "--gui", "--local"]));
+        let switched = crate::platform::attached_switch_args(s(&["--gui", "--local"]), crate::platform::UiKind::Console);
+        assert_eq!(switched, s(&["--console", "--local"]));
+        let ssh = vec!["--gui=alice@mud.example:22".to_string(), "--ssh".to_string()];
+        assert_eq!(with_resolved(s(&[]), Some(&ssh)), ssh);
+        // A host on the command line is never replaced.
+        assert_eq!(with_resolved(s(&["--gui=other:9000"]), Some(&local)), s(&["--gui=other:9000"]));
     }
 
     #[test]
@@ -828,6 +1096,7 @@ mod tests {
             preferred: Some(Interface::WebGui),
             default_server: "h.example:9000".into(),
             servers: [("h.example:9000".to_string(), ServerLogin { password: "p".into(), ..Default::default() })].into(),
+            ..Default::default()
         };
         conf.save().unwrap();
         assert_eq!(ClientConf::load(), conf);

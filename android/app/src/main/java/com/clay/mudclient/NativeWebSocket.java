@@ -104,7 +104,7 @@ public class NativeWebSocket {
     /**
      * Through this app's --ssh-proxy (SshProxyManager): every connection starts with the
      * proxy's token, which it wants before forwarding anything - and never a knock, which
-     * the server's SSH Pipe wouldn't understand (and its loopback port doesn't need).
+     * the server's SSH Pipe (a plain WebSocket at its far end) wouldn't understand.
      */
     public void connectThroughSshProxy(String url, byte[] proxyToken) {
         connectInternal(url, null, false, proxyToken);

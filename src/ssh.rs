@@ -1,15 +1,15 @@
-//! SSH-tunneled transport for `--console`/`--gui --ssh` and, on Android, the
+//! SSH transport for `--console`/`--gui`/`--web-gui=<target> --ssh` and, on Android, the
 //! `--ssh-proxy` headless subprocess mode launched by `SshProxyManager.java`.
 //!
-//! An SSH `direct-tcpip` channel opened to `127.0.0.1:<clay_port>` on the remote
-//! host terminates on the daemon's own loopback interface - indistinguishable,
-//! from the daemon's point of view, from an ordinary local client (see D8 in
-//! SECURITY-ROADMAP.md: loopback is always served plaintext, no cert). Clay's own
-//! WebSocket password/auth-key challenge still runs unconditionally over the
-//! tunnel - this module only swaps the transport underneath it, nothing else
-//! about the security model changes. Callers must connect with plain `ws://`
-//! inside the tunnel, never `wss://` - the loopback listener won't present a
-//! TLS cert, and SSH already provides confidentiality/integrity end to end.
+//! Over SSH a client reaches Clay only through the server's SSH Pipe (src/sshpipe.rs,
+//! user ruling 2026-12-03: "When the clay uses the ssh port, it will now only support
+//! using the named pipe"): an exec channel runs the launcher the server wrote
+//! (`clay --ssh-bridge`) as the SSH user, which opens the server's own-account socket or
+//! named pipe, and the WebSocket runs over that channel with the peer login - no Clay
+//! password. A server without the pipe (switched off, a `clay_multi`/`clay_web` server,
+//! an SSH user other than the one running Clay) is not reachable over SSH; Direct (the
+//! Clay port and its password) is the way to it. Callers speak plain `ws://` over the
+//! channel, never `wss://`: SSH already provides confidentiality and integrity.
 
 use std::io;
 
@@ -41,13 +41,19 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(feature = "ssh-transport")]
 use crate::platform;
 
-/// Parsed `[user@]host[:clay_port[:ssh_port]]` target.
+/// Parsed `[user@]host[:ssh_port]` target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshTarget {
     pub user: String,
     pub host: String,
-    pub clay_port: u16,
     pub ssh_port: u16,
+}
+
+impl SshTarget {
+    /// `user@host:ssh_port`, the spelling a command line takes back.
+    pub fn spec(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.ssh_port)
+    }
 }
 
 /// SSH-layer credentials to try, in order: agent (if `use_agent`), then default
@@ -103,10 +109,9 @@ pub enum SshError {
     /// No usable credential authenticated (agent, key, and/or password all
     /// failed or were unavailable).
     Auth(String),
-    /// SSH itself is fine, but the remote refused to open a `direct-tcpip`
-    /// channel to `127.0.0.1:<clay_port>` - almost always means the Clay daemon
-    /// isn't listening there (not running, or `clay_port` is wrong).
-    ChannelRefused(String),
+    /// SSH itself is fine, but the server's SSH Pipe can't be opened: it is switched off,
+    /// Clay isn't running there, or the SSH user isn't the account running it.
+    NoPipe(String),
     Other(String),
 }
 
@@ -149,10 +154,11 @@ pub fn render_ssh_error(e: &SshError) -> String {
                  A passphrase-protected key with no agent needs `--console --ssh` (GUI mode cannot prompt)."
             )
         }
-        SshError::ChannelRefused(msg) => {
+        SshError::NoPipe(msg) => {
             format!(
-                "SSH connected, but nothing is listening on the target port on the remote host: {msg}. \
-                 Is the Clay daemon running there, and is the clay port correct?"
+                "SSH connected, but there is no SSH Pipe there ({msg}). Turn on Settings > Web > \
+                 SSH Pipe in the Clay on that machine and log in as the account that runs it; \
+                 to use Clay's port and password instead, connect Direct (without --ssh)."
             )
         }
         SshError::Other(msg) => msg.clone(),
@@ -160,12 +166,9 @@ pub fn render_ssh_error(e: &SshError) -> String {
 }
 
 /// A live, authenticated SSH session, cheaply cloneable (an `Arc` around the
-/// underlying `Handle`) so multiple `direct-tcpip` channels can be opened over
-/// the same session - used by the Android `--ssh-proxy` mode, which accepts many
-/// local connections over the lifetime of one SSH login and must not
-/// re-authenticate per connection (mirrors how an interactive `ssh -L` forward
-/// behaves). Desktop/Termux `--console`/`--gui --ssh` only ever open one channel
-/// per process, via the [`establish_tunnel`] convenience wrapper below.
+/// underlying `Handle`) so any number of pipe channels can be opened over the same
+/// login - the Android `--ssh-proxy` mode accepts many local connections over one SSH
+/// login and every client opens a new channel at each reconnect ([`SshLink`]).
 #[cfg(feature = "ssh-transport")]
 #[derive(Clone)]
 pub struct SshSession {
@@ -174,21 +177,10 @@ pub struct SshSession {
 
 #[cfg(feature = "ssh-transport")]
 impl SshSession {
-    /// Open a new `direct-tcpip` channel to `127.0.0.1:<clay_port>` on the remote
-    /// host over this session.
-    pub async fn open_tunnel(&self, clay_port: u16) -> Result<SshTunnel, SshError> {
-        let channel = self
-            .handle
-            .channel_open_direct_tcpip("127.0.0.1", clay_port as u32, "127.0.0.1", 0)
-            .await
-            .map_err(|e| SshError::ChannelRefused(format!("{e}")))?;
-        Ok(SshTunnel { stream: channel.into_stream(), pending: Vec::new(), pipe: false, _session: self.clone() })
-    }
-
     /// Open the server's SSH Pipe (src/sshpipe.rs): run its launcher as the logged-in
     /// user - the Unix one, then the Windows one - and read up to the bridge's hello. The
     /// channel is then a connection the server's operating system vouched for, whose
-    /// `ServerHello.peer_login` this client may honour (`SshTunnel::is_pipe`).
+    /// `ServerHello.peer_login` this client honours.
     pub async fn open_pipe(&self) -> Result<SshTunnel, SshError> {
         let mut why = String::new();
         for launcher in crate::sshpipe::LAUNCHERS {
@@ -197,7 +189,7 @@ impl SshSession {
                 Err(e) => why = e,
             }
         }
-        Err(SshError::ChannelRefused(format!("no SSH Pipe ({why})")))
+        Err(SshError::NoPipe(why))
     }
 
     async fn try_pipe(&self, launcher: &str) -> Result<SshTunnel, String> {
@@ -219,7 +211,7 @@ impl SshSession {
             match crate::sshpipe::after_hello(&received) {
                 crate::sshpipe::Hello::Found(rest) => {
                     let pending = rest.to_vec();
-                    return Ok(SshTunnel { stream, pending, pipe: true, _session: self.clone() });
+                    return Ok(SshTunnel { stream, pending, _session: self.clone() });
                 }
                 crate::sshpipe::Hello::Waiting => {}
                 crate::sshpipe::Hello::NotClay => return Err("not Clay's bridge".to_string()),
@@ -251,56 +243,27 @@ pub fn proxy_preamble_ok(got: &[u8; 33], token: &[u8; 32]) -> bool {
 #[cfg(feature = "ssh-transport")]
 const PIPE_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How a client reaches its server's Clay over SSH.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Route {
-    /// The SSH Pipe (src/sshpipe.rs): no Clay password.
-    Pipe,
-    /// A `direct-tcpip` channel to the server's Clay port, and the Clay password.
-    Port,
-}
-
-/// A client's way to its Clay over SSH (the SSH Pipe, user request 2026-12-03): the SSH
-/// login - made again when it has died, with what it was first made with but never a
-/// typed prompt (keys and the agent; no terminal by then) - and the [`Route`] the first
-/// connection found: the SSH Pipe when the server has it on, else the Clay port and the
-/// password, as before. The route is kept for the client's life, so a pipe that worked
-/// and is gone for a moment (the server restarting) is waited for and never traded for a
-/// password prompt, and a server without one isn't asked again at every reconnect. The one
-/// place every SSH client opens a channel: the console, the native GUI, the WebView GUI and
-/// the Android app's `--ssh-proxy`.
+/// A client's way to its Clay over SSH: the SSH login - made again when it has died, with
+/// what it was first made with but never a typed prompt (keys and the agent; no terminal
+/// by then) - and a new pipe channel for each connection. The one place every SSH client
+/// opens a channel: the console, the native GUI, the WebView GUI and the Android app's
+/// `--ssh-proxy`.
 #[cfg(feature = "ssh-transport")]
 #[derive(Clone)]
 pub struct SshLink {
     target: SshTarget,
     creds: SshCredentials,
     session: Arc<tokio::sync::Mutex<SshSession>>,
-    route: Arc<std::sync::Mutex<Option<Route>>>,
 }
 
 #[cfg(feature = "ssh-transport")]
 impl SshLink {
     pub fn new(target: SshTarget, creds: SshCredentials, session: SshSession) -> SshLink {
-        SshLink {
-            target,
-            creds,
-            session: Arc::new(tokio::sync::Mutex::new(session)),
-            route: Arc::new(std::sync::Mutex::new(None)),
-        }
+        SshLink { target, creds, session: Arc::new(tokio::sync::Mutex::new(session)) }
     }
 
     pub fn target(&self) -> &SshTarget {
         &self.target
-    }
-
-    /// The route the first connection found (`None` before one has been made).
-    pub fn route(&self) -> Option<Route> {
-        *self.route.lock().unwrap()
-    }
-
-    /// Never the SSH Pipe: for a proxy whose local end isn't locked to its one client.
-    pub fn use_port_only(&self) {
-        *self.route.lock().unwrap() = Some(Route::Port);
     }
 
     /// Whether the SSH login itself is gone.
@@ -308,63 +271,33 @@ impl SshLink {
         self.session.lock().await.is_closed()
     }
 
-    /// A new channel to the Clay. When it can't be opened and `may_log_in_again`, the SSH
-    /// login is made again first and the channel tried once more.
+    /// A new pipe channel to the Clay. When it can't be opened and `may_log_in_again`,
+    /// the SSH login is made again first and the channel tried once more.
     pub async fn open(&self, may_log_in_again: bool) -> Result<SshTunnel, SshError> {
         let mut session = self.session.lock().await;
-        match self.open_on(&session).await {
+        match session.open_pipe().await {
             Ok(tunnel) => Ok(tunnel),
             Err(_) if may_log_in_again => {
                 *session = establish_session(&self.target, &self.creds, AuthContext::NonInteractive).await?;
-                self.open_on(&session).await
+                session.open_pipe().await
             }
             Err(e) => Err(e),
         }
     }
-
-    async fn open_on(&self, session: &SshSession) -> Result<SshTunnel, SshError> {
-        let route = self.route();
-        match route {
-            Some(Route::Pipe) => session.open_pipe().await,
-            Some(Route::Port) => session.open_tunnel(self.target.clay_port).await,
-            None => {
-                if let Ok(tunnel) = session.open_pipe().await {
-                    *self.route.lock().unwrap() = Some(Route::Pipe);
-                    return Ok(tunnel);
-                }
-                let tunnel = session.open_tunnel(self.target.clay_port).await?;
-                *self.route.lock().unwrap() = Some(Route::Port);
-                Ok(tunnel)
-            }
-        }
-    }
 }
 
-/// A tunneled connection to `127.0.0.1:<clay_port>` on the remote host, ready to
-/// hand to `tokio_tungstenite::client_async`. Wraps the SSH channel's stream plus
-/// a clone of the owning [`SshSession`] so the whole session (and the background
-/// task driving the SSH connection) stays alive for as long as this value does,
-/// even if other tunnels sharing the same session have since been dropped.
+/// A pipe channel to the server's Clay, ready to hand to
+/// `tokio_tungstenite::client_async`. Wraps the SSH channel's stream plus a clone of the
+/// owning [`SshSession`] so the whole session (and the background task driving the SSH
+/// connection) stays alive for as long as this value does, even if other channels
+/// sharing the same session have since been dropped.
 #[cfg(feature = "ssh-transport")]
 pub struct SshTunnel {
     stream: ChannelStream<client::Msg>,
     /// Bytes read with the SSH Pipe bridge's hello that are already the connection's.
     pending: Vec<u8>,
-    /// Opened as the SSH Pipe (`SshSession::open_pipe`).
-    pipe: bool,
     // Kept only to hold the session open; never read after construction.
     _session: SshSession,
-}
-
-#[cfg(feature = "ssh-transport")]
-impl SshTunnel {
-    /// Whether this is the server's SSH Pipe, which the server's operating system vouches
-    /// for: only then may a client log in without a credential when the hello offers it
-    /// (`ServerHello.peer_login`) - never on a channel to the Clay port, which any account
-    /// on the server could be listening on.
-    pub fn is_pipe(&self) -> bool {
-        self.pipe
-    }
 }
 
 #[cfg(feature = "ssh-transport")]
@@ -393,8 +326,9 @@ impl AsyncWrite for SshTunnel {
     }
 }
 
-/// Parse `[user@]host[:clay_port[:ssh_port]]`. `clay_port` defaults to 9000,
-/// `ssh_port` to 22, `user` to the local OS username if omitted.
+/// Parse `[user@]host[:ssh_port]`: `ssh_port` defaults to 22, `user` to the local OS
+/// username. The Clay port is no part of it (since 2026-12-03, when SSH became the pipe
+/// only), and the old three-part `host:clayport:sshport` says so.
 pub fn parse_ssh_target(spec: &str) -> Result<SshTarget, String> {
     if spec.starts_with("ws://") || spec.starts_with("wss://") {
         return Err("--ssh targets don't take a ws:// or wss:// prefix - the protocol is meaningless inside the SSH tunnel".to_string());
@@ -415,34 +349,30 @@ pub fn parse_ssh_target(spec: &str) -> Result<SshTarget, String> {
     }
 
     let parts: Vec<&str> = rest.split(':').collect();
-    let (host, clay_port, ssh_port) = match parts.as_slice() {
-        [host] => (*host, 9000u16, 22u16),
-        [host, clay_port] => {
-            let cp = clay_port.parse::<u16>().map_err(|_| format!("invalid clay port '{clay_port}'"))?;
-            (*host, cp, 22u16)
-        }
-        [host, clay_port, ssh_port] => {
-            let cp = clay_port.parse::<u16>().map_err(|_| format!("invalid clay port '{clay_port}'"))?;
+    let (host, ssh_port) = match parts.as_slice() {
+        [host] => (*host, 22u16),
+        [host, ssh_port] => {
             let sp = ssh_port.parse::<u16>().map_err(|_| format!("invalid ssh port '{ssh_port}'"))?;
-            (*host, cp, sp)
+            (*host, sp)
         }
-        _ => return Err(format!("too many ':'-separated fields in '{spec}' (expected host[:clay_port[:ssh_port]])")),
+        [_, _, _] => return Err(format!(
+            "'{spec}': an SSH target is [user@]host[:sshport] - the Clay port is no longer part of it (Clay is reached through its SSH Pipe)")),
+        _ => return Err(format!("too many ':'-separated fields in '{spec}' (expected [user@]host[:sshport])")),
     };
 
     if host.is_empty() {
         return Err("missing host".to_string());
     }
 
-    Ok(SshTarget { user, host: host.to_string(), clay_port, ssh_port })
+    Ok(SshTarget { user, host: host.to_string(), ssh_port })
 }
 
 /// Heuristic check for `--console=`/`--gui=` addresses passed without `--ssh`: the
-/// direct (non-SSH) grammar is always `[ws://|wss://]host[:port]` - a bare host, at
-/// most one port, never a `user@` prefix. A `[user@]host[:clayport[:sshport]]`
-/// argument typed without `--ssh` would otherwise fall through into the direct
-/// connect path and fail with a low-level, confusing error (e.g. tungstenite's
-/// "HTTP format error: invalid authority" from an `@` in the WS URL) instead of a
-/// clear "did you forget --ssh?" message.
+/// direct (non-SSH) grammar is always `[ws://|wss://]host[:port]` - never a `user@`
+/// prefix, never two ports. Such an argument typed without `--ssh` would otherwise fall
+/// through into the direct connect path and fail with a low-level, confusing error (e.g.
+/// tungstenite's "HTTP format error: invalid authority" from an `@` in the WS URL)
+/// instead of a clear "did you forget --ssh?" message.
 pub fn looks_like_ssh_target(addr: &str) -> bool {
     let stripped = addr.strip_prefix("wss://").or_else(|| addr.strip_prefix("ws://")).unwrap_or(addr);
     stripped.contains('@') || stripped.matches(':').count() >= 2
@@ -568,12 +498,9 @@ async fn try_key_auth(
     }
 }
 
-/// Connect to `target.host:target.ssh_port` and authenticate with `creds`,
-/// without opening any `direct-tcpip` channel yet. Returns a session that can
-/// have any number of tunnels opened over it via [`SshSession::open_tunnel`] -
-/// used by the Android `--ssh-proxy` mode, which authenticates once and then
-/// serves many local connections. Desktop/Termux `--console`/`--gui --ssh`
-/// should use [`establish_tunnel`] instead, which opens exactly one channel.
+/// Connect to `target.host:target.ssh_port` and authenticate with `creds`, without
+/// opening a channel yet. Any number of pipe channels can then be opened over the
+/// session ([`SshSession::open_pipe`], through an [`SshLink`]).
 #[cfg(feature = "ssh-transport")]
 pub async fn establish_session(
     target: &SshTarget,
@@ -587,7 +514,7 @@ pub async fn establish_session(
     // silently-blackholed connection (e.g. a mobile carrier NAT idle-dropping
     // an SSH session while the app is backgrounded) is never detected - the
     // session just hangs forever, and run_ssh_proxy_mode's liveness check
-    // below only fires lazily, on the next open_tunnel() attempt. An active
+    // below only fires lazily, on the next channel it opens. An active
     // keepalive makes deadness detectable within a bounded time (~4 missed
     // 30s intervals, russh's own keepalive_max default of 3) instead of never.
     let config = Arc::new(client::Config {
@@ -607,23 +534,6 @@ pub async fn establish_session(
     authenticate(&mut handle, target, creds, ctx).await?;
 
     Ok(SshSession { handle: Arc::new(handle) })
-}
-
-/// Establish an SSH session to `target.host:target.ssh_port`, authenticate with
-/// `creds`, and open a single `direct-tcpip` channel to
-/// `127.0.0.1:<target.clay_port>` on the remote host. Returns a stream ready for
-/// `tokio_tungstenite::client_async("ws://127.0.0.1:<clay_port>/", tunnel)`.
-/// Convenience wrapper around [`establish_session`] + [`SshSession::open_tunnel`]
-/// for callers (desktop `--console`/`--gui --ssh`) that only ever need one
-/// channel per process.
-#[cfg(feature = "ssh-transport")]
-pub async fn establish_tunnel(
-    target: &SshTarget,
-    creds: &SshCredentials,
-    ctx: AuthContext,
-) -> Result<SshTunnel, SshError> {
-    let session = establish_session(target, creds, ctx).await?;
-    session.open_tunnel(target.clay_port).await
 }
 
 #[cfg(feature = "ssh-transport")]
@@ -725,31 +635,23 @@ async fn authenticate(
     Err(SshError::Auth("no usable key, agent identity, or password".to_string()))
 }
 
-/// Headless mode: `clay --ssh-proxy --target=<[user@]host:clayport:sshport> --listen-port=<N>`.
+/// Headless mode: `clay --ssh-proxy --target=<[user@]host[:sshport]> --listen-port=<N>`.
 ///
 /// Establishes one persistent SSH session (credentials from the `CLAY_SSH_KEY`/
 /// `CLAY_SSH_KEY_PASSPHRASE`/`CLAY_SSH_PASSWORD` environment variables - at least
 /// one of key or password must be set), then accepts local TCP connections on
-/// `127.0.0.1:<listen_port>` and bridges each one to a fresh `direct-tcpip`
-/// channel opened over that session with a plain byte-for-byte copy - this is a
-/// transparent raw-TCP forwarder, not WebSocket-aware, so it carries the
-/// CLAY-KNOCK preamble and any TLS bytes through untouched end to end.
+/// `127.0.0.1:<listen_port>` and bridges each one to a new SSH Pipe channel opened over
+/// that session ([`SshLink`]) with a plain byte-for-byte copy.
 ///
-/// This is what `SshProxyManager.java` launches on Android (exec'ing the app's
-/// own bundled `libclay.so`, exactly how `LocalServerManager.java` launches
-/// `--local-server` today) so the existing `NativeWebSocket`/CLAY-KNOCK Java code
-/// can point at `127.0.0.1:<listen_port>` instead of the real remote host with no
-/// changes of its own - see the module doc comment for the security reasoning
-/// (a direct-tcpip channel to `127.0.0.1:<clay_port>` looks like an ordinary
-/// loopback client to the daemon on the other end).
-///
-/// Each channel is an [`SshLink`]'s: the server's SSH Pipe when it has one on (no Clay
-/// password, src/sshpipe.rs), else its Clay port as before. **Every local connection must
-/// first show the app's token** (`CLAY_SSH_PROXY_TOKEN`, 32 bytes as 64 hex digits, made
-/// per start by `SshProxyManager.java`): [`PROXY_PREAMBLE_MARK`] and the 32 bytes, then
-/// the connection's own bytes - any app on the phone can reach a 127.0.0.1 port, and
-/// through the pipe the login needs no password. Without a token (none given) the proxy
-/// never uses the pipe.
+/// This is what `SshProxyManager.java` launches on Android (exec'ing the app's own
+/// bundled `libclay.so`, exactly how `LocalServerManager.java` launches `--local-server`)
+/// so the app's `NativeWebSocket` can point at `127.0.0.1:<listen_port>`. **Every local
+/// connection must first show the app's token** (`CLAY_SSH_PROXY_TOKEN`, 32 bytes as 64
+/// hex digits, made per start by `SshProxyManager.java`, required): [`PROXY_PREAMBLE_MARK`]
+/// and the 32 bytes, then the connection's own bytes - any app on the phone can reach a
+/// 127.0.0.1 port, and through the pipe the login needs no password. The pipe is opened
+/// once before the proxy says it is ready, so a server without one is a start-up error
+/// the app shows, not a stream of dropped connections.
 ///
 /// This function never returns on success (it serves forever); headless/no-TUI
 /// context, so plain `println!`/`eprintln!` are fine here per CLAUDE.md.
@@ -761,6 +663,10 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
             eprintln!("clay: invalid --target for --ssh-proxy: {e}");
             std::process::exit(1);
         }
+    };
+    let Some(token) = std::env::var("CLAY_SSH_PROXY_TOKEN").ok().and_then(|t| proxy_token_from_hex(&t)) else {
+        eprintln!("clay: --ssh-proxy requires CLAY_SSH_PROXY_TOKEN (64 hex digits).");
+        std::process::exit(1);
     };
 
     let key_pem = std::env::var("CLAY_SSH_KEY").ok().filter(|s| !s.is_empty());
@@ -792,15 +698,12 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
             std::process::exit(1);
         }
     };
-    println!(
-        "clay: SSH session established; forwarding 127.0.0.1:{} -> {}:{} (via SSH)",
-        listen_port, target.host, target.clay_port
-    );
-    let token = std::env::var("CLAY_SSH_PROXY_TOKEN").ok().and_then(|t| proxy_token_from_hex(&t));
     let link = SshLink::new(target.clone(), creds, session);
-    if token.is_none() {
-        link.use_port_only();
+    if let Err(e) = link.open(false).await {
+        eprintln!("clay: {}", render_ssh_error(&e));
+        std::process::exit(1);
     }
+    println!("clay: SSH session established; forwarding 127.0.0.1:{} -> {}'s SSH Pipe", listen_port, target.host);
 
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", listen_port)).await {
         Ok(l) => l,
@@ -820,14 +723,12 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
         };
         let link = link.clone();
         tokio::spawn(async move {
-            if let Some(token) = token {
-                use tokio::io::AsyncReadExt;
-                let mut got = [0u8; 33];
-                let read = tokio::time::timeout(std::time::Duration::from_secs(10), local_stream.read_exact(&mut got)).await;
-                if !matches!(read, Ok(Ok(_))) || !proxy_preamble_ok(&got, &token) {
-                    eprintln!("clay: a local connection without this app's token: dropped");
-                    return;
-                }
+            use tokio::io::AsyncReadExt;
+            let mut got = [0u8; 33];
+            let read = tokio::time::timeout(std::time::Duration::from_secs(10), local_stream.read_exact(&mut got)).await;
+            if !matches!(read, Ok(Ok(_))) || !proxy_preamble_ok(&got, &token) {
+                eprintln!("clay: a local connection without this app's token: dropped");
+                return;
             }
             match link.open(false).await {
                 Ok(mut tunnel) => {
@@ -881,24 +782,14 @@ mod tests {
     fn test_parse_bare_host() {
         let t = parse_ssh_target("example.com").unwrap();
         assert_eq!(t.host, "example.com");
-        assert_eq!(t.clay_port, 9000);
         assert_eq!(t.ssh_port, 22);
         assert_eq!(t.user, local_os_username());
     }
 
     #[test]
-    fn test_parse_host_clayport() {
-        let t = parse_ssh_target("example.com:9001").unwrap();
+    fn test_parse_host_sshport() {
+        let t = parse_ssh_target("example.com:2222").unwrap();
         assert_eq!(t.host, "example.com");
-        assert_eq!(t.clay_port, 9001);
-        assert_eq!(t.ssh_port, 22);
-    }
-
-    #[test]
-    fn test_parse_host_clayport_sshport() {
-        let t = parse_ssh_target("example.com:9001:2222").unwrap();
-        assert_eq!(t.host, "example.com");
-        assert_eq!(t.clay_port, 9001);
         assert_eq!(t.ssh_port, 2222);
     }
 
@@ -907,17 +798,21 @@ mod tests {
         let t = parse_ssh_target("alice@example.com").unwrap();
         assert_eq!(t.user, "alice");
         assert_eq!(t.host, "example.com");
-        assert_eq!(t.clay_port, 9000);
         assert_eq!(t.ssh_port, 22);
+        assert_eq!(t.spec(), "alice@example.com:22");
     }
 
     #[test]
-    fn test_parse_user_at_host_clayport_sshport() {
-        let t = parse_ssh_target("alice@example.com:9001:2222").unwrap();
-        assert_eq!(t.user, "alice");
-        assert_eq!(t.host, "example.com");
-        assert_eq!(t.clay_port, 9001);
-        assert_eq!(t.ssh_port, 2222);
+    fn test_parse_user_at_host_sshport() {
+        let t = parse_ssh_target("alice@example.com:2222").unwrap();
+        assert_eq!((t.user.as_str(), t.host.as_str(), t.ssh_port), ("alice", "example.com", 2222));
+    }
+
+    /// The Clay port went with the port route (2026-12-03): the old form says so.
+    #[test]
+    fn the_old_three_part_target_names_what_changed() {
+        let e = parse_ssh_target("alice@example.com:9000:2222").unwrap_err();
+        assert!(e.contains("[user@]host[:sshport]") && e.contains("Clay port"), "{e}");
     }
 
     #[test]
@@ -929,7 +824,7 @@ mod tests {
     #[test]
     fn test_parse_rejects_bad_ports() {
         assert!(parse_ssh_target("example.com:notaport").is_err());
-        assert!(parse_ssh_target("example.com:9001:notaport").is_err());
+        assert!(parse_ssh_target("example.com:99999").is_err());
     }
 
     #[test]
@@ -971,7 +866,7 @@ mod tests {
             SshError::Handshake("boom".to_string()),
             SshError::HostKeyMismatch { host_port: "ssh:h:22".to_string(), old: "aaaa".to_string(), new: "bbbb".to_string() },
             SshError::Auth("boom".to_string()),
-            SshError::ChannelRefused("boom".to_string()),
+            SshError::NoPipe("boom".to_string()),
             SshError::Other("boom".to_string()),
         ];
         let mut messages: Vec<String> = variants.iter().map(render_ssh_error).collect();

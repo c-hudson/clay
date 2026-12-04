@@ -7,32 +7,51 @@
 //! The password and the key are masked, as `/import`'s are: they are the far Clay's
 //! login, not something shown again for editing.
 
-use crate::clientconf::ServerPage;
-use crate::popup::{Button, ButtonId, Field, FieldId, FieldKind, PopupDefinition, PopupId, PopupLayout, PopupState};
+use crate::clientconf::{Connection, ServerPage};
+use crate::popup::{Button, ButtonId, Field, FieldId, FieldKind, PopupDefinition, PopupId, PopupLayout, PopupState, SelectOption};
 
 pub const SERVER_FIELD_HOST: FieldId = FieldId(1);
 pub const SERVER_FIELD_PORT: FieldId = FieldId(2);
 pub const SERVER_FIELD_USERNAME: FieldId = FieldId(3);
 pub const SERVER_FIELD_PASSWORD: FieldId = FieldId(4);
 pub const SERVER_FIELD_AUTH_KEY: FieldId = FieldId(5);
+pub const SERVER_FIELD_CONNECTION: FieldId = FieldId(6);
+pub const SERVER_FIELD_SSH_USER: FieldId = FieldId(7);
+pub const SERVER_FIELD_SSH_PORT: FieldId = FieldId(8);
 
 pub const SERVER_BTN_SAVE: ButtonId = ButtonId(1);
 pub const SERVER_BTN_CANCEL: ButtonId = ButtonId(2);
 
 pub const SERVER_POPUP_ID: PopupId = PopupId("server");
 
+/// The page's title in every interface (user request 2026-12-03).
+pub const TITLE: &str = "Remote Server";
+
+/// The fields only a Direct connection uses, and only an SSH one.
+const DIRECT_FIELDS: [FieldId; 4] = [SERVER_FIELD_PORT, SERVER_FIELD_USERNAME, SERVER_FIELD_PASSWORD, SERVER_FIELD_AUTH_KEY];
+const SSH_FIELDS: [FieldId; 2] = [SERVER_FIELD_SSH_USER, SERVER_FIELD_SSH_PORT];
+
+fn masked_with_placeholder(value: &str, placeholder: &str) -> FieldKind {
+    FieldKind::Text { value: value.to_string(), masked: true, placeholder: Some(placeholder.to_string()) }
+}
+
 /// The popup, filled from client.dat's Server page.
 pub fn create_server_popup(page: &ServerPage) -> PopupDefinition {
-    PopupDefinition::new(SERVER_POPUP_ID, "Server")
-        .with_field(Field::new(SERVER_FIELD_HOST, "Host", FieldKind::text(&page.host)))
-        .with_field(Field::new(SERVER_FIELD_PORT, "Port", FieldKind::text(&page.port)))
-        .with_field(Field::new(SERVER_FIELD_USERNAME, "Username", FieldKind::text(&page.username)))
+    let options: Vec<SelectOption> = Connection::ALL.iter().map(|c| SelectOption::new(c.name(), c.label())).collect();
+    let selected = Connection::ALL.iter().position(|c| *c == page.connection).unwrap_or(0);
+    let mut def = PopupDefinition::new(SERVER_POPUP_ID, TITLE)
+        .with_field(Field::new(SERVER_FIELD_HOST, "Host", FieldKind::text_with_placeholder(&page.host, "Hostname")))
+        .with_field(Field::new(SERVER_FIELD_CONNECTION, "Connection Type", FieldKind::select(options, selected)))
+        .with_field(Field::new(SERVER_FIELD_PORT, "Port", FieldKind::text_with_placeholder(&page.port, "9000")))
+        .with_field(Field::new(SERVER_FIELD_USERNAME, "Username", FieldKind::text_with_placeholder(&page.username, "Optional username")))
         .with_field(Field::new(SERVER_FIELD_PASSWORD, "Password", FieldKind::password(&page.password)))
-        .with_field(Field::new(SERVER_FIELD_AUTH_KEY, "Auth Key", FieldKind::password(&page.auth_key)))
+        .with_field(Field::new(SERVER_FIELD_AUTH_KEY, "Auth Key", masked_with_placeholder(&page.auth_key, "Clay Auth Key")))
+        .with_field(Field::new(SERVER_FIELD_SSH_USER, "SSH User", FieldKind::text_with_placeholder(&page.ssh_user, "Optional username")))
+        .with_field(Field::new(SERVER_FIELD_SSH_PORT, "SSH Port", FieldKind::text_with_placeholder(&page.ssh_port, "22")))
         .with_button(Button::new(SERVER_BTN_CANCEL, "Cancel").with_shortcut('C'))
         .with_button(Button::new(SERVER_BTN_SAVE, "Save").primary().with_shortcut('S'))
         .with_layout(PopupLayout {
-            label_width: 10,
+            label_width: 18,
             min_width: 50,
             max_width_percent: 70,
             center_horizontal: true,
@@ -44,7 +63,33 @@ pub fn create_server_popup(page: &ServerPage) -> PopupDefinition {
             anchor_bottom_left: false,
             anchor_x: 0,
         })
-        .with_help(help_lines())
+        .with_help(help_lines());
+    show_rows_for(&mut def, page.connection);
+    def
+}
+
+/// Each Connection Type's rows shown, the other's hidden (their values kept).
+fn show_rows_for(def: &mut PopupDefinition, connection: Connection) {
+    for id in DIRECT_FIELDS {
+        if let Some(f) = def.get_field_mut(id) {
+            f.visible = connection == Connection::Direct;
+        }
+    }
+    for id in SSH_FIELDS {
+        if let Some(f) = def.get_field_mut(id) {
+            f.visible = connection == Connection::Ssh;
+        }
+    }
+}
+
+/// After the Connection Type changed: its rows.
+pub fn update_server_visibility(state: &mut PopupState) {
+    let connection = connection_of(state);
+    show_rows_for(&mut state.definition, connection);
+}
+
+fn connection_of(state: &PopupState) -> Connection {
+    state.get_selected(SERVER_FIELD_CONNECTION).and_then(Connection::from_name).unwrap_or_default()
 }
 
 /// What the fields say now.
@@ -52,10 +97,13 @@ pub fn page_of(state: &PopupState) -> ServerPage {
     let text = |id| state.get_text(id).unwrap_or("").to_string();
     ServerPage {
         host: text(SERVER_FIELD_HOST).trim().to_string(),
+        connection: connection_of(state),
         port: text(SERVER_FIELD_PORT).trim().to_string(),
         username: text(SERVER_FIELD_USERNAME).trim().to_string(),
         password: text(SERVER_FIELD_PASSWORD),
         auth_key: text(SERVER_FIELD_AUTH_KEY).trim().to_string(),
+        ssh_user: text(SERVER_FIELD_SSH_USER).trim().to_string(),
+        ssh_port: text(SERVER_FIELD_SSH_PORT).trim().to_string(),
     }
 }
 
@@ -71,13 +119,44 @@ mod tests {
     fn the_popup_shows_the_page_and_reads_it_back() {
         let page = ServerPage {
             host: "mud.example".into(),
+            connection: Connection::Direct,
             port: "4000".into(),
             username: "alice".into(),
             password: "pw".into(),
             auth_key: "key".into(),
+            ssh_user: "bob".into(),
+            ssh_port: "2222".into(),
         };
         let state = PopupState::new(create_server_popup(&page));
         assert_eq!(state.definition.id, SERVER_POPUP_ID);
+        assert_eq!(state.definition.title, TITLE);
         assert_eq!(page_of(&state), page);
+    }
+
+    /// Each Connection Type shows its own rows (user request 2026-12-03), and the hints are
+    /// the user's words.
+    #[test]
+    fn the_connection_type_shows_its_own_rows() {
+        let visible = |state: &PopupState, id| state.definition.get_field(id).unwrap().visible;
+        let mut state = PopupState::new(create_server_popup(&ServerPage::default()));
+        assert!(visible(&state, SERVER_FIELD_PORT) && visible(&state, SERVER_FIELD_AUTH_KEY));
+        assert!(!visible(&state, SERVER_FIELD_SSH_USER) && !visible(&state, SERVER_FIELD_SSH_PORT));
+        let at = Connection::ALL.iter().position(|c| *c == Connection::Ssh).unwrap();
+        if let Some(FieldKind::Select { selected_index, .. }) = state.definition.get_field_mut(SERVER_FIELD_CONNECTION).map(|f| &mut f.kind) {
+            *selected_index = at;
+        }
+        update_server_visibility(&mut state);
+        assert!(visible(&state, SERVER_FIELD_SSH_USER) && visible(&state, SERVER_FIELD_SSH_PORT));
+        for id in DIRECT_FIELDS {
+            assert!(!visible(&state, id));
+        }
+        assert_eq!(page_of(&state).connection, Connection::Ssh);
+        let hint = |id| match &state.definition.get_field(id).unwrap().kind {
+            FieldKind::Text { placeholder, .. } => placeholder.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        assert_eq!(hint(SERVER_FIELD_HOST), "Hostname");
+        assert_eq!(hint(SERVER_FIELD_USERNAME), "Optional username");
+        assert_eq!(hint(SERVER_FIELD_AUTH_KEY), "Clay Auth Key");
     }
 }

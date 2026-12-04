@@ -44,7 +44,7 @@ Clay is a modern terminal-based MUD (Multi-User Dungeon) client that combines th
 - Telnet protocol negotiation (SGA, TTYPE, NAWS, EOR)
 - ANSI music playback
 - Hot reload with connection preservation
-- TLS proxy for SSL connection persistence
+- TLS proxy keeping SSL connections open across a hot reload
 - File logging per world
 
 ## Supported Platforms

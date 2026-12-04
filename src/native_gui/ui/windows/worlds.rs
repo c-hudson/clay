@@ -92,6 +92,9 @@ struct Editor {
     status_panel: Option<bool>,
     /// The world's Pueblo switch; None from a server before it (no switch shown).
     pueblo: Option<bool>,
+    /// The world's ANSI Music switch (per world since 2026-12-03); None from a server before
+    /// it (no switch shown).
+    ansi_music: Option<bool>,
     /// The Gag Text checkbox.
     ka_gag: bool,
     /// The Login Command card's three lines (`WorldSettings::login_command`).
@@ -268,6 +271,7 @@ impl WorldsView {
             mccp2: s.mccp2_enabled,
             status_panel: s.status_panel,
             pueblo: s.pueblo_enabled,
+            ansi_music: s.ansi_music,
             ka_gag: s.keep_alive_gag_enabled,
             login_command: {
                 let c = s.login_command.clone();
@@ -372,6 +376,7 @@ impl WorldsView {
             first_command: Some(t("first_command")),
             status_panel: ed.status_panel,
             pueblo_enabled: ed.pueblo,
+            ansi_music: ed.ansi_music,
             hidden: ed.hidden,
             hide_input: ed.hide_input,
             chat: Some(ChatSettingsUpdate {
@@ -770,6 +775,19 @@ impl WorldsView {
                     k.toggle("world-pueblo", on, cx.listener(|this, _, _w, cx| {
                         if let Some(ed) = &mut this.editor {
                             ed.pueblo = ed.pueblo.map(|on| !on);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ));
+            }
+            // ANSI Music, per world (was a global Setting until 2026-12-03); off by default.
+            if let Some(on) = ed.ansi_music {
+                server = server.child(row(
+                    "ANSI Music",
+                    k.toggle("world-ansi-music", on, cx.listener(|this, _, _w, cx| {
+                        if let Some(ed) = &mut this.editor {
+                            ed.ansi_music = ed.ansi_music.map(|on| !on);
                         }
                         cx.notify();
                     }))

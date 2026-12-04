@@ -41,6 +41,9 @@ pub const WORLD_FIELD_KEEP_ALIVE_GAG: FieldId = FieldId(28);
 pub const WORLD_FIELD_STATUS_LINE: FieldId = FieldId(29);
 /// Pueblo: answer a game's Pueblo banner (`WorldSettings::pueblo_enabled`).
 pub const WORLD_FIELD_PUEBLO: FieldId = FieldId(36);
+/// ANSI Music: play the game's ANSI music sequences (`WorldSettings::ansi_music`; was a
+/// global Setup switch until 2026-12-03).
+pub const WORLD_FIELD_ANSI_MUSIC: FieldId = FieldId(52);
 // Field IDs - Slack
 pub const WORLD_FIELD_SLACK_TOKEN: FieldId = FieldId(30);
 pub const WORLD_FIELD_SLACK_CHANNEL: FieldId = FieldId(31);
@@ -199,6 +202,8 @@ pub struct WorldSettings {
     /// The world's Status Panel switch, "Status Line" here.
     pub status_panel: bool,
     pub pueblo_enabled: bool,
+    /// ANSI Music (`WorldSettings::ansi_music`).
+    pub ansi_music: bool,
     /// A shell world's Hide (`WorldSettings::hidden`).
     pub hidden: bool,
     /// A shell world's Hide Input (`WorldSettings::hide_input`).
@@ -311,6 +316,12 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             WORLD_FIELD_PUEBLO,
             "Pueblo",
             FieldKind::toggle(settings.pueblo_enabled),
+        ))
+        // Per world, off unless turned on (user request 2026-12-03).
+        .with_field(Field::new(
+            WORLD_FIELD_ANSI_MUSIC,
+            "ANSI Music",
+            FieldKind::toggle(settings.ansi_music),
         ))
         .with_field(Field::new(
             WORLD_FIELD_LOG_ENABLED,
@@ -574,6 +585,10 @@ fn world_editor_help_text() -> Vec<String> {
         "  Off (the default): its text stays plain. Takes effect",
         "  at the next connect. /help links has more.",
         "",
+        "ANSI Music: Play the music a game sends as ANSI music",
+        "  sequences (/help music). Off (the default): the",
+        "  sequences stay in the text, unplayed.",
+        "",
         "Log File: Save all output to a timestamped log file.",
         "",
         "Encoding: Character encoding for the connection.",
@@ -669,7 +684,7 @@ pub fn update_field_visibility(def: &mut PopupDefinition, world_type: WorldType,
         WORLD_FIELD_AUTO_CONNECT, WORLD_FIELD_TF_TYPE, WORLD_FIELD_KEEP_ALIVE, WORLD_FIELD_GMCP_PACKAGES,
         WORLD_FIELD_MSP_ENABLED,
         WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO,
-        WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,
+        WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,
     ];
 
     // Slack fields

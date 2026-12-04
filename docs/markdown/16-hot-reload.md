@@ -99,8 +99,8 @@ This allows seamless workflow:
 
 ## Updating (/update)
 
-`/update` downloads the newest stable release for this platform (`--newest`, or the
-**/update to newest** setting: the newest of any kind, alphas too), installs it over the
+`/update` downloads the newest stable release for this platform (`--newest`: the newest
+of any kind, alphas too), installs it over the
 running binary and hot-reloads, so an update keeps your connections exactly as `/reload` does.
 From a remote client it updates the server you are attached to first and then the
 client's own binary - see `/update` in the **Commands** chapter for how the two steps
@@ -112,16 +112,11 @@ file picks it up at its next `/reload` or restart.
 
 ### TLS/SSL Connections
 
-**Without TLS Proxy:**
-- TLS connections cannot be preserved
-- TLS state (session keys, IVs, sequence numbers) exists only in process memory
-- `exec()` destroys this state even though the TCP socket survives
-- TLS worlds will need manual reconnection after reload
-
-**With TLS Proxy:**
-- Enable "TLS Proxy" in `/setup`
-- TLS connections are preserved across reload
-- See **TLS Proxy** chapter for details
+TLS state (session keys, IVs, sequence numbers) exists only in process memory, and
+`exec()` destroys it even though the TCP socket survives. So every TLS world is connected
+through a TLS proxy, a process of its own that keeps the TLS session while Clay reloads
+(always; see the **TLS Proxy** chapter). Where no proxy can run - Termux and the Android
+app - a TLS world needs reconnecting after a reload.
 
 ### Compressed (MCCP2) Connections
 
@@ -208,7 +203,7 @@ This file is:
 | Aspect | Reload | Restart |
 |--------|--------|---------|
 | TCP connections | Preserved | Lost |
-| TLS connections | Requires TLS Proxy | Lost |
+| TLS connections | Preserved (through the TLS proxy) | Lost |
 | Compressed (MCCP2) connections | Disconnected, with a message | Lost |
 | MCP (MOO) sessions | Silently inactive until reconnect | Lost |
 | Output history | Preserved | Lost |
@@ -227,7 +222,7 @@ This file is:
 
 ### Connections Lost After Reload
 
-1. For TLS: Enable TLS Proxy
+1. For TLS: check the world's proxy is still running (`ps aux | grep clay`; see **TLS Proxy**)
 2. For TCP: Check network didn't drop during reload
 3. Verify world cleanup didn't mark healthy connections as dead
 

@@ -1174,6 +1174,10 @@ impl ClayView {
                     let d = cx.new(|cx| super::dialogs::small::GlowScheme::new(main, 2, Box::new(|_, _, _| {}), Box::new(|_, _| {}), cx));
                     dialogs::open(self, dialogs::Kind::GlowScheme, d, window, cx);
                 }
+                "tts-voice" => {
+                    let d = cx.new(|cx| super::dialogs::small::TtsVoice::new(main, "bm_george", Box::new(|_, _, _| {}), Box::new(|_, _| {}), cx));
+                    dialogs::open(self, dialogs::Kind::TtsVoice, d, window, cx);
+                }
                 "insecure" => {
                     let d = cx.new(|cx| ImportInsecure::new(main, "192.168.1.20:9000".into(), cx));
                     dialogs::open(self, Kind::ImportInsecure, d, window, cx);
@@ -1245,7 +1249,9 @@ fn saved_input_from(json: &str, now: u64) -> Option<SavedInput> {
 }
 
 pub(super) fn relaunch_args(args: &[String], target: &str) -> Vec<String> {
-    let mut out: Vec<String> = args.iter().filter(|a| *a != "--gui" && !a.starts_with("--gui=") && *a != "--ssh").cloned().collect();
+    let mut out: Vec<String> = args.iter()
+        .filter(|a| *a != "--gui" && !a.starts_with("--gui=") && *a != "--ssh" && *a != "--local" && *a != "--standalone")
+        .cloned().collect();
     out.push(format!("--gui={target}"));
     out
 }

@@ -10693,6 +10693,7 @@ third
             mccp2_enabled: true,
             status_panel: Some(false),
             pueblo_enabled: Some(false),
+            ansi_music: None,
             hidden: Some(false),
             hide_input: Some(false),
             activity_paused: false,
@@ -10869,7 +10870,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Slack,
@@ -10896,7 +10897,7 @@ third
                 String::new(), 1000, None, String::new(), String::new(), String::new(),
                 String::new(), String::new(), String::new(), String::new(),
                 None, on, gag, None, None, None, None,
-                None, None,
+                None, None, None,
             );
         };
         save(&mut app, None, None);
@@ -10929,7 +10930,7 @@ third
                 String::new(), 1000, None, String::new(), String::new(), String::new(),
                 String::new(), String::new(), String::new(), String::new(),
                 None, None, None, None, commands, None, None,
-                None, None,
+                None, None, None,
             );
         };
         save(&mut app, None);
@@ -10963,7 +10964,7 @@ third
             "mud_timed_prompt".to_string(), 2500, None, "xoxb-new".to_string(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::MudTimedPrompt);
@@ -10988,7 +10989,7 @@ third
             "shell".to_string(), 0, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Shell);
@@ -11018,7 +11019,7 @@ third
             "mud".to_string(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Mud);
@@ -11209,7 +11210,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "hunter2",
@@ -11231,7 +11232,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "hunter2",
@@ -11253,7 +11254,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "newpassword",
@@ -11333,7 +11334,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
         assert!(!app.worlds[0].settings.mccp2_enabled);
         match rx.try_recv() {
@@ -11353,7 +11354,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         );
         assert!(rx.try_recv().is_err(), "an unchanged save must not re-send the toggle");
     }
@@ -11406,8 +11407,8 @@ third
     }
 
     /// A Clay that isn't the web server (a clay_multi user's: `Policy::web_fields` off)
-    /// keeps its own web fields through a settings save - the port, path, password, allow
-    /// list and TLS proxy a client sends are the operator's business - and its Debug
+    /// keeps its own web fields through a settings save - the port, path, password and allow
+    /// list a client sends are the operator's business - and its Debug
     /// switch never touches the process-wide flag; everything else in the save applies.
     #[test]
     fn test_update_global_settings_web_fields_follow_the_policy() {
@@ -11417,7 +11418,6 @@ third
         app.settings.web_path = "mine".to_string();
         app.settings.websocket_password = "keep".to_string();
         app.settings.websocket_allow_list = "10.0.0.*".to_string();
-        app.settings.tls_proxy_enabled = true;
         let debug_before = is_debug_enabled();
         app.settings.debug_enabled = !debug_before;
         app.update_global_settings(
@@ -11437,7 +11437,6 @@ third
         assert_eq!(app.settings.web_path, "mine");
         assert_eq!(app.settings.websocket_password, "keep");
         assert_eq!(app.settings.websocket_allow_list, "10.0.0.*");
-        assert!(app.settings.tls_proxy_enabled);
         assert!(!app.web_restart_needed, "nothing to restart");
         assert_eq!(app.settings.debug_enabled, !debug_before, "the user's own setting");
         assert_eq!(is_debug_enabled(), debug_before, "the process flag is the main Clay's");
@@ -11907,7 +11906,7 @@ third
                 String::new(), "0".to_string(), true, true, true, String::new(), 1000, None,
                 String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(),
                 None, None, None, None, None, None, None,
-                None, None,
+                None, None, None,
             );
             assert!(!app.worlds[0].settings.status_panel, "B={handler_b}: None leaves it");
             assert!(app.set_world_status_panel(0, true).contains("shown"));
@@ -11927,86 +11926,204 @@ third
         assert!(!app.settings.status_panel, "an older client's save leaves it");
     }
 
-    /// Settings' "/update to newest" (user request 2026-11-23): off by default, set by any
-    /// interface's save, sent to clients, left alone by an older client's save - and no
-    /// switch at all for a login that may not update the server.
+    /// ANSI Music is per world (user request 2026-12-03), off by default: a world with it off
+    /// still loses the sequence from its text, but nothing is played; with it on, the
+    /// clients are sent the music.
     #[test]
-    fn update_to_newest_is_one_setting_that_only_the_servers_operator_sets() {
+    fn ansi_music_plays_only_for_a_world_with_it_on() {
+        use crate::websocket::{WsClientInfo, WebSocketServer, RemoteClientType, Outbound};
         let mut app = App::new();
-        assert!(!app.settings.update_newest, "off by default");
-        assert_eq!(app.build_global_settings_msg().update_newest, Some(false));
-        save_tabs_from(&mut app, "none", crate::websocket::SettingsAdditions { update_newest: Some(true), ..Default::default() });
-        assert!(app.settings.update_newest);
-        assert_eq!(app.build_global_settings_msg().update_newest, Some(true));
-        save_tabs_from(&mut app, "none", Default::default());
-        assert!(app.settings.update_newest, "an older client's save leaves it");
-        save_tabs_from(&mut app, "none", crate::websocket::SettingsAdditions { update_newest: Some(false), ..Default::default() });
-        assert!(!app.settings.update_newest);
-
-        // A clay_multi user: no switch, and a save that names it changes nothing.
-        app.policy = crate::instance::Policy::user();
-        assert_eq!(app.update_newest_shown(), None);
-        assert_eq!(app.build_global_settings_msg().update_newest, None);
-        save_tabs_from(&mut app, "none", crate::websocket::SettingsAdditions { update_newest: Some(true), ..Default::default() });
-        assert!(!app.settings.update_newest);
-
-        // An attached console whose server sent none shows no row and sends none back.
-        let mut console = App::new();
-        let mut from_older = App::new().build_global_settings_msg();
-        from_older.update_newest = None;
-        console.apply_global_settings(&from_older);
-        assert!(!console.update_newest_known && !console.settings.update_newest);
-        assert_eq!(console.update_newest_shown(), None);
-        let mut from_newer = App::new().build_global_settings_msg();
-        from_newer.update_newest = Some(true);
-        console.apply_global_settings(&from_newer);
-        assert!(console.update_newest_known && console.settings.update_newest);
-        assert_eq!(console.update_newest_shown(), Some(true));
+        app.worlds = vec![World::new("alpha")];
+        app.current_world_index = 0;
+        assert!(!app.worlds[0].settings.ansi_music, "off by default");
+        let server = WebSocketServer::new("", 0, "*", None, false, BanList::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
+        {
+            let mut clients = server.clients.write().unwrap();
+            clients.insert(1, WsClientInfo {
+                authenticated: true, tx, current_world: None, username: None,
+                received_initial_state: true, client_type: RemoteClientType::Web,
+                viewport_height: 24, ip_address: "127.0.0.1".to_string(),
+                connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
+                paused: false, acked_seq: std::collections::HashMap::new(), audit_prev_acked: std::collections::HashMap::new(), audit_fired_at: std::collections::HashMap::new(),
+                audit_stall_ticks: std::collections::HashMap::new(),
+                push: None,
+                needs_resync: std::collections::HashSet::new(),
+            });
+        }
+        app.ws_server = Some(server);
+        let music_sent = |rx: &mut tokio::sync::mpsc::Receiver<Outbound>| {
+            let mut n = 0;
+            while let Ok(out) = rx.try_recv() {
+                let is_music = match out {
+                    Outbound::Shared(json) => json.contains("\"AnsiMusic\""),
+                    Outbound::Message(m) => matches!(*m, WsMessage::AnsiMusic { .. }),
+                };
+                if is_music {
+                    n += 1;
+                }
+            }
+            n
+        };
+        app.process_server_data(0, b"Before\x1b[MCDE\x0eAfter\r\n", 24, 80, false);
+        assert_eq!(music_sent(&mut rx), 0, "off: nothing played");
+        let text: Vec<String> = app.worlds[0].output_lines.iter().map(|l| l.text.clone()).collect();
+        assert!(text.iter().any(|t| t == "BeforeAfter"), "the sequence left the text: {text:?}");
+        app.worlds[0].settings.ansi_music = true;
+        app.process_server_data(0, b"Again\x1b[MCDE\x0e\r\n", 24, 80, false);
+        assert_eq!(music_sent(&mut rx), 1, "on: the clients are sent it");
     }
 
-    /// The setting is labelled "/update to newest" (the user's words, 2026-11-23) in every
-    /// interface's General settings: the console's `/setup` row, the native GUI's switch
-    /// and the web page's row all carry `setup::UPDATE_NEWEST_LABEL`.
+    /// "/update to newest" is gone (user request 2026-12-03: `/update --newest` asks for an
+    /// alpha): no row in any interface's Settings, and the wire carries nothing for it.
     #[test]
-    fn update_to_newest_has_one_label_in_every_interface() {
-        use crate::popup::definitions::setup::{SETUP_FIELD_STATUS_LINE, SETUP_FIELD_UPDATE_NEWEST, UPDATE_NEWEST_LABEL};
-        assert_eq!(UPDATE_NEWEST_LABEL, "/update to newest");
-        let html = include_str!("web/index.html");
-        assert!(html.contains(&format!("<span class=\"setting-label\" id=\"setup-update-newest-label\">{UPDATE_NEWEST_LABEL}</span>")));
-        assert!(html.contains("id=\"setup-update-newest-toggle\""));
+    fn update_to_newest_is_gone_from_every_interface() {
+        assert_eq!(App::new().build_global_settings_msg().update_newest, None);
+        assert!(!include_str!("web/index.html").contains("setup-update-newest"));
         let js = include_str!("web/app.js");
-        assert!(js.contains("['setup-update-newest-toggle', updateNewestSetting !== null]"), "hidden where the server sent none");
-        assert!(js.contains("update_newest: updateNewestSetting,"), "and sent back only where it is shown");
-        let native = include_str!("native_gui/ui/windows/settings.rs");
-        assert!(native.contains("if let Some(on) = e.update_newest {") && native.contains("setup::UPDATE_NEWEST_LABEL"));
-
-        // The console's row sits after Status Line, only where there is a value to show.
+        assert!(!js.contains("updateNewestSetting") && js.contains("update_newest: null,"));
+        assert!(!include_str!("native_gui/ui/windows/settings.rs").contains("update_newest"));
+        assert!(!include_str!("popup/definitions/setup.rs").contains("UPDATE_NEWEST_LABEL"));
+        // An older client's save that names it changes nothing (there is nothing to change).
         let mut app = App::new();
-        app.open_setup_popup_new();
-        let state = app.popup_manager.current().expect("the Setup popup");
-        let ids: Vec<_> = state.definition.fields.iter().map(|f| f.id).collect();
-        let at = ids.iter().position(|id| *id == SETUP_FIELD_UPDATE_NEWEST).expect("the row");
-        assert_eq!(ids[at - 1], SETUP_FIELD_STATUS_LINE);
-        assert_eq!(state.definition.fields[at].label, UPDATE_NEWEST_LABEL);
-        assert_eq!(state.get_bool(SETUP_FIELD_UPDATE_NEWEST), Some(false));
-        // Switched on and saved, the Save carries it.
-        let state = app.popup_manager.current_mut().unwrap();
-        state.select_field(SETUP_FIELD_UPDATE_NEWEST);
-        state.toggle_current();
-        let save = crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('s'), crossterm::event::KeyModifiers::NONE);
-        match handle_new_popup_key(&mut app, save) {
-            NewPopupAction::SetupSaved(settings) => assert_eq!(settings.update_newest, Some(true)),
-            _ => panic!("S saves the Setup popup"),
+        let mut console = App::new();
+        console.apply_global_settings(&app.build_global_settings_msg());
+        save_tabs_from(&mut app, "none", Default::default());
+    }
+
+    /// Settings' " [All]" (user request 2026-12-03): each per-interface setting takes the
+    /// sender's value in every interface - the console's own, the shared one, each
+    /// interface's own and each connected one's.
+    #[test]
+    fn apply_to_all_interfaces_sets_each_setting_everywhere() {
+        use crate::interface_settings as is;
+        let mut app = App::new();
+        let (me, other, phone) = ("native-linux", "browser-windows", "app-android");
+        app.settings.text_reveal_profiles.insert(me.to_string(), TextReveal::Fast);
+        app.settings.tts_profiles.insert(other.to_string(), crate::tts::TtsProfile { mode: crate::tts::TtsMode::Local, ..Default::default() });
+        app.settings.tts_profiles.insert(me.to_string(), crate::tts::TtsProfile { mode: crate::tts::TtsMode::Edge, ..Default::default() });
+        app.settings.tabs_profiles.insert(other.to_string(), TabsMode::from_name("left"));
+        app.settings.tabs_profiles.insert(me.to_string(), TabsMode::from_name("bottom"));
+        app.settings.color_offset_profiles.insert(me.to_string(), 40);
+        app.settings.color_offset_profiles.insert(other.to_string(), 5);
+        app.settings.icon_bar_profiles.insert(me.to_string(), IconBarPlace::from_name("right"));
+        app.ws_client_interface.insert(7, phone.to_string());
+        let names: Vec<String> = [is::TEXT_REVEAL, is::TTS, is::TABS, is::COLOR_OFFSET, is::ICON_BAR, is::TTS].iter().map(|n| n.to_string()).collect();
+        app.apply_to_all_interfaces(&names, Some(me));
+        let s = &app.settings;
+        assert_eq!(s.text_reveal, TextReveal::Fast, "the console's own");
+        for k in [me, other, phone] {
+            assert_eq!(s.text_reveal_for(k), TextReveal::Fast, "{k}");
+            assert_eq!(s.tts_profile_for(k).mode, crate::tts::TtsMode::Edge, "{k}");
+            assert_eq!(s.tabs_for(k), TabsMode::from_name("bottom"), "{k}");
+            assert_eq!(s.icon_bar_profiles.get(k).copied(), Some(IconBarPlace::from_name("right")), "{k}");
         }
-        // No row for a user who can't update the server, and then the Save names nothing.
-        app.policy = crate::instance::Policy::user();
-        app.open_setup_popup_new();
-        let state = app.popup_manager.current().expect("the Setup popup");
-        assert!(state.definition.fields.iter().all(|f| f.id != SETUP_FIELD_UPDATE_NEWEST));
-        match handle_new_popup_key(&mut app, save) {
-            NewPopupAction::SetupSaved(settings) => assert_eq!(settings.update_newest, None),
-            _ => panic!("S saves the Setup popup"),
+        assert_eq!(s.tts_mode, crate::tts::TtsMode::Edge);
+        assert_eq!(s.tabs, TabsMode::from_name("bottom"), "the shared tabs, for an interface with none of its own");
+        assert_eq!((s.color_offset_percent, s.color_offset_profiles.get(other).copied()), (40, Some(40)));
+        assert_eq!(s.console_color_offset(), 40);
+
+        // From the console: its Screen Reader and input height everywhere.
+        app.settings.screen_reader = true;
+        app.input_height = 7;
+        app.apply_to_all_interfaces(&[is::SCREEN_READER.to_string(), is::INPUT_HEIGHT.to_string()], None);
+        let s = &app.settings;
+        for k in [me, other, phone] {
+            assert!(s.screen_reader_for(k), "{k}");
         }
+        assert_eq!((s.input_height_phone, s.input_height_tablet, s.input_height_desktop), (7, 7, 7));
+
+        // A font profile spreads to the shared fonts and every profile.
+        let mut font = app.settings.shared_font();
+        font.name = "Iosevka".to_string();
+        font.size_desktop = 17.0;
+        app.settings.font_profiles.insert(me.to_string(), font.clone());
+        app.settings.font_profiles.insert(other.to_string(), app.settings.shared_font());
+        app.apply_to_all_interfaces(&[is::FONT.to_string()], Some(me));
+        assert_eq!(app.settings.shared_font(), font.clone().clamped());
+        assert_eq!(app.settings.font_profiles.get(other), Some(&font.clamped()));
+
+        // Nothing named, nothing changes; an unknown name is ignored.
+        let before = app.settings.text_reveal_profiles.clone();
+        app.apply_to_all_interfaces(&["nonsense".to_string()], Some(me));
+        assert_eq!(app.settings.text_reveal_profiles, before);
+    }
+
+    /// A client's Save with " [All]" goes through update_global_settings: its own value is
+    /// taken first, then spread; one with nothing marked keeps every other interface's.
+    #[test]
+    fn a_clients_save_marked_all_sets_every_interface() {
+        let mut app = App::new();
+        app.set_client_interface(0, "browser-linux");
+        app.settings.text_reveal_profiles.insert("native-linux".to_string(), TextReveal::Slow);
+        let reveal = |value: &str| Some(crate::websocket::TextRevealProfile { key: "browser-linux".to_string(), value: value.to_string() });
+        // Unmarked: only its own.
+        save_reveal_from(&mut app, reveal("fast"), Vec::new());
+        assert_eq!(app.settings.text_reveal_for("native-linux"), TextReveal::Slow);
+        assert_eq!(app.settings.text_reveal, TextReveal::Off);
+        // Marked: every interface.
+        save_reveal_from(&mut app, reveal("normal"), vec![crate::interface_settings::TEXT_REVEAL.to_string()]);
+        assert_eq!(app.settings.text_reveal_for("native-linux"), TextReveal::Normal);
+        assert_eq!(app.settings.text_reveal_for("browser-linux"), TextReveal::Normal);
+        assert_eq!(app.settings.text_reveal, TextReveal::Normal, "the console's own too");
+    }
+
+    fn save_reveal_from(app: &mut App, reveal: Option<crate::websocket::TextRevealProfile>, apply_all: Vec<String>) {
+        app.update_global_settings(
+            0, true, true, true,
+            "unseen".to_string(), false, false, true,
+            "dark".to_string(), "dark".to_string(),
+            1.0, 0, 0, 500,
+            5, None, None, None, "monospace".to_string(), 14.0,
+            14.0, 14.0, 14.0, 400, 1.2, 0.0, 0.0,
+            String::new(), false, false, 9000, String::new(),
+            String::new(), String::new(), String::new(),
+            false, true, false, None,
+            "off".to_string(), "off".to_string(), String::new(), false, false, None, true,
+            "none".to_string(), "app_tablet".to_string(), None, None, reveal, None, None, None,
+            crate::websocket::SettingsAdditions { apply_all, ..Default::default() },
+        );
+    }
+
+    /// The console's Setup marks " [All]" (user request 2026-12-03): Ctrl+Right on a row
+    /// kept per interface changes and marks it, a plain Right takes the mark off, Ctrl+Space
+    /// marks the value as it stands; Save names what is marked, and the master console's
+    /// value then holds in every interface.
+    #[test]
+    fn the_consoles_setup_marks_all() {
+        use crate::popup::definitions::setup::{is_marked_all, SETUP_FIELD_TEXT_REVEAL, SETUP_FIELD_MORE_MODE};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new();
+        app.settings.text_reveal_profiles.insert("native-linux".to_string(), TextReveal::Slow);
+        app.open_setup_popup_new();
+        let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.popup_manager.current_mut().unwrap().select_field(SETUP_FIELD_TEXT_REVEAL);
+        handle_new_popup_key(&mut app, ctrl(KeyCode::Right));
+        let state = app.popup_manager.current().unwrap();
+        assert!(is_marked_all(state, SETUP_FIELD_TEXT_REVEAL));
+        let chosen = state.get_selected(SETUP_FIELD_TEXT_REVEAL).unwrap().to_string();
+        assert_ne!(chosen, "off", "Ctrl+Right changes it too");
+        handle_new_popup_key(&mut app, plain(KeyCode::Right));
+        assert!(!is_marked_all(app.popup_manager.current().unwrap(), SETUP_FIELD_TEXT_REVEAL), "a plain change unmarks");
+        handle_new_popup_key(&mut app, plain(KeyCode::Left));
+        handle_new_popup_key(&mut app, ctrl(KeyCode::Char(' ')));
+        let state = app.popup_manager.current().unwrap();
+        assert!(is_marked_all(state, SETUP_FIELD_TEXT_REVEAL));
+        assert_eq!(state.get_selected(SETUP_FIELD_TEXT_REVEAL), Some(chosen.as_str()), "Ctrl+Space leaves the value");
+        // A row kept for the whole Clay has no mark.
+        app.popup_manager.current_mut().unwrap().select_field(SETUP_FIELD_MORE_MODE);
+        handle_new_popup_key(&mut app, ctrl(KeyCode::Char(' ')));
+        assert!(!is_marked_all(app.popup_manager.current().unwrap(), SETUP_FIELD_MORE_MODE));
+        let save = plain(KeyCode::Char('s'));
+        let settings = match handle_new_popup_key(&mut app, save) {
+            NewPopupAction::SetupSaved(settings) => settings,
+            _ => panic!("S saves the Setup popup"),
+        };
+        assert_eq!(settings.apply_all, ["text_reveal"]);
+        app.settings.text_reveal = TextReveal::from_name(&settings.text_reveal);
+        app.apply_to_all_interfaces(&settings.apply_all, None);
+        assert_eq!(app.settings.text_reveal_for("native-linux"), TextReveal::from_name(&chosen));
     }
 
     /// Color Offset in the console (user report 2026-12-02: a dark blue line unreadable in
@@ -26092,10 +26209,57 @@ fn the_web_page_keeps_its_own_tts() {
     let dropdowns = js[prune..].find("initCustomDropdowns();");
     assert!(dropdowns.is_some(), "the custom dropdowns are built after the prune");
     let html = include_str!("web/index.html");
-    assert!(html.contains("id=\"setup-tts-voice-input\""), "the voice row app.js hides");
-    for value in ["Off", "Local", "Kokoro", "Edge"] {
-        assert!(html.contains(&format!("<option value=\"{value}\">{value}</option>")), "the TTS option app.js prunes: {value}");
+    assert!(!html.contains("setup-tts-voice-input"), "the voice is TTS Engine's (2026-12-03)");
+    assert!(js.contains("if (o.value === 'edge' || o.value.startsWith('kokoro:')) o.remove();"), "pruned to Off and Local");
+}
+
+/// TTS Engine (user request 2026-12-03): the page's select holds `tts::engine::options`
+/// exactly, and app.js's port of the engine model and of Kokoro's voice list is the Rust one.
+#[test]
+fn the_web_pages_tts_engine_is_tts_engines() {
+    let html = include_str!("web/index.html");
+    for (value, label) in crate::tts::engine::options(crate::kokoro::DEFAULT_VOICE, true) {
+        assert!(html.contains(&format!("<option value=\"{value}\">{label}</option>")), "{value} {label}");
     }
+    let js = include_str!("web/app.js");
+    assert!(js.contains(&format!("const TTS_ENGINE_CUSTOM = '{}';", crate::tts::engine::CUSTOM)));
+    assert!(js.contains(&format!("const TTS_ENGINE_SEP = '{}';", crate::tts::engine::SEP)));
+    assert!(js.contains(&format!("const KOKORO_DEFAULT_VOICE = '{}';", crate::kokoro::DEFAULT_VOICE)));
+    for (label, voices) in crate::kokoro::voice_groups() {
+        let list: Vec<String> = voices.iter().map(|v| format!("'{v}'")).collect();
+        assert!(js.contains(&format!("['{label}', [{}]]", list.join(", "))), "{label}");
+    }
+    assert!(js.contains("function showTtsVoiceDialog(select, previous)"), "the voice window");
+}
+
+/// The page's Screen Reader is one select of `ScreenReaderChoice::OPTIONS`, and the
+/// world editor has ANSI Music, sent only to a server that sends it.
+#[test]
+fn the_web_pages_screen_reader_and_ansi_music_rows() {
+    let html = include_str!("web/index.html");
+    for (value, label) in crate::interface_settings::ScreenReaderChoice::OPTIONS {
+        assert!(html.contains(&format!("<option value=\"{value}\">{label}</option>")), "{value}");
+    }
+    assert!(!html.contains("setup-announce-screen-reader-toggle") && !html.contains("setup-ansi-music-toggle"));
+    assert!(html.contains("id=\"world-edit-ansi-music-toggle\""));
+    let js = include_str!("web/app.js");
+    assert!(js.contains("ansi_music: elements.worldEditAnsiMusicField.style.display === 'none' ? null : elements.worldEditAnsiMusicToggle.classList.contains('active'),"));
+    assert!(js.contains("return local ? (mud ? 'both' : 'local') : (mud ? 'mud' : 'off');"));
+}
+
+/// Settings' " [All]" in the page: the per-interface controls it marks, by the names the
+/// server takes, and the Save that names them.
+#[test]
+fn the_web_page_marks_all() {
+    let js = include_str!("web/app.js");
+    assert!(js.contains(&format!("const ALL_SUFFIX = '{}';", crate::interface_settings::ALL_SUFFIX)));
+    for name in crate::interface_settings::ALL {
+        assert!(js.contains(&format!("'{name}'")), "{name} is marked somewhere");
+    }
+    assert!(js.contains("msg.apply_all = Array.from(applyAllMarks);"));
+    assert!(js.contains("addApplyAll(msg);\n            send(msg);"));
+    assert!(js.contains("clearApplyAllMarks();"), "an opening starts unmarked");
+    assert!(include_str!("web/style.css").contains(".apply-all::after {\n    content: ' [All]';"));
 }
 
 /// Only the ▶ character takes columns off a new line's wrap width: the background glow is
@@ -27179,7 +27343,7 @@ fn the_server_refuses_a_world_name_that_is_not_one_word() {
             "utf8".into(), "Connect".into(), "NOP".into(), String::new(), String::new(), "0".into(),
             false, false, true, "mud".into(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(), None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         )
     };
     let refusal = rename(&mut app, "my mud", "mud.example");
@@ -27305,7 +27469,7 @@ fn renaming_a_world_carries_the_actions_that_name_it() {
             "utf8".into(), "Connect".into(), "NOP".into(), String::new(), String::new(), "0".into(),
             false, false, true, "mud".into(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(), None, None, None, None, None, None, None,
-            None, None,
+            None, None, None,
         )
     };
     rename(&mut app, "my mud");
@@ -27626,6 +27790,47 @@ fn app_js_hides_the_input_like_the_server() {
     assert!(include_str!("web/index.html").contains("<div id=\"world-edit-hide-input-toggle\" class=\"toggle\"></div>"));
 }
 
+/// The page's Web tab and Remote Server tab follow the console's rules (user requests
+/// 2026-12-03): SSH Pipe is an On/Off switch; with Port Disabled only Port, SSH Pipe and
+/// Remote Lines show (`web::WEB_SERVER_ONLY_FIELDS`); the Remote Server tab is titled as
+/// `server::TITLE`, hints its fields as the console does, shows each Connection Type's own
+/// rows, and carries no note about a bare `clay`.
+#[test]
+fn app_js_hides_what_a_disabled_web_server_and_the_other_connection_type_dont_use() {
+    let js = crate::http::WEB_APP_JS;
+    let html = crate::http::WEB_INDEX_HTML;
+    assert!(html.contains(r#"<div id="web-ssh-pipe-toggle" class="toggle"></div>"#));
+    assert!(!html.contains("web-ssh-pipe-select"));
+    assert!(js.contains("const webServerOn = multiuserMode || editPortMode !== 'disabled';"));
+    assert!(html.contains(r#"<div class="setting-row" id="web-path-row">"#) && html.contains(r#"<div class="card" id="web-server-card">"#));
+    // Port, SSH Pipe and Remote Lines stay outside what is hidden.
+    let card = &html[html.find(r#"id="web-server-card""#).unwrap()..];
+    let card = &card[..card.find("<!-- Font section -->").unwrap()];
+    for id in ["web-allow-list", "web-ws-password", "web-custom-cert-select", "web-auth-key", "web-remote-access-btn"] {
+        assert!(card.contains(id), "{id} is in the card a disabled server hides");
+    }
+    for id in ["web-port-select", "web-ssh-pipe-toggle", "setup-remote-lines-input"] {
+        assert!(!card.contains(id), "{id} stays shown");
+    }
+    assert!(js.contains(&format!("const REMOTE_SERVER_TITLE = '{}';", popup::definitions::server::TITLE)));
+    assert!(html.contains(r#"id="cs-host" autocomplete="off" class="web-input" placeholder="Hostname""#));
+    assert!(html.contains(r#"id="cs-username" autocomplete="off" class="web-input" placeholder="Optional username""#));
+    assert!(html.contains(r#"placeholder="Clay Auth Key""#));
+    assert!(html.contains(r#"<option value="ssh">SSH</option>"#) && html.contains(r#"<option value="direct">Direct</option>"#));
+    for id in ["cs-port", "cs-username", "cs-password", "cs-auth-key", "cs-connection-mode"] {
+        let at = html.find(&format!(r#"id="{id}""#)).unwrap();
+        let row = &html[html[..at].rfind("<div class=\"setting-row").unwrap()..at];
+        assert!(row.contains("cs-direct-only"), "{id} is a Direct row");
+    }
+    for id in ["cs-ssh-user", "cs-ssh-port", "cs-ssh-key", "cs-ssh-password"] {
+        let at = html.find(&format!(r#"id="{id}""#)).unwrap();
+        let row = &html[html[..at].rfind("<div class=\"setting-row").unwrap()..at];
+        assert!(row.contains("cs-ssh-only"), "{id} is an SSH row");
+    }
+    assert!(!html.contains("cs-desktop-note") && !html.contains("A bare <code>clay</code>"));
+}
+
+
 /// A bare /server (user request 2026-11-21) opens the console's Server popup; its Save
 /// writes this machine's client.dat (src/clientconf.rs), the password encrypted, and
 /// nothing of it reaches settings.dat. `/server host` still asks to confirm.
@@ -27656,7 +27861,8 @@ async fn the_console_server_popup_saves_this_machines_default_server() {
     assert_eq!(conf.login_for("mud.example:4000").and_then(|l| l.password().map(str::to_string)).as_deref(), Some("pw-in-the-clear"));
     let on_disk = std::fs::read_to_string(&file).unwrap();
     assert!(!on_disk.contains("pw-in-the-clear"), "{on_disk}");
-    assert!(app.worlds[0].output_lines.iter().any(|l| l.text.contains("now attaches to mud.example:4000")));
+    // Saved without a word (user request 2026-12-03).
+    assert!(!app.worlds[0].output_lines.iter().any(|l| l.text.contains("Saved.")), "no saved message");
     let dat = crate::persistence::settings_to_string_for_test(&app);
     assert!(!dat.contains("mud.example"), "settings.dat holds none of it");
     // A bad port keeps the popup open and says why.

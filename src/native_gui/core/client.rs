@@ -140,8 +140,9 @@ pub enum WorldRequest {
 pub enum Input {
     /// A connection is open (TLS and WebSocket handshakes done).
     Opened,
-    /// A connection is open through the server's SSH Pipe (src/sshpipe.rs): its hello may
-    /// offer a login with no credential (`ServerHello.peer_login`), honoured only here.
+    /// A connection is open through a Clay's pipe (src/sshpipe.rs), over SSH or on this
+    /// machine: its login is the one with no credential (`ServerHello.peer_login`) and
+    /// never anything else; honoured only here.
     OpenedOnPipe,
     /// The connection closed, or the attempt failed.
     Closed(String),
@@ -841,14 +842,10 @@ impl ClientCore {
     /// `/update` typed here (src/selfupdate.rs): the server's half first - its answer
     /// (`UpdateOutcome`), an old server's bounce, a reconnect after its reload, or the
     /// timeout in `tick` then yields `Effect::SelfUpdate` for this program's own half.
-    ///
-    /// The server's "/update to newest" counts for this program's half too, so both land
-    /// on the same version.
     pub fn start_update(&mut self, want: crate::selfupdate::UpdateWant, now: Instant) -> Vec<Effect> {
         if self.update_flow.is_some() {
             return self.client_line("An update is already in progress.");
         }
-        let want = want.with_setting(self.settings.as_ref().and_then(|s| s.update_newest) == Some(true));
         self.update_flow = Some(crate::selfupdate::ClientFlow::WaitingServer { want, since: now });
         let world_index = self.current;
         self.send(WsMessage::SendCommand { world_index, command: want.command() });
@@ -1402,7 +1399,14 @@ impl ClientCore {
             WsMessage::ServerHello { multiuser_mode, challenge, peer_login } => {
                 self.hello_deadline = None;
                 self.multiuser = multiuser_mode;
-                // Only on a channel this client opened as the pipe, whatever a hello says.
+                // Only on a channel this client opened as the pipe, whatever a hello says; and
+                // through a pipe it is the only login there is.
+                if self.on_pipe && !peer_login {
+                    self.held = true;
+                    self.set_status(Status::Stopped("That Clay doesn't offer the SSH Pipe's login (an older Clay?): attach to its port instead.".into()));
+                    self.out.push(Effect::Disconnect);
+                    return;
+                }
                 self.peer_offered = peer_login && self.on_pipe;
                 if challenge.is_empty() {
                     // Never answer without a challenge: a bare hash replays (CLAUDE.md).
@@ -1870,10 +1874,11 @@ impl ClientCore {
         }
         self.multiuser |= multiuser_mode || error.as_deref() == Some("Username required");
         if self.peer_offered {
-            // The SSH Pipe's login refused (it was switched off just then): the key or the
-            // password on the same connection, as for any other.
+            // The SSH Pipe's login refused: through a pipe there is no other.
             self.peer_offered = false;
-            self.authenticate();
+            self.held = true;
+            self.set_status(Status::Stopped(format!("The SSH Pipe's login was refused ({}).", error.unwrap_or_else(|| "no reason given".into()))));
+            self.out.push(Effect::Disconnect);
             return;
         }
         if with_key {
@@ -2714,12 +2719,12 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         // None from a server before Status Panel: nothing to send back.
         status_panel: s.status_panel,
         icon_bar_profile: s.icon_bar_profile_update(crate::font_profile::native_key()),
-        // None where the server sent none (one from before it, or a login that may not
-        // update it): nothing to send back.
-        update_newest: s.update_newest,
+        update_newest: None,
         // This GUI's own Color Offset, once it has one; `color_offset_percent` above is
         // the shared one, sent back as it came (a server before the split: the edit).
         color_offset_profile: s.color_offset_profile_update(crate::font_profile::native_key()),
+        // Settings' " [All]" marks: the Settings window's Save puts them in.
+        apply_all: Vec::new(),
     }
 }
 

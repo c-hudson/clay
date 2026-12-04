@@ -475,20 +475,31 @@ fact made a whitelisted loopback address an open door: fixed first, `earns_white
 **The argument:** the account that can open the pipe can read `~/.clay/secure.key` and
 `settings.dat`, so it can already decrypt the Clay password. Same model as ssh-agent.
 
-**Clients** (`ssh::SshLink`): the first connection tries the pipe, then the Clay port and
-password; the route is kept for the client's life (a pipe that worked and is down for a
-moment is waited for, never traded for a password prompt). A client honours `peer_login`
-only on a channel it opened as the pipe (console, native GUI; the WebView relay clears it
-from any other hello). Honouring it from an impostor would send no credential at all.
+**Clients** (`ssh::SshLink`): over SSH only the pipe (user ruling 2026-12-03, a few hours
+after D9 shipped with a fallback: "When the clay uses the ssh port, it will now only
+support using the named pipe"): the `direct-tcpip` route to the Clay port and every
+password prompt under `--ssh` are gone, so `clay_multi`/`clay_web` and a server with the
+pipe off are reached Direct only. Each connection is a new pipe channel; the SSH login is
+made again (keys, never a prompt) when it has died. A client honours `peer_login` only on
+a channel it opened as a pipe (console `ConnectTarget::on_pipe`, native
+`Input::OpenedOnPipe`, app.js `reachesServerByPipe`), and through a pipe it is the only
+login: a hello without it, or a refusal, ends the attempt. Honouring it from an impostor
+would send no credential at all.
+
+**The same machine** (user request 2026-12-03): `clay`, `clay --gui` and `clay --console`
+with no host open the socket or pipe directly (`sshpipe::open_local`, the same uid/SID
+checks as the bridge) and attach with the peer login; with none there (switch off, no Clay
+running, a socket left by a crash) they go on to the default server, else run a Clay of
+their own, without a word. `--local` is the pipe or an error; `--standalone` never looks.
 
 **The client-side listeners had to be locked first** (they were harmless while the Clay
 password was still asked for): the native GUI runs its WebSocket over the channel itself
-(no listener); the WebView GUI's relay wants a per-run token in the URL query (`?t=`,
-constant-time); Android's `--ssh-proxy` wants `0xC5` + the 32-byte token
-(`CLAY_SSH_PROXY_TOKEN`, made per start by `SshProxyManager.java`) before any bytes, and
-without a token never uses the pipe.
+(no listener); the WebView GUI's relay (SSH or the local pipe) wants a per-run token in the
+URL query (`?t=`, constant-time); Android's `--ssh-proxy` requires `CLAY_SSH_PROXY_TOKEN`
+and wants `0xC5` + its 32 bytes (made per start by `SshProxyManager.java`) before any bytes.
 
-**Setting:** Web Settings' SSH Pipe, off by default (user ruling), every interface.
+**Setting:** Web Settings' SSH Pipe, an On/Off switch, off by default (user ruling), every
+interface.
 
 ## Phase 0 — Refactor and plumbing (no behavior change)
 

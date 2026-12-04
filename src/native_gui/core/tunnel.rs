@@ -1,10 +1,9 @@
-//! `--gui=[user@]host[:clayport[:sshport]] --ssh`: the server reached through SSH,
-//! as `--web-gui`/`--console` reach it (src/ssh.rs). The SSH session opens before any window
+//! `--gui=[user@]host[:sshport] --ssh`: the server reached through SSH, as
+//! `--web-gui`/`--console` reach it (src/ssh.rs). The SSH session opens before any window
 //! does, so a key's passphrase can be asked for on the terminal (the remote console's
-//! rule); then each connection the client makes is a fresh channel of it, run as the
-//! WebSocket itself (`core::net`): the server's SSH Pipe when it has one on (no password),
-//! else its own loopback port, plain `ws://` - SSH encrypts - with the login it would take
-//! on the server's machine. Nothing listens on this machine.
+//! rule); then each connection the client makes is a fresh channel of it to the server's
+//! SSH Pipe, run as the WebSocket itself (`core::net`), plain `ws://` - SSH encrypts - with
+//! no Clay password. Nothing listens on this machine.
 
 use std::io::IsTerminal;
 

@@ -176,11 +176,12 @@ certificate changed shows the same trust dialog as the main console.
 
 A `/reload` (or `/update`) of the main instance, or a dropped connection, doesn't end
 the console: it says it's reconnecting and logs in again on its own, with the password
-you typed when it started (it keeps only the password's hash). The input line, its
-history and an open editor stay; a line you send while it's away is reported as not
-sent. Over `--ssh` it opens a new channel on the same SSH login. If the login is
-refused (the password changed) or the server's certificate changed, it stops trying
-and says so - start the console again to log in or to check the certificate.
+you typed when it started (it keeps only the password's hash), or through the pipe again
+when it came in through one. The input line, its history and an open editor stay; a
+line you send while it's away is reported as not sent. Over `--ssh` it opens a new
+channel on the same SSH login. If the login is refused (the password changed) or the
+server's certificate changed, it stops trying and says so - start the console again to
+log in or to check the certificate.
 
 `/reload` typed in this console restarts this console (the main instance's reload is its
 own). `/reload --gui` restarts it as a GUI attached to the same server, where a window can
@@ -247,39 +248,51 @@ firewall at all, `/reach` and the Web Interface chapter's "Reaching Clay from
 outside your network" walk through every option; the SSH tunnel below is the one
 that needs no open port.
 
-Clay can tunnel `--console=`/`--gui=`/`--web-gui=` over SSH itself instead of relying on a manual
-port-forward — pass `--ssh` and give the target in
-`[user@]host[:clayport[:sshport]]` form:
-
-```bash
-./clay --console=your-server.com --ssh
-```
-
-`clayport` defaults to 9000 (Clay's own WebSocket/HTTP port) and `sshport` to 22; the
-user defaults to the local OS username. Clay tries an SSH agent first, then the
-default `~/.ssh/id_*` key files — console mode may prompt for a passphrase, GUI mode
-fails closed instead of prompting. The tunneled connection is plain `ws://` inside the
-SSH channel (SSH already provides confidentiality/integrity end to end; no TLS cert is
-needed or presented). See `SECURITY-NOTES.md` and `src/ssh.rs` for the full security
-model, and the Android app's SSH tunnel feature for the mobile equivalent.
-
-### No Clay password: the SSH Pipe
-
-On the server, turn on **SSH Pipe** in `/web` (Web Settings, under Port; off by default).
-From then on an SSH login as the account running that Clay is all it takes: `--ssh` asks
-for no Clay password, and the Clay port doesn't matter (nor does the web server - it can
-stay Disabled):
+Clay can reach another Clay over SSH itself, with no open port at all - pass `--ssh`
+and give the target in `[user@]host[:sshport]` form:
 
 ```bash
 ./clay --console=your-server.com --ssh     # "Connecting to Clay through its SSH Pipe..."
-./clay --gui=your-server.com --ssh
+./clay --gui=alice@your-server.com:2222 --ssh
 ```
 
-It works by running `~/.clay/sock/bridge` on the server over your SSH login (on a Windows
-server, `clay\sock\bridge.cmd`), which opens a socket (a named pipe on Windows) that only
-your own account can reach. Another account on the server is refused; `clay_multi` and
-`clay_web` never offer it. With the SSH Pipe off, or a server older than this, `--ssh`
-falls back to the Clay port and the password as before. See `SECURITY-NOTES.md`, "SSH Pipe".
+`sshport` defaults to 22 and the user to the local OS username. Clay tries an SSH agent
+first, then the default `~/.ssh/id_*` key files - console mode may prompt for a
+passphrase, GUI mode fails closed instead of prompting.
+
+Over SSH Clay is reached only through its **SSH Pipe**, and asks for no Clay password.
+On the server, turn on **SSH Pipe** in `/web` (Web Settings, under Port; off by default);
+the web server can stay Disabled. Log in as the account that runs that Clay: `--ssh`
+runs `~/.clay/sock/bridge` on the server over your SSH login (on a Windows server,
+`clay\sock\bridge.cmd`), which opens a socket (a named pipe on Windows) that only your
+own account can reach. With the SSH Pipe off, Clay not running there, or another account,
+`--ssh` says so and stops: use the Clay port and its password instead (`--console=host`,
+no `--ssh`). `clay_multi` and `clay_web` never offer the pipe, so they are reached only
+that way. The older `host:clayport:sshport` form is refused with a message. The
+connection is plain `ws://` inside the SSH channel (SSH already provides confidentiality
+and integrity). See `SECURITY-NOTES.md`, "SSH Pipe", and `src/ssh.rs`; the Android app's
+Remote Server page (Connection Type: SSH) is the mobile equivalent.
+
+The Remote Server page (`/server`, Settings > Remote Server) can make an SSH server the
+default: Connection Type **SSH**, then the host, SSH User and SSH Port. `clay`, `clay
+--gui` and `clay --console` with no host then reach it over SSH.
+
+## On the same machine: --local
+
+The SSH Pipe also lets a Clay started on the same machine, as the same account, attach
+to the running one with no password. `clay`, `clay --gui` and `clay --console` with no
+host try it first: when a Clay runs here with its SSH Pipe on, they attach to it;
+otherwise they use the default server (the Remote Server page), and with none they run
+a Clay of their own - with no message when there is no pipe.
+
+```bash
+./clay --console --local      # attach through the pipe, or fail if there is none
+./clay --gui --standalone     # always a Clay of its own, whatever runs here
+```
+
+`--local` never falls back: with no Clay running here with its SSH Pipe on, it says so
+and ends. `--standalone` is what `--console` and `--gui` did before: a Clay of its own,
+whatever is running or saved.
 
 ## Tips
 

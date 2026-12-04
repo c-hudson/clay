@@ -1,6 +1,8 @@
 # TLS Proxy
 
-The TLS Proxy feature allows TLS/SSL connections to be preserved across hot reloads.
+The TLS Proxy keeps TLS/SSL connections open across hot reloads. Clay uses it for every
+TLS world wherever it can run one; there is no setting for it (earlier versions had a
+TLS Proxy switch in Settings).
 
 ## The Problem
 
@@ -28,15 +30,14 @@ The proxy process:
 
 ## Configuration
 
-### Enable TLS Proxy
-
-1. Open `/setup`
-2. Toggle "TLS Proxy" to On
+Nothing to set. Every TLS connection goes through a proxy, except where one can't run:
+Termux and the Android app, and a `clay_multi` user's or a `clay_web` visitor's Clay.
+There a TLS world connects directly, as before.
 
 ### Behavior
 
-When enabled:
-- New TLS connections spawn a proxy process
+For each TLS connection:
+- A proxy process is spawned
 - Proxy handles TLS termination
 - Main client communicates via Unix socket
 - On reload, new main process reconnects to existing proxies
@@ -46,7 +47,9 @@ When enabled:
 ### On TLS Connect
 
 1. Main client forks a child process
-2. Child establishes TLS connection to MUD
+2. Child establishes TLS connection to MUD - the same way a direct connection does: each
+   of the host's addresses (IPv4 first), then the fallback host after a comma in the
+   world's Host, if it has one
 3. Child creates Unix socket at `/tmp/clay-tls-<pid>-<world_name>.sock`
 4. Main client connects to Unix socket
 5. Child relays: TLS ↔ Unix socket
@@ -110,21 +113,6 @@ If proxy spawn fails:
 - Connection works but won't survive reload
 - Warning logged
 
-## When to Use
-
-### Enable TLS Proxy
-
-- You use TLS connections AND
-- You want to preserve them across hot reload AND
-- You reload frequently (development, automated deploys)
-
-### Skip TLS Proxy
-
-- Only use non-TLS connections
-- Rarely use hot reload
-- Minimal resource usage is priority
-- Running on Termux (not available)
-
 ## Resource Usage
 
 Each TLS proxy uses:
@@ -152,9 +140,8 @@ Termux doesn't support TLS Proxy because:
 
 ### TLS Connection Lost After Reload
 
-1. Verify TLS Proxy is enabled in `/setup`
-2. Check proxy process is running: `ps aux | grep clay`
-3. Verify Unix socket exists: `ls /tmp/clay-tls-*`
+1. Check proxy process is running: `ps aux | grep clay`
+2. Verify Unix socket exists: `ls /tmp/clay-tls-*`
 
 ### Proxy Not Spawning
 
@@ -190,11 +177,7 @@ rm /tmp/clay-tls-*.sock
 /worlds -e MyMUD
 # Enable Use SSL, save
 
-# Enable TLS Proxy
-/setup
-# Enable TLS Proxy, save
-
-# Connect
+# Connect (through a TLS proxy, always)
 /worlds MyMUD
 
 # Make code changes, rebuild

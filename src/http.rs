@@ -117,7 +117,7 @@ pub fn log_ban(ip: &str, ban_type: &str, reason: &str) {
 // ============================================================================
 
 /// Embedded HTML for the web interface
-const WEB_INDEX_HTML: &str = include_str!("web/index.html");
+pub(crate) const WEB_INDEX_HTML: &str = include_str!("web/index.html");
 
 /// Embedded CSS for the web interface
 const WEB_STYLE_CSS: &str = include_str!("web/style.css");

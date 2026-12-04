@@ -169,16 +169,19 @@ pub fn normalize_voice(name: &str) -> String {
     if voice_id(&name).is_some() { name } else { DEFAULT_VOICE.to_string() }
 }
 
-/// The voices as `/tts voices` lists them: one line per language group.
-pub fn voice_list_lines() -> Vec<String> {
-    let groups = [
+/// The voices by language, in `VOICES` order within each: what `/tts voices` lists and the
+/// TTS Engine's voice window shows (user request 2026-12-03).
+pub fn voice_groups() -> Vec<(&'static str, Vec<&'static str>)> {
+    const GROUPS: [(&str, &str); 9] = [
         ("American English", "a"), ("British English", "b"), ("Spanish", "e"), ("French", "f"),
         ("Hindi", "h"), ("Italian", "i"), ("Japanese", "j"), ("Brazilian Portuguese", "p"), ("Mandarin", "z"),
     ];
-    groups.iter().map(|(label, prefix)| {
-        let names: Vec<&str> = VOICES.iter().copied().filter(|v| v.starts_with(prefix)).collect();
-        format!("  {label}: {}", names.join(", "))
-    }).collect()
+    GROUPS.iter().map(|(label, prefix)| (*label, VOICES.iter().copied().filter(|v| v.starts_with(prefix)).collect())).collect()
+}
+
+/// The voices as `/tts voices` lists them: one line per language group.
+pub fn voice_list_lines() -> Vec<String> {
+    voice_groups().into_iter().map(|(label, names)| format!("  {label}: {}", names.join(", "))).collect()
 }
 
 // ---------------------------------------------------------------------------------------

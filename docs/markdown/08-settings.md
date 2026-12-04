@@ -24,18 +24,13 @@ Open with `/setup` command:
 | Console Theme | Terminal color scheme | Dark |
 | GUI Theme | Colour scheme of the GUI, the web page and the Android app: Dark, Light, Dark - New, Light - New or a custom theme from `theme.dat` | Dark |
 | Color Offset | Text in a colour too close to the background it is drawn on is drawn lighter (on a dark background) or darker (on a light one), just enough to read, keeping its hue. 0 is off; the higher the number, the more contrast is asked for, up to 4.5:1 (the usual minimum for readable text) at 100. Box-drawing, block, shade and geometric-shape characters (`╔ ║ ▄ █ ░ ■ ▲`) keep the colours the game gave them: in ANSI art, a shape a shade away from its background is meant to be hard to see. The GUIs and the web page judge against the theme's background. The console judges against black (white with the Light console theme), since it can't read the terminal's own background, and changes only 24-bit and 256-colour text; the 16 basic colours are drawn in the terminal's own palette, so set those in the terminal. Kept per interface, since screens and terminals draw colours differently: the console's here, and one each for every GUI, browser, the Android app and an attached console, each set in its own Settings (see the table below). An interface that never set its own uses the shared value (the one set before Color Offset was split). In `settings.dat`: `console_color_offset` (the console's), `color_offset.<interface>` (each other interface's) and `color_offset_percent` (the shared one) | 0 (off) |
-| TLS Proxy | Preserve TLS connections across reload | Off |
-| ANSI Music | Enable ANSI music playback | Off |
 | New Indicator | How lines that arrived while you were in another world are marked once you switch to it. Character: a green ▶ in front of each one. Background: a green glow behind its first four characters, fading to the theme's background (black or white on the console). Custom: the same glow in another colour, chosen from a window of ten (Teal, Cyan, Blue, Indigo, Purple, Magenta, Red, Orange, Gold, Slate), each shown as the word "Clay" with its fade; it opens when you pick the entry (in the console, press Enter on it), and the entry then reads "Custom (Teal)". None: not marked. The marks go when you leave the world or press Ctrl+L, in every style, and the glows add no text, so lines wrap as without them. One global setting, shown in every interface's Settings. In `settings.dat`: `new_indicator` (`none`, `character`, `background`, `custom:<colour>`) | None |
-| TTS | Text-to-speech for incoming lines, for this interface only: each interface keeps its own and sets it in its own Settings (see the table below). Off; Local (espeak or espeak-ng on Linux, `say` on macOS, the Windows voices; in a browser or the Android app, the device's own voice); Kokoro (an offline neural voice, installed once with `/tts install`); Edge (Microsoft's cloud voices, needs internet). A browser and the Android app offer Off and Local only, and the static Linux console offers no Kokoro. Each interface hears the lines of the world it shows, even in the background. F9 mutes the console's. | Off |
+| TTS Engine | Text-to-speech for incoming lines, for this interface only: each interface keeps its own and sets it in its own Settings (see the table below). Off; Local (espeak or espeak-ng on Linux, `say` on macOS, the Windows voices; in a browser or the Android app, the device's own voice); Edge (Microsoft's cloud voices, needs internet); Kokoro, an offline neural voice installed once with `/tts install`, listed with its voice: "Kokoro -- af_heart", and "Kokoro -- Custom...", which opens a window of all 54 voices by language (the one download holds them all). The voice chosen there then shows on that entry ("Kokoro -- bm_george") and is kept through a switch to another engine. A browser and the Android app offer Off and Local only, and the static Linux console offers no Kokoro. Each interface hears the lines of the world it shows, even in the background. F9 mutes the console's. In `settings.dat`: `tts_mode` and `tts_voice` (the console's), `tts.<interface>.mode` and `.voice` (the others') | Off |
 | Speak Mode | All: every line. Limit: only lines like `Name says, "..."` and later lines from the same speakers | All |
-| Kokoro Voice | Which of Kokoro's 54 voices speaks, e.g. `af_heart`, `am_michael`, `bf_emma`; `/tts voices` lists them by language. Shown only where Kokoro can speak: not in a browser, the Android app or the static Linux console. In `settings.dat`: `tts_voice` (the console's), `tts.<interface>.voice` (the others') | af_heart |
 | Tabs | Where the tabs of the connected worlds go in the GUIs, the web page and the Android app: Top (a strip above the output), Bottom (a strip above the status bar), Left or Right (a column beside the output, names cut short to fit), or None. Kept per interface, so a desktop window can have them at the side while a phone keeps them at the top: each interface's own Settings sets its own, and one that never chose uses the shared value. Clicking a tab switches to that world. In `settings.dat`: `tabs` (the shared value), `tabs.<interface key>` (each interface's own) | None |
 | Icon Bar | Where the large Worlds, Actions, Settings, Find and Tags buttons (and any Action marked GUI Menu Shortcut) go in the GUIs, the web page and the Android app: Top (a row above the output), Bottom (a row above the status bar), Left or Right (a column beside the output, outside the tabs; it scrolls when the buttons don't fit), or None. Kept per interface: each interface's own Settings sets its own, and the others keep theirs. One that never chose keeps what it showed before: at the top in the GUIs, on a tablet and in the Android app with a keyboard and a mouse, nothing in a desktop browser or on a phone. In `settings.dat`: `icon_bar.<interface key>` (each interface's own); `icon_bar` is the older shared setting (`none`, `app_tablet`, `all`) that an interface without its own place follows | Top in the GUIs and on a tablet, else None |
-| Screen Reader | For use with a screen reader (see **Accessibility**): new lines are read out once as they appear, Text Reveal is off, this interface's TTS stays quiet so nothing is read twice, and the focus stays where you put it. Kept per interface, set in each interface's own Settings; turned on by itself, once, in the GUI and the Android app when a screen reader is running and that interface never chose. In `settings.dat`: `screen_reader` (the console), `screen_reader.<interface key>` (the others) | Off |
-| MUDs: Screen Reader | Tell the games you connect to that you use a screen reader (the MTTS screen-reader flag), so a game that knows it can send simpler text. One global setting, shown everywhere; takes effect at the next connect. In `settings.dat`: `announce_screen_reader` | Off |
+| Screen Reader | For use with a screen reader (see **Accessibility**): Off, Enable Locally, Broadcast to MUD or Both. Locally (Enable Locally, Both): new lines are read out once as they appear, Text Reveal is off, this interface's TTS stays quiet so nothing is read twice, and the focus stays where you put it - kept per interface, set in each interface's own Settings, and turned on by itself, once, in the GUI and the Android app when a screen reader is running and that interface never chose. Broadcast to MUD (Broadcast to MUD, Both): tell the games you connect to that you use a screen reader (the MTTS screen-reader flag), so a game that knows it can send simpler text - one setting for every interface, from the next connect. In `settings.dat`: `screen_reader` (the console), `screen_reader.<interface key>` (the others) for the first half, `announce_screen_reader` for the second | Off |
 | Status Panel | Show the stats a game sends over GMCP `Char.*` or MSDP (HP, mana and the like): the panel above the bar in the GUIs, the web page and the Android app, the status line in the console, where `/setup` calls it Status Line (see **Status Display** in the Interface chapter). Off hides it for every world, in every interface; each world also has its own switch in its editor. One global setting, shown everywhere. In `settings.dat`: `status_panel` | On |
-| /update to newest | Which release an update installs. Off: the newest stable release (a version ending in `.0`, such as 1.8.0). On: the newest release of any kind, alphas too (1.8.1, 1.8.2, ...), for every update command: `/update`, `/update -f` and `clay --upgrade` all act as if `--newest` were typed. To go back to a stable release, switch it off and run `/update -f`. One global setting of the Clay being updated, shown everywhere; an attached GUI or console follows the server's when it updates its own program. Not shown to a user of a multiuser server, who can't update it. In `settings.dat`: `update_newest` | Off |
 | Picture Host | Where Share Picture uploads a picture (see **Sharing a Picture**): catbox.moe, sxcu.net, x0.at or tmpfiles.org (2d: deleted after two days), each also "+ URL Short" (the link goes through `/url`'s shortening), or Off. In `settings.dat`: `picture_host` (`catbox`, `catbox+short`, ..., `off`) | catbox.moe |
 | Preferred Interface | What a bare `clay` on this machine starts in (a command line that names `--console`, `--gui` or `--web-gui` still chooses): TUI, GUI or Web GUI. Only those this machine can run are offered: the GUI where the build has it and a window can open in the session Settings is shown in (not over SSH), the Web GUI only in a build with it (Termux's). Started where it can't run, Clay takes one that can (GUI, then Web GUI, then TUI). This machine's own, not the Clay you are attached to: kept in `~/.clay/client.dat` (`preferred_interface`), saved only when you change it - so a Save in `/setup` over SSH, which offers no GUI, keeps a GUI preference. Shown in the console's `/setup` and the two GUIs' Settings, not a browser or the Android app, which start no Clay | Clay's own default |
 | Separator Style | The look of the bar above the input. Clay: the gaps are spaces on the status bar colour, the look of the GUIs and the web page. TinyFugue: the gaps are underscores on the terminal background, as TinyFugue draws its status line. The look applies to TF's status line too once a script has changed it (see **Switching from TinyFugue**), in every interface; a `%status_pad` or `%status_attr` the script set is honoured in either look. Changing the setting from TinyFugue back to Clay hands the bar back to Clay: TF's layout and every `status_*` variable a script set go back to their defaults (set them again if wanted). One global setting, shown in every interface's Settings (the Theme Editor's Separator Bar group sets the same value). In `settings.dat`: `separator_style` (`web` for Clay, `tinyfugue`) | Clay |
@@ -54,10 +49,30 @@ shown keeps its value; saving from there never changes it.
 | Taskbar Alert | the native and WebView GUIs only, the interfaces that have a taskbar button |
 | Font sizes: Phone and Tablet | a browser and the Android app; the GUIs are desktops and show only Desktop |
 | Separator Style | everywhere: one global setting, the look of Clay's bar in the console and of TF's status line in every interface |
-| Preferred Interface, Server | the console's `/setup` and `/server`, the native and WebView GUIs: this machine's own (client.dat); not a browser, not the Android app (its Clay Server tab is its own) |
-| TTS, Speak Mode | everywhere, but each interface's own: the console's `/setup` sets the console's, a phone's Settings the phone's (the Android app's), a GUI's that GUI's, kept per program and OS like fonts |
+| Preferred Interface, Remote Server | the console's `/setup` and `/server`, the native and WebView GUIs: this machine's own (client.dat); not a browser, not the Android app (its Remote Server tab is its own) |
+| TTS Engine, Speak Mode | everywhere, but each interface's own: the console's `/setup` sets the console's, a phone's Settings the phone's (the Android app's), a GUI's that GUI's, kept per program and OS like fonts |
 | Color Offset | everywhere, but each interface's own: the console's `/setup` sets the console's, a GUI's Settings that GUI's, a browser's that browser's (per program and OS, like fonts), the Android app's its own; an attached console has its own too |
-| Kokoro Voice | where Kokoro can speak: the GUIs and the console (not its static Linux build); not a browser or the Android app, which speak with the device's own voice |
+| TTS Engine's Kokoro entries | where Kokoro can speak: the GUIs and the console (not its static Linux build); not a browser or the Android app, which speak with the device's own voice |
+
+### Setting It for Every Interface ([All])
+
+The settings each interface keeps for itself - Input height, TTS Engine and Speak Mode,
+Text Reveal, Screen Reader's local half, Color Offset, Tabs, Icon Bar and the Font tab -
+can be set for every interface at once: change one with **Ctrl** held (**Cmd** on a Mac,
+where Ctrl+click is a right-click) and it reads " [All]" ("Fast [All]", "3 [All]"). Save
+then gives every interface the value you chose: the console, each GUI, browser and phone
+that has a value of its own, each one connected now, and the value an interface that
+never chose uses. A change made without Ctrl takes the mark off.
+
+- **The console's `/setup`:** Ctrl+Left or Ctrl+Right changes the setting and marks it;
+  Ctrl+Space marks it (or takes the mark off) without changing it.
+- **The GUIs and a browser:** Ctrl+click (Cmd+click) a choice in the list, or a stepper's
+  − or +, or a font in the Font tab's list.
+- **A phone or tablet:** press and hold the setting to mark it, or to take the mark off;
+  its value stays as it is.
+
+TTS Engine and Speak Mode go together, as do all of the Font tab's settings. A setting
+kept once for the whole Clay (More mode, New Indicator and the rest) has no mark.
 
 ### World Switching Modes
 
@@ -77,30 +92,33 @@ When enabled (and F2/Show tags is on), temperatures typed in the input area are 
 
 Useful for international MUD players.
 
-## Server (/server)
+## Remote Server (/server)
 
-This machine's default server: the Clay a bare `clay` attaches to, instead of running one
-of its own, as the Android app's Clay Server tab sets the app's. `/server` alone
-opens it - in the console and the SSH console a popup, in the GUIs the Server page of
-Settings (a window of its own while the GUI has no connection, so a server that can't be
-reached can be put right there).
+This machine's default server: the Clay that `clay`, `clay --gui` and `clay --console`
+with no host attach to when no Clay with its SSH Pipe on runs here, as the Android app's
+Remote Server tab sets the app's. `/server` alone opens it - in the console and the SSH
+console a popup, in the GUIs the Remote Server page of Settings (a window of its own while
+the GUI has no connection, so a server that can't be reached can be put right there).
 
 | Field | Description |
 |-------|-------------|
-| Host | The other Clay's address, with its web path after it if it has one (`host/path`). Blank: no default server; the logins saved stay, for an attach by name |
-| Port | Its web port; 9000 when blank |
-| Username | Only for a multiuser (`clay_multi`) server |
-| Password | Its login password |
-| Auth Key | Its auth key (Settings > Web on that Clay). Tried first, then the password; when neither works Clay asks as it would without them |
+| Host | The other Clay's name or address (Direct: with its web path after it if it has one, `host/path`). Blank: no default server; the logins saved stay, for an attach by name |
+| Connection Type | **SSH** or **Direct**; each shows only its own rows |
+| Port | Direct: its web port; 9000 when blank |
+| Username | Direct: only for a multiuser (`clay_multi`) server |
+| Password | Direct: its login password |
+| Auth Key | Direct: its auth key (Settings > Web on that Clay). Tried first, then the password; when neither works Clay asks as it would without them |
+| SSH User | SSH: the login name; your own when blank |
+| SSH Port | SSH: 22 when blank. Keys come from ssh-agent, then `~/.ssh/id_*`; the server's SSH Pipe must be on and the SSH user the account that runs it |
 
 The login is kept per server (`host:port`), so any attach to that server uses it: the
 default server, `clay --gui=host`, `clay --console=host`, `/server host` and a `/reload`
 of an attached GUI. `CLAY_PASSWORD` and `CLAY_AUTH_KEY` still win for the native GUI. The
 page is this machine's: kept in `~/.clay/client.dat` (written owner-only, the password and
 key encrypted with this machine's `secure.key` as world passwords are), never in
-settings.dat and never sent to the Clay you are attached to. `clay --gui` and
-`clay --console` always run this machine's own Clay. Not in a browser, which starts no
-Clay; the Android app keeps its own Clay Server tab.
+settings.dat and never sent to the Clay you are attached to. `clay --standalone` always
+runs this machine's own Clay. Not in a browser, which starts no Clay; the Android app
+keeps its own Remote Server tab.
 
 In the WebView GUI the page is never shown a saved password or key: both fields open
 blank, reading "Saved - leave blank to keep" when one is saved. Type a new one to

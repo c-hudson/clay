@@ -95,8 +95,6 @@ input_height_tablet=3
 input_height_desktop=3
 console_theme=dark
 gui_theme=dark                      # dark, light, dark-new or light-new: a [theme:name] in theme.dat
-tls_proxy_enabled=false
-ansi_music_enabled=false
 tts_mode=off                        # the console's own: off, local, kokoro or edge
 tts_speak_mode=all                  # all or limit
 tts_voice=af_heart                  # the Kokoro voice (/tts voices)
@@ -136,7 +134,10 @@ keep_alive_cmd=
 ```
 
 A Custom keepalive's Gag is `keep_alive_gag_enabled=true` (written only when ticked) and
-`keep_alive_gag=<text>`.
+`keep_alive_gag=<text>`. A world with ANSI Music on has `ansi_music=true` (written only when
+on). An older file's `[global]` `tls_proxy_enabled`, `ansi_music_enabled` and
+`update_newest` are read and dropped: the TLS proxy is always used, ANSI Music is each
+world's, and `/update --newest` asks for an alpha.
 
 Slack/Discord worlds use `discord_token`, `discord_guild` (Server), `discord_channel`
 (Send To), `discord_channels` (Show Only), `slack_token` (bot, `xoxb-`), `slack_app_token`

@@ -68,9 +68,9 @@ public class MainActivity extends AppCompatActivity {
     private static final String KEY_RUN_MODE = "runMode";
     private static final String RUN_MODE_LOCAL = "local";
     private static final String RUN_MODE_REMOTE = "remote";
-    // SSH tunnel option for remote mode (see SshProxyManager) — reuses KEY_SERVER_HOST/
-    // KEY_SERVER_PORT as the SSH target host and the Clay port reached through the tunnel;
-    // no separate "SSH host" field, since the box you SSH into is the box running the daemon.
+    // SSH Connection Type for remote mode (see SshProxyManager) — reuses KEY_SERVER_HOST as
+    // the SSH target host (the box you SSH into is the box running Clay), reached through its
+    // SSH Pipe; KEY_SERVER_PORT (the Clay port) is Direct's alone.
     private static final String KEY_SSH_ENABLED = "sshEnabled";
     private static final String KEY_SSH_USER = "sshUser";
     private static final String KEY_SSH_PORT = "sshPort";
@@ -1637,7 +1637,6 @@ public class MainActivity extends AppCompatActivity {
         final String sshHost = prefs.getString(KEY_SERVER_HOST, "");
         final String sshRemoteHost = prefs.getString(KEY_REMOTE_HOSTNAME, "");
         final int sshPort = prefs.getInt(KEY_SSH_PORT, 22);
-        final int clayPort = prefs.getInt(KEY_SERVER_PORT, 9000);
         final String privateKeyPem = prefs.getString(KEY_SSH_PRIVATE_KEY, "");
         final String keyPassphrase = prefs.getString(KEY_SSH_KEY_PASSPHRASE, "");
         final String password = prefs.getString(KEY_SSH_PASSWORD, "");
@@ -1647,7 +1646,7 @@ public class MainActivity extends AppCompatActivity {
             SshRaceResult lastResult = null;
             for (int attempt = 1; attempt <= SSH_MAX_ATTEMPTS && winner == null; attempt++) {
                 lastResult = raceSshProxyStart(sshUser, sshHost, sshRemoteHost, sshPort,
-                    clayPort, privateKeyPem, keyPassphrase, password);
+                    privateKeyPem, keyPassphrase, password);
                 winner = lastResult.winner;
                 if (winner == null) {
                     android.util.Log.w("Clay", "SSH connect attempt " + attempt + "/"
@@ -1687,7 +1686,7 @@ public class MainActivity extends AppCompatActivity {
      * main thread (each SshProxyManager.start() call blocks internally).
      */
     private SshRaceResult raceSshProxyStart(String user, String hostA, String hostB, int sshPort,
-                                             int clayPort, String key, String keyPass, String password) {
+                                             String key, String keyPass, String password) {
         boolean hasSecondCandidate = hostB != null && !hostB.isEmpty() && !hostB.equals(hostA);
         if (!hasSecondCandidate) {
             // No race needed - reuse the existing manager exactly as before this change (a
@@ -1696,7 +1695,7 @@ public class MainActivity extends AppCompatActivity {
                 ClaySession.setSshProxy(new SshProxyManager(this));
             }
             SshProxyManager manager = sshProxyManager();
-            boolean ok = manager.start(user, hostA, sshPort, clayPort, key, keyPass, password);
+            boolean ok = manager.start(user, hostA, sshPort, key, keyPass, password);
             if (ok) {
                 return new SshRaceResult(manager, null);
             }
@@ -1713,7 +1712,7 @@ public class MainActivity extends AppCompatActivity {
 
         Runnable attemptA = () -> {
             try {
-                if (mgrA.start(user, hostA, sshPort, clayPort, key, keyPass, password)) {
+                if (mgrA.start(user, hostA, sshPort, key, keyPass, password)) {
                     if (winnerRef.compareAndSet(null, mgrA)) {
                         mgrB.cancel();
                     } else {
@@ -1728,7 +1727,7 @@ public class MainActivity extends AppCompatActivity {
         };
         Runnable attemptB = () -> {
             try {
-                if (mgrB.start(user, hostB, sshPort, clayPort, key, keyPass, password)) {
+                if (mgrB.start(user, hostB, sshPort, key, keyPass, password)) {
                     if (winnerRef.compareAndSet(null, mgrB)) {
                         mgrA.cancel();
                     } else {
@@ -1920,7 +1919,6 @@ public class MainActivity extends AppCompatActivity {
         final String sshHost = prefs.getString(KEY_SERVER_HOST, "");
         final String sshRemoteHost = prefs.getString(KEY_REMOTE_HOSTNAME, "");
         final int sshPort = prefs.getInt(KEY_SSH_PORT, 22);
-        final int clayPort = prefs.getInt(KEY_SERVER_PORT, 9000);
         final String privateKeyPem = prefs.getString(KEY_SSH_PRIVATE_KEY, "");
         final String keyPassphrase = prefs.getString(KEY_SSH_KEY_PASSPHRASE, "");
         final String password = prefs.getString(KEY_SSH_PASSWORD, "");
@@ -1934,7 +1932,7 @@ public class MainActivity extends AppCompatActivity {
 
         new Thread(() -> {
             SshRaceResult result = raceSshProxyStart(sshUser, sshHost, sshRemoteHost, sshPort,
-                clayPort, privateKeyPem, keyPassphrase, password);
+                privateKeyPem, keyPassphrase, password);
             if (result.winner != null) {
                 ClaySession.setSshProxy(result.winner);
                 final int newPort = result.winner.getLocalPort();
@@ -1976,7 +1974,7 @@ public class MainActivity extends AppCompatActivity {
     private String sshConfigSnapshot(SharedPreferences prefs) {
         return prefs.getString(KEY_SSH_USER, "") + "|" + prefs.getString(KEY_SERVER_HOST, "") + "|"
             + prefs.getString(KEY_REMOTE_HOSTNAME, "") + "|"
-            + prefs.getInt(KEY_SSH_PORT, 22) + "|" + prefs.getInt(KEY_SERVER_PORT, 9000) + "|"
+            + prefs.getInt(KEY_SSH_PORT, 22) + "|"
             + prefs.getString(KEY_SSH_PRIVATE_KEY, "") + "|" + prefs.getString(KEY_SSH_KEY_PASSPHRASE, "") + "|"
             + prefs.getString(KEY_SSH_PASSWORD, "");
     }
@@ -2464,11 +2462,9 @@ public class MainActivity extends AppCompatActivity {
             // The WebView connects to the local SSH-forwarding proxy, not the real remote host
             // directly — identical shape to local mode (loopback, unencrypted locally, since SSH
             // already encrypts everything up to that point; no remote candidate to race
-            // against). Unlike local mode, NO auto-password: Clay's own WS password/auth-key is
-            // still asked for over the tunnel, unless the server has its SSH Pipe on (then its
-            // hello offers peer_login and app.js, seeing SSH_MODE, logs in with no credential);
-            // otherwise the normal saved-password/auth-key flow in connectWebSocket() applies
-            // exactly as it would for a direct remote connection.
+            // against). NO auto-password: the proxy reaches the server's SSH Pipe, whose hello
+            // offers peer_login, and app.js, seeing SSH_MODE, logs in with no credential (and
+            // never with a password: the pipe is the only way in over SSH).
             localHost = jsStr("127.0.0.1");
             remoteHost = jsStr("");
             port = sshProxyManager().getLocalPort();

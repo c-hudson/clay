@@ -20,11 +20,12 @@ pub fn runs_clay() -> bool {
     LOCAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `clay --gui[=host[:port]]`: with a host, attach to that Clay; alone, run Clay
-/// here. With `snapshot` set (`--gui-snapshot=<png>`) render one frame offscreen
-/// to that file and exit; with `verify` set (`--gui-verify[=SECONDS]`) run the
-/// client headless and check its buffer (both attach, to this machine when no host).
-pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>, ssh: bool) -> std::io::Result<()> {
+/// `clay --gui[=host[:port]]`: with a host, attach to that Clay; with `local`, to the Clay
+/// running here through its pipe; alone, run Clay here. With `snapshot` set
+/// (`--gui-snapshot=<png>`) render one frame offscreen to that file and exit; with `verify`
+/// set (`--gui-verify[=SECONDS]`) run the client headless and check its buffer (both
+/// attach, to this machine when no host).
+pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>, ssh: bool, local_attach: bool) -> std::io::Result<()> {
     // The window's run: what the graphics drivers print goes to debug.log (quiet.rs). With
     // --ssh only once the tunnel is up, since it may ask for a passphrase on the terminal.
     let interactive = snapshot.is_none() && verify.is_none();
@@ -33,13 +34,14 @@ pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>
     // verify runs are tools, not sessions.
     if interactive {
         let mode = match (&target, ssh) {
+            _ if local_attach => "gui attached to the Clay running here".to_string(),
             (_, true) => format!("gui over ssh to {}", target.as_deref().unwrap_or("?")),
             (Some(host), false) => format!("gui attached to {host}"),
             (None, false) => "gui".to_string(),
         };
         crate::crashlog::session(&mode);
         // Attached, nothing here handles SIGTERM/SIGHUP (a Clay of its own would).
-        if target.is_some() || ssh {
+        if target.is_some() || ssh || local_attach {
             crate::crashlog::record_ending_signals();
         }
     }
@@ -51,13 +53,15 @@ pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>
     #[cfg(target_os = "linux")]
     let gpu = (!ssh).then(|| std::thread::spawn(gpu_plan));
     let runtime = tokio::runtime::Handle::current();
-    let local = target.is_none() && !ssh && snapshot.is_none() && verify.is_none();
+    let local = target.is_none() && !ssh && !local_attach && snapshot.is_none() && verify.is_none();
     // Optional: without it (and without a stored key for this server) the window asks.
     let mut password = std::env::var("CLAY_PASSWORD").ok().filter(|p| !p.is_empty());
     let target = if local {
         let (target, session_password) = start_clay(&runtime);
         password = Some(session_password);
         target
+    } else if local_attach {
+        core::net::Target::local()
     } else if ssh {
         ssh_target(target.as_deref(), &runtime)
     } else {
@@ -79,7 +83,7 @@ pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>
     // Neither variable given: the login this machine saved for the server, if any
     // (src/clientconf.rs, Settings > Server) - the default server's, or any other's.
     let mut username = None;
-    if !local && !ssh && password.is_none() && auth_key.is_none() {
+    if !local && !ssh && !local_attach && password.is_none() && auth_key.is_none() {
         if let Some(login) = crate::clientconf::ClientConf::load().login_for(&target.key()) {
             username = login.username().map(str::to_string);
             password = login.password().map(str::to_string);
@@ -231,11 +235,11 @@ fn disable_font_smoothing() {
     }
 }
 
-/// `--ssh`: the server's loopback through an SSH tunnel (core/tunnel.rs), opened before
-/// any window (no TUI here, so errors and a passphrase prompt use the terminal).
+/// `--ssh`: the server's SSH Pipe over an SSH login (core/tunnel.rs), opened before any
+/// window (no TUI here, so errors and a passphrase prompt use the terminal).
 fn ssh_target(spec: Option<&str>, runtime: &tokio::runtime::Handle) -> core::net::Target {
     let Some(spec) = spec else {
-        eprintln!("Error: --ssh requires --gui=<[user@]host[:clayport[:sshport]]>.");
+        eprintln!("Error: --ssh requires --gui=<[user@]host[:sshport]>.");
         crate::crashlog::exit_process(1, "ssh tunnel failed");
     };
     #[cfg(feature = "ssh-transport")]
@@ -247,7 +251,7 @@ fn ssh_target(spec: Option<&str>, runtime: &tokio::runtime::Handle) -> core::net
                 crate::crashlog::exit_process(1, "ssh tunnel failed");
             }
         };
-        let name = format!("ssh:{}@{}:{}", t.user, t.host, t.clay_port);
+        let name = format!("ssh:{}", t.spec());
         match tokio::task::block_in_place(|| runtime.block_on(core::tunnel::start(t))) {
             Ok(link) => core::net::Target::ssh(link, name),
             Err(e) => {

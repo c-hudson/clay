@@ -669,6 +669,8 @@
         worldEditStatusPanelToggle: document.getElementById('world-edit-status-panel-toggle'),
         worldEditPuebloField: document.getElementById('world-edit-pueblo-field'),
         worldEditPuebloToggle: document.getElementById('world-edit-pueblo-toggle'),
+        worldEditAnsiMusicField: document.getElementById('world-edit-ansi-music-field'),
+        worldEditAnsiMusicToggle: document.getElementById('world-edit-ansi-music-toggle'),
         worldEditHideField: document.getElementById('world-edit-hide-field'),
         worldEditHideToggle: document.getElementById('world-edit-hide-toggle'),
         worldEditHideInputField: document.getElementById('world-edit-hide-input-field'),
@@ -707,7 +709,9 @@
         // Web settings fields (inside combined settings modal)
         webPortSelect: document.getElementById('web-port-select'),
         webSshPipeRow: document.getElementById('web-ssh-pipe-row'),
-        webSshPipeSelect: document.getElementById('web-ssh-pipe-select'),
+        webSshPipeToggle: document.getElementById('web-ssh-pipe-toggle'),
+        webPathRow: document.getElementById('web-path-row'),
+        webServerCard: document.getElementById('web-server-card'),
         webCustomPortField: document.getElementById('web-custom-port-field'),
         webCustomPort: document.getElementById('web-custom-port'),
         webPath: document.getElementById('web-path'),
@@ -736,17 +740,13 @@
         webRemoteAccessBtn: document.getElementById('web-remote-access-btn'),
         // Setup fields (inside combined settings modal)
         setupMoreModeToggle: document.getElementById('setup-more-mode-toggle'),
-        setupAnsiMusicToggle: document.getElementById('setup-ansi-music-toggle'),
         setupZwjToggle: document.getElementById('setup-zwj-toggle'),
         setupClearInputToggle: document.getElementById('setup-clear-input-toggle'),
-        setupScreenReaderToggle: document.getElementById('setup-screen-reader-toggle'),
-        setupAnnounceScreenReaderToggle: document.getElementById('setup-announce-screen-reader-toggle'),
+        setupScreenReaderSelect: document.getElementById('setup-screen-reader-select'),
         setupStatusPanelToggle: document.getElementById('setup-status-panel-toggle'),
-        setupUpdateNewestToggle: document.getElementById('setup-update-newest-toggle'),
         setupTaskbarAlertToggle: document.getElementById('setup-taskbar-alert-toggle'),
         setupTtsSelect: document.getElementById('setup-tts-select'),
         setupTtsSpeakModeSelect: document.getElementById('setup-tts-speak-mode-select'),
-        setupTtsVoiceInput: document.getElementById('setup-tts-voice-input'),
         setupTabsSelect: document.getElementById('setup-tabs-select'),
         setupIconBarSelect: document.getElementById('setup-iconbar-select'),
         setupPictureHostSelect: document.getElementById('setup-picture-host-select'),
@@ -754,7 +754,6 @@
         setupPreferredInterfaceRow: document.getElementById('setup-preferred-interface-row'),
         setupPreferredInterfaceSelect: document.getElementById('setup-preferred-interface-select'),
         setupTextRevealSelect: document.getElementById('setup-text-reveal-select'),
-        setupTlsProxyToggle: document.getElementById('setup-tls-proxy-toggle'),
         setupNewIndicatorSelect: document.getElementById('setup-new-indicator-select'),
         setupKeyboardVisibleToggle: document.getElementById('setup-keyboard-visible-toggle'),
         setupDebugToggle: document.getElementById('setup-debug-toggle'),
@@ -1050,10 +1049,6 @@
         themeBgKept = null;
         themeFgKept = null;
     }
-    // Settings' "/update to newest" (Settings::update_newest), one setting for the
-    // instance: every update command takes the newest release, alpha or stable. null
-    // from a server before it, or one this login may not update: no switch.
-    let updateNewestSetting = null;
     // Web Settings' SSH Pipe (Settings::ssh_pipe, src/sshpipe.rs): an SSH login as the
     // account running the server needs no Clay password. null from a server before it, or
     // one that can't have it (clay_multi, clay_web, the phone's own server): no row.
@@ -1724,20 +1719,20 @@
     let setupWorldSwitchMode = 'Unseen First';
     // Note: show tags removed from setup - controlled by F2 or /tag command
     let setupColorOffset = 0;
-    let setupAnsiMusic = true;
     let setupZwj = false;
     let setupClearInput = false;
     let setupScreenReader = false;
     let setupAnnounceScreenReader = false;
     let setupStatusPanel = true;
-    let setupUpdateNewest = false;
     let setupTaskbarAlert = false;
-    let setupTtsMode = 'Off';
+    // TTS Engine's value (tts::engine: 'off', 'local', 'edge', 'kokoro:<voice>') and the
+    // voice its Custom entry carries.
+    let setupTtsEngine = 'off';
+    let setupTtsVoice = 'af_heart';
     let setupTabsMode = 'none';
     let setupIconBarPlace = 'none';
     let setupPictureHost = 'catbox';
     let setupSeparatorStyle = 'web';
-    let setupTlsProxy = false;
     let setupNewIndicator = 'none';
     let setupKeyboardAlwaysVisible = true;
     let setupArchive = false;
@@ -2006,7 +2001,7 @@
     // sending this page's TTS (App::speak_arrivals), so nothing is read twice.
     let screenReader = false;
     let screenReaderProfiles = null;  // each interface's own; null = a server before the mode
-    let announceScreenReader = false; // "MUDs: Screen Reader": tell MUDs (MTTS); one setting
+    let announceScreenReader = false; // "Broadcast to MUD": tell MUDs (MTTS); one setting
     // Settings' Status Panel, one setting for the instance (each world has its own in Edit
     // World); null = a server from before it (shown, and no switch).
     let statusPanelSetting = null;
@@ -2279,7 +2274,9 @@
 
     // ANSI Music audio context (lazily initialized)
     let audioContext = null;
-    let ansiMusicEnabled = true;  // Will be synced from server settings
+    // Retired settings (2026-12-03: ANSI Music is per world, the TLS proxy always used), sent
+    // back in every save as the server sent them, which an older server still reads.
+    let ansiMusicEnabled = true;
     let zwjEnabled = false;  // Will be synced from server settings
     // Clear Input on Send (TF's %cleardone, Settings::clear_input_on_send): off, as in TF,
     // each line sent stays in the input area above the next (keepSentLine).
@@ -2296,10 +2293,15 @@
     let ttsVoice = 'af_heart';  // The Kokoro voice (src/kokoro.rs); the server's engine uses it, not this page
     let ttsProfilesKept = false;  // the server keeps TTS per interface (sent tts_profiles)
     // This page speaks with the device's own voice (Android's text-to-speech, the browser's
-    // speech): the server's engines and Kokoro's voice never reach it, so its Settings offer
-    // Off and Local only and no Kokoro Voice. The WebView GUI running Clay itself is spoken
+    // speech): the server's engines and Kokoro's voice never reach it, so its TTS Engine
+    // offers Off and Local only. The WebView GUI running Clay itself is spoken
     // by Clay on this machine, and has them all.
     const ttsDeviceVoiceOnly = !window.WEBVIEW_MASTER;
+    // The Screen Reader select's value for this page's own mode and "tell the MUDs"
+    // (interface_settings::ScreenReaderChoice).
+    function screenReaderChoiceName(local, mud) {
+        return local ? (mud ? 'both' : 'local') : (mud ? 'mud' : 'off');
+    }
     function applyTtsSettings(settings) {
         if (settings.tts_profiles) {
             ttsProfilesKept = true;
@@ -2320,12 +2322,78 @@
         const select = document.getElementById('setup-tts-select');
         if (select) {
             Array.from(select.options).forEach(function(o) {
-                if (o.value === 'Kokoro' || o.value === 'Edge') o.remove();
+                if (o.value === 'edge' || o.value.startsWith('kokoro:')) o.remove();
             });
         }
-        const voice = document.getElementById('setup-tts-voice-input');
-        const row = voice && voice.closest('.setting-row');
-        if (row) row.style.display = 'none';
+    }
+    // TTS Engine (user request 2026-12-03): the engine and Kokoro's voice in one select -
+    // Off, Local, Edge, "Kokoro -- af_heart" and the Custom entry, which carries a chosen
+    // voice ("Kokoro -- bm_george") or opens the voice window ("Kokoro -- Custom...").
+    // The port of tts::engine, pinned to it by a test.
+    const TTS_ENGINE_CUSTOM = 'kokoro:custom';
+    const TTS_ENGINE_SEP = ' -- ';
+    const KOKORO_DEFAULT_VOICE = 'af_heart';
+    // kokoro::voice_groups: every voice, by language.
+    const KOKORO_VOICE_GROUPS = [
+        ['American English', ['af_alloy', 'af_aoede', 'af_bella', 'af_heart', 'af_jessica', 'af_kore', 'af_nicole', 'af_nova', 'af_river', 'af_sarah', 'af_sky', 'am_adam', 'am_echo', 'am_eric', 'am_fenrir', 'am_liam', 'am_michael', 'am_onyx', 'am_puck', 'am_santa']],
+        ['British English', ['bf_alice', 'bf_emma', 'bf_isabella', 'bf_lily', 'bm_daniel', 'bm_fable', 'bm_george', 'bm_lewis']],
+        ['Spanish', ['ef_dora', 'em_alex', 'em_santa']],
+        ['French', ['ff_siwis']],
+        ['Hindi', ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi']],
+        ['Italian', ['if_sara', 'im_nicola']],
+        ['Japanese', ['jf_alpha', 'jf_gongitsune', 'jf_nezumi', 'jf_tebukuro', 'jm_kumo']],
+        ['Brazilian Portuguese', ['pf_dora', 'pm_alex', 'pm_santa']],
+        ['Mandarin', ['zf_xiaobei', 'zf_xiaoni', 'zf_xiaoxiao', 'zf_xiaoyi', 'zm_yunjian', 'zm_yunxi', 'zm_yunxia', 'zm_yunyang']]
+    ];
+    function kokoroVoiceKnown(v) {
+        return KOKORO_VOICE_GROUPS.some(g => g[1].includes(v));
+    }
+    function normalizeKokoroVoice(v) {
+        v = String(v || '').trim().toLowerCase();
+        return kokoroVoiceKnown(v) ? v : KOKORO_DEFAULT_VOICE;
+    }
+    function ttsEngineValue(mode, voice) {
+        return mode === 'kokoro' ? 'kokoro:' + normalizeKokoroVoice(voice) : (mode || 'off');
+    }
+    function ttsEngineCustomEntry(voice) {
+        const v = normalizeKokoroVoice(voice);
+        return v === KOKORO_DEFAULT_VOICE
+            ? [TTS_ENGINE_CUSTOM, 'Kokoro' + TTS_ENGINE_SEP + 'Custom...']
+            : ['kokoro:' + v, 'Kokoro' + TTS_ENGINE_SEP + v];
+    }
+    // What a value says: {mode, voice}, voice null for the bare Custom entry.
+    function parseTtsEngine(value) {
+        value = String(value || '').trim();
+        const at = value.indexOf(':');
+        if (at >= 0 && value.slice(0, at).toLowerCase() === 'kokoro') {
+            const voice = value.slice(at + 1).trim().toLowerCase();
+            return { mode: 'kokoro', voice: (value.toLowerCase() === TTS_ENGINE_CUSTOM || !kokoroVoiceKnown(voice)) ? null : voice };
+        }
+        const mode = value.toLowerCase();
+        return { mode: ['local', 'kokoro', 'edge'].includes(mode) ? mode : 'off', voice: null };
+    }
+    function ttsEngineIsCustom(value) {
+        if (value === TTS_ENGINE_CUSTOM) return true;
+        const p = parseTtsEngine(value);
+        return p.mode === 'kokoro' && p.voice !== null && p.voice !== KOKORO_DEFAULT_VOICE;
+    }
+    // Put `value` on the select, the Custom entry carrying `voice` (tts::engine::custom_entry).
+    function showTtsEngineChoice(select, value, voice) {
+        const custom = Array.from(select.options).find(o => ttsEngineIsCustom(o.value));
+        if (custom) {
+            const entry = ttsEngineCustomEntry(voice);
+            const was = custom.value;
+            custom.value = entry[0];
+            if (select._customMenu) {
+                select._customMenu.querySelectorAll('.custom-dropdown-item').forEach(item => {
+                    if (item.dataset.value === was) item.dataset.value = entry[0];
+                });
+            }
+            setSelectOptionText(select, entry[0], entry[1]);
+        }
+        select.value = value;
+        if (select.selectedIndex < 0) select.value = 'off';
+        updateCustomDropdown(select);
     }
     // New Indicator's style (NewIndicator: 'none' | 'character' | 'background'), synced
     // from the server's settings; an older server sends only the bool.
@@ -2391,7 +2459,7 @@
     let mcmpSoundPlayers = {};     // key -> { audio, name }
     let mcmpMusicFadeTimer = null;
 
-    let tlsProxyEnabled = false;  // TLS proxy for connection preservation over hot reload
+    let tlsProxyEnabled = true;
     let tempConvertEnabled = false;  // Temperature conversion (32F -> 32F(0C))
     let mouseEnabled = true;  // Console mouse support
     let debugEnabled = false;  // Debug logging
@@ -3178,6 +3246,7 @@
 
     // Update custom dropdown when select value changes programmatically
     function updateCustomDropdown(select) {
+        if (select && APPLY_ALL_SELECTS && applyAllMarks && APPLY_ALL_SELECTS[select.id]) markSelectOptions(select);
         if (select._customButton) {
             select._customButton.textContent = select.options[select.selectedIndex]?.text || '';
             if (select._customMenu) {
@@ -4586,14 +4655,20 @@
                     authenticateAnonymously();
                     break;
                 }
-                // Through the server's SSH Pipe (src/sshpipe.rs) the login is the request
-                // alone - only where this page's host reaches its server through SSH. A
-                // real server offers it only through its pipe; anything else that offered
-                // it would get a login carrying no credential at all.
-                if (msg.peer_login && reachesServerBySsh()) {
+                // Through a Clay's pipe (src/sshpipe.rs) the login is the request alone, and
+                // the only login there is - only where this page's host reaches its server
+                // through one. A real server offers it only through its pipe; anything else
+                // that offered it would get a login carrying no credential at all.
+                if (reachesServerByPipe()) {
                     deferredAutoLoginPassword = null;
                     deferredAutoLoginUsername = null;
-                    authenticateAnonymously();
+                    if (msg.peer_login) {
+                        authenticateAnonymously();
+                    } else {
+                        recordClientEvent('pipeNoPeerLogin', '');
+                        showAuthModal(true);
+                        elements.authError.textContent = "That Clay doesn't offer the SSH Pipe's login (an older Clay?): connect to its port instead.";
+                    }
                     break;
                 }
                 // Try auth key first (a clay_multi server names the user by the key).
@@ -8261,11 +8336,11 @@
     // clay_web: every visitor is logged in without a password; the server attaches the
     // page to a Clay of its own and connects its one world. Nothing of an earlier visit
     // is resumed: a new Clay has a sequence space of its own (seq_epoch tells the page).
-    // Whether this page's host reaches its server through an SSH client: the WebView GUI's
-    // --ssh (window.CLAY_SSH_TUNNEL), or the Android app's SSH mode (window.SSH_MODE). A
-    // browser never does.
-    function reachesServerBySsh() {
-        return window.CLAY_SSH_TUNNEL === true || window.SSH_MODE === true;
+    // Whether this page's host reaches its server through a Clay's pipe: the WebView GUI
+    // over --ssh or attached to the Clay running here (window.CLAY_PIPE), or the Android
+    // app's SSH mode (window.SSH_MODE). A browser never does.
+    function reachesServerByPipe() {
+        return window.CLAY_PIPE === true || window.SSH_MODE === true;
     }
 
     // A login with no credential: a clay_web visitor's, and one through the SSH Pipe.
@@ -9276,8 +9351,8 @@
     // The server's parse_command() is the single source of truth for command parsing.
     // This function only handles the UI/popup side of commands.
     // /update's flags, in any order: -f/--force and --newest (selfupdate::UpdateWant::parse).
-    // Every update takes the newest stable release unless --newest - or Settings'
-    // "/update to newest" - asks for the newest of any kind.
+    // Every update takes the newest stable release unless --newest asks for the newest of
+    // any kind.
     function parseUpdateWant(args) {
         const want = { force: false, newest: false };
         (args || []).forEach(function(a) {
@@ -9455,9 +9530,7 @@
                 // first, then - once it has answered, and come back if it reloaded - this
                 // program's own binary (the desktop WebView GUI). Each line says which
                 // program it is about; the two never run at the same time.
-                // The server's "/update to newest" counts for this program's half too.
                 const want = parseUpdateWant(args);
-                if (updateNewestSetting === true) want.newest = true;
                 const serverCmd = updateCommand(want);
                 if (fromServer) {
                     // An older server bounced /update back instead of answering it: it
@@ -11423,7 +11496,6 @@
             '  MUD sends text while no Clay window has focus.', '',
             'More Mode: Pauses output when a full screen of text',
             '  arrives. Keeps you from missing important text.', '',
-            'TLS Proxy: Keeps a proxy alive during hot reload', '  so TLS connections survive.', '',
             'New Indicator: How text that arrived while you were', '  in another world is marked. Character: a green ▶',
             '  in front of each line. Background: a green glow', '  behind its first 4 characters, fading to the',
             '  theme\'s background. Custom: the same glow in', '  another colour, picked from ten. None: not',
@@ -11433,11 +11505,6 @@
             '  Always ignored (keyboard hidden) when a hardware',
             '  keyboard is attached.', '',
             'Debug: Enables debug logging to ~/.clay/debug.log.', '',
-            'ANSI Music: Play ANSI music sequences from MUDs.', '',
-            '/update to newest: Off, /update installs the newest',
-            '  stable version (1.8.0, 1.9.0, ...). On, every update',
-            '  takes the newest version of any kind, alphas too',
-            '  (1.8.1, 1.8.2, ...), as /update --newest does.', '',
             'ZWJ Sequence (set in the console\'s /setup): For',
             '  terminals that support combined emoji (ZWJ). If',
             '  unsupported, shows two separate emoji instead of',
@@ -11681,32 +11748,42 @@
         ],
         // This machine's Server page (clientconf::SERVER_PAGE_HELP, pinned by a test).
         server: [
-            'Server - this machine\'s default server',
+            'Remote Server - this machine\'s default server',
             '',
-            'A bare `clay` on this machine (no --console, --gui or',
-            '--web-gui; the desktop launcher too) attaches to this',
-            'Clay instead of running its own, in the Preferred',
-            'Interface (Settings > General). `clay --gui` and',
-            '`clay --console` always run this machine\'s own Clay.',
+            '`clay`, `clay --gui` and `clay --console` with no host',
+            'attach to the Clay already running on this machine',
+            'when its SSH Pipe is on, else to this server, else',
+            'run a Clay of their own (`--standalone` always does).',
             '',
-            'Host: the other Clay\'s address, with its web path',
-            '  after it if it has one (host/path). Blank: no',
+            'Host: the other Clay\'s name or address. Blank: no',
             '  default server.',
-            'Port: its web port (9000 when blank).',
-            'Username: only for a multiuser (clay_multi) server.',
-            'Password / Auth Key: its login. The key is tried',
-            '  first, then the password; without either Clay',
-            '  asks. Any attach to this server uses them, as',
-            '  `--gui=host` and `/server host` do.',
-            '',
-            'Kept on this machine (client.dat), the password and',
-            'key encrypted as world passwords are; never sent to',
-            'the Clay you are attached to.'
+            'Connection Type:',
+            '  Direct: Clay\'s web port, with its password or key.',
+            '    Port: its web port (9000 when blank); a web path',
+            '      goes after the host (host/path).',
+            '    Username: only for a multiuser (clay_multi) server.',
+            '    Password / Clay Auth Key: its login. The key is',
+            '      tried first, then the password; without either',
+            '      Clay asks.',
+            '  SSH: an SSH login to the host (ssh-agent or',
+            '    ~/.ssh keys), then that Clay\'s SSH Pipe: no Clay',
+            '    password. Its SSH Pipe must be on, and the SSH',
+            '    user must be the account that runs it.',
+            '    SSH User: blank is your user name here.',
+            '    SSH Port: blank is 22.'
         ],
         'clay-server': [
-            'Clay Server - Connection Settings', '',
+            'Remote Server - Connection Settings', '',
             'Host: The local IP or hostname of your Clay server',
             '  (e.g. 192.168.1.100).', '',
+            'Connection Type:',
+            '  SSH: an SSH login to the host (SSH User, SSH Port,',
+            '    a pasted private key and/or SSH Password), then',
+            '    its Clay\'s SSH Pipe - no Clay password. Its SSH',
+            '    Pipe must be on (Settings > Web), and the SSH',
+            '    user must be the account that runs it.',
+            '  Direct: the Clay\'s web port, with its password or',
+            '    auth key (below).', '',
             'Remote Host: An optional WAN hostname or external IP',
             '  for connecting when away from your local network',
             '  (e.g. myhost.example.com).', '',
@@ -12485,6 +12562,125 @@
         if (select.selectedIndex < 0) select.value = 'off';
         updateCustomDropdown(select);
     }
+    // Settings' " [All]" (user request 2026-12-03): a setting kept per interface changed
+    // with Ctrl (Cmd on a Mac, where Ctrl+click is a right-click) held - or long-pressed on a
+    // touch screen - is marked, and Save sets this page's value of it for every interface
+    // (UpdateGlobalSettings.apply_all, App::apply_to_all_interfaces); a change made without
+    // takes the mark off. The names are interface_settings's.
+    const ALL_SUFFIX = ' [All]';
+    // `var`: updateCustomDropdown (defined earlier) may run before this line has.
+    var APPLY_ALL_SELECTS = {
+        'setup-tts-select': 'tts', 'setup-tts-speak-mode-select': 'tts',
+        'setup-tabs-select': 'tabs', 'setup-iconbar-select': 'icon_bar',
+        'setup-text-reveal-select': 'text_reveal', 'setup-screen-reader-select': 'screen_reader'
+    };
+    const APPLY_ALL_STEPPERS = {
+        'setup-color-offset': 'color_offset', 'setup-height': 'input_height',
+        'font-weight': 'font', 'font-phone': 'font', 'font-tablet': 'font', 'font-desktop': 'font',
+        'font-lineheight': 'font', 'font-letterspacing': 'font', 'font-wordspacing': 'font'
+    };
+    // The value each stepper shows.
+    const APPLY_ALL_VALUES = {
+        color_offset: ['setup-color-offset-value'], input_height: ['setup-input-height-value'],
+        font: ['font-weight-value', 'font-phone-value', 'font-tablet-value', 'font-desktop-value',
+            'font-lineheight-value', 'font-letterspacing-value', 'font-wordspacing-value', 'font-family-list']
+    };
+    var applyAllMarks = new Set();
+    let applyAllHeld = false;   // Ctrl or Cmd down now (the last key or pointer event said)
+    function applyAllName(el) {
+        if (!el || !el.closest) return null;
+        const sel = el.closest('select');
+        if (sel && APPLY_ALL_SELECTS[sel.id]) return APPLY_ALL_SELECTS[sel.id];
+        const menu = el.closest('.custom-dropdown');
+        const inner = menu && menu.querySelector('select');
+        if (inner && APPLY_ALL_SELECTS[inner.id]) return APPLY_ALL_SELECTS[inner.id];
+        const btn = el.closest('button, .font-family-item, [id]');
+        const id = btn && btn.id ? btn.id.replace(/-(minus|plus)$/, '') : '';
+        if (APPLY_ALL_STEPPERS[id]) return APPLY_ALL_STEPPERS[id];
+        if (el.closest('#font-family-list')) return 'font';
+        return null;
+    }
+    function noteApplyAll(name, held) {
+        if (!name) return;
+        if (held) applyAllMarks.add(name); else applyAllMarks.delete(name);
+        showApplyAllMarks();
+    }
+    // A select's chosen entry carries the mark (none of its others does); a stepper's
+    // value and the font list show it by CSS (style.css `.apply-all`).
+    function markSelectOptions(select) {
+        const on = applyAllMarks.has(APPLY_ALL_SELECTS[select.id]);
+        Array.from(select.options).forEach(function(o) {
+            const bare = o.text.endsWith(ALL_SUFFIX) ? o.text.slice(0, -ALL_SUFFIX.length) : o.text;
+            const want = on && o.value === select.value ? bare + ALL_SUFFIX : bare;
+            if (o.text !== want) setSelectOptionText(select, o.value, want);
+        });
+    }
+    function showApplyAllMarks() {
+        Object.keys(APPLY_ALL_SELECTS).forEach(function(id) {
+            const select = document.getElementById(id);
+            if (select) updateCustomDropdown(select);
+        });
+        Object.keys(APPLY_ALL_VALUES).forEach(function(name) {
+            APPLY_ALL_VALUES[name].forEach(function(id) {
+                const el = document.getElementById(id);
+                if (el) el.classList.toggle('apply-all', applyAllMarks.has(name));
+            });
+        });
+    }
+    function clearApplyAllMarks() {
+        applyAllMarks.clear();
+        showApplyAllMarks();
+    }
+    (function watchApplyAll() {
+        const held = function(e) { applyAllHeld = !!(e.ctrlKey || e.metaKey); };
+        window.addEventListener('keydown', held, true);
+        window.addEventListener('keyup', held, true);
+        window.addEventListener('pointerdown', held, true);
+        window.addEventListener('blur', function() { applyAllHeld = false; });
+        function hook() {
+            const modal = document.getElementById('settings-modal');
+            if (!modal) return;
+            let timer = null, longPressSwallow = false;
+            // Capture: the custom dropdown's change doesn't bubble. A relabel the select's own
+            // handler makes after this goes through updateCustomDropdown, which marks it again.
+            modal.addEventListener('change', function(e) {
+                const name = applyAllName(e.target);
+                if (name) noteApplyAll(name, applyAllHeld);
+            }, true);
+            modal.addEventListener('click', function(e) {
+                if (longPressSwallow) { longPressSwallow = false; e.preventDefault(); e.stopPropagation(); return; }
+                if (e.target.closest && e.target.closest('select, .custom-dropdown')) return;
+                const name = applyAllName(e.target);
+                if (name) noteApplyAll(name, !!(e.ctrlKey || e.metaKey));
+            }, true);
+            // A touch screen has no Ctrl: a long press on a per-interface setting marks
+            // it, or takes the mark off, leaving its value as it is.
+            const cancel = function() { if (timer) { clearTimeout(timer); timer = null; } };
+            modal.addEventListener('touchstart', function(e) {
+                cancel();
+                const row = e.target.closest && e.target.closest('.setting-row, .font-family-list');
+                const control = row && (row.querySelector('select[id], button[id]') || row);
+                const name = applyAllName(control) || applyAllName(e.target);
+                if (!name) return;
+                timer = setTimeout(function() {
+                    timer = null;
+                    longPressSwallow = true;
+                    setTimeout(function() { longPressSwallow = false; }, 700);
+                    noteApplyAll(name, !applyAllMarks.has(name));
+                    if (navigator.vibrate) { try { navigator.vibrate(20); } catch (_) {} }
+                }, 600);
+            }, { passive: true });
+            modal.addEventListener('touchmove', cancel, { passive: true });
+            modal.addEventListener('touchend', cancel, { passive: true });
+            modal.addEventListener('touchcancel', cancel, { passive: true });
+            modal.addEventListener('contextmenu', function(e) {
+                if (longPressSwallow) e.preventDefault();
+            });
+        }
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hook);
+        else hook();
+    })();
+
     // Relabel one option of a select, and its custom dropdown's item (initCustomDropdowns
     // copies each option's text once).
     function setSelectOptionText(select, value, text) {
@@ -14900,8 +15096,10 @@
 
     // Play ANSI music notes using Web Audio API
     // Uses square wave oscillator for authentic PC speaker sound
+    // The server sends music only for a world with ANSI Music on (Edit World; an older
+    // server, only with its global switch on): play what arrives.
     function playAnsiMusic(notes) {
-        if (!ansiMusicEnabled || !notes || notes.length === 0) return;
+        if (!notes || notes.length === 0) return;
 
         // Lazily initialize AudioContext (requires user interaction in some browsers)
         if (!audioContext) {
@@ -15687,8 +15885,6 @@
     function receiveStatusPanel(settings) {
         statusPanelSetting = (settings.status_panel === undefined || settings.status_panel === null) ? null : !!settings.status_panel;
         updateStatsPanel();
-        // Settings' "/update to newest", from the same message (null: no switch).
-        updateNewestSetting = (settings.update_newest === undefined || settings.update_newest === null) ? null : !!settings.update_newest;
         // Web Settings' SSH Pipe (null: no row).
         sshPipeSetting = (settings.ssh_pipe === undefined || settings.ssh_pipe === null) ? null : !!settings.ssh_pipe;
     }
@@ -16508,6 +16704,28 @@
         }
     }
 
+    // The page's title in every interface (popup::definitions::server::TITLE).
+    const REMOTE_SERVER_TITLE = 'Remote Server';
+
+    // The Remote Server tab's Connection Type (user request 2026-12-03): each type's own
+    // rows shown, the other's hidden (their values kept) - Direct the web port and its
+    // login, SSH an SSH login to the server's SSH Pipe.
+    function setClayServerConnectionRows(type) {
+        var ssh = type === 'ssh';
+        document.querySelectorAll('#settings-clay-server .cs-direct-only').forEach(function(el) {
+            el.style.display = ssh ? 'none' : '';
+        });
+        document.querySelectorAll('#settings-clay-server .cs-ssh-only').forEach(function(el) {
+            el.style.display = ssh ? '' : 'none';
+        });
+        if (ssh) {
+            var err = document.getElementById('cs-auth-key-error');
+            if (err) err.style.display = 'none';
+        } else if (!window.Android) {
+            showDesktopServerSaved();
+        }
+    }
+
     // The Clay Server tab's remote-only groups: hidden while the app runs Clay itself.
     // They are two groups (one per card) so "Run on This Phone" leaves no empty card.
     function setClayServerRemoteFields(local) {
@@ -16531,7 +16749,7 @@
         if (clayServerTabBtn) {
             clayServerTabBtn.style.display = (isAndroid || CLIENT_CONF) ? '' : 'none';
             const label = clayServerTabBtn.querySelector('.side-tile-label');
-            if (!isAndroid && CLIENT_CONF && label) label.textContent = 'Server';
+            if (label) label.textContent = REMOTE_SERVER_TITLE;
         }
         if (elements.settingsClayServerSection) {
             elements.settingsClayServerSection.classList.toggle('cs-desktop', !isAndroid && !!CLIENT_CONF);
@@ -16716,12 +16934,10 @@
                 setClayServerRemoteFields(runMode === 'local');
             }
             fillClayServerLan();
-            var sshEnabledEl = document.getElementById('cs-ssh-enabled');
-            var sshFields = document.getElementById('cs-ssh-fields');
-            if (sshEnabledEl && typeof window.Android.getSshEnabled === 'function') {
-                var sshEnabled = !!window.Android.getSshEnabled();
-                sshEnabledEl.value = sshEnabled ? 'yes' : 'no';
-                if (sshFields) sshFields.style.display = sshEnabled ? '' : 'none';
+            var typeEl = document.getElementById('cs-connection-type');
+            if (typeEl && typeof window.Android.getSshEnabled === 'function') {
+                typeEl.value = window.Android.getSshEnabled() ? 'ssh' : 'direct';
+                setClayServerConnectionRows(typeEl.value);
             }
             var sshUserEl = document.getElementById('cs-ssh-user');
             if (sshUserEl) sshUserEl.value = (typeof window.Android.getSshUser === 'function') ? window.Android.getSshUser() : '';
@@ -17867,7 +18083,7 @@
             elements.settingsClayServerSection.classList.toggle('active', tab === 'clay-server');
         }
         var desktopServer = !window.Android && !!CLIENT_CONF;
-        var titles = { general: 'General', web: 'Web', font: 'Font', 'clay-server': desktopServer ? 'Server' : 'Clay Server' };
+        var titles = { general: 'General', web: 'Web', font: 'Font', 'clay-server': REMOTE_SERVER_TITLE };
         elements.settingsTitle.textContent = titles[tab] || tab;
         // Rename Save button when on clay-server tab (will reconnect) - the app's; the
         // WebView GUI's Server page only saves (a bare `clay` uses it next time).
@@ -17912,10 +18128,13 @@
             var sv = CLIENT_CONF.server || {};
             var set = function(id, v) { var el = document.getElementById(id); if (el) el.value = v || ''; };
             set('cs-host', sv.host);
+            set('cs-connection-type', sv.connection === 'ssh' ? 'ssh' : 'direct');
             set('cs-port', sv.port || '9000');
             set('cs-username', sv.username);
             set('cs-password', '');
             set('cs-auth-key', '');
+            set('cs-ssh-user', sv.sshUser);
+            set('cs-ssh-port', sv.sshPort || '22');
             desktopServerLoaded = true;
             desktopServerForget = false;
             var err = document.getElementById('cs-auth-key-error');
@@ -17923,6 +18142,7 @@
         }
         showDesktopServerSaved();
         setClayServerRemoteFields(false);
+        setClayServerConnectionRows(((document.getElementById('cs-connection-type') || {}).value) || 'direct');
     }
 
     // What the two secret fields and the Forget row say about what is saved.
@@ -17937,13 +18157,19 @@
         hint('cs-password', hasPassword);
         hint('cs-auth-key', hasKey);
         var row = document.getElementById('cs-forget-row');
-        if (row) row.style.display = (hasPassword || hasKey) ? '' : 'none';
+        var direct = ((document.getElementById('cs-connection-type') || {}).value || 'direct') !== 'ssh';
+        if (row) row.style.display = (direct && (hasPassword || hasKey)) ? '' : 'none';
     }
 
-    // The Server page's port, as the native one takes it (clientconf::ServerPage::address):
-    // blank, or 1-65535. Why not, or null.
-    function desktopServerProblem(host, port) {
+    // The Remote Server page as the native one takes it (clientconf::ServerPage::address
+    // and ::ssh_target): a port blank or 1-65535, an SSH host a host alone. Why not, or null.
+    function desktopServerProblem(server) {
+        var host = server.host;
+        var port = server.connection === 'ssh' ? server.sshPort : server.port;
         if (/\s/.test(host)) return 'A host has no spaces.';
+        if (server.connection === 'ssh' && host !== '' && /[\/:]/.test(host)) {
+            return 'An SSH host is a name or an address alone: its port goes in SSH Port.';
+        }
         if (port !== '' && !(/^\d+$/.test(port) && Number(port) >= 1 && Number(port) <= 65535)) {
             return "'" + port + "' is not a port (1-65535).";
         }
@@ -17966,13 +18192,16 @@
             var typedKey = val('cs-auth-key').trim();
             server = {
                 host: val('cs-host').trim(),
+                connection: val('cs-connection-type') === 'ssh' ? 'ssh' : 'direct',
                 port: val('cs-port').trim(),
                 username: val('cs-username').trim(),
                 password: typedPassword === '' ? null : typedPassword,
                 authKey: typedKey === '' ? null : typedKey,
+                sshUser: val('cs-ssh-user').trim(),
+                sshPort: val('cs-ssh-port').trim(),
                 forget: desktopServerForget
             };
-            var problem = desktopServerProblem(server.host, server.port);
+            var problem = desktopServerProblem(server);
             if (problem) {
                 switchSettingsTab('clay-server');
                 var err = document.getElementById('cs-auth-key-error');
@@ -17988,7 +18217,8 @@
             var same = (was.host || '') === server.host && String(was.port || '') === server.port;
             var kept = same && !server.forget;
             CLIENT_CONF.server = {
-                host: server.host, port: server.port, username: server.username,
+                host: server.host, connection: server.connection, port: server.port, username: server.username,
+                sshUser: server.sshUser, sshPort: server.sshPort || '22',
                 hasPassword: server.password !== null || (kept && !!was.hasPassword),
                 hasAuthKey: server.authKey !== null || (kept && !!was.hasAuthKey)
             };
@@ -18004,6 +18234,11 @@
     function openEditorPage(page) {
         var url;
         var pagePath = basePath() + (page ? '/' + page : '/');
+        // Through a pipe there is no web port to load the page from.
+        if (window.CLAY_PIPE === true && !window.SERVER_URL) {
+            appendClientLine('The editor pages need the web port: attach to it Direct to use them.');
+            return;
+        }
         if (window.SERVER_URL) {
             url = window.SERVER_URL + pagePath;
         } else {
@@ -18026,29 +18261,29 @@
         // the Settings window itself shows the popup in place.
         if (openInPopupWindow('settings', tab || 'general')) return;
         settingsPopupOpen = true;
+        // No " [All]" carried over from an earlier opening.
+        clearApplyAllMarks();
         // The Server page is filled again when its tab is opened (populateDesktopServerTab).
         desktopServerLoaded = false;
         desktopServerForget = false;
         // Load general edit state
         setupMoreMode = moreModeEnabled;
         setupWorldSwitchMode = worldSwitchMode;
-        setupAnsiMusic = ansiMusicEnabled;
         setupZwj = zwjEnabled;
         setupClearInput = clearInputOnSend;
         setupScreenReader = screenReader;
         setupAnnounceScreenReader = announceScreenReader;
         setupStatusPanel = statusPanelSetting !== false;
-        setupUpdateNewest = updateNewestSetting === true;
         setupTaskbarAlert = taskbarAlert;
-        setupTtsMode = ttsMode === 'off' ? 'Off' : ttsMode === 'local' ? 'Local' : ttsMode === 'kokoro' ? 'Kokoro' : ttsMode === 'edge' ? 'Edge' : 'Off';
+        setupTtsVoice = normalizeKokoroVoice(ttsVoice);
+        setupTtsEngine = ttsEngineValue(ttsMode, ttsVoice);
         // Where only Local is offered, any engine reads as Local (the device's voice spoke).
-        if (ttsDeviceVoiceOnly && setupTtsMode !== 'Off') setupTtsMode = 'Local';
+        if (ttsDeviceVoiceOnly && setupTtsEngine !== 'off') setupTtsEngine = 'local';
         setupTabsMode = tabsMode;
         setupIconBarPlace = iconBarPlace;
         setupPictureHost = pictureHost || 'catbox';
         setupSeparatorStyle = separatorStyle || 'web';
         setupTextReveal = textReveal || 'off';
-        setupTlsProxy = tlsProxyEnabled;
         setupNewIndicator = newIndicator;
         setupKeyboardAlwaysVisible = keyboardAlwaysVisible;
         setupDebug = debugEnabled;
@@ -18140,27 +18375,17 @@
             elements.setupMoreModeToggle.classList.remove('active');
         }
         // Note: show tags removed from setup - controlled by F2 or /tag command
-        if (setupAnsiMusic) {
-            elements.setupAnsiMusicToggle.classList.add('active');
-        } else {
-            elements.setupAnsiMusicToggle.classList.remove('active');
-        }
         if (setupZwj) {
             elements.setupZwjToggle.classList.add('active');
         } else {
             elements.setupZwjToggle.classList.remove('active');
         }
-        if (elements.setupScreenReaderToggle) {
-            elements.setupScreenReaderToggle.classList.toggle('active', setupScreenReader);
-        }
-        if (elements.setupAnnounceScreenReaderToggle) {
-            elements.setupAnnounceScreenReaderToggle.classList.toggle('active', setupAnnounceScreenReader);
+        if (elements.setupScreenReaderSelect) {
+            elements.setupScreenReaderSelect.value = screenReaderChoiceName(setupScreenReader, setupAnnounceScreenReader);
+            updateCustomDropdown(elements.setupScreenReaderSelect);
         }
         if (elements.setupStatusPanelToggle) {
             elements.setupStatusPanelToggle.classList.toggle('active', setupStatusPanel);
-        }
-        if (elements.setupUpdateNewestToggle) {
-            elements.setupUpdateNewestToggle.classList.toggle('active', setupUpdateNewest);
         }
         if (elements.setupClearInputToggle) {
             elements.setupClearInputToggle.classList.toggle('active', setupClearInput);
@@ -18168,14 +18393,10 @@
         if (elements.setupTaskbarAlertToggle) {
             elements.setupTaskbarAlertToggle.classList.toggle('active', setupTaskbarAlert);
         }
-        elements.setupTtsSelect.value = setupTtsMode;
-        updateCustomDropdown(elements.setupTtsSelect);
+        showTtsEngineChoice(elements.setupTtsSelect, setupTtsEngine, setupTtsVoice);
         if (elements.setupTtsSpeakModeSelect) {
             elements.setupTtsSpeakModeSelect.value = ttsSpeakMode;
             updateCustomDropdown(elements.setupTtsSpeakModeSelect);
-        }
-        if (elements.setupTtsVoiceInput) {
-            elements.setupTtsVoiceInput.value = ttsVoice;
         }
         if (elements.setupTabsSelect) {
             // A server before the per-interface split keeps only none/top/bottom.
@@ -18217,11 +18438,6 @@
         }
         if (elements.setupTextRevealSelect) {
             showTextRevealChoice(elements.setupTextRevealSelect, setupTextReveal);
-        }
-        if (setupTlsProxy) {
-            elements.setupTlsProxyToggle.classList.add('active');
-        } else {
-            elements.setupTlsProxyToggle.classList.remove('active');
         }
         if (elements.setupNewIndicatorSelect) {
             showNewIndicatorChoice(elements.setupNewIndicatorSelect, setupNewIndicator);
@@ -18288,14 +18504,12 @@
             ['setup-zwj-toggle', false],
             ['setup-keyboard-visible-toggle', touch],
             ['setup-clear-input-toggle', deviceMode !== 'phone'],
-            // A server from before Screen Reader mode keeps neither.
-            ['setup-screen-reader-toggle', screenReaderProfiles !== null],
-            ['setup-announce-screen-reader-toggle', screenReaderProfiles !== null],
+            // A server from before Screen Reader mode keeps neither half.
+            ['setup-screen-reader-select', screenReaderProfiles !== null],
             // A server from before Status Panel keeps none.
             ['setup-status-panel-toggle', statusPanelSetting !== null],
             // "/update to newest": none from a server before it, or one this login may
             // not update.
-            ['setup-update-newest-toggle', updateNewestSetting !== null],
             ['setup-taskbar-alert-toggle', !!window.WEBVIEW_MODE],
             ['font-phone-minus', !window.WEBVIEW_MODE],
             ['font-tablet-minus', !window.WEBVIEW_MODE],
@@ -18382,7 +18596,7 @@
             // Settings' Status Panel; null = unchanged (a server from before it).
             status_panel: statusPanelSetting,
             // Settings' "/update to newest"; null = unchanged (no switch shown here).
-            update_newest: updateNewestSetting,
+            update_newest: null,
             // Web Settings' SSH Pipe; null = unchanged (no row shown here).
             ssh_pipe: sshPipeSetting,
             // The shared Icon Bar goes back as the server sent it (or as an older server's
@@ -18407,6 +18621,24 @@
             log_input_enabled: logInputEnabled,
             keyboard_always_visible: keyboardAlwaysVisible
         };
+    }
+
+    // Settings' " [All]" marks on a Save: the names, and what the server needs to spread this
+    // page's own - its height for every device class (and the console), its fonts as its
+    // profile, its own Screen Reader choice.
+    function addApplyAll(msg) {
+        if (applyAllMarks.size === 0) return;
+        msg.apply_all = Array.from(applyAllMarks);
+        if (applyAllMarks.has('input_height') && serverInputHeights && serverInputHeights.split) {
+            const h = msg[inputHeightKey()];
+            msg.input_height = msg.input_height_phone = msg.input_height_tablet = msg.input_height_desktop = h;
+        }
+        if (applyAllMarks.has('font') && fontProfiles !== null && !msg.font_profile) {
+            msg.font_profile = { key: fontProfileKey, profile: fontsInUse() };
+        }
+        if (applyAllMarks.has('screen_reader') && screenReaderProfiles && !msg.screen_reader_profile) {
+            msg.screen_reader_profile = { key: fontProfileKey, value: setupScreenReader ? 'on' : 'off' };
+        }
     }
 
     // Send a full UpdateGlobalSettings snapshot to the server, but only once this
@@ -18479,7 +18711,7 @@
             var connectionMode = ((document.getElementById('cs-connection-mode') || {}).value || 'auto').trim();
             if (typeof window.Android.saveConnectionMode === 'function') window.Android.saveConnectionMode(connectionMode);
 
-            var sshEnabled = ((document.getElementById('cs-ssh-enabled') || {}).value === 'yes');
+            var sshEnabled = ((document.getElementById('cs-connection-type') || {}).value === 'ssh');
             if (typeof window.Android.saveSshEnabled === 'function') window.Android.saveSshEnabled(sshEnabled);
             var sshUser = ((document.getElementById('cs-ssh-user') || {}).value || '').trim();
             if (typeof window.Android.saveSshUser === 'function') window.Android.saveSshUser(sshUser);
@@ -18531,7 +18763,6 @@
 
         moreModeEnabled = setupMoreMode;
         worldSwitchMode = setupWorldSwitchMode;
-        ansiMusicEnabled = setupAnsiMusic;
         zwjEnabled = setupZwj;
         clearInputOnSend = setupClearInput;
         // This page's own Screen Reader mode (once it has one, or changes it: merely saving
@@ -18547,13 +18778,12 @@
             statusPanelSetting = setupStatusPanel;
             updateStatsPanel();
         }
-        if (updateNewestSetting !== null) updateNewestSetting = setupUpdateNewest;
         taskbarAlert = setupTaskbarAlert;
-        ttsMode = setupTtsMode.toLowerCase();
-        if (elements.setupTtsVoiceInput) {
-            var typedVoice = elements.setupTtsVoiceInput.value.trim().toLowerCase();
-            if (typedVoice) ttsVoice = typedVoice;  // the server keeps only a name it knows
-        }
+        // TTS Engine: the mode, and the chosen entry's voice or the one the Custom entry
+        // carries (so a chosen voice outlives a switch to another engine).
+        const engine = parseTtsEngine(setupTtsEngine);
+        ttsMode = engine.mode;
+        ttsVoice = engine.voice || setupTtsVoice;
         // This page's own tab location (once it has one, or picks something other than the
         // shared value; merely saving Settings doesn't make one), or the shared one for a
         // server before the split.
@@ -18574,7 +18804,6 @@
         if (pictureHost) pictureHost = setupPictureHost;
         if (separatorStyle) separatorStyle = setupSeparatorStyle;
         textReveal = setupTextReveal;
-        tlsProxyEnabled = setupTlsProxy;
         newIndicator = setupNewIndicator;
         applyNewGlow();
         keyboardAlwaysVisible = setupKeyboardAlwaysVisible;
@@ -18630,6 +18859,7 @@
         if (settingsSynced) {
             const msg = buildUpdateGlobalSettings();
             Object.assign(msg, inputHeightFields(setupInputHeightValue));
+            addApplyAll(msg);
             send(msg);
         } else {
             console.warn('Clay: suppressed UpdateGlobalSettings push before initial settings sync');
@@ -18644,8 +18874,13 @@
         elements.webCustomPortField.style.display = editPortMode === 'custom' ? 'flex' : 'none';
         if (elements.webSshPipeRow) {
             elements.webSshPipeRow.style.display = sshPipeSetting === null ? 'none' : 'flex';
-            elements.webSshPipeSelect.value = editSshPipe ? 'on' : 'off';
+            elements.webSshPipeToggle.classList.toggle('active', editSshPipe);
         }
+        // With Port Disabled only Port, SSH Pipe and Remote Lines show (user request
+        // 2026-12-03): the rest is the web server's. A clay_multi user's tab is its own.
+        const webServerOn = multiuserMode || editPortMode !== 'disabled';
+        if (elements.webServerCard) elements.webServerCard.style.display = webServerOn ? '' : 'none';
+        if (elements.webPathRow && !multiuserMode) elements.webPathRow.style.display = webServerOn ? '' : 'none';
         elements.webCustomPort.value = httpPort;
 
         if (elements.webPath) elements.webPath.value = webPath;
@@ -19593,6 +19828,10 @@
         const puebloKnown = typeof world.settings?.pueblo_enabled === 'boolean';
         elements.worldEditPuebloToggle.classList.toggle('active', world.settings?.pueblo_enabled === true);
         elements.worldEditPuebloField.style.display = puebloKnown ? '' : 'none';
+        // ANSI Music, per world since 2026-12-03: no switch for an older server, off by default.
+        const ansiMusicKnown = typeof world.settings?.ansi_music === 'boolean';
+        elements.worldEditAnsiMusicToggle.classList.toggle('active', world.settings?.ansi_music === true);
+        elements.worldEditAnsiMusicField.style.display = ansiMusicKnown ? '' : 'none';
         elements.worldEditKeepAliveCmd.value = world.settings?.keep_alive_cmd || '';
         elements.worldEditKeepAliveGagEnabled.checked = !!world.settings?.keep_alive_gag_enabled;
         elements.worldEditKeepAliveGag.value = world.settings?.keep_alive_gag || '';
@@ -19705,7 +19944,7 @@
         'worldEditKeepAliveField', 'worldEditEncodingField', 'worldEditGmcpField',
         'worldEditMspEnabledField',
         'worldEditMcpEnabledField', 'worldEditMccp2EnabledField', 'worldEditStatusPanelField',
-        'worldEditPuebloField',
+        'worldEditPuebloField', 'worldEditAnsiMusicField',
         'worldEditLoginCommandField', 'worldEditFirstCommandField'
     ];
     const WORLD_EDIT_SLACK_FIELD_IDS = [
@@ -19843,6 +20082,7 @@
             // null = unchanged: the server has no such switch (the row was hidden).
             status_panel: elements.worldEditStatusPanelField.style.display === 'none' ? null : elements.worldEditStatusPanelToggle.classList.contains('active'),
             pueblo_enabled: elements.worldEditPuebloField.style.display === 'none' ? null : elements.worldEditPuebloToggle.classList.contains('active'),
+            ansi_music: elements.worldEditAnsiMusicField.style.display === 'none' ? null : elements.worldEditAnsiMusicToggle.classList.contains('active'),
             hidden: worldEditHideKnown ? elements.worldEditHideToggle.classList.contains('active') : null,
             hide_input: worldEditHideInputKnown ? elements.worldEditHideInputToggle.classList.contains('active') : null,
             world_type: worldType,
@@ -19906,6 +20146,9 @@
         }
         if (elements.worldEditPuebloField.style.display !== 'none') {
             world.settings.pueblo_enabled = elements.worldEditPuebloToggle.classList.contains('active');
+        }
+        if (elements.worldEditAnsiMusicField.style.display !== 'none') {
+            world.settings.ansi_music = elements.worldEditAnsiMusicToggle.classList.contains('active');
         }
         world.settings.world_type = worldType;
         world.settings.prompt_wait_ms = promptWaitMs;
@@ -23752,6 +23995,9 @@
         elements.worldEditPuebloToggle.onclick = function() {
             this.classList.toggle('active');
         };
+        elements.worldEditAnsiMusicToggle.onclick = function() {
+            this.classList.toggle('active');
+        };
         elements.worldEditHideToggle.onclick = function() {
             this.classList.toggle('active');
         };
@@ -23814,35 +24060,20 @@
             updateSetupPopupUI();
         };
         // Note: show tags removed from setup - controlled by F2 or /tag command
-        elements.setupAnsiMusicToggle.onclick = function() {
-            setupAnsiMusic = !setupAnsiMusic;
-            updateSetupPopupUI();
-        };
         elements.setupZwjToggle.onclick = function() {
             setupZwj = !setupZwj;
             updateSetupPopupUI();
         };
-        if (elements.setupScreenReaderToggle) {
-            elements.setupScreenReaderToggle.onclick = function() {
-                setupScreenReader = !setupScreenReader;
-                updateSetupPopupUI();
-            };
-        }
-        if (elements.setupAnnounceScreenReaderToggle) {
-            elements.setupAnnounceScreenReaderToggle.onclick = function() {
-                setupAnnounceScreenReader = !setupAnnounceScreenReader;
-                updateSetupPopupUI();
+        if (elements.setupScreenReaderSelect) {
+            // One select for this page's own mode and "tell the MUDs" (ScreenReaderChoice).
+            elements.setupScreenReaderSelect.onchange = function() {
+                setupScreenReader = this.value === 'local' || this.value === 'both';
+                setupAnnounceScreenReader = this.value === 'mud' || this.value === 'both';
             };
         }
         if (elements.setupStatusPanelToggle) {
             elements.setupStatusPanelToggle.onclick = function() {
                 setupStatusPanel = !setupStatusPanel;
-                updateSetupPopupUI();
-            };
-        }
-        if (elements.setupUpdateNewestToggle) {
-            elements.setupUpdateNewestToggle.onclick = function() {
-                setupUpdateNewest = !setupUpdateNewest;
                 updateSetupPopupUI();
             };
         }
@@ -23858,8 +24089,31 @@
                 updateSetupPopupUI();
             };
         }
+        // TTS Engine: picking the Custom entry opens the voice window (a key stepping
+        // through the list doesn't), and so does Enter on it.
+        let ttsStepKey = false;
+        elements.setupTtsSelect.onkeydown = function(e) {
+            ttsStepKey = REVEAL_STEP_KEYS.has(e.key) || (e.key.length === 1 && e.key !== ' ');
+            if (e.key === 'Enter') {
+                const select = this;
+                setTimeout(function() {
+                    if (ttsEngineIsCustom(select.value) && !ttsVoiceDialogOpen) showTtsVoiceDialog(select, setupTtsEngine);
+                }, 0);
+            }
+        };
+        elements.setupTtsSelect.onkeyup = function() {
+            setTimeout(function() { ttsStepKey = false; }, 0);
+        };
         elements.setupTtsSelect.onchange = function() {
-            setupTtsMode = this.value;
+            const stepped = ttsStepKey;
+            ttsStepKey = false;
+            if (!ttsEngineIsCustom(this.value) || stepped) {
+                setupTtsEngine = this.value;
+                const v = parseTtsEngine(this.value).voice;
+                if (v) setupTtsVoice = v;
+            } else {
+                showTtsVoiceDialog(this, setupTtsEngine);
+            }
         };
         if (elements.setupTtsSpeakModeSelect) {
             elements.setupTtsSpeakModeSelect.onchange = function() {
@@ -23913,10 +24167,6 @@
                 else if (revealSpeedEntry(this._revealNumbered) === entry) setupTextReveal = this._revealNumbered;
             };
         }
-        elements.setupTlsProxyToggle.onclick = function() {
-            setupTlsProxy = !setupTlsProxy;
-            updateSetupPopupUI();
-        };
         if (elements.setupNewIndicatorSelect) {
             // The Custom entry opens the scheme picker when picked, or on Enter after a key
             // stepped onto it (a closed select fires change at every arrow step; the same
@@ -24110,12 +24360,11 @@
             };
         }
 
-        // Clay Server tab (Android only): toggle SSH fields live when the SSH option changes.
-        var csSshEnabledEl = document.getElementById('cs-ssh-enabled');
-        if (csSshEnabledEl) {
-            csSshEnabledEl.onchange = function() {
-                var sshFields = document.getElementById('cs-ssh-fields');
-                if (sshFields) sshFields.style.display = (this.value === 'yes') ? '' : 'none';
+        // Remote Server tab: each Connection Type's rows, live as it changes.
+        var csConnectionTypeEl = document.getElementById('cs-connection-type');
+        if (csConnectionTypeEl) {
+            csConnectionTypeEl.onchange = function() {
+                setClayServerConnectionRows(this.value);
             };
         }
 
@@ -24145,9 +24394,10 @@
             editPortMode = this.value;
             updateWebPopupUI();
         };
-        if (elements.webSshPipeSelect) {
-            elements.webSshPipeSelect.onchange = function() {
-                editSshPipe = this.value === 'on';
+        if (elements.webSshPipeToggle) {
+            elements.webSshPipeToggle.onclick = function() {
+                editSshPipe = !editSshPipe;
+                this.classList.toggle('active', editSshPipe);
             };
         }
         elements.webCustomCertSelect.onchange = function() {
@@ -25048,6 +25298,84 @@
     // native GUI's GlowScheme dialog): each scheme drawn as NEW_GLOW_WORD over its four cells, fading to
     // this theme's background. A click or Enter picks one and puts it on the select; Esc or
     // Cancel puts back `previous`.
+    // TTS Engine's voice window (tts_voice.rs's port): every Kokoro voice by language, on the
+    // one the Custom entry carries. OK puts the voice on the select, Cancel puts `previous`
+    // (the select's value before) back.
+    let ttsVoiceDialogOpen = false;
+    function showTtsVoiceDialog(select, previous) {
+        let dlg = document.getElementById('tts-voice-dialog');
+        if (!dlg) {
+            dlg = document.createElement('div');
+            dlg.id = 'tts-voice-dialog';
+            dlg.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:3000;display:flex;align-items:center;justify-content:center;';
+            document.body.appendChild(dlg);
+        }
+        const voices = [];
+        let rows = '';
+        KOKORO_VOICE_GROUPS.forEach(function(g) {
+            rows += `<div style="padding:6px 12px 2px;font-size:0.8em;opacity:0.7;">${escapeHtml(g[0])}</div>`;
+            g[1].forEach(function(v) {
+                rows += `<div class="tts-voice-row" data-index="${voices.length}" style="padding:4px 12px 4px 20px;border-radius:4px;cursor:pointer;font-family:var(--mono, monospace);">${escapeHtml(v)}</div>`;
+                voices.push(v);
+            });
+        });
+        let selected = Math.max(0, voices.indexOf(setupTtsVoice));
+        dlg.innerHTML = sanitizeHtml(`
+            <div class="modal-content js-dialog" style="max-width:360px;width:90%;" tabindex="-1" id="tts-voice-box">
+                <div class="js-dialog-title">Kokoro Voice</div>
+                <div id="tts-voice-rows" style="display:flex;flex-direction:column;gap:1px;margin-bottom:12px;max-height:60vh;overflow-y:auto;">${rows}</div>
+                <div style="display:flex;gap:10px;justify-content:flex-end;">
+                    <button id="tts-voice-cancel" class="btn">Cancel</button>
+                    <button id="tts-voice-ok" class="btn btn-primary">OK</button>
+                </div>
+            </div>
+        `);
+        dlg.style.display = 'flex';
+        ttsVoiceDialogOpen = true;
+        const box = document.getElementById('tts-voice-box');
+        const rowEls = Array.from(dlg.querySelectorAll('.tts-voice-row'));
+        function mark(scroll) {
+            rowEls.forEach((r, i) => {
+                r.style.background = i === selected ? 'var(--theme-accent, #5ab0d8)' : '';
+                r.style.color = i === selected ? 'var(--theme-bg, #000)' : '';
+            });
+            if (scroll && rowEls[selected]) rowEls[selected].scrollIntoView({ block: 'nearest' });
+        }
+        function close() {
+            ttsVoiceDialogOpen = false;
+            dlg.style.display = 'none';
+            if (select.offsetParent !== null) select.focus();
+        }
+        function choose(i) {
+            setupTtsVoice = voices[i];
+            setupTtsEngine = ttsEngineValue('kokoro', voices[i]);
+            showTtsEngineChoice(select, setupTtsEngine, setupTtsVoice);
+            close();
+        }
+        function cancel() {
+            setupTtsEngine = previous;
+            showTtsEngineChoice(select, previous, setupTtsVoice);
+            close();
+        }
+        rowEls.forEach((r, i) => {
+            r.onclick = function() { choose(i); };
+            r.onmouseenter = function() { selected = i; mark(false); };
+        });
+        document.getElementById('tts-voice-cancel').onclick = cancel;
+        document.getElementById('tts-voice-ok').onclick = function() { choose(selected); };
+        box.onkeydown = function(e) {
+            if (e.key === 'ArrowDown') { selected = (selected + 1) % rowEls.length; mark(true); }
+            else if (e.key === 'ArrowUp') { selected = (selected + rowEls.length - 1) % rowEls.length; mark(true); }
+            else if (e.key === 'Enter') choose(selected);
+            else if (e.key === 'Escape') cancel();
+            else return;
+            e.preventDefault();
+            e.stopPropagation();
+        };
+        mark(true);
+        box.focus();
+    }
+
     function showGlowSchemeDialog(select, previous) {
         let dlg = document.getElementById('glow-scheme-dialog');
         if (!dlg) {

@@ -242,9 +242,10 @@ fn a_refused_password_asks_again_and_the_login_screen_is_not_reconnected_under_t
     assert!(e.iter().any(|e| matches!(e, Effect::Connect)));
 }
 
-/// Through the server's SSH Pipe (src/sshpipe.rs) the login is the request alone - no
-/// password even when one is kept, no key - and it is honoured only on a channel opened
-/// as the pipe: the same hello over the Clay port gets the password, as always.
+/// Through a Clay's pipe (src/sshpipe.rs: over SSH, or the one running here) the login is
+/// the request alone - no password even when one is kept, no key - and it is honoured only
+/// on a channel opened as the pipe: the same hello over the Clay port gets the password,
+/// as always. Through a pipe it is the only login: a hello without it, or a refusal, stops.
 #[test]
 fn through_the_ssh_pipe_it_logs_in_with_no_credential() {
     let mut h = H::new(Credentials { password: Some("pw".into()), auth_key: Some("k3y".into()), ..Default::default() });
@@ -266,16 +267,23 @@ fn through_the_ssh_pipe_it_logs_in_with_no_credential() {
     let WsMessage::AuthRequest { password_hash, .. } = auth_request(&sent) else { unreachable!() };
     assert_eq!(password_hash, &hash_with_challenge(&hash_password("pw"), CHALLENGE));
 
-    // Refused (the pipe switched off just then): the password on the same connection.
+    // Refused: no password tried after it - the window stops and says so.
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::OpenedOnPipe);
     h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true });
     h.sent();
     h.msg(WsMessage::AuthResponse { success: false, error: Some("no".into()), username: None, multiuser_mode: false });
-    let sent = h.sent();
-    let WsMessage::AuthRequest { password_hash, .. } = auth_request(&sent) else { unreachable!() };
-    assert_eq!(password_hash, &hash_with_challenge(&hash_password("pw"), CHALLENGE));
+    assert!(h.sent().iter().all(|m| !matches!(m, WsMessage::AuthRequest { .. })), "no password through the pipe");
+    assert!(matches!(h.core.status(), Status::Stopped(why) if why.contains("refused")), "{:?}", h.core.status());
+
+    // A Clay at the pipe's end that doesn't offer the login: stopped, nothing sent.
+    let mut h = H::password();
+    h.core.start(h.now);
+    h.input(Input::OpenedOnPipe);
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
+    assert!(h.sent().iter().all(|m| !matches!(m, WsMessage::AuthRequest { .. })));
+    assert!(matches!(h.core.status(), Status::Stopped(_)), "{:?}", h.core.status());
 }
 
 #[test]
@@ -756,9 +764,10 @@ fn update_newest_reaches_the_server_and_this_guis_own_half() {
     assert!(h.drain().iter().any(|e| matches!(e, Effect::SelfUpdate { want } if *want == UpdateWant { force: true, newest: true })));
 }
 
-/// The server's "/update to newest" makes a plain `/update` here a `--newest` one too.
+/// No setting makes a plain `/update` a `--newest` one (the "/update to newest" setting went
+/// 2026-12-03): an older server that still sends one is not followed.
 #[test]
-fn the_servers_update_to_newest_setting_counts_for_this_guis_update() {
+fn a_plain_update_stays_on_the_stable_release() {
     let mut h = H::password();
     h.connect_and_login().initial(vec![world_msg(0, "A", 0..1, 9)]);
     let mut s = settings();
@@ -767,18 +776,27 @@ fn the_servers_update_to_newest_setting_counts_for_this_guis_update() {
     h.drain();
     let e = h.core.start_update(UpdateWant::default(), h.now);
     h.keep(e);
-    assert!(h.sent().iter().any(|m| matches!(m, WsMessage::SendCommand { command, .. } if command == "/update --newest")));
-    h.msg(WsMessage::UpdateOutcome { ok: false, reloading: false, version: String::new() });
-    assert!(h.drain().iter().any(|e| matches!(e, Effect::SelfUpdate { want } if *want == UpdateWant { force: false, newest: true })));
-
-    // Off (or a server from before the setting, `None`): the stable release.
-    let mut s = settings();
-    s.update_newest = Some(false);
-    h.msg(WsMessage::GlobalSettingsUpdated { settings: s, input_height: 1 });
-    h.drain();
-    let e = h.core.start_update(UpdateWant::default(), h.now);
-    h.keep(e);
     assert!(h.sent().iter().any(|m| matches!(m, WsMessage::SendCommand { command, .. } if command == "/update")));
+    h.msg(WsMessage::UpdateOutcome { ok: false, reloading: false, version: String::new() });
+    assert!(h.drain().iter().any(|e| matches!(e, Effect::SelfUpdate { want } if *want == UpdateWant::default())));
+}
+
+/// The Settings window's Save sends what it was given back as it came for the settings the
+/// server ignores now (the TLS proxy is always used, ANSI Music is each world's), and no
+/// " [All]" unless the window put some in.
+#[test]
+fn the_settings_save_echoes_the_retired_switches() {
+    let mut s = settings();
+    s.tls_proxy_enabled = false;
+    s.ansi_music_enabled = false;
+    match crate::native_gui::core::client::settings_update(&s) {
+        WsMessage::UpdateGlobalSettings { tls_proxy_enabled, ansi_music_enabled, update_newest, apply_all, .. } => {
+            assert!(!tls_proxy_enabled && !ansi_music_enabled);
+            assert_eq!(update_newest, None);
+            assert!(apply_all.is_empty());
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[test]

@@ -81,8 +81,8 @@ client's list has ended:
 
 The MTTS bitmask always reports ANSI, UTF-8, 256-color, and truecolor support (all
 genuinely implemented in Clay's ANSI parser and renderer); it adds the SSL bit when the
-connection is using TLS, and the screen-reader bit when **MUDs: Screen Reader** is on in
-Settings (see the **Accessibility** chapter). Clay does not claim VT100 line-drawing, mouse
+connection is using TLS, and the screen-reader bit when Settings' **Screen Reader** is Broadcast to MUD
+or Both (see the **Accessibility** chapter). Clay does not claim VT100 line-drawing, mouse
 tracking, proxy, MNES, or MSLP support — none of those exist in Clay today.
 
 ### EOR (End of Record)

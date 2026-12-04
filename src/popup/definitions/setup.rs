@@ -16,13 +16,15 @@ pub const SETUP_FIELD_DEBUG: FieldId = FieldId(5);
 // Note: show_tags is now a temporary in-memory setting controlled by F2 or /tag command
 pub const SETUP_FIELD_INPUT_HEIGHT: FieldId = FieldId(7);
 pub const SETUP_FIELD_GUI_THEME: FieldId = FieldId(8);
-pub const SETUP_FIELD_TLS_PROXY: FieldId = FieldId(9);
+// Note: FieldId(9) was tls_proxy ("TLS Proxy"), removed 2026-12-03 - TLS worlds always go
+// through the proxy where it can run
 // Note: FieldId(10) was dictionary_path, removed - the spell checker uses the system's dictionary
 pub const SETUP_FIELD_EDITOR_SIDE: FieldId = FieldId(11);
 // Note: FieldId(12) was mouse_enabled ("Console Mouse"), removed - the console always takes
 // the mouse in a popup and a live shell world
 pub const SETUP_FIELD_ZWJ: FieldId = FieldId(13);
-pub const SETUP_FIELD_ANSI_MUSIC: FieldId = FieldId(14);
+// Note: FieldId(14) was ansi_music ("ANSI Music"), removed 2026-12-03 - a per-world option
+// in Edit World now
 /// The new-text marker's style (`Settings::new_indicator`, `NewIndicator::OPTIONS`): a
 /// select since 2026-10-28 (it was a toggle; the id is kept).
 pub const SETUP_FIELD_NEW_LINE_INDICATOR: FieldId = FieldId(17);
@@ -37,8 +39,8 @@ pub const SETUP_FIELD_ICON_BAR: FieldId = FieldId(25);
 // Only visible while SETUP_FIELD_SCROLLBACK ("Archive Input/Output") is checked - see
 // update_setup_visibility/update_setup_visibility_def below.
 pub const SETUP_FIELD_LOG_INPUT: FieldId = FieldId(26);
-/// The Kokoro voice name (src/kokoro.rs; `/tts voices` lists them).
-pub const SETUP_FIELD_TTS_VOICE: FieldId = FieldId(27);
+// Note: FieldId(27) was the Kokoro Voice text field, removed 2026-12-03 - the voice is part
+// of TTS Engine's choice now (`tts::engine`, the voice window `tts_voice.rs`)
 /// Import Picture's host (src/picture.rs, `PictureService::OPTIONS`).
 pub const SETUP_FIELD_PICTURE_HOST: FieldId = FieldId(28);
 /// TF's `%cleardone` (`Settings::clear_input_on_send`).
@@ -48,12 +50,12 @@ pub const SETUP_FIELD_TEXT_REVEAL: FieldId = FieldId(30);
 /// The console's separator-bar style (`Settings::separator_style`): one global setting,
 /// shown in every interface's Settings (user ruling 2026-10-27).
 pub const SETUP_FIELD_SEPARATOR_STYLE: FieldId = FieldId(31);
-/// This console's own Screen Reader mode (`Settings::screen_reader`; an attached
-/// console's is kept by the server under its key).
+/// Screen Reader (`interface_settings::ScreenReaderChoice`, user request 2026-12-03): this
+/// console's own mode (`Settings::screen_reader`; an attached console's is kept by the
+/// server under its key) and the one Clay-wide "tell the MUDs" flag
+/// (`Settings::announce_screen_reader`, MTTS) as one select.
 pub const SETUP_FIELD_SCREEN_READER: FieldId = FieldId(32);
-/// "MUDs: Screen Reader" (`Settings::announce_screen_reader`): tell MUDs a screen reader is
-/// in use (MTTS), one global setting.
-pub const SETUP_FIELD_ANNOUNCE_SCREEN_READER: FieldId = FieldId(33);
+// Note: FieldId(33) was "MUDs: Screen Reader", folded into Screen Reader 2026-12-03
 /// Status Line (`Settings::status_panel`, the GUIs' Status Panel): the MUD's status display
 /// at all, one setting for the instance.
 pub const SETUP_FIELD_STATUS_LINE: FieldId = FieldId(34);
@@ -62,19 +64,13 @@ pub const SETUP_FIELD_STATUS_LINE: FieldId = FieldId(34);
 /// to settings.dat or a server (user request 2026-11-21). See
 /// [`add_preferred_interface_field`].
 pub const SETUP_FIELD_PREFERRED_INTERFACE: FieldId = FieldId(35);
-/// "/update to newest" (`Settings::update_newest`): every update command takes the newest
-/// release of any kind, where it otherwise takes the newest stable one. One setting for
-/// the instance (user request 2026-11-23, the label as the user wrote it).
-pub const SETUP_FIELD_UPDATE_NEWEST: FieldId = FieldId(36);
+// Note: FieldId(36) was "/update to newest", removed 2026-12-03 - `/update --newest` asks
 /// Color Offset (`Settings::color_offset_percent`, src/contrast.rs): text too close to its
 /// background is drawn lighter or darker, 0 (off) to 100. One setting for the instance,
 /// the GUIs' and the web page's too; the console has it since 2026-12-02 (user report:
 /// a dark blue line unreadable in the GUI and the console alike). See
 /// [`add_color_offset_field`].
 pub const SETUP_FIELD_COLOR_OFFSET: FieldId = FieldId(37);
-/// The setting's label, in every interface's General settings (app.js and the native
-/// GUI's Settings are pinned to it by a test).
-pub const UPDATE_NEWEST_LABEL: &str = "/update to newest";
 
 // Button IDs
 pub const SETUP_BTN_SAVE: ButtonId = ButtonId(1);
@@ -166,22 +162,129 @@ pub fn set_text_reveal_value(state: &mut crate::popup::PopupState, value: &str) 
     }
 }
 
-/// TTS mode options (`TtsMode::OPTIONS`), less Kokoro in a build that can't load it (the
-/// static musl console: `kokoro::build_can_load`), which can't speak with it at all.
-pub fn tts_mode_options() -> Vec<SelectOption> {
-    crate::tts::TtsMode::OPTIONS
-        .iter()
-        .filter(|(v, _)| *v != "kokoro" || crate::kokoro::build_can_load())
-        .map(|(v, l)| SelectOption::new(*v, *l))
+/// TTS Engine options (`tts::engine::options`): Off, Local, Edge, then Kokoro's default
+/// voice and the Custom entry carrying `voice` - less Kokoro in a build that can't load it
+/// (the static musl console: `kokoro::build_can_load`), which can't speak with it at all.
+pub fn tts_engine_options(voice: &str) -> Vec<SelectOption> {
+    crate::tts::engine::options(voice, crate::kokoro::build_can_load())
+        .into_iter()
+        .map(|(v, l)| SelectOption::new(v, l))
         .collect()
 }
 
-/// Which of `tts_mode_options()` is `mode`. Kokoro in a build without it is shown as Local,
-/// the engine that spoke for it there.
-pub fn tts_mode_index(mode: &str) -> usize {
-    let options = tts_mode_options();
-    let at = |v: &str| options.iter().position(|o| o.value == v);
-    at(mode).or_else(|| if mode == "kokoro" { at("local") } else { None }).unwrap_or(0)
+/// Which of `tts_engine_options(voice)` is `mode` with `voice`.
+pub fn tts_engine_index(mode: &str, voice: &str) -> usize {
+    let options: Vec<(String, String)> = tts_engine_options(voice).into_iter().map(|o| (o.value, o.label)).collect();
+    crate::tts::engine::index(&options, crate::tts::TtsMode::from_name(mode), voice)
+}
+
+/// The Setup select rests on TTS Engine's Custom entry: Enter on it opens the voice window.
+pub fn tts_engine_custom_picked(state: &crate::popup::PopupState) -> bool {
+    state.get_selected(SETUP_FIELD_TTS).is_some_and(crate::tts::engine::is_custom)
+}
+
+/// Put `voice` on the Setup select's Custom entry (relabelled "Kokoro -- <voice>", or back to
+/// the bare entry for the default voice) and select it - or "Kokoro -- af_heart" for that one.
+/// The voice window's OK comes here.
+pub fn set_tts_engine_voice(state: &mut crate::popup::PopupState, voice: &str) {
+    let (custom_value, custom_label) = crate::tts::engine::custom_entry(voice);
+    let wanted = crate::tts::engine::value(crate::tts::TtsMode::Kokoro, voice);
+    if let Some(FieldKind::Select { options, selected_index }) = state.field_mut(SETUP_FIELD_TTS).map(|f| &mut f.kind) {
+        if let Some(entry) = options.iter_mut().find(|o| crate::tts::engine::is_custom(&o.value)) {
+            entry.value = custom_value;
+            entry.label = custom_label;
+        }
+        if let Some(at) = options.iter().position(|o| o.value == wanted) {
+            *selected_index = at;
+        }
+    }
+}
+
+/// What the Setup popup's TTS Engine says: the mode, and the voice - the chosen entry's,
+/// else the one the Custom entry carries (so a voice chosen there outlives a switch to
+/// another engine), else Kokoro's default.
+pub fn tts_engine_choice(state: &crate::popup::PopupState) -> (String, String) {
+    let (mode, voice) = crate::tts::engine::parse(state.get_selected(SETUP_FIELD_TTS).unwrap_or("off"));
+    let carried = match state.field(SETUP_FIELD_TTS).map(|f| &f.kind) {
+        Some(FieldKind::Select { options, .. }) => options.iter()
+            .find(|o| crate::tts::engine::is_custom(&o.value))
+            .and_then(|o| crate::tts::engine::parse(&o.value).1),
+        _ => None,
+    };
+    (mode.name().to_string(), voice.or(carried).unwrap_or_else(|| crate::kokoro::DEFAULT_VOICE.to_string()))
+}
+
+/// The Setup rows kept per interface, each with the setting its " [All]" sets for every
+/// interface (`interface_settings`; TTS Engine and Speak Mode are one text-to-speech).
+/// Tabs and Icon Bar are hidden in the console.
+pub const PER_INTERFACE_FIELDS: [(FieldId, &str); 8] = [
+    (SETUP_FIELD_INPUT_HEIGHT, crate::interface_settings::INPUT_HEIGHT),
+    (SETUP_FIELD_TTS, crate::interface_settings::TTS),
+    (SETUP_FIELD_TTS_SPEAK_MODE, crate::interface_settings::TTS),
+    (SETUP_FIELD_TEXT_REVEAL, crate::interface_settings::TEXT_REVEAL),
+    (SETUP_FIELD_SCREEN_READER, crate::interface_settings::SCREEN_READER),
+    (SETUP_FIELD_COLOR_OFFSET, crate::interface_settings::COLOR_OFFSET),
+    (SETUP_FIELD_TABS, crate::interface_settings::TABS),
+    (SETUP_FIELD_ICON_BAR, crate::interface_settings::ICON_BAR),
+];
+
+/// Whether `field` is a row kept per interface.
+pub fn is_per_interface(field: FieldId) -> bool {
+    PER_INTERFACE_FIELDS.iter().any(|(f, _)| *f == field)
+}
+
+/// Whether `field` is marked " [All]": a choice's chosen entry, or a number's label.
+pub fn is_marked_all(state: &crate::popup::PopupState, field: FieldId) -> bool {
+    match state.field(field) {
+        Some(f) => match &f.kind {
+            FieldKind::Select { options, selected_index } => {
+                options.get(*selected_index).is_some_and(|o| crate::interface_settings::is_marked(&o.label))
+            }
+            _ => crate::interface_settings::is_marked(&f.label),
+        },
+        None => false,
+    }
+}
+
+/// Mark `field` " [All]" (`on`) or take the mark off: a choice's chosen entry says it (and
+/// no other entry does), a number's label does.
+pub fn mark_all(state: &mut crate::popup::PopupState, field: FieldId, on: bool) {
+    let Some(f) = state.field_mut(field) else { return };
+    match &mut f.kind {
+        FieldKind::Select { options, selected_index } => {
+            let at = *selected_index;
+            for (i, o) in options.iter_mut().enumerate() {
+                o.label = crate::interface_settings::marked(&o.label, on && i == at);
+            }
+        }
+        _ => f.label = crate::interface_settings::marked(&f.label, on),
+    }
+}
+
+/// The settings marked " [All]" (`UpdateGlobalSettings.apply_all`), each once, in the order
+/// of `PER_INTERFACE_FIELDS`.
+pub fn apply_all_names(state: &crate::popup::PopupState) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (field, name) in PER_INTERFACE_FIELDS {
+        if is_marked_all(state, field) && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// A value of `field` as it stands, to tell a key that changed it from one that didn't.
+pub fn field_value(state: &crate::popup::PopupState, field: FieldId) -> Option<String> {
+    match &state.field(field)?.kind {
+        FieldKind::Select { options, selected_index } => options.get(*selected_index).map(|o| o.value.clone()),
+        FieldKind::Number { value, .. } => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// The Screen Reader options (`ScreenReaderChoice::OPTIONS`).
+pub fn screen_reader_options() -> Vec<SelectOption> {
+    crate::interface_settings::ScreenReaderChoice::OPTIONS.iter().map(|(v, l)| SelectOption::new(*v, *l)).collect()
 }
 
 /// TTS speak mode options (which lines to speak)
@@ -271,10 +374,8 @@ pub fn create_setup_popup(
     debug: bool,
     input_height: i64,
     gui_theme: &str,
-    tls_proxy: bool,
     editor_side: &str,
     zwj_enabled: bool,
-    ansi_music: bool,
     new_indicator: &str,
     tts_mode: &str,
     tts_speak_mode: &str,
@@ -294,7 +395,7 @@ pub fn create_setup_popup(
     let gui_theme_idx = crate::theme::BUILTIN_THEMES.iter().position(|(name, _)| *name == gui_theme).unwrap_or(0);
     let editor_side_idx = if editor_side == "right" { 1 } else { 0 };
     let text_reveal_idx = text_reveal_index(text_reveal);
-    let tts_mode_idx = tts_mode_index(tts_mode);
+    let tts_engine_idx = tts_engine_index(tts_mode, tts_voice);
     let tts_speak_mode_idx = if tts_speak_mode == "limit" { 1 } else { 0 };
     let tabs_idx = tabs_options().iter().position(|o| o.value == tabs).or_else(|| tabs_options().iter().position(|o| o.value == "none")).unwrap_or(0);
     let icon_bar_idx = icon_bar_options().iter().position(|o| o.value == icon_bar).unwrap_or(1);
@@ -344,11 +445,6 @@ pub fn create_setup_popup(
             FieldKind::select(theme_options(), gui_theme_idx),
         ))
         .with_field(Field::new(
-            SETUP_FIELD_TLS_PROXY,
-            "TLS Proxy",
-            FieldKind::toggle(tls_proxy),
-        ))
-        .with_field(Field::new(
             SETUP_FIELD_EDITOR_SIDE,
             "Editor Side",
             FieldKind::select(editor_side_options(), editor_side_idx),
@@ -357,11 +453,6 @@ pub fn create_setup_popup(
             SETUP_FIELD_ZWJ,
             "ZWJ Sequence",
             FieldKind::toggle(zwj_enabled),
-        ))
-        .with_field(Field::new(
-            SETUP_FIELD_ANSI_MUSIC,
-            "ANSI Music",
-            FieldKind::toggle(ansi_music),
         ))
         .with_field(Field::new(
             SETUP_FIELD_NEW_LINE_INDICATOR,
@@ -380,18 +471,13 @@ pub fn create_setup_popup(
         ))
         .with_field(Field::new(
             SETUP_FIELD_TTS,
-            "TTS",
-            FieldKind::select(tts_mode_options(), tts_mode_idx),
+            "TTS Engine",
+            FieldKind::select(tts_engine_options(tts_voice), tts_engine_idx),
         ))
         .with_field(Field::new(
             SETUP_FIELD_TTS_SPEAK_MODE,
             "Speak Mode",
             FieldKind::select(tts_speak_mode_options(), tts_speak_mode_idx),
-        ))
-        .with_field(Field::new(
-            SETUP_FIELD_TTS_VOICE,
-            "Kokoro Voice",
-            FieldKind::text_with_placeholder(tts_voice, crate::kokoro::DEFAULT_VOICE),
         ))
         .with_field(Field::new(
             SETUP_FIELD_SCROLLBACK,
@@ -456,13 +542,13 @@ pub fn create_setup_popup(
     def
 }
 
-/// The Screen Reader rows, after Text Reveal (which Screen Reader mode turns off): this
-/// console's own mode, and "MUDs: Screen Reader", which tells MUDs (MTTS). Added to the
-/// popup `create_setup_popup` built, by both consoles.
-pub fn add_screen_reader_fields(def: &mut PopupDefinition, screen_reader: bool, announce: bool) {
+/// The Screen Reader row, after Text Reveal (which Screen Reader mode turns off): this
+/// console's own mode and "tell the MUDs" (MTTS) as one select. Added to the popup
+/// `create_setup_popup` built, by both consoles.
+pub fn add_screen_reader_fields(def: &mut PopupDefinition, choice: crate::interface_settings::ScreenReaderChoice) {
     let at = def.fields.iter().position(|f| f.id == SETUP_FIELD_TEXT_REVEAL).map_or(def.fields.len(), |i| i + 1);
-    def.fields.insert(at, Field::new(SETUP_FIELD_SCREEN_READER, "Screen Reader", FieldKind::toggle(screen_reader)));
-    def.fields.insert(at + 1, Field::new(SETUP_FIELD_ANNOUNCE_SCREEN_READER, "MUDs: Screen Reader", FieldKind::toggle(announce)));
+    let idx = crate::interface_settings::ScreenReaderChoice::OPTIONS.iter().position(|(v, _)| *v == choice.name()).unwrap_or(0);
+    def.fields.insert(at, Field::new(SETUP_FIELD_SCREEN_READER, "Screen Reader", FieldKind::select(screen_reader_options(), idx)));
 }
 
 /// The Color Offset row (`Settings::color_offset_percent`), after Wrap Space. Added to the
@@ -472,19 +558,11 @@ pub fn add_color_offset_field(def: &mut PopupDefinition, percent: u8) {
     def.fields.insert(at, Field::new(SETUP_FIELD_COLOR_OFFSET, "Color Offset", FieldKind::number_range(percent.min(100) as i64, 0, 100)));
 }
 
-/// The Status Line row (`Settings::status_panel`), after ANSI Music. Added to the popup
+/// The Status Line row (`Settings::status_panel`), after ZWJ Sequence. Added to the popup
 /// `create_setup_popup` built, by both consoles.
 pub fn add_status_line_field(def: &mut PopupDefinition, on: bool) {
-    let at = def.fields.iter().position(|f| f.id == SETUP_FIELD_ANSI_MUSIC).map_or(def.fields.len(), |i| i + 1);
+    let at = def.fields.iter().position(|f| f.id == SETUP_FIELD_ZWJ).map_or(def.fields.len(), |i| i + 1);
     def.fields.insert(at, Field::new(SETUP_FIELD_STATUS_LINE, "Status Line", FieldKind::toggle(on)));
-}
-
-/// The "/update to newest" row (`Settings::update_newest`), after Status Line. Added to the
-/// popup `create_setup_popup` built, by both consoles, where `App::update_newest_shown`
-/// has a value to show.
-pub fn add_update_newest_field(def: &mut PopupDefinition, on: bool) {
-    let at = def.fields.iter().position(|f| f.id == SETUP_FIELD_STATUS_LINE).map_or(def.fields.len(), |i| i + 1);
-    def.fields.insert(at, Field::new(SETUP_FIELD_UPDATE_NEWEST, UPDATE_NEWEST_LABEL, FieldKind::toggle(on)));
 }
 
 /// The Preferred Interface row, after Separator Style: the interfaces this machine can
@@ -533,12 +611,6 @@ fn update_setup_visibility_def(def: &mut PopupDefinition) {
             field.visible = false;
         }
     }
-    // Kokoro's voice, where this build can't speak with Kokoro (user request 2026-10-28).
-    if !crate::kokoro::build_can_load() {
-        if let Some(field) = def.get_field_mut(SETUP_FIELD_TTS_VOICE) {
-            field.visible = false;
-        }
-    }
 }
 
 /// Settings the console's `/setup` (and the SSH console's) doesn't show: they have no
@@ -579,26 +651,16 @@ fn setup_help_text() -> Vec<String> {
         "  clears them. On, Enter clears the input area.",
         "  Phones always clear. TF's %cleardone.",
         "",
-        "TLS Proxy: Keeps a background proxy process alive",
-        "  during hot reload so TLS connections survive.",
-        "",
         "Editor Side: Which side the split-screen editor opens.",
         "",
         "ZWJ Sequence: For terminals that support combined",
         "  emoji (ZWJ). If unsupported, enabling this shows",
         "  two separate emoji instead of one combined one.",
         "",
-        "ANSI Music: Play ANSI music sequences from MUDs.",
-        "",
         "Status Line: Show the stats a game sends (HP, mana...",
         "  over GMCP or MSDP) above the bar, in every interface",
         "  (the GUIs' Status Panel). Off hides them for every",
         "  world; Edit World has a switch for one world.",
-        "",
-        "/update to newest: Off, /update installs the newest",
-        "  stable version (1.8.0, 1.9.0, ...). On, every update",
-        "  takes the newest version of any kind, alphas too",
-        "  (1.8.1, 1.8.2, ...), as /update --newest does.",
         "",
         "New Indicator: How text that arrived while you were",
         "  in another world is marked. Character: a green ▶",
@@ -620,20 +682,27 @@ fn setup_help_text() -> Vec<String> {
         "  Only how the console draws them: scrolling and paging",
         "  are unchanged. Each interface keeps its own.",
         "",
-        "TTS: This console's text-to-speech for MUD output.",
-        "  Each interface keeps its own, set in its Settings.",
+        "TTS Engine: This console's text-to-speech for MUD",
+        "  output, and its voice. Each interface keeps its own,",
+        "  set in its Settings.",
         "  Off: disabled. Local: uses espeak/say subprocess.",
-        "  Kokoro: the Kokoro neural voice, offline; needs",
-        "  /tts install once (230 MB in ~/.clay/tts); not in",
-        "  the static Linux console build.",
         "  Edge: Microsoft Edge neural TTS (needs internet).",
+        "  Kokoro -- af_heart: the Kokoro neural voice, offline;",
+        "  needs /tts install once (230 MB in ~/.clay/tts); not",
+        "  in the static Linux console build. Kokoro -- Custom:",
+        "  press Enter on it to pick any of Kokoro's 54 voices",
+        "  (one download holds them all; /tts voices lists them).",
         "  The web page and the Android app speak with the",
         "  device's own voice.",
         "  Use /say <text> to speak manually when TTS is off.",
         "",
-        "Kokoro Voice: which of Kokoro's 54 voices speaks,",
-        "  e.g. af_heart, am_michael, bf_emma; /tts voices",
-        "  lists them all.",
+        "Screen Reader: Enable Locally: new lines are read out",
+        "  once as they appear, Text Reveal is off and this",
+        "  console's TTS stays quiet (each interface keeps its",
+        "  own). Broadcast to MUD: tell the games you use a",
+        "  screen reader (MTTS), so a game can send simpler",
+        "  text - one setting for every interface, at the next",
+        "  connect. Both, or Off.",
         "",
         "Archive Input/Output: Saves all world output to",
         "  ~/.clay/scrollback.db for permanent storage.",
@@ -673,6 +742,14 @@ fn setup_help_text() -> Vec<String> {
         "  where it can't run, Clay takes one that can.",
         "  `--console` and `--gui` still choose. Kept on this",
         "  machine (client.dat), never on a server.",
+        "",
+        "[All]: Input Height, TTS Engine, Speak Mode, Text",
+        "  Reveal, Screen Reader and Color Offset are each",
+        "  interface's own. Ctrl+Left/Right changes one and",
+        "  marks it \" [All]\"; Ctrl+Space marks it (or takes",
+        "  the mark off) as it is. Save then sets it for every",
+        "  interface: the GUIs, browsers and phones too. A",
+        "  change without Ctrl takes the mark off.",
     ].into_iter().map(|s| s.to_string()).collect()
 }
 
@@ -681,7 +758,7 @@ fn setup_help_text() -> Vec<String> {
 pub fn create_setup_popup_for_test(text_reveal: &str) -> PopupDefinition {
     create_setup_popup(
         true, true, false, "unseen_first",
-        false, 3, "dark", false, "left", false, true,
+        false, 3, "dark", "left", false,
         "none", "off", "words", "af_heart", false, false, 0, true, "none", "app_tablet", "catbox", false,
         text_reveal, "web",
     )
@@ -735,7 +812,7 @@ mod tests {
     fn test_setup_popup_creation() {
         let def = create_setup_popup(
             true, true, false, "unseen_first",
-            false, 3, "dark", false, "left", false, true,
+            false, 3, "dark", "left", false,
             "none", "off", "words", "af_heart", false, false, 0, true, "none", "app_tablet", "catbox", false,
             "off", "web",
         );
@@ -743,7 +820,7 @@ mod tests {
 
         assert_eq!(state.definition.id, PopupId("setup"));
         assert_eq!(state.definition.title, "Setup");
-        assert_eq!(state.definition.fields.len(), 25);
+        assert_eq!(state.definition.fields.len(), 22);
         assert_eq!(state.definition.buttons.len(), 3); // ?, Cancel, Save
     }
 
@@ -751,7 +828,7 @@ mod tests {
     fn the_master_consoles_import_button_comes_before_the_help_button() {
         let mut def = create_setup_popup(
             true, true, false, "unseen_first",
-            false, 3, "dark", false, "left", false, true,
+            false, 3, "dark", "left", false,
             "none", "off", "words", "af_heart", false, false, 0, true, "none", "app_tablet", "catbox", false,
             "off", "web",
         );
@@ -772,7 +849,7 @@ mod tests {
             for (value, label) in crate::picture::PictureService::OPTIONS {
                 let mut def = create_setup_popup(
                     true, true, false, "unseen_first",
-                    false, 3, "dark", false, "left", false, true,
+                    false, 3, "dark", "left", false,
                     "none", "off", "words", "af_heart", false, false, 0, true, "none", "app_tablet", value, false,
                     "off", "web",
                 );
@@ -800,7 +877,7 @@ mod tests {
     fn a_console_hides_what_only_the_gui_and_web_use() {
         let def = create_setup_popup(
             true, false, true, "alphabetical",
-            true, 5, "light", true, "left", true, true,
+            true, 5, "light", "left", true,
             "background", "edge", "sentences", "bm_george", true, false, 4, false, "top", "all", "sxcu+short", true,
             "fast", "tinyfugue",
         );
@@ -827,14 +904,16 @@ mod tests {
     fn test_setup_popup_values() {
         let def = create_setup_popup(
             true, false, true, "alphabetical",
-            true, 5, "light", true, "left", true, true,
+            true, 5, "light", "left", true,
             "background", "edge", "sentences", "bm_george", true, false, 4, false, "top", "all", "sxcu+short", true,
             "fast", "tinyfugue",
         );
         let state = PopupState::new(def);
 
         assert_eq!(state.get_selected(SETUP_FIELD_TTS), Some("edge"));
-        assert_eq!(state.get_text(SETUP_FIELD_TTS_VOICE), Some("bm_george"));
+        // The voice rides on TTS Engine's Custom entry, where Kokoro is offered at all.
+        let voice = if crate::kokoro::build_can_load() { "bm_george" } else { crate::kokoro::DEFAULT_VOICE };
+        assert_eq!(tts_engine_choice(&state), ("edge".to_string(), voice.to_string()));
         assert_eq!(state.get_bool(SETUP_FIELD_MORE_MODE), Some(true));
         assert_eq!(state.get_bool(SETUP_FIELD_SPELL_CHECK), Some(false));
         assert_eq!(state.get_bool(SETUP_FIELD_TEMP_CONVERT), Some(true));
@@ -842,7 +921,6 @@ mod tests {
         assert_eq!(state.get_bool(SETUP_FIELD_DEBUG), Some(true));
         assert_eq!(state.get_number(SETUP_FIELD_INPUT_HEIGHT), Some(5));
         assert_eq!(state.get_selected(SETUP_FIELD_GUI_THEME), Some("light"));
-        assert_eq!(state.get_bool(SETUP_FIELD_TLS_PROXY), Some(true));
         assert_eq!(state.get_bool(SETUP_FIELD_ZWJ), Some(true));
         assert_eq!(state.get_number(SETUP_FIELD_WRAPSPACE), Some(4));
         assert_eq!(state.get_bool(SETUP_FIELD_KEYBOARD_VISIBLE), Some(false));
@@ -870,14 +948,14 @@ mod tests {
         assert_eq!(PopupState::new(def).get_selected(SETUP_FIELD_NEW_LINE_INDICATOR), Some("none"));
         let def = create_setup_popup(
             true, false, true, "alphabetical",
-            true, 5, "light", true, "left", true, true,
+            true, 5, "light", "left", true,
             "background", "edge", "sentences", "bm_george", true, false, 4, false, "top", "all", "sxcu+short", true,
             "fast", "tinyfugue",
         );
         assert_eq!(PopupState::new(def).get_selected(SETUP_FIELD_NEW_LINE_INDICATOR), Some("background"));
         let def = create_setup_popup(
             true, false, true, "alphabetical",
-            true, 5, "light", true, "left", true, true,
+            true, 5, "light", "left", true,
             "plaid", "edge", "sentences", "bm_george", true, false, 4, false, "top", "all", "sxcu+short", true,
             "fast", "tinyfugue",
         );
@@ -886,23 +964,72 @@ mod tests {
         assert!(help.contains("Background:") && help.contains("Character:") && help.contains("Custom:"), "the help names every style");
     }
 
-    /// Kokoro is offered, and its voice shown, only where the build can load it (not the
-    /// static musl console); a Kokoro setting there reads as Local, the engine that spoke.
+    /// Kokoro's entries are offered only where the build can load it (not the static musl
+    /// console); a Kokoro setting there reads as Local, the engine that spoke.
     #[test]
     fn kokoro_is_offered_only_where_it_can_speak() {
-        let values: Vec<String> = tts_mode_options().iter().map(|o| o.value.clone()).collect();
-        assert_eq!(values.iter().any(|v| v == "kokoro"), crate::kokoro::build_can_load());
+        let values: Vec<String> = tts_engine_options("af_heart").iter().map(|o| o.value.clone()).collect();
+        assert_eq!(values.iter().any(|v| v.starts_with("kokoro:")), crate::kokoro::build_can_load());
         let local = values.iter().position(|v| v == "local").unwrap();
-        let kokoro_at = tts_mode_index("kokoro");
+        let kokoro_at = tts_engine_index("kokoro", "af_heart");
         if crate::kokoro::build_can_load() {
-            assert_eq!(values[kokoro_at], "kokoro");
+            assert_eq!(values[kokoro_at], "kokoro:af_heart");
         } else {
             assert_eq!(kokoro_at, local);
         }
-        assert_eq!(tts_mode_index("edge"), values.iter().position(|v| v == "edge").unwrap());
-        let def = create_setup_popup_for_test("off");
-        let voice = def.get_field(SETUP_FIELD_TTS_VOICE).unwrap();
-        assert_eq!(voice.visible, crate::kokoro::build_can_load());
+        assert_eq!(tts_engine_index("edge", "af_heart"), values.iter().position(|v| v == "edge").unwrap());
+    }
+
+    /// TTS Engine's voice window puts its choice on the Custom entry, which carries it
+    /// through a switch to another engine.
+    #[test]
+    fn the_voice_window_puts_its_voice_on_the_custom_entry() {
+        if !crate::kokoro::build_can_load() {
+            return;
+        }
+        let mut state = PopupState::new(create_setup_popup_for_test("off"));
+        set_tts_engine_voice(&mut state, "bm_george");
+        assert_eq!(state.get_selected(SETUP_FIELD_TTS), Some("kokoro:bm_george"));
+        assert_eq!(tts_engine_choice(&state), ("kokoro".to_string(), "bm_george".to_string()));
+        let labels: Vec<String> = match &state.field(SETUP_FIELD_TTS).unwrap().kind {
+            FieldKind::Select { options, .. } => options.iter().map(|o| o.label.clone()).collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(labels, ["Off", "Local", "Edge", "Kokoro -- af_heart", "Kokoro -- bm_george"]);
+        // Off, the voice still carried.
+        if let Some(FieldKind::Select { selected_index, .. }) = state.field_mut(SETUP_FIELD_TTS).map(|f| &mut f.kind) {
+            *selected_index = 0;
+        }
+        assert_eq!(tts_engine_choice(&state), ("off".to_string(), "bm_george".to_string()));
+        set_tts_engine_voice(&mut state, "af_heart");
+        assert_eq!(state.get_selected(SETUP_FIELD_TTS), Some("kokoro:af_heart"));
+        assert!(tts_engine_custom_picked(&state) == false);
+    }
+
+    /// " [All]": a marked choice says it on its chosen entry only, a number on its label,
+    /// and the marked rows are named once each (TTS Engine and Speak Mode are one).
+    #[test]
+    fn the_all_mark_is_on_the_chosen_entry_and_named_once() {
+        let mut state = PopupState::new(create_setup_popup_for_test("off"));
+        assert!(apply_all_names(&state).is_empty());
+        mark_all(&mut state, SETUP_FIELD_TTS, true);
+        mark_all(&mut state, SETUP_FIELD_TTS_SPEAK_MODE, true);
+        mark_all(&mut state, SETUP_FIELD_INPUT_HEIGHT, true);
+        assert_eq!(apply_all_names(&state), ["input_height", "tts"]);
+        let tts_labels = |state: &PopupState| match &state.field(SETUP_FIELD_TTS).unwrap().kind {
+            FieldKind::Select { options, .. } => options.iter().filter(|o| crate::interface_settings::is_marked(&o.label)).count(),
+            _ => unreachable!(),
+        };
+        assert_eq!(tts_labels(&state), 1);
+        assert_eq!(state.field(SETUP_FIELD_INPUT_HEIGHT).unwrap().label, "Input Height [All]");
+        // Marked again: still one mark. Off: none, and the value is untouched.
+        mark_all(&mut state, SETUP_FIELD_TTS, true);
+        assert_eq!(tts_labels(&state), 1);
+        mark_all(&mut state, SETUP_FIELD_TTS, false);
+        mark_all(&mut state, SETUP_FIELD_TTS_SPEAK_MODE, false);
+        assert_eq!(tts_labels(&state), 0);
+        assert_eq!(apply_all_names(&state), ["input_height"]);
+        assert!(is_per_interface(SETUP_FIELD_COLOR_OFFSET) && !is_per_interface(SETUP_FIELD_MORE_MODE));
     }
 
     /// The Separator Style choices are `SeparatorStyle::OPTIONS`, Clay first (the default),

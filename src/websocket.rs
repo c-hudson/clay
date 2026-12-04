@@ -1018,6 +1018,10 @@ pub enum WsMessage {
         /// Save would then switch it back on).
         #[serde(default)]
         pueblo_enabled: Option<bool>,
+        /// Edit World's ANSI Music (`WorldSettings::ansi_music`). None - an older client -
+        /// leaves it unchanged.
+        #[serde(default)]
+        ansi_music: Option<bool>,
         /// Edit World's Hide for a shell world (`WorldSettings::hidden`). None - an older
         /// client, or an editor without the row - leaves it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1102,6 +1106,8 @@ pub enum WsMessage {
         ws_key_file: String,
         #[serde(default)]
         ws_password: String,
+        /// Ignored: the TLS proxy is always used (2026-12-03). Clients send back what the
+        /// server last sent, so an older server, which still reads it, keeps its own.
         tls_proxy_enabled: bool,
         /// Ignored: Console Mouse is gone. Clients still send `true`, because an older
         /// server reads a missing field as off and would turn its console's mouse off.
@@ -1191,8 +1197,8 @@ pub enum WsMessage {
         /// `None` (an older client) = unchanged.
         #[serde(default)]
         status_panel: Option<bool>,
-        /// Settings' "/update to newest" (`Settings::update_newest`), one setting for the
-        /// instance. `None` (an older client, or one shown no switch) = unchanged.
+        /// Ignored: "/update to newest" is gone (2026-12-03; `/update --newest` asks). Sent
+        /// `None` (unchanged on an older server).
         #[serde(default)]
         update_newest: Option<bool>,
         /// Web Settings' SSH Pipe (`Settings::ssh_pipe`, src/sshpipe.rs), one setting for the
@@ -1204,6 +1210,12 @@ pub enum WsMessage {
         /// a server before the split) = unchanged; such a client edits the shared `icon_bar`.
         #[serde(default)]
         icon_bar_profile: Option<InterfaceChoice>,
+        /// Settings' " [All]" (Ctrl+click; user request 2026-12-03): the per-interface
+        /// settings (`interface_settings::ALL` names) the sender's own value of is set for
+        /// every interface (`App::apply_to_all_interfaces`). Empty (an older client, or none
+        /// marked) = only the sender's own, as before; an older server ignores it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        apply_all: Vec<String>,
     },
 
     // Settings update confirmations (server -> client)
@@ -2233,6 +2245,10 @@ pub struct WorldSettingsMsg {
     /// before Pueblo: the editors have no switch.
     #[serde(default)]
     pub pueblo_enabled: Option<bool>,
+    /// Mirrors `WorldSettings::ansi_music` (Edit World's ANSI Music). `None` from a server
+    /// before per-world ANSI Music: off, and the editor shows no switch.
+    #[serde(default)]
+    pub ansi_music: Option<bool>,
     /// Mirrors `WorldSettings::hidden` (Edit World's Hide, a shell world's; ask the
     /// clients' `is_hidden`, which reads it with the type). `None` from a server before it:
     /// not hidden, and the editors have no Hide row.
@@ -2337,9 +2353,10 @@ pub struct SettingsAdditions {
     pub announce_screen_reader: Option<bool>,
     pub status_panel: Option<bool>,
     pub icon_bar_profile: Option<InterfaceChoice>,
-    pub update_newest: Option<bool>,
     pub color_offset_profile: Option<InterfaceChoice>,
     pub ssh_pipe: Option<bool>,
+    /// `UpdateGlobalSettings.apply_all`: the settings the sender marked " [All]".
+    pub apply_all: Vec<String>,
 }
 
 /// One interface's own choice of a per-interface setting, by name: its key
@@ -2516,6 +2533,9 @@ pub struct GlobalSettingsMsg {
     pub world_switch_mode: String,
     pub debug_enabled: bool,
     pub show_tags: bool,
+    /// Always `true` since ANSI Music became per world (2026-12-03, Edit World): a server
+    /// sends music only for a world with it on, and an older client, which reads this, then
+    /// plays what arrives. Clients send back what they were sent.
     pub ansi_music_enabled: bool,
     pub console_theme: String,
     /// Console separator-bar style ("tinyfugue" | "web") — see SeparatorStyle. One global
@@ -2593,6 +2613,7 @@ pub struct GlobalSettingsMsg {
     pub ws_key_file: String,   // Empty from server; populated when client sends updates
     #[serde(default)]
     pub tls_configured: bool,  // True if TLS cert+key are configured
+    /// Always `true`: TLS worlds always go through the proxy (2026-12-03).
     #[serde(default)]
     pub tls_proxy_enabled: bool,
     /// Always `true`: Console Mouse is gone. Still sent, because an older client reads a
@@ -2686,10 +2707,8 @@ pub struct GlobalSettingsMsg {
     /// from a server before it: the status display shows, and Settings has no switch.
     #[serde(default)]
     pub status_panel: Option<bool>,
-    /// Settings' "/update to newest" (`Settings::update_newest`): every update command
-    /// takes the newest release, alpha or stable. `None` from a server before it, and to
-    /// a login that may not update the server (a clay_multi user): Settings has no
-    /// switch, and the client's own `/update` takes the stable release.
+    /// Always `None`: "/update to newest" is gone (2026-12-03; `/update --newest` asks), so
+    /// an older client shows no switch.
     #[serde(default)]
     pub update_newest: Option<bool>,
     /// Web Settings' SSH Pipe (`Settings::ssh_pipe`, src/sshpipe.rs). `None` from a server

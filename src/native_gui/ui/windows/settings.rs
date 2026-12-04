@@ -52,7 +52,7 @@ impl Tab {
             Tab::General => "General",
             Tab::Web => "Web",
             Tab::Font => "Font",
-            Tab::Server => "Server",
+            Tab::Server => "Remote Server",
         }
     }
 }
@@ -80,8 +80,6 @@ fn step(v: f32, by: f32, (min, max): (f32, f32)) -> f32 {
 }
 
 struct Fields {
-    /// The Kokoro voice name (src/kokoro.rs).
-    voice: Entity<InputState>,
     custom_port: Entity<InputState>,
     web_path: Entity<InputState>,
     remote_lines: Entity<InputState>,
@@ -108,8 +106,20 @@ pub struct SettingsView {
     had_own_font: bool,
     world_switch: Pick,
     theme: Pick,
+    /// TTS Engine (`tts::engine`): the engine and Kokoro's voice in one pick. Picking its
+    /// Custom entry opens the voice window (`dialogs::small::TtsVoice`).
     tts: Pick,
+    /// The TTS Engine value before the Custom entry was picked, which the window's Cancel
+    /// restores; and the voice the Custom entry carries.
+    tts_before: String,
+    tts_voice: String,
     speak: Pick,
+    /// Screen Reader (`interface_settings::ScreenReaderChoice`): this GUI's own mode and
+    /// "tell the MUDs" in one pick; `None` from a server before the mode.
+    screen_reader: Option<Pick>,
+    /// Settings' " [All]" on what isn't a pick (`interface_settings` names): the Color
+    /// Offset and Input height steppers, and the Font tab. A pick keeps its own mark.
+    marks: std::collections::BTreeSet<&'static str>,
     tabs: Pick,
     icon_bar: Pick,
     picture_host: Pick,
@@ -126,8 +136,6 @@ pub struct SettingsView {
     /// The Text Reveal value before Custom was picked, which the prompt's Cancel restores.
     reveal_before: String,
     port_mode: Pick,
-    /// The SSH Pipe (src/sshpipe.rs), shown where the server can have one.
-    ssh_pipe: Pick,
     custom_cert: Pick,
     /// Preferred Interface (src/clientconf.rs): the interfaces this machine can start in,
     /// and what it showed - Save writes client.dat only when that was changed.
@@ -164,7 +172,6 @@ impl SettingsView {
         // This GUI's own text-to-speech (the server keeps one per interface).
         let tts = edit.tts_for(crate::font_profile::native_key());
         let fields = Fields {
-            voice: text(tts.voice.clone(), crate::kokoro::DEFAULT_VOICE, window, cx),
             custom_port: text(edit.http_port.to_string(), "", window, cx),
             web_path: text(edit.web_path.clone(), "clay", window, cx),
             remote_lines: text(edit.remote_initial_lines.to_string(), "", window, cx),
@@ -237,10 +244,22 @@ impl SettingsView {
         let preferred = Pick::new(&offered, preferred_shown.name(), window, cx);
         let server = super::server::ServerForm::new(window, cx);
         subs.push(cx.subscribe_in(&text_reveal.state, window, |this, _, _: &SelectEvent<Vec<SharedString>>, window, cx| this.text_reveal_changed(window, cx)));
+        // TTS Engine: picking its Custom entry opens the voice window.
+        let tts_value = crate::tts::engine::value(tts.mode, &tts.voice);
+        let tts_pick = Self::tts_pick(tts.mode, &tts.voice, window, cx);
+        subs.push(cx.subscribe_in(&tts_pick.state, window, |this, _, _: &SelectEvent<Vec<SharedString>>, window, cx| this.tts_engine_changed(window, cx)));
+        let screen_reader = edit.screen_reader_profiles.is_some().then(|| {
+            let choice = crate::interface_settings::ScreenReaderChoice::of(edit.screen_reader_for(key), edit.announce_screen_reader);
+            Pick::new(&crate::interface_settings::ScreenReaderChoice::OPTIONS, choice.name(), window, cx)
+        });
         let v = Self {
             world_switch: Pick::new(&[("Unseen First", "Unseen First"), ("Alphabetical", "Alphabetical")], &edit.world_switch_mode, window, cx),
             theme: Pick::new(&crate::theme::BUILTIN_THEMES, &edit.gui_theme, window, cx),
-            tts: Pick::new(&crate::tts::TtsMode::OPTIONS, tts.mode.name(), window, cx),
+            tts: tts_pick,
+            tts_before: tts_value,
+            tts_voice: crate::kokoro::normalize_voice(&tts.voice),
+            screen_reader,
+            marks: Default::default(),
             speak: Pick::new(&[("all", "All"), ("limit", "Limit")], tts.speak_mode.name(), window, cx),
             // This window's own tab location (user ruling 2026-11-01); a server before the
             // per-interface split keeps only None/Top/Bottom, so only those are offered there.
@@ -266,7 +285,6 @@ impl SettingsView {
             text_reveal,
             reveal_before: reveal_value,
             port_mode: Pick::new(&[("disabled", "Disabled"), ("9000", "9000"), ("custom", "Custom")], port_mode, window, cx),
-            ssh_pipe: Pick::new(&[("off", "Off"), ("on", "On")], if edit.ssh_pipe == Some(true) { "on" } else { "off" }, window, cx),
             custom_cert: Pick::new(&[("no", "No"), ("yes", "Yes")], if edit.tls_configured { "yes" } else { "no" }, window, cx),
             preferred,
             preferred_shown,
@@ -288,8 +306,72 @@ impl SettingsView {
             stack: Default::default(),
             _subs: subs,
         };
+        // " [All]" (user request 2026-12-03): a choice made with Ctrl (Cmd on a Mac) held on a
+        // setting kept per interface marks it, so Save sets it for every interface; a choice
+        // made without takes the mark off.
+        let picks: [fn(&mut Self) -> Option<&mut Pick>; 6] = [
+            |v| Some(&mut v.tts),
+            |v| Some(&mut v.speak),
+            |v| Some(&mut v.tabs),
+            |v| Some(&mut v.icon_bar),
+            |v| Some(&mut v.text_reveal),
+            |v| v.screen_reader.as_mut(),
+        ];
+        let mut v = v;
+        for which in picks {
+            let Some(state) = which(&mut v).map(|p| p.state.clone()) else { continue };
+            v._subs.push(cx.subscribe_in(&state, window, move |this, _, _: &SelectEvent<Vec<SharedString>>, window, cx| {
+                let held = all_held(window.modifiers());
+                if let Some(p) = which(this) {
+                    p.set_marked(held, window, cx);
+                }
+                cx.notify();
+            }));
+        }
         v.preview(cx);
         v
+    }
+
+    /// Mark `name` " [All]" when the click that changed it had Ctrl (Cmd) held, else take
+    /// the mark off.
+    fn note_all(&mut self, name: Option<&'static str>, modifiers: gpui::Modifiers) {
+        if let Some(name) = name {
+            if all_held(modifiers) {
+                self.marks.insert(name);
+            } else {
+                self.marks.remove(name);
+            }
+        }
+    }
+
+    /// The settings marked " [All]" (`UpdateGlobalSettings.apply_all`).
+    fn apply_all(&self) -> Vec<String> {
+        use crate::interface_settings as is;
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |n: &str| {
+            if !names.iter().any(|m| m == n) {
+                names.push(n.to_string());
+            }
+        };
+        if self.tts.is_marked() || self.speak.is_marked() {
+            add(is::TTS);
+        }
+        if self.tabs.is_marked() {
+            add(is::TABS);
+        }
+        if self.icon_bar.is_marked() {
+            add(is::ICON_BAR);
+        }
+        if self.text_reveal.is_marked() {
+            add(is::TEXT_REVEAL);
+        }
+        if self.screen_reader.as_ref().is_some_and(|p| p.is_marked()) {
+            add(is::SCREEN_READER);
+        }
+        for n in &self.marks {
+            add(n);
+        }
+        names
     }
 
     /// `/setup`, `/web`, `/font` again while the window is open.
@@ -353,6 +435,59 @@ impl SettingsView {
         let main = self.main.clone();
         let d = cx.new(|cx| dialogs::small::GlowScheme::new(main, current, Box::new(ok), Box::new(cancel), cx));
         dialogs::open(self, dialogs::Kind::GlowScheme, d, window, cx);
+    }
+
+    /// The TTS Engine pick (`tts::engine::options`), on `mode` with `voice`, its Custom entry
+    /// carrying `voice`.
+    fn tts_pick(mode: crate::tts::TtsMode, voice: &str, window: &mut Window, cx: &mut Context<Self>) -> Pick {
+        let options = crate::tts::engine::options(voice, crate::kokoro::build_can_load());
+        let at = crate::tts::engine::index(&options, mode, voice);
+        let value = options[at].0.clone();
+        let options: Vec<(&str, &str)> = options.iter().map(|(v, l)| (v.as_str(), l.as_str())).collect();
+        Pick::new(&options, &value, window, cx)
+    }
+
+    /// Put `value` on the TTS Engine pick, its Custom entry carrying `voice`, asking nothing.
+    fn set_tts_value(&mut self, value: &str, voice: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let options = crate::tts::engine::options(voice, crate::kokoro::build_can_load());
+        let options: Vec<(&str, &str)> = options.iter().map(|(v, l)| (v.as_str(), l.as_str())).collect();
+        self.tts.replace(&options, value, window, cx);
+        self.tts_before = value.to_string();
+        self.tts_voice = crate::kokoro::normalize_voice(voice);
+        cx.notify();
+    }
+
+    /// The user picked a TTS Engine entry: the Custom one opens the voice window (the
+    /// console's tts_voice popup, app.js `showTtsVoiceDialog`), whose choice goes on the
+    /// pick, and whose Cancel puts back the entry before.
+    fn tts_engine_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.tts.value(cx);
+        if !crate::tts::engine::is_custom(&value) {
+            if let (_, Some(voice)) = crate::tts::engine::parse(&value) {
+                self.tts_voice = voice;
+            }
+            self.tts_before = value;
+            return;
+        }
+        let previous = self.tts_before.clone();
+        let carried = self.tts_voice.clone();
+        let me = cx.weak_entity();
+        let ok = {
+            let me = me.clone();
+            move |voice: String, window: &mut Window, cx: &mut App| {
+                let value = crate::tts::engine::value(crate::tts::TtsMode::Kokoro, &voice);
+                let _ = me.update(cx, |s, cx| s.set_tts_value(&value, &voice, window, cx));
+            }
+        };
+        let cancel = {
+            let carried = carried.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |s, cx| s.set_tts_value(&previous, &carried, window, cx));
+            }
+        };
+        let main = self.main.clone();
+        let d = cx.new(|cx| dialogs::small::TtsVoice::new(main, &carried, Box::new(ok), Box::new(cancel), cx));
+        dialogs::open(self, dialogs::Kind::TtsVoice, d, window, cx);
     }
 
     /// Put `value` on the Text Reveal pick, asking nothing.
@@ -436,29 +571,23 @@ impl SettingsView {
 
     /// This machine's half of Save (src/clientconf.rs): the Server tab and Preferred
     /// Interface to client.dat. `Err` keeps the window open on the Server tab.
-    fn save_this_machine(&mut self, cx: &mut Context<Self>) -> Result<Option<String>, String> {
-        let said = self.server.save(cx)?;
+    fn save_this_machine(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.server.save(cx)?;
         if let Some(chosen) = crate::clientconf::Interface::from_name(&self.preferred.value(cx)) {
             let mut conf = crate::clientconf::ClientConf::load();
             if crate::clientconf::save_preference(&mut conf, self.preferred_shown, chosen) {
                 conf.save()?;
             }
         }
-        Ok(said)
+        Ok(())
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.save_this_machine(cx) {
-            Ok(Some(said)) => {
-                let _ = self.main.update(cx, |v, cx| v.client_line(&said, cx));
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.server_error = Some(e);
-                self.tab = Tab::Server;
-                cx.notify();
-                return;
-            }
+        if let Err(e) = self.save_this_machine(cx) {
+            self.server_error = Some(e);
+            self.tab = Tab::Server;
+            cx.notify();
+            return;
         }
         let multiuser = self.main.upgrade().is_some_and(|m| m.read(cx).session.core.is_multiuser());
         let (problem, blocks) = self.web_problem(cx);
@@ -477,9 +606,24 @@ impl SettingsView {
         }
         s.world_switch_mode = self.world_switch.value(cx);
         s.gui_theme = self.theme.value(cx);
-        // This GUI's own text-to-speech (each interface keeps its own).
-        let tts = crate::tts::TtsProfile::from_names(&self.tts.value(cx), &self.speak.value(cx), &self.text(&self.fields.voice, cx));
+        // This GUI's own text-to-speech (each interface keeps its own): TTS Engine's mode,
+        // and its voice or the one its Custom entry carries.
+        let (mode, voice) = crate::tts::engine::parse(&self.tts.value(cx));
+        let voice = voice.unwrap_or_else(|| self.tts_voice.clone());
+        let tts = crate::tts::TtsProfile::from_names(mode.name(), &self.speak.value(cx), &voice);
         s.set_tts_for(crate::font_profile::native_key(), &tts);
+        // Screen Reader: this GUI's own mode (once it has one, or changes it: merely saving
+        // doesn't make one, which would stop the screen-reader detection turning it on) and
+        // "tell the MUDs".
+        if let Some(pick) = &self.screen_reader {
+            let choice = crate::interface_settings::ScreenReaderChoice::from_name(&pick.value(cx));
+            let key = crate::font_profile::native_key();
+            let has_own = s.screen_reader_profiles.as_ref().is_some_and(|m| m.contains_key(key));
+            if has_own || choice.local() != s.screen_reader_for(key) {
+                s.set_screen_reader_for(key, choice.local());
+            }
+            s.announce_screen_reader = choice.mud();
+        }
         s.set_tabs_for(crate::font_profile::native_key(), &self.tabs.value(cx));
         s.set_icon_bar_for(crate::font_profile::native_key(), &self.icon_bar.value(cx), true);
         s.picture_host = self.picture_host.value(cx);
@@ -504,15 +648,28 @@ impl SettingsView {
             s.ws_cert_file = if custom { self.text(&f.cert_file, cx) } else { String::new() };
             s.ws_key_file = if custom { self.text(&f.key_file, cx) } else { String::new() };
             s.remote_initial_lines = self.text(&f.remote_lines, cx).trim().parse::<i64>().map_or(100, |n| n.clamp(10, 5000) as u16);
-            if s.ssh_pipe.is_some() {
-                s.ssh_pipe = Some(self.ssh_pipe.value(cx) == "on");
-            }
             password = self.text(&f.password, cx);
         }
+        // " [All]": the marked settings go out for every interface. Input height is sent for
+        // every device class (and the console) here; the server spreads the rest.
+        let apply_all = self.apply_all();
+        if apply_all.iter().any(|n| n == crate::interface_settings::INPUT_HEIGHT) && s.input_height_desktop > 0 {
+            let h = super::super::input_view::input_height_of(&s);
+            s.input_height = h;
+            s.input_height_phone = h;
+            s.input_height_tablet = h;
+            s.input_height_desktop = h;
+        }
+        if apply_all.iter().any(|n| n == crate::interface_settings::FONT) && s.font_profiles.is_some() {
+            let key = crate::font_profile::native_key();
+            let own = s.font_for(key);
+            s.set_font_for(key, own);
+        }
         let mut msg = crate::native_gui::core::client::settings_update(&s);
-        if let WsMessage::UpdateGlobalSettings { ws_password, .. } = &mut msg {
+        if let WsMessage::UpdateGlobalSettings { ws_password, apply_all: all, .. } = &mut msg {
             // Blank means unchanged (clearing it is console-only).
             *ws_password = password;
+            *all = apply_all;
         }
         self.saved = true;
         let _ = self.main.update(cx, |v, cx| {
@@ -571,7 +728,18 @@ impl SettingsView {
     }
 
     fn stepper(&self, k: &Kit, id: &'static str, value: String, minus: fn(&mut Self), plus: fn(&mut Self), cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.stepper_all(k, id, None, value, minus, plus, cx)
+    }
+
+    /// A stepper for a setting kept per interface (`all`, an `interface_settings` name): a
+    /// step with Ctrl (Cmd) held marks it " [All]", one without takes the mark off.
+    #[allow(clippy::too_many_arguments)]
+    fn stepper_all(&self, k: &Kit, id: &'static str, all: Option<&'static str>, value: String, minus: fn(&mut Self), plus: fn(&mut Self), cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = &k.t;
+        let value = match all {
+            Some(name) if self.marks.contains(name) => format!("{value}{}", crate::interface_settings::ALL_SUFFIX),
+            _ => value,
+        };
         let btn = |id: (&'static str, usize), label: &'static str, f: fn(&mut Self), cx: &mut Context<Self>| {
             let (hover, fg) = (t.hover, t.fg);
             div()
@@ -586,8 +754,9 @@ impl SettingsView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover).text_color(fg))
                 .child(label)
-                .on_click(cx.listener(move |this, _, _w, cx| {
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
                     f(this);
+                    this.note_all(all, ev.modifiers());
                     this.preview(cx);
                     cx.notify();
                 }))
@@ -617,7 +786,6 @@ impl SettingsView {
         // a choice needs and a switch doesn't (user report 2026-10-26: halves squeezed them).
         let mut switches: Vec<Toggle> = vec![
             ("More mode", e.more_mode_enabled, |s| s.more_mode_enabled = !s.more_mode_enabled),
-            ("TLS Proxy", e.tls_proxy_enabled, |s| s.tls_proxy_enabled = !s.tls_proxy_enabled),
             ("Clear Input on Send", e.clear_input_on_send, |s| s.clear_input_on_send = !s.clear_input_on_send),
             ("Taskbar Alert", e.taskbar_alert, |s| s.taskbar_alert = !s.taskbar_alert),
             ("Debug", e.debug_enabled, |s| s.debug_enabled = !s.debug_enabled),
@@ -626,26 +794,10 @@ impl SettingsView {
         if archive {
             switches.push(("Log Input", e.log_input_enabled, |s| s.log_input_enabled = !s.log_input_enabled));
         }
-        switches.push(("ANSI Music", e.ansi_music_enabled, |s| s.ansi_music_enabled = !s.ansi_music_enabled));
-        // Screen readers (docs/markdown/24-accessibility.md): this GUI's own mode, and the
-        // one global "MUDs: Screen Reader"; a server from before the mode keeps neither.
-        if e.screen_reader_profiles.is_some() {
-            switches.push(("Screen Reader", e.screen_reader_for(crate::font_profile::native_key()), |s| {
-                let key = crate::font_profile::native_key();
-                let on = s.screen_reader_for(key);
-                s.set_screen_reader_for(key, !on);
-            }));
-            switches.push(("MUDs: Screen Reader", e.announce_screen_reader, |s| s.announce_screen_reader = !s.announce_screen_reader));
-        }
         // The MUD's status display at all, one setting for the instance (each world has its
         // own in Edit World); a server from before it has none.
         if let Some(on) = e.status_panel {
             switches.push(("Status Panel", on, |s| s.status_panel = s.status_panel.map(|on| !on)));
-        }
-        // "/update to newest": every update takes the newest release of any kind. The
-        // server's own setting; none from a server before it or one this login may not update.
-        if let Some(on) = e.update_newest {
-            switches.push((crate::popup::definitions::setup::UPDATE_NEWEST_LABEL, on, |s| s.update_newest = s.update_newest.map(|on| !on)));
         }
         let left = div().flex_none().flex().flex_col().children(switches.into_iter().map(|(label, on, flip)| {
             row(k, label, k.toggle(label, on, cx.listener(move |this, _, _w, cx| {
@@ -653,14 +805,13 @@ impl SettingsView {
                 cx.notify();
             })).into_any_element())
         }));
-        let right = div()
+        let mut right = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .child(row(k, "TTS", self.tts.view()))
+            .child(row(k, "TTS Engine", self.tts.view()))
             .child(row(k, "Speak Mode", self.speak.view()))
-            .child(row(k, "Kokoro Voice", k.input(&self.fields.voice).font_family(k.fonts.ui.clone()).text_size(px(12.0)).into_any_element()))
             .child(row(k, "Tabs", self.tabs.view()))
             .child(row(k, "Icon Bar", self.icon_bar.view()))
             .child(row(k, "Picture Host", self.picture_host.view()))
@@ -668,6 +819,12 @@ impl SettingsView {
             .child(row(k, "Preferred Interface", self.preferred.view()))
             .child(row(k, "New Indicator", self.new_indicator.view()))
             .child(row(k, "Text Reveal", self.text_reveal.view()));
+        // Screen Reader, after Text Reveal (which its local mode turns off): this GUI's own
+        // mode and "tell the MUDs" (docs/markdown/24-accessibility.md); none from a server
+        // before the mode.
+        if let Some(pick) = &self.screen_reader {
+            right = right.child(row(k, "Screen Reader", pick.view()));
+        }
         // Two cards: the values, then the switches and the remaining choices.
         div()
             .flex()
@@ -680,8 +837,8 @@ impl SettingsView {
                     .gap(px(6.0))
                     .child(row(k, "World switching", self.world_switch.view()))
                     .child(row(k, "Theme", self.theme.view()))
-                    .child(row(k, "Color Offset", self.stepper(k, "color-offset", offset, |v| step_color_offset(&mut v.edit, -5), |v| step_color_offset(&mut v.edit, 5), cx)))
-                    .child(row(k, "Input height", self.stepper(k, "input-height", height, |v| step_input_height(&mut v.edit, -1), |v| step_input_height(&mut v.edit, 1), cx)))
+                    .child(row(k, "Color Offset", self.stepper_all(k, "color-offset", Some(crate::interface_settings::COLOR_OFFSET), offset, |v| step_color_offset(&mut v.edit, -5), |v| step_color_offset(&mut v.edit, 5), cx)))
+                    .child(row(k, "Input height", self.stepper_all(k, "input-height", Some(crate::interface_settings::INPUT_HEIGHT), height, |v| step_input_height(&mut v.edit, -1), |v| step_input_height(&mut v.edit, 1), cx)))
                     .child(row(k, "Wrap Space", self.stepper(k, "wrapspace", wrap, |v| v.edit.wrapspace = v.edit.wrapspace.saturating_sub(1), |v| v.edit.wrapspace = (v.edit.wrapspace + 1).min(20), cx)))
                     .child(row(
                         k,
@@ -716,20 +873,31 @@ impl SettingsView {
         }
         let f = &self.fields;
         let input = |e: &Entity<InputState>| k.input(e).font_family(k.fonts.ui.clone()).text_size(px(12.0)).into_any_element();
-        let custom_port = self.port_mode.value(cx) == "custom";
+        let port_mode = self.port_mode.value(cx);
+        let custom_port = port_mode == "custom";
+        // With Port Disabled only Port, SSH Pipe and Remote Lines show (user request
+        // 2026-12-03): the rest is the web server's, kept and saved as it is.
+        let server_on = port_mode != "disabled";
         let custom_cert = self.custom_cert.value(cx) == "yes";
         // Two cards: the server (where it listens), then access (who may reach it).
         let mut server = k.card().flex().flex_col().gap(px(6.0)).child(row(k, "Port", self.port_mode.view()));
         if custom_port {
             server = server.child(row(k, "Custom Port", input(&f.custom_port)));
         }
-        // The SSH Pipe: an SSH login as this server's account needs no Clay password.
-        if self.edit.ssh_pipe.is_some() {
-            server = server.child(row(k, "SSH Pipe", self.ssh_pipe.view()));
+        // The SSH Pipe, an On/Off switch: this account's own logins need no Clay password.
+        if let Some(on) = self.edit.ssh_pipe {
+            server = server.child(row(k, "SSH Pipe", k.toggle("SSH Pipe", on, cx.listener(|this, _, _w, cx| {
+                this.edit.ssh_pipe = this.edit.ssh_pipe.map(|on| !on);
+                cx.notify();
+            })).into_any_element()));
         }
-        server = server
-            .child(row(k, "Web Path", input(&f.web_path)))
-            .child(row(k, "Remote Lines", div().w(px(80.0)).child(input(&f.remote_lines)).into_any_element()));
+        if server_on {
+            server = server.child(row(k, "Web Path", input(&f.web_path)));
+        }
+        server = server.child(row(k, "Remote Lines", div().w(px(80.0)).child(input(&f.remote_lines)).into_any_element()));
+        if !server_on {
+            return div().flex().flex_col().gap(px(10.0)).child(server).into_any_element();
+        }
         let mut access = k.card().flex().flex_col().gap(px(6.0))
             .child(row(k, "Allow List", input(&f.allow_list)))
             .child(row(k, "Password", input(&f.password)))
@@ -781,8 +949,9 @@ impl SettingsView {
                 .when(selected, |d| d.bg(t.accent).text_color(k.field_bg))
                 .when(!selected, |d| d.text_color(t.fg).hover(move |s| s.bg(hover)))
                 .child(label)
-                .on_click(cx.listener(move |this, _, _w, cx| {
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
                     this.edit.font_name = value.clone();
+                    this.note_all(Some(crate::interface_settings::FONT), ev.modifiers());
                     this.preview(cx);
                     cx.notify();
                 }))
@@ -829,7 +998,7 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(div().text_size(px(12.0)).text_color(t.fg2).child("Font family"))
+                    .child(div().text_size(px(12.0)).text_color(t.fg2).child(if self.marks.contains(crate::interface_settings::FONT) { "Font family [All]" } else { "Font family" }))
                     .child(div().id("font-family-list").max_h(px(200.0)).overflow_y_scroll().bg(k.field_bg).border_1().border_color(t.border).rounded(px(6.0)).p(px(2.0)).children(items)),
             )
             .child(
@@ -837,9 +1006,9 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(row(k, "Weight", self.stepper(k, "font-weight", weight_label, |v| v.step_weight(false), |v| v.step_weight(true), cx)))
+                    .child(row(k, "Weight", self.stepper_all(k, "font-weight", Some(crate::interface_settings::FONT), weight_label, |v| v.step_weight(false), |v| v.step_weight(true), cx)))
                     // This GUI is a desktop: the phone and tablet sizes are the web page's.
-                    .child(row(k, "Desktop", self.stepper(k, "font-desktop", (e.web_font_size_desktop.round() as i32).to_string(), |v| v.edit.web_font_size_desktop = (v.edit.web_font_size_desktop.round() - 1.0).max(7.0), |v| v.edit.web_font_size_desktop = (v.edit.web_font_size_desktop.round() + 1.0).min(20.0), cx))),
+                    .child(row(k, "Desktop", self.stepper_all(k, "font-desktop", Some(crate::interface_settings::FONT), (e.web_font_size_desktop.round() as i32).to_string(), |v| v.edit.web_font_size_desktop = (v.edit.web_font_size_desktop.round() - 1.0).max(7.0), |v| v.edit.web_font_size_desktop = (v.edit.web_font_size_desktop.round() + 1.0).min(20.0), cx))),
             )
             .child(
                 k.card()
@@ -871,9 +1040,9 @@ impl SettingsView {
                             .flex_col()
                             .gap(px(6.0))
                             .overflow_hidden()
-                            .child(row(k, "Input Ht", self.stepper(k, "font-lineheight", num(e.web_font_line_height), |v| if v.advanced { v.edit.web_font_line_height = step(v.edit.web_font_line_height, -0.1, (0.5, 3.0)) }, |v| if v.advanced { v.edit.web_font_line_height = step(v.edit.web_font_line_height, 0.1, (0.5, 3.0)) }, cx)))
-                            .child(row(k, "Letter", self.stepper(k, "font-letter", num(e.web_font_letter_spacing), |v| if v.advanced { v.edit.web_font_letter_spacing = step(v.edit.web_font_letter_spacing, -0.5, (-5.0, 10.0)) }, |v| if v.advanced { v.edit.web_font_letter_spacing = step(v.edit.web_font_letter_spacing, 0.5, (-5.0, 10.0)) }, cx)))
-                            .child(row(k, "Word", self.stepper(k, "font-word", num(e.web_font_word_spacing), |v| if v.advanced { v.edit.web_font_word_spacing = step(v.edit.web_font_word_spacing, -0.5, (-5.0, 20.0)) }, |v| if v.advanced { v.edit.web_font_word_spacing = step(v.edit.web_font_word_spacing, 0.5, (-5.0, 20.0)) }, cx)))
+                            .child(row(k, "Input Ht", self.stepper_all(k, "font-lineheight", Some(crate::interface_settings::FONT), num(e.web_font_line_height), |v| if v.advanced { v.edit.web_font_line_height = step(v.edit.web_font_line_height, -0.1, (0.5, 3.0)) }, |v| if v.advanced { v.edit.web_font_line_height = step(v.edit.web_font_line_height, 0.1, (0.5, 3.0)) }, cx)))
+                            .child(row(k, "Letter", self.stepper_all(k, "font-letter", Some(crate::interface_settings::FONT), num(e.web_font_letter_spacing), |v| if v.advanced { v.edit.web_font_letter_spacing = step(v.edit.web_font_letter_spacing, -0.5, (-5.0, 10.0)) }, |v| if v.advanced { v.edit.web_font_letter_spacing = step(v.edit.web_font_letter_spacing, 0.5, (-5.0, 10.0)) }, cx)))
+                            .child(row(k, "Word", self.stepper_all(k, "font-word", Some(crate::interface_settings::FONT), num(e.web_font_word_spacing), |v| if v.advanced { v.edit.web_font_word_spacing = step(v.edit.web_font_word_spacing, -0.5, (-5.0, 20.0)) }, |v| if v.advanced { v.edit.web_font_word_spacing = step(v.edit.web_font_word_spacing, 0.5, (-5.0, 20.0)) }, cx)))
                             .with_spring("font-advanced-fold", SpringAnimation::new(ADVANCED_FOLD).to(if advanced { 1.0 } else { 0.0 }), |d, v| {
                                 let v = v.clamp(0.0, 1.0);
                                 if v < 0.01 { d.hidden() } else { d.max_h(px(v * ADVANCED_ROWS_H)).opacity(v) }
@@ -963,7 +1132,7 @@ impl Render for SettingsView {
             Tab::General => self.general(&k, cx),
             Tab::Web => self.web(&k, cx),
             Tab::Font => self.font(&k, cx),
-            Tab::Server => self.server.view(&k, self.server_error.as_deref()),
+            Tab::Server => self.server.view(&k, self.server_error.as_deref(), cx),
         };
         div()
             .id("settings-window")
@@ -1018,6 +1187,12 @@ fn step_color_offset(s: &mut crate::websocket::GlobalSettingsMsg, by: i16) {
     let key = crate::font_profile::native_key();
     let percent = (s.color_offset_for(key) as i16 + by).clamp(0, 100) as u8;
     s.set_color_offset_for(key, percent);
+}
+
+/// Whether a click or choice made with these keys held asks for " [All]": Ctrl, or Cmd (a
+/// Mac's Ctrl+click is a right-click).
+fn all_held(m: gpui::Modifiers) -> bool {
+    m.control || m.platform
 }
 
 /// The Input height stepper: this GUI's height (`input_view::input_height_of`), 1-15.

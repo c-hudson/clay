@@ -812,12 +812,14 @@ enum ConnectTarget {
         fallback_url: Option<String>,
         remote: crate::util::RemoteAddr,
     },
-    /// Over SSH: the SSH Pipe when the server has it on (no Clay password), else the
-    /// server's Clay port (src/ssh.rs `SshLink`).
+    /// Over SSH to the server's SSH Pipe (src/ssh.rs `SshLink`): no Clay password.
     #[cfg(feature = "ssh-transport")]
     Ssh {
         link: crate::ssh::SshLink,
     },
+    /// This machine's running Clay through its pipe (src/sshpipe.rs `open_local`): no Clay
+    /// password.
+    Local,
 }
 
 /// Why opening a connection, or logging in on a reconnect, failed.
@@ -882,14 +884,10 @@ impl SavedLogin {
 }
 
 impl ConnectTarget {
-    /// Whether the connection runs through the server's SSH Pipe, where a login needs no
-    /// credential when the hello offers it (`ServerHello.peer_login`).
+    /// Whether the connection runs through a Clay's pipe, which the operating system
+    /// vouches for: the login is the peer login (`ServerHello.peer_login`), never a password.
     fn on_pipe(&self) -> bool {
-        match self {
-            ConnectTarget::Direct { .. } => false,
-            #[cfg(feature = "ssh-transport")]
-            ConnectTarget::Ssh { link } => link.route() == Some(crate::ssh::Route::Pipe),
-        }
+        !matches!(self, ConnectTarget::Direct { .. })
     }
 
     /// The WebSocket, over TLS (or plain `ws://` to this machine) or the SSH tunnel.
@@ -933,27 +931,34 @@ impl ConnectTarget {
             }
             #[cfg(feature = "ssh-transport")]
             ConnectTarget::Ssh { link } => {
-                // A new channel on the same SSH login. If the SSH connection itself is gone
-                // (a reconnect after a network drop), log in again without prompting: the
-                // agent or a key file, never a typed password.
+                // A new pipe channel on the same SSH login. If the SSH connection itself is
+                // gone (a reconnect after a network drop), log in again without prompting:
+                // the agent or a key file, never a typed password.
                 let tunnel = link.open(!first).await.map_err(|e| ConnectError::Failed(crate::ssh::render_ssh_error(&e)))?;
-                // Plaintext ws:// inside the tunnel: SSH already encrypts everything, and
-                // the daemon's loopback listener (which is where this direct-tcpip channel
-                // lands) never presents a TLS cert - see src/ssh.rs's doc comment.
-                let ws_url = format!("ws://127.0.0.1:{}/", link.target().clay_port);
                 if first {
-                    if tunnel.is_pipe() {
-                        println!("Connecting to Clay through its SSH Pipe...");
-                    } else {
-                        println!("Connecting to {} (via SSH tunnel)...", ws_url);
-                    }
+                    println!("Connecting to Clay through its SSH Pipe...");
                 }
-                match tokio_tungstenite::client_async(ws_url.as_str(), tunnel).await {
+                // Plaintext ws:// over the channel: SSH already encrypts everything.
+                match tokio_tungstenite::client_async("ws://localhost/", tunnel).await {
                     Ok((stream, _)) => {
                         let (w, r) = stream.split();
                         Ok((Box::new(w), Box::new(r)))
                     }
-                    Err(e) => Err(ConnectError::Failed(format!("WebSocket handshake over SSH tunnel failed: {e}"))),
+                    Err(e) => Err(ConnectError::Failed(format!("WebSocket handshake over SSH failed: {e}"))),
+                }
+            }
+            ConnectTarget::Local => {
+                let stream = crate::sshpipe::open_local().await
+                    .map_err(|e| ConnectError::Failed(format!("Couldn't attach to the Clay running here: {}", e.message())))?;
+                if first {
+                    println!("Attaching to the Clay running here...");
+                }
+                match tokio_tungstenite::client_async("ws://localhost/", stream).await {
+                    Ok((stream, _)) => {
+                        let (w, r) = stream.split();
+                        Ok((Box::new(w), Box::new(r)))
+                    }
+                    Err(e) => Err(ConnectError::Failed(format!("WebSocket handshake through the pipe failed: {e}"))),
                 }
             }
         }
@@ -1031,10 +1036,10 @@ async fn reconnect_once(
         if multiuser && login.username.is_none() {
             return Err(ConnectError::Refused("the server now asks for a user name".to_string()));
         }
-        // Logged in through the SSH Pipe: a server that now wants a password (the pipe
-        // switched off) is a refusal, not a prompt nobody is there to answer.
-        if login.peer && !(peer_login && target.on_pipe()) {
-            return Err(ConnectError::Refused("the server's SSH Pipe is off now; reconnect with the Clay password".to_string()));
+        // Through a pipe the login is the peer login or nothing: a Clay that doesn't offer it
+        // is a refusal, not a prompt nobody is there to answer.
+        if login.peer && !peer_login {
+            return Err(ConnectError::Refused("the Clay no longer offers the SSH Pipe's login".to_string()));
         }
         let auth = login.auth_request(&challenge);
         let json = serde_json::to_string(&auth).map_err(|e| ConnectError::Failed(e.to_string()))?;
@@ -1194,10 +1199,14 @@ fn apply_initial_state(app: &mut App, msg: WsMessage, ws_tx: &mpsc::UnboundedSen
     app.needs_output_redraw = true;
 }
 
-pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTarget>) -> io::Result<()> {
+/// The console attached to another Clay: at `addr` (Direct), over SSH to `ssh`'s SSH Pipe,
+/// or to the Clay running here through its pipe (`local`).
+pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: bool) -> io::Result<()> {
     use tokio_tungstenite::tungstenite::Message;
 
-    let mut target = if let Some(target) = ssh {
+    let mut target = if local {
+        ConnectTarget::Local
+    } else if let Some(target) = ssh {
         // --ssh: tunnel through an embedded SSH client instead of connecting
         // directly. Must happen before any TUI setup (this whole branch runs in
         // the same plain-stdio region as the println!/prompt calls below it) so
@@ -1205,7 +1214,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
         // no-println!-after-TUI-init rule and src/ssh.rs's module doc comment.
         #[cfg(feature = "ssh-transport")]
         {
-            println!("Establishing SSH tunnel to {}@{}:{}...", target.user, target.host, target.ssh_port);
+            println!("Connecting over SSH to {}@{}:{}...", target.user, target.host, target.ssh_port);
             let creds = crate::ssh::SshCredentials::desktop_default();
             match crate::ssh::establish_session(&target, &creds, crate::ssh::AuthContext::InteractiveTerminal).await {
                 Ok(session) => ConnectTarget::Ssh { link: crate::ssh::SshLink::new(target, creds, session) },
@@ -1298,12 +1307,15 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
     let mut saved_login: Option<SavedLogin> = None;
     let saved = match &target {
         ConnectTarget::Direct { remote, .. } => crate::clientconf::ClientConf::load().login_for(&remote.host_port),
-        #[cfg(feature = "ssh-transport")]
-        ConnectTarget::Ssh { .. } => None,
+        _ => None,
     };
-    // Through the server's SSH Pipe a login needs nothing at all (src/sshpipe.rs) - only
-    // on a channel this console opened as the pipe, whatever a hello elsewhere says.
-    let first_try = if peer_login && target.on_pipe() {
+    // Through a pipe a login needs nothing at all (src/sshpipe.rs), and is never anything
+    // else: a Clay there that doesn't offer it (an older one) is reached with its port.
+    if target.on_pipe() && !peer_login {
+        eprintln!("That Clay doesn't offer the SSH Pipe's login (an older Clay?): attach to its port instead, without --ssh or --local.");
+        return Ok(());
+    }
+    let first_try = if target.on_pipe() {
         Some(SavedLogin::peer())
     } else {
         saved.filter(|l| (l.password().is_some() || l.auth_key().is_some()) && (!multiuser_mode || l.username().is_some()))
@@ -1337,8 +1349,12 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             }
             Ok(Some((false, error))) => {
                 let error = printable(&error);
-                let which = if kept.peer { "The SSH Pipe's login" } else { "The login saved for this server" };
-                println!("{which} was refused ({}); asking instead.", if error.is_empty() { "no reason given" } else { &error });
+                let error = if error.is_empty() { "no reason given".to_string() } else { error };
+                if kept.peer {
+                    eprintln!("The SSH Pipe's login was refused ({error}).");
+                    return Ok(());
+                }
+                println!("The login saved for this server was refused ({error}); asking instead.");
             }
             Ok(None) => {
                 eprintln!("Connection closed during the login");
@@ -2574,7 +2590,6 @@ pub(crate) fn handle_remote_client_key(
                 app.input_height = settings.input_height as u16;
                 app.input.visible_height = app.input_height;
                 app.settings.gui_theme = crate::theme::normalize_theme_name(&settings.gui_theme);
-                app.settings.tls_proxy_enabled = settings.tls_proxy;
                 app.settings.editor_side = EditorSide::from_name(&settings.editor_side);
                 // Applied here at once; the master keeps it under this console's own key
                 // (REMOTE_CONSOLE_REVEAL_KEY) in the UpdateGlobalSettings below.
@@ -2590,9 +2605,6 @@ pub(crate) fn handle_remote_client_key(
                     app.settings.status_panel = settings.status_panel;
                     app.needs_output_redraw = true;
                 }
-                if let Some(on) = settings.update_newest {
-                    app.settings.update_newest = on;
-                }
                 // This console's own Color Offset: drawn at once, kept by the server under its
                 // key (REMOTE_CONSOLE_REVEAL_KEY) in the UpdateGlobalSettings below.
                 if let Some(percent) = settings.color_offset {
@@ -2607,7 +2619,6 @@ pub(crate) fn handle_remote_client_key(
                     }
                 }
                 app.settings.zwj_enabled = settings.zwj_enabled;
-                app.settings.ansi_music_enabled = settings.ansi_music;
                 app.settings.new_indicator = crate::NewIndicator::from_name(&settings.new_indicator);
                 app.settings.keyboard_always_visible = settings.keyboard_always_visible;
                 app.settings.tabs = TabsMode::from_name(&settings.tabs);
@@ -2630,6 +2641,7 @@ pub(crate) fn handle_remote_client_key(
                 // master (which owns rendering for its own TUI) applies its own redraw when
                 // it processes the resulting UpdateGlobalSettings message below.
                 app.settings.wrapspace = settings.wrapspace.clamp(0, 20) as u8;
+                let all_heights = settings.apply_all.iter().any(|n| n == crate::interface_settings::INPUT_HEIGHT).then_some(app.input_height);
 
                 // Send UpdateGlobalSettings to daemon
                 let _ = ws_tx.send(WsMessage::UpdateGlobalSettings {
@@ -2639,7 +2651,7 @@ pub(crate) fn handle_remote_client_key(
                     world_switch_mode: app.settings.world_switch_mode.name().to_string(),
                     show_tags: app.show_tags,
                     debug_enabled: app.settings.debug_enabled,
-                    ansi_music_enabled: app.settings.ansi_music_enabled,
+                    ansi_music_enabled: app.echo_ansi_music,
                     console_theme: app.settings.theme.name().to_string(),
                     gui_theme: app.settings.gui_theme.clone(),
                     gui_transparency: app.settings.gui_transparency,
@@ -2651,9 +2663,10 @@ pub(crate) fn handle_remote_client_key(
                     // last changed it.
                     remote_initial_lines: app.settings.remote_initial_lines,
                     input_height: app.input_height,
-                    input_height_phone: None,
-                    input_height_tablet: None,
-                    input_height_desktop: None,
+                    // Marked " [All]": this console's height for every device class too.
+                    input_height_phone: all_heights,
+                    input_height_tablet: all_heights,
+                    input_height_desktop: all_heights,
                     font_name: app.settings.font_name.clone(),
                     font_size: app.settings.font_size,
                     web_font_size_phone: app.settings.web_font_size_phone,
@@ -2671,7 +2684,7 @@ pub(crate) fn handle_remote_client_key(
                     ws_cert_file: app.settings.websocket_cert_file.clone(),
                     ws_key_file: app.settings.websocket_key_file.clone(),
                     ws_password: String::new(),  // Empty = unchanged (see apply_remote_web_settings)
-                    tls_proxy_enabled: app.settings.tls_proxy_enabled,
+                    tls_proxy_enabled: app.echo_tls_proxy,
                     mouse_enabled: true,  // always on; an older server reads a missing field as off
                     zwj_enabled: app.settings.zwj_enabled,
                     new_line_indicator: app.settings.new_indicator.is_on(),
@@ -2711,8 +2724,7 @@ pub(crate) fn handle_remote_client_key(
                     announce_screen_reader: Some(app.settings.announce_screen_reader),
                     status_panel: Some(app.settings.status_panel),
                     icon_bar_profile: None,
-                    // None where the server sent none: nothing of ours to send back.
-                    update_newest: app.update_newest_known.then_some(app.settings.update_newest),
+                    update_newest: None,
                     // Web Settings' row, not this page's: unchanged.
                     ssh_pipe: None,
                     // An older server ignores it; `color_offset_percent` above stays the shared
@@ -2721,6 +2733,8 @@ pub(crate) fn handle_remote_client_key(
                         key: crate::REMOTE_CONSOLE_REVEAL_KEY.to_string(),
                         value: percent.to_string(),
                     }),
+                    // The rows marked " [All]": set from this console's own for every interface.
+                    apply_all: settings.apply_all.clone(),
                 });
             }
             NewPopupAction::WebSaved(settings) => {
@@ -2974,6 +2988,7 @@ pub(crate) fn handle_remote_client_key(
                     app.worlds[idx].settings.first_command = settings.first_command.clone();
                     app.worlds[idx].settings.status_panel = settings.status_panel;
                     app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
+                    app.worlds[idx].settings.ansi_music = settings.ansi_music;
                     app.worlds[idx].settings.hidden = settings.hidden;
                     if app.worlds[idx].settings.hide_input != settings.hide_input {
                         app.worlds[idx].settings.hide_input = settings.hide_input;
@@ -3026,6 +3041,7 @@ pub(crate) fn handle_remote_client_key(
                         keep_alive_gag: Some(settings.keep_alive_gag),
                         status_panel: Some(settings.status_panel),
                         pueblo_enabled: Some(settings.pueblo_enabled),
+                        ansi_music: Some(settings.ansi_music),
                         hidden: Some(settings.hidden),
                         hide_input: Some(settings.hide_input),
                         login_command: Some(settings.login_command),
@@ -3413,12 +3429,9 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
             // /update updates what can be updated (src/selfupdate.rs): the server first,
             // then - once it has answered (and come back, if it reloaded) - this console's
             // own binary. The answer arrives as UpdateOutcome (App::handle_remote_ws_message).
-            // The server's "/update to newest" counts for this console's half too, so
-            // both programs land on the same version.
             if app.update_flow.is_some() || app.pending_update.is_some() {
                 app.add_output("An update is already in progress.");
             } else {
-                let want = want.with_setting(app.settings.update_newest);
                 app.update_flow = Some(crate::selfupdate::ClientFlow::WaitingServer { want, since: std::time::Instant::now() });
                 to_server(app, want.command());
             }
@@ -4002,7 +4015,7 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         world_switch_mode: app.settings.world_switch_mode.name().to_string(),
         show_tags: app.show_tags,
         debug_enabled: app.settings.debug_enabled,
-        ansi_music_enabled: app.settings.ansi_music_enabled,
+        ansi_music_enabled: app.echo_ansi_music,
         console_theme: app.settings.theme.name().to_string(),
         gui_theme: app.settings.gui_theme.clone(),
         gui_transparency: app.settings.gui_transparency,
@@ -4034,7 +4047,7 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         // Empty = unchanged (the server never sends us its password, so the popup's
         // field starts blank); a value typed into the popup sets a new one.
         ws_password,
-        tls_proxy_enabled: app.settings.tls_proxy_enabled,
+        tls_proxy_enabled: app.echo_tls_proxy,
         mouse_enabled: true,  // always on; an older server reads a missing field as off
         zwj_enabled: app.settings.zwj_enabled,
         new_line_indicator: app.settings.new_indicator.is_on(),
@@ -4062,6 +4075,7 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         update_newest: None,
         color_offset_profile: None,
         ssh_pipe,
+        apply_all: Vec::new(),
     });
 }
 pub(crate) fn handle_remote_filter_popup_key(app: &mut App, key: KeyEvent) {
@@ -4144,6 +4158,14 @@ mod tests {
     fn the_ssh_pipes_login_carries_no_credential() {
         let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, .. } = SavedLogin::peer().auth_request("c3") else { panic!() };
         assert!(password_hash.is_empty() && auth_key.is_none() && challenge_response);
+    }
+
+    /// The pipe here and over SSH log in with the peer login; only Direct ever asks.
+    #[test]
+    fn only_a_direct_target_is_off_the_pipe() {
+        assert!(ConnectTarget::Local.on_pipe());
+        let remote = crate::util::RemoteAddr::parse("mud.example:9000");
+        assert!(!ConnectTarget::Direct { ws_url: remote.url("wss"), fallback_url: None, remote }.on_pipe());
     }
 
     /// A minimal `App` with `connected.len()` worlds named `w0`, `w1`, ... whose

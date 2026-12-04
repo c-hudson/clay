@@ -4,16 +4,30 @@ Clay works with screen readers in every interface: the console (with a terminal 
 reader such as NVDA, Orca, VoiceOver or Speakup), the GUI, the web page and the Android
 app (with TalkBack).
 
-A screen reader is a different thing from Clay's own text-to-speech (`/tts`, the TTS
+A screen reader is a different thing from Clay's own text-to-speech (`/tts`, the TTS Engine
 setting). Text-to-speech is Clay reading the game's lines aloud in a voice it chooses. A
 screen reader is your own program reading the whole of Clay, menus, settings and dialogs
 included, in your own voice and speed, often on a braille display too. Clay's part is to
 tell the screen reader what is on the screen, and to read new lines out once.
 
+## The Screen Reader setting
+
+**Settings > Screen Reader** is one choice of four:
+
+| Choice | What it does |
+|--------|--------------|
+| Off | Neither (the default) |
+| Enable Locally | Screen Reader mode in the interface you set it in (below) |
+| Broadcast to MUD | Tell the games you connect to that you use a screen reader |
+| Both | Both of these |
+
+"Locally" is the interface's own: each interface keeps its own, like Text Reveal and TTS.
+"Broadcast to MUD" is one setting for every interface, since the connection to a game is
+shared: choosing it (or Both, or one of the other two) in any interface changes it for all.
+
 ## Screen Reader mode
 
-**Settings > Screen Reader** turns it on for the interface you set it in; each interface
-keeps its own, like Text Reveal and TTS. When it is on:
+With Enable Locally or Both, in that interface:
 
 - **New lines are read out once**, as they appear: a line that arrives, or a page that
   more-mode lets through. The text alone is read: no colour codes, no MUD channel tags, no
@@ -29,10 +43,11 @@ Where Clay can tell a screen reader is running, an interface that never chose tu
 mode on by itself, once: the GUI when a screen reader starts using it, and the Android app
 when TalkBack is on. Turn it off in Settings and it stays off.
 
-**Settings > MUDs: Screen Reader** tells the games you connect to that you use a screen
+## Telling the games
+
+With Broadcast to MUD or Both, Clay tells the games you connect to that you use a screen
 reader (the screen-reader flag of the MTTS terminal-type report), so a game that knows the
-flag can send simpler text: fewer ASCII maps, no art. It is one setting for every
-interface and takes effect at the next connect.
+flag can send simpler text: fewer ASCII maps, no art. It takes effect at the next connect.
 
 ## In each interface
 
@@ -61,5 +76,5 @@ when they close. In Screen Reader mode:
 
 | Setting | What it does | In `settings.dat` |
 |---------|--------------|-------------------|
-| Screen Reader | This interface's Screen Reader mode | `screen_reader` (the console), `screen_reader.<interface key>` (the others) |
-| MUDs: Screen Reader | Tell games a screen reader is in use (MTTS) | `announce_screen_reader` |
+| Screen Reader, its local half (Enable Locally, Both) | This interface's Screen Reader mode | `screen_reader` (the console), `screen_reader.<interface key>` (the others) |
+| Screen Reader, its MUD half (Broadcast to MUD, Both) | Tell games a screen reader is in use (MTTS) | `announce_screen_reader` |

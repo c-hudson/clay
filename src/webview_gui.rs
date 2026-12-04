@@ -176,10 +176,13 @@ fn client_conf_js() -> String {
         "preferred": crate::clientconf::shown_preference(&conf).name(),
         "server": {
             "host": page.host,
+            "connection": page.connection.name(),
             "port": page.port,
             "username": page.username,
             "hasPassword": !page.password.is_empty(),
             "hasAuthKey": !page.auth_key.is_empty(),
+            "sshUser": page.ssh_user,
+            "sshPort": page.ssh_port,
         },
     })))
 }
@@ -188,7 +191,8 @@ fn client_conf_js() -> String {
 /// JSON `{server, preferred, shown}`): written to this machine's client.dat, the
 /// preference only when the page changed it. `server` is `null` when the Server tab was
 /// never opened (nothing of it changes - a Save from General must not clear the default
-/// server), else `{host, port, username, password, authKey, forget}`: a `null` password
+/// server), else `{host, connection, port, username, password, authKey, sshUser, sshPort,
+/// forget}`: a `null` password
 /// or key is one the page didn't type and stays as saved for that same server
 /// (`ClientConf::set_server_page_edit`); `forget` drops what is saved for it.
 fn save_client_conf_from_page(json: &str) -> Result<(), String> {
@@ -199,8 +203,11 @@ fn save_client_conf_from_page(json: &str) -> Result<(), String> {
         let s = &v["server"];
         conf.set_server_page_edit(&crate::clientconf::ServerPageEdit {
             host: text(s, "host").trim().to_string(),
+            connection: crate::clientconf::Connection::from_name(&text(s, "connection")).unwrap_or_default(),
             port: text(s, "port").trim().to_string(),
             username: text(s, "username").trim().to_string(),
+            ssh_user: text(s, "sshUser").trim().to_string(),
+            ssh_port: text(s, "sshPort").trim().to_string(),
             password: s["password"].as_str().map(str::to_string),
             auth_key: s["authKey"].as_str().map(|k| k.trim().to_string()),
             forget: s["forget"].as_bool().unwrap_or(false),
@@ -321,11 +328,12 @@ struct WebViewParams {
     /// Attached: the login this machine saved for the server (src/clientconf.rs, Settings >
     /// Server), handed to the main window's page as an inherited one.
     saved_login: Option<crate::clientconf::ServerLogin>,
-    /// `--ssh`: the token the local proxy asks every connection for (`?t=` on the page's
-    /// WebSocket URL, `window.WS_TOKEN`): any other account or app on this machine can
-    /// reach a 127.0.0.1 port, and through the server's SSH Pipe the login needs no
-    /// password. The page is also told it is on SSH (`window.CLAY_SSH_TUNNEL`).
-    ssh_token: Option<String>,
+    /// Attached through a Clay's pipe (`--ssh`, or the Clay running here): the token the
+    /// local proxy asks every connection for (`?t=` on the page's WebSocket URL,
+    /// `window.WS_TOKEN`) - any other account or app on this machine can reach a 127.0.0.1
+    /// port, and through the pipe the login needs no password. The page is also told it is
+    /// on a pipe (`window.CLAY_PIPE`), the only place it honours `peer_login`.
+    pipe_token: Option<String>,
 }
 
 /// Read the gui_theme name from ~/.clay/settings.dat (defaults to "dark").
@@ -647,7 +655,7 @@ pub fn run_master_webgui() -> io::Result<()> {
         server_port: None,
         server_secure: false,
         saved_login: None,
-        ssh_token: None,
+        pipe_token: None,
     };
 
     let result = create_webview_window("Clay", &params, Some(gui_to_app_tx));
@@ -663,10 +671,10 @@ pub fn run_master_webgui() -> io::Result<()> {
 /// First tries direct ws:// connection (WebKit handles plain WebSocket fine).
 /// If the remote server only accepts wss://, falls back to a local WS proxy
 /// that handles TLS with self-signed cert support (WebKit rejects self-signed certs).
-pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>) -> io::Result<()> {
+pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: bool) -> io::Result<()> {
     // The login this machine saved for the server (src/clientconf.rs, Settings > Server);
-    // none over --ssh, where the address names the SSH host.
-    let saved_login = if ssh.is_none() { crate::clientconf::ClientConf::load().login_for(addr) } else { None };
+    // none through a pipe, which needs none.
+    let saved_login = if ssh.is_none() && !local { crate::clientconf::ClientConf::load().login_for(addr) } else { None };
     // Check for display server availability (Linux only)
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -702,26 +710,28 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>) -> io::
         disable_a11y_bridge_if_broken();
     }
 
-    // --ssh: the remote clay_port is only reachable through the SSH tunnel, never
-    // directly, so always use the local loopback proxy (skip the ws:// auto-probe
-    // below entirely) and hand ws_proxy_bridge the SSH target instead of a
-    // wss/ws URL pair. The WebView-facing side is identical to the wss:// proxy
-    // case: it always talks plain ws://127.0.0.1:<local> either way.
-    if let Some(target) = ssh {
+    // Through a Clay's pipe - over SSH, or the one running here: always the local loopback
+    // proxy (no ws:// probe), each page connection a new pipe connection. The WebView-facing
+    // side is the same as the wss:// proxy's: plain ws://127.0.0.1:<local>, with the token.
+    if ssh.is_some() || local {
         let runtime = tokio::runtime::Runtime::new()?;
         let _guard = runtime.enter();
 
-        // One SSH login for the run (made again if it dies), every connection a channel of
-        // it: the server's SSH Pipe when it has one on, else its Clay port.
-        #[cfg(feature = "ssh-transport")]
-        let link = {
-            let creds = crate::ssh::SshCredentials::desktop_default();
-            let session = runtime.block_on(crate::ssh::establish_session(&target, &creds, crate::ssh::AuthContext::NonInteractive))
-                .map_err(|e| io::Error::other(crate::ssh::render_ssh_error(&e)))?;
-            crate::ssh::SshLink::new(target.clone(), creds, session)
+        // One SSH login for the run (made again if it dies), every connection a pipe
+        // channel of it; or this machine's pipe.
+        let (source, shown_host) = match ssh {
+            #[cfg(feature = "ssh-transport")]
+            Some(target) => {
+                let creds = crate::ssh::SshCredentials::desktop_default();
+                let session = runtime.block_on(crate::ssh::establish_session(&target, &creds, crate::ssh::AuthContext::NonInteractive))
+                    .map_err(|e| io::Error::other(crate::ssh::render_ssh_error(&e)))?;
+                let host = target.host.clone();
+                (PipeSource::Ssh(crate::ssh::SshLink::new(target, creds, session)), host)
+            }
+            #[cfg(not(feature = "ssh-transport"))]
+            Some(_) => return Err(io::Error::other("--ssh requires the 'ssh-transport' feature")),
+            None => (PipeSource::Local, "localhost".to_string()),
         };
-        #[cfg(not(feature = "ssh-transport"))]
-        let link = target.clone();
         // What every connection to the local proxy must show (another account or app here
         // can reach the port).
         let mut token_bytes = [0u8; 16];
@@ -733,31 +743,29 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>) -> io::
         local_listener.set_nonblocking(true)?;
         let tokio_listener = tokio::net::TcpListener::from_std(local_listener)?;
 
-        let server_host = target.host.clone();
-        let server_port = target.clay_port;
-
         let proxy_token = token.clone();
         runtime.handle().spawn(async move {
             loop {
                 let Ok((local_stream, _)) = tokio_listener.accept().await else { continue };
-                let (link, token) = (link.clone(), proxy_token.clone());
+                let (source, token) = (source.clone(), proxy_token.clone());
                 tokio::spawn(async move {
-                    let _ = ws_proxy_bridge(local_stream, "", None, Some(link), Some(token)).await;
+                    let _ = ws_proxy_bridge(local_stream, "", None, Some(source), Some(token)).await;
                 });
             }
         });
 
+        // No server port: through a pipe there is no Clay port to open an editor page on.
         let params = WebViewParams {
             ws_host: "127.0.0.1".to_string(),
             ws_port: local_port,
             ws_protocol: "ws".to_string(),
             auto_password: None,
             theme_css: load_user_theme_css(),
-            server_host: Some(server_host),
-            server_port: Some(server_port),
+            server_host: Some(shown_host),
+            server_port: None,
             server_secure: true,
-            saved_login: saved_login.clone(),
-            ssh_token: Some(token),
+            saved_login: None,
+            pipe_token: Some(token),
         };
 
         let result = create_webview_window("Clay", &params, None);
@@ -836,7 +844,7 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>) -> io::
             server_port: Some(port),
             server_secure: true,
             saved_login: saved_login.clone(),
-            ssh_token: None,
+            pipe_token: None,
         };
 
         let result = create_webview_window("Clay", &params, None);
@@ -854,7 +862,7 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>) -> io::
             server_port: Some(port),
             server_secure: false,
             saved_login: saved_login.clone(),
-            ssh_token: None,
+            pipe_token: None,
         };
 
         create_webview_window("Clay", &params, None)
@@ -919,16 +927,27 @@ fn probe_ws_connection(host: &str, port: u16) -> bool {
 type BoxedRemoteSink = Box<dyn futures::Sink<tokio_tungstenite::tungstenite::Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin + Send>;
 type BoxedRemoteSource = Box<dyn futures::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send>;
 
-/// Bridge a local WebSocket connection to a remote WebSocket server.
-/// Tries WSS first (with self-signed cert support), falls back to `ws_url` when
-/// given (the caller passes one only for a loopback host) - unless
-/// `ssh` is set, in which case the remote is reached through an SSH tunnel
-/// instead (see `crate::ssh`) and `wss_url`/`ws_url` are ignored.
-/// Forwards messages bidirectionally until either side disconnects.
-#[cfg(feature = "ssh-transport")]
-type ProxySsh = crate::ssh::SshLink;
-#[cfg(not(feature = "ssh-transport"))]
-type ProxySsh = crate::ssh::SshTarget;
+/// What the relay reaches a Clay's pipe through: SSH to the server's SSH Pipe, or the Clay
+/// running on this machine (src/sshpipe.rs `open_local`).
+#[derive(Clone)]
+enum PipeSource {
+    #[cfg(feature = "ssh-transport")]
+    Ssh(crate::ssh::SshLink),
+    Local,
+}
+
+impl PipeSource {
+    async fn open(&self) -> Result<crate::sshpipe::PipeStream, String> {
+        match self {
+            #[cfg(feature = "ssh-transport")]
+            PipeSource::Ssh(link) => match link.open(true).await {
+                Ok(tunnel) => Ok(Box::new(tunnel)),
+                Err(e) => Err(crate::ssh::render_ssh_error(&e)),
+            },
+            PipeSource::Local => crate::sshpipe::open_local().await.map_err(|e| e.message()),
+        }
+    }
+}
 
 /// Whether the WebView's request names the run's token (`?t=`), compared in constant time.
 fn proxy_token_ok(query: Option<&str>, token: &str) -> bool {
@@ -936,27 +955,16 @@ fn proxy_token_ok(query: Option<&str>, token: &str) -> bool {
     crate::util::constant_time_eq(given.as_bytes(), token.as_bytes())
 }
 
-/// A server's hello as the page may see it: `peer_login` (no password, src/sshpipe.rs)
-/// only through the server's SSH Pipe - never through its Clay port, where any account on
-/// the server could be the one answering.
-fn hello_for_page(text: String, through_pipe: bool) -> String {
-    if through_pipe || !text.contains("\"peer_login\"") {
-        return text;
-    }
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(mut v) if v.get("type").and_then(|t| t.as_str()) == Some("ServerHello") => {
-            v["peer_login"] = serde_json::Value::Bool(false);
-            v.to_string()
-        }
-        _ => text,
-    }
-}
-
+/// Bridge a local WebSocket connection to a remote WebSocket server.
+/// Tries WSS first (with self-signed cert support), falls back to `ws_url` when
+/// given (the caller passes one only for a loopback host) - unless `pipe` is set, in
+/// which case the Clay is reached through its pipe instead and `wss_url`/`ws_url` are
+/// ignored. Forwards messages bidirectionally until either side disconnects.
 async fn ws_proxy_bridge(
     local_stream: tokio::net::TcpStream,
     wss_url: &str,
     ws_url: Option<&str>,
-    ssh: Option<ProxySsh>,
+    pipe: Option<PipeSource>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use futures::{SinkExt, StreamExt};
@@ -975,28 +983,13 @@ async fn ws_proxy_bridge(
     };
     let local_ws = tokio_tungstenite::accept_hdr_async(local_stream, check).await?;
     let (mut local_sink, mut local_source) = local_ws.split();
-    let mut through_pipe = false;
 
-    let (mut remote_sink, mut remote_source): (BoxedRemoteSink, BoxedRemoteSource) = if let Some(link) = ssh {
-        #[cfg(feature = "ssh-transport")]
-        {
-            let tunnel = link.open(true)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { crate::ssh::render_ssh_error(&e).into() })?;
-            through_pipe = tunnel.is_pipe();
-            // Plaintext ws:// inside the tunnel - see src/ssh.rs's module doc comment.
-            let tunnel_ws_url = format!("ws://127.0.0.1:{}/", link.target().clay_port);
-            let (ws, _) = tokio_tungstenite::client_async(tunnel_ws_url.as_str(), tunnel).await?;
-            let (s, r) = ws.split();
-            (Box::new(s), Box::new(r))
-        }
-        #[cfg(not(feature = "ssh-transport"))]
-        {
-            // Unreachable in practice: run_remote_webgui only sets `ssh` when this
-            // feature is compiled in.
-            let _ = (link, &mut through_pipe);
-            return Err("clay: --ssh requires the 'ssh-transport' feature.".into());
-        }
+    let (mut remote_sink, mut remote_source): (BoxedRemoteSink, BoxedRemoteSource) = if let Some(pipe) = pipe {
+        let stream = pipe.open().await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        // Plaintext ws:// through the pipe: it never leaves this account (or SSH's channel).
+        let (ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream).await?;
+        let (s, r) = ws.split();
+        (Box::new(s), Box::new(r))
     } else {
         // Try WSS first with trust-on-first-use pinned cert support, fall back to WS.
         let remote_ws = {
@@ -1053,12 +1046,6 @@ async fn ws_proxy_bridge(
     let remote_to_local = async {
         while let Some(Ok(msg)) = remote_source.next().await {
             if msg.is_close() { break; }
-            let msg = match msg {
-                tokio_tungstenite::tungstenite::Message::Text(text) => {
-                    tokio_tungstenite::tungstenite::Message::Text(hello_for_page(text.to_string(), through_pipe).into())
-                }
-                other => other,
-            };
             if local_sink.send(msg).await.is_err() { break; }
         }
     };
@@ -1112,12 +1099,12 @@ fn build_html(params: &WebViewParams) -> String {
         &format!("window.WS_PROTOCOL = '{}';\n        {}", params.ws_protocol, client_conf_js()),
     );
 
-    // --ssh: the local proxy's token, and that this page reaches its server through SSH
-    // (app.js honours a hello's `peer_login` only then).
-    if let Some(ref token) = params.ssh_token {
+    // Through a pipe: the local proxy's token, and that this page reaches its server through
+    // one (app.js honours a hello's `peer_login` only then).
+    if let Some(ref token) = params.pipe_token {
         html = html.replace(
             &format!("window.WS_PROTOCOL = '{}';", params.ws_protocol),
-            &format!("window.WS_PROTOCOL = '{}';\n        window.WS_TOKEN = {};\n        window.CLAY_SSH_TUNNEL = true;", params.ws_protocol, js_str(token)),
+            &format!("window.WS_PROTOCOL = '{}';\n        window.WS_TOKEN = {};\n        window.CLAY_PIPE = true;", params.ws_protocol, js_str(token)),
         );
     }
 
@@ -2429,7 +2416,7 @@ mod settings_window_tests {
         let params = WebViewParams {
             ws_host: "127.0.0.1".into(), ws_port: 1, ws_protocol: "ws".into(), auto_password: None,
             theme_css: String::new(), server_host: None, server_port: None, server_secure: false, saved_login: None,
-            ssh_token: None,
+            pipe_token: None,
         };
         let marker = "window.WS_PROTOCOL = 'ws';";
         let html = build_html(&params).replace(marker, &format!("{marker}\n        {}", lock_world_js(marker)));
@@ -2464,20 +2451,14 @@ mod settings_window_tests {
         }
     }
 
-    /// `--ssh`: the local proxy lets a connection through only with the run's token, and
-    /// the page sees `peer_login` only from a hello that came through the SSH Pipe.
+    /// Through a pipe (`--ssh`, or the Clay running here) the local proxy lets a
+    /// connection through only with the run's token.
     #[test]
-    fn the_ssh_proxy_wants_its_token_and_vouches_only_for_the_pipe() {
+    fn the_pipe_proxy_wants_its_token() {
         assert!(proxy_token_ok(Some("t=abc123"), "abc123"));
         assert!(proxy_token_ok(Some("x=1&t=abc123"), "abc123"));
         assert!(!proxy_token_ok(Some("t=abc12"), "abc123"));
         assert!(!proxy_token_ok(None, "abc123"));
-        let hello = r#"{"type":"ServerHello","multiuser_mode":false,"challenge":"c","peer_login":true}"#.to_string();
-        assert_eq!(hello_for_page(hello.clone(), true), hello);
-        let v: serde_json::Value = serde_json::from_str(&hello_for_page(hello, false)).unwrap();
-        assert_eq!(v["peer_login"], serde_json::Value::Bool(false));
-        let other = r#"{"type":"ServerData","data":"say \"peer_login\":true"}"#.to_string();
-        assert_eq!(hello_for_page(other.clone(), false), other, "only a hello is touched");
     }
 
     #[test]

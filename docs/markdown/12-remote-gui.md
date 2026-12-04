@@ -292,7 +292,7 @@ needs a display server:
 
 1. Verify the binary was built with the `native-audio` feature (on by default unless
    `--no-default-features` was used)
-2. Check ANSI Music is enabled in `/setup`
+2. Check ANSI Music is on in the world's editor (`/worlds -e <world>`)
 3. Use `/testmusic` to verify audio works
 
 \newpage

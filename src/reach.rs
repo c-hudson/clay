@@ -254,13 +254,13 @@ pub fn build_client_hints(info: &ReachabilityInfo) -> Vec<ClientHint> {
             format!("clay --gui={}", host_port_hint(vpn, info.port)),
         ));
     }
-    hints.push(ClientHint::new("Via an SSH host", "clay --gui=user@host --ssh"));
+    hints.push(ClientHint::new("Via SSH", "clay --gui=user@host --ssh"));
     hints
 }
 
 /// Explains the last hint; kept out of the hint value so the web dialog's Copy
 /// button copies a command, not a sentence.
-pub const SSH_HINT_NOTE: &str = "(--ssh: any SSH login you have; no port forwarding needed)";
+pub const SSH_HINT_NOTE: &str = "(--ssh: an SSH login as the account running Clay, its SSH Pipe on; no port forwarding needed)";
 
 /// The console/TUI report. One string per output line; no trailing newline.
 pub fn format_reach_lines(info: &ReachabilityInfo) -> Vec<String> {

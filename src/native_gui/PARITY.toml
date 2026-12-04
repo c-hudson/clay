@@ -3096,7 +3096,7 @@ id = "ui:settings.server"
 section = "dialogs"
 phase = 5
 status = "done"
-feature = "Settings > Server (and a bare /server; a window of its own with no connection): this machine's default server - Host, Port, Username, Password, Auth Key - which a bare clay attaches to; saved to client.dat, the secrets encrypted, never sent to the server; a saved login is used for any attach to that server"
+feature = "Settings > Remote Server (and a bare /server; a window of its own with no connection): this machine's default server - Host, Connection Type (SSH or Direct, each showing only its own rows: Port, Username, Password, Auth Key / SSH User, SSH Port) - which clay with no host attaches to when no Clay runs here; saved to client.dat, the secrets encrypted, never sent to the server; a saved login is used for any Direct attach to that server"
 note = "app.js Clay Server tab in .cs-desktop form (window.CLIENT_CONF, the client-conf: IPC); console popup/definitions/server.rs; src/clientconf.rs"
 
 [[item]]
@@ -3232,8 +3232,8 @@ id = "ui:connect.ssh"
 section = "connection"
 phase = 5
 status = "done"
-feature = "--gui=[user@]host[:clayport[:sshport]] --ssh: the SSH session opens before any window (a key passphrase asked on the terminal), a loopback port forwards each connection through a fresh channel, a dead session is reopened; the server's key, last world and cache are kept under ssh:user@host:clayport"
-note = "src/ssh.rs; core/tunnel.rs. Checked against a throwaway unprivileged sshd"
+feature = "--gui=[user@]host[:sshport] --ssh: the SSH session opens before any window (a key passphrase asked on the terminal), each connection is a fresh channel to the server's SSH Pipe run as the WebSocket itself (no listener here, no Clay password; a refused or missing pipe login stops with its reason, never a password), a dead session is reopened; the server's key, last world and cache are kept under ssh:user@host:sshport"
+note = "src/ssh.rs; core/tunnel.rs, core/net.rs. Pipe only since 2026-12-03 (user ruling); checked against the Mac VM's sshd"
 
 [[item]]
 id = "ui:mode.local"
@@ -3241,7 +3241,7 @@ section = "connection"
 phase = 6
 status = "done"
 feature = "--gui alone runs Clay in this process, as --gui runs it for the WebView GUI (webview_gui::run_master_webgui): refuses when the settings' port is taken, a random session password, run_app_headless, the window logged in over the loopback; /reload is the server's hot reload (MUD connections kept); quitting releases a UPnP mapping"
-note = "user ruling 2026-10-09 (it used to attach to 127.0.0.1)"
+note = "user ruling 2026-10-09 (it used to attach to 127.0.0.1). Since 2026-12-03 --gui with no host first attaches to the Clay running here through its pipe (--local: core/net.rs Target::local), then the default server; --standalone always runs its own"
 
 [[item]]
 id = "wire:SpellSuggest"

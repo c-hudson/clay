@@ -3,8 +3,9 @@
 //! `~/.clay/known_hosts.dat` with `--console` and `--web-gui`), then the WebSocket.
 //!
 //! `--ssh`: the WebSocket runs over the SSH channel itself (src/ssh.rs `SshLink`) - no
-//! listener on this machine that another account here could use - and through the
-//! server's SSH Pipe, when it has one on, the login needs no password.
+//! listener on this machine that another account here could use - to the server's SSH
+//! Pipe, where the login needs no password. A Clay running on this machine is reached
+//! through its pipe directly (`--local`, or found at start: src/sshpipe.rs `open_local`).
 //!
 //! Plaintext `ws://` only ever goes to this machine (CLAUDE.md "Connection Security":
 //! the server serves loopback plain and everything else TLS). Policy — when to connect,
@@ -46,6 +47,8 @@ pub struct Target {
     /// `--ssh`: the SSH link each connection opens a channel of.
     #[cfg(feature = "ssh-transport")]
     pub ssh: Option<SshVia>,
+    /// The Clay running on this machine, through its pipe.
+    pub local: bool,
 }
 
 /// The SSH link a [`Target`] is reached through, shared by every connection it makes.
@@ -116,6 +119,7 @@ impl Target {
             host, port, secure, path: path.filter(|p| !p.is_empty()), name: None,
             #[cfg(feature = "ssh-transport")]
             ssh: None,
+            local: false,
         })
     }
 
@@ -135,12 +139,21 @@ impl Target {
         }
     }
 
-    /// The server called `name`, reached over `link` (`--ssh`): its loopback, plain - SSH
-    /// encrypts - or its SSH Pipe.
+    /// The server called `name`, reached over `link` (`--ssh`): its SSH Pipe, plain - SSH
+    /// encrypts. The host and port are only the WebSocket's URL.
     #[cfg(feature = "ssh-transport")]
     pub fn ssh(link: crate::ssh::SshLink, name: String) -> Target {
-        let port = link.target().clay_port;
-        Target { host: "127.0.0.1".into(), port, secure: false, path: None, name: Some(name), ssh: Some(SshVia(Arc::new(link))) }
+        Target { host: "localhost".into(), port: DEFAULT_PORT, secure: false, path: None, name: Some(name), ssh: Some(SshVia(Arc::new(link))), local: false }
+    }
+
+    /// The Clay running on this machine, through its pipe (src/sshpipe.rs `open_local`).
+    pub fn local() -> Target {
+        Target {
+            host: "localhost".into(), port: DEFAULT_PORT, secure: false, path: None, name: Some("local".into()),
+            #[cfg(feature = "ssh-transport")]
+            ssh: None,
+            local: true,
+        }
     }
 
     pub fn url(&self, web_path: &str) -> String {
@@ -245,15 +258,18 @@ async fn tcp(target: &Target) -> Result<TcpStream, Failure> {
     }
 }
 
-/// The WebSocket, and whether it runs through the server's SSH Pipe.
+/// The WebSocket, and whether it runs through a Clay's pipe.
 async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &AtomicBool) -> Result<(Ws, bool), Failure> {
-    // A new channel of the SSH login (made again if it has died): the SSH Pipe, or the
-    // server's loopback port.
+    if target.local {
+        let stream = crate::sshpipe::open_local().await
+            .map_err(|e| Failure::Other(format!("the Clay running here: {}", e.message())))?;
+        return handshake(target, Box::new(stream), web_path).await.map(|ws| (ws, true));
+    }
+    // A new pipe channel of the SSH login (made again if it has died).
     #[cfg(feature = "ssh-transport")]
     if let Some(via) = &target.ssh {
         let tunnel = via.0.open(true).await.map_err(|e| Failure::Other(crate::ssh::render_ssh_error(&e)))?;
-        let pipe = tunnel.is_pipe();
-        return handshake(target, Box::new(tunnel), web_path).await.map(|ws| (ws, pipe));
+        return handshake(target, Box::new(tunnel), web_path).await.map(|ws| (ws, true));
     }
     let mut stream = tcp(target).await?;
     if let Some(key) = key.filter(|k| !k.is_empty()) {

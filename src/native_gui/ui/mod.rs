@@ -431,9 +431,10 @@ impl ClayView {
                             m.mcmp(&action, &data, &default_url);
                         }
                     }
+                    // The server sends music only for a world with ANSI Music on (Edit World;
+                    // an older server, only with its global switch on): play what arrives.
                     crate::websocket::WsMessage::AnsiMusic { notes, .. } => {
-                        let enabled = self.session.core.settings.as_ref().is_some_and(|s| s.ansi_music_enabled);
-                        if let Some(m) = self.media.as_mut().filter(|_| enabled && !notes.is_empty()) {
+                        if let Some(m) = self.media.as_mut().filter(|_| !notes.is_empty()) {
                             m.ansi_music(&notes);
                         }
                     }

@@ -276,11 +276,12 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
             let (verb, arg) = step.split_once(':').unwrap_or((step, ""));
             let nums: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
             let at = || gpui::point(px(nums.first().copied().unwrap_or(0.0)), px(nums.get(1).copied().unwrap_or(0.0)));
-            let mods = gpui::Modifiers::default();
+            // `cdown`/`cup`: a press and release with Ctrl held (Settings' " [All]").
+            let mods = if verb == "cdown" || verb == "cup" { gpui::Modifiers { control: true, ..Default::default() } } else { gpui::Modifiers::default() };
             let events: Vec<gpui::PlatformInput> = match verb {
-                "down" | "rdown" => {
-                    let button = if verb == "down" { gpui::MouseButton::Left } else { gpui::MouseButton::Right };
-                    left_down |= verb == "down";
+                "down" | "rdown" | "cdown" => {
+                    let button = if verb == "rdown" { gpui::MouseButton::Right } else { gpui::MouseButton::Left };
+                    left_down |= verb != "rdown";
                     let click_count = nums.get(2).map_or(1, |n| *n as usize);
                     vec![gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position: at(), modifiers: mods, click_count, first_mouse: false })]
                 }
@@ -439,7 +440,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     modifiers: mods,
                     touch_phase: gpui::TouchPhase::Moved,
                 })],
-                "up" => {
+                "up" | "cup" => {
                     left_down = false;
                     vec![gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position: at(), modifiers: mods, click_count: 1 })]
                 }

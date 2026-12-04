@@ -259,7 +259,8 @@ unencrypted, and never appears in a URL:
 
 - Remote clients always reach the server over TLS (`https`/`wss`), in every server mode —
   the TUI, the desktop GUI, `-D` and `--multiuser`. Only connections from the same machine
-  (the local GUI, the Android on-device server, an SSH tunnel's local end) use plain `ws`.
+  (the local GUI, the Android on-device server, a manual `ssh -L` forward's local end) and
+  the SSH Pipe (below) use plain `ws`.
   Clay's clients will not fall back to plain `ws` for a remote host.
 - The login is a challenge-response: the password itself is never sent, only a one-time
   answer to a random challenge. The server refuses a bare password hash or raw auth key
@@ -275,11 +276,14 @@ requires (unencrypted on a non-SSL world).
 
 # SSH Pipe: SSH logins without the Clay password
 
-**Web Settings → SSH Pipe** (off by default) lets anyone logged in to the server machine as
-the account running Clay use Clay without the Clay password. `clay --console --ssh
-host` and `clay --gui=host --ssh` (and the Android app's SSH mode, and the Termux WebView
-GUI's `--ssh`) then connect with nothing more than your SSH login. It works with the web
-server off and no Clay password set at all.
+**Web Settings → SSH Pipe** (an On/Off switch, off by default) lets anyone logged in to the
+server machine as the account running Clay use Clay without the Clay password. `clay
+--console=host --ssh` and `clay --gui=host --ssh` (and the Android app's SSH Connection
+Type, and the Termux WebView GUI's `--ssh`) then connect with nothing more than your SSH
+login, and `clay`, `clay --gui` and `clay --console` started on that machine attach to it
+the same way (`--local` insists on it). It works with the web server off and no Clay
+password set at all. Over SSH it is the only way in: with the switch off, `--ssh` says so
+and stops, and the Clay port with its password is the way to that Clay.
 
 How it stays safe:
 
@@ -289,7 +293,9 @@ How it stays safe:
   system tells Clay which account connected, and any other account is refused (logged
   as `PEER-REJECT` in `remote.log`).
 - An SSH client reaches it by running `~/.clay/sock/bridge` (written by Clay; it runs
-  `clay --ssh-bridge`) as you, through your SSH login. So your SSH key is the login.
+  `clay --ssh-bridge`) as you, through your SSH login. So your SSH key is the login. A Clay
+  started on the same machine opens the socket itself; the operating system checks it the
+  same way.
 - Your account can already read `~/.clay`, including the key that decrypts the stored Clay
   password, so the pipe gives nobody anything they could not already get.
 - Never for `clay_multi` or `clay_web`: every user of those servers shares one account.

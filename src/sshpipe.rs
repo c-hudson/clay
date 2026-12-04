@@ -15,7 +15,9 @@
 //! The SSH client reaches it by running the launcher written here (`sock/bridge`,
 //! `sock\bridge.cmd`), which runs `clay --ssh-bridge` as the logged-in user: the bridge
 //! opens the pipe, checks the other end is this account too, says [`BRIDGE_HELLO`] and then
-//! carries the bytes both ways. A connection is a WebSocket like any other, handed to
+//! carries the bytes both ways. A Clay started on this machine with no host - a bare
+//! `clay`, `clay --gui`, `clay --console`, or `--local` - opens it itself ([`open_local`],
+//! user request 2026-12-03). A connection is a WebSocket like any other, handed to
 //! `websocket::handle_ws_client` with `peer_verified`, so its `ServerHello` says
 //! `peer_login` and an `AuthRequest` with no credential logs it in.
 //!
@@ -288,16 +290,25 @@ async fn accept_loop(
     }
 }
 
-/// The bridge's side: open this account's socket and check the Clay behind it runs as
-/// this account too.
+/// A client's side: open this account's socket and check the Clay behind it runs as this
+/// account too.
 #[cfg(unix)]
-async fn open_own_pipe() -> Result<tokio::net::UnixStream, String> {
-    let sock = sock_dir().join("clay.sock");
-    let stream = tokio::net::UnixStream::connect(&sock).await
-        .map_err(|_| "the SSH Pipe is off, or Clay isn't running".to_string())?;
+async fn open_own_pipe() -> Result<tokio::net::UnixStream, LocalPipe> {
+    open_own_pipe_in(&sock_dir()).await
+}
+
+#[cfg(unix)]
+async fn open_own_pipe_in(dir: &Path) -> Result<tokio::net::UnixStream, LocalPipe> {
+    use std::io::ErrorKind;
+    let sock = dir.join("clay.sock");
+    let stream = tokio::net::UnixStream::connect(&sock).await.map_err(|e| match e.kind() {
+        // No socket, or one left by a Clay that ended without removing it.
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => LocalPipe::Absent,
+        _ => LocalPipe::Problem(format!("can't open {}: {e}", sock.display())),
+    })?;
     match stream.peer_cred() {
         Ok(cred) if uid_allowed(cred.uid(), own_uid()) => Ok(stream),
-        _ => Err(format!("{} is not served by this account's Clay", sock.display())),
+        _ => Err(LocalPipe::Problem(format!("{} is not served by this account's Clay", sock.display()))),
     }
 }
 
@@ -500,30 +511,35 @@ async fn accept_loop(
     }
 }
 
-/// The bridge's side: the pipe named in this account's `sock\pipe-name`, served by a
-/// process of this account.
+/// A client's side: the pipe named in this account's `sock\pipe-name`, served by a process
+/// of this account.
 #[cfg(windows)]
-async fn open_own_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, String> {
+async fn open_own_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, LocalPipe> {
     use std::os::windows::io::AsRawHandle;
     use tokio::net::windows::named_pipe::ClientOptions;
-    let off = || "the SSH Pipe is off, or Clay isn't running".to_string();
-    let name = std::fs::read_to_string(sock_dir().join("pipe-name")).map_err(|_| off())?;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let name = std::fs::read_to_string(sock_dir().join("pipe-name")).map_err(|_| LocalPipe::Absent)?;
     let name = name.trim();
     if !name.starts_with(r"\\.\pipe\clay-ssh-") {
-        return Err(off());
+        return Err(LocalPipe::Absent);
     }
+    // Every instance taken this moment: wait a little, never for good.
+    let busy_until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let client = loop {
         match ClientOptions::new().open(name) {
             Ok(client) => break client,
-            // ERROR_PIPE_BUSY: every instance taken this moment.
-            Err(e) if e.raw_os_error() == Some(231) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-            Err(_) => return Err(off()),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tokio::time::Instant::now() < busy_until => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => return Err(LocalPipe::Absent),
+            Err(e) => return Err(LocalPipe::Problem(format!("can't open {name}: {e}"))),
         }
     };
-    let own = win::own_sid().ok_or("can't read this account's SID")?;
+    let own = win::own_sid().ok_or_else(|| LocalPipe::Problem("can't read this account's SID".to_string()))?;
     let server = win::pipe_peer_pid(client.as_raw_handle() as _, false).and_then(win::process_sid);
     if !server.as_deref().is_some_and(|sid| win::same_sid(sid, &own)) {
-        return Err(format!("{name} is not served by this account's Clay"));
+        return Err(LocalPipe::Problem(format!("{name} is not served by this account's Clay")));
     }
     Ok(client)
 }
@@ -534,22 +550,57 @@ pub fn start(_state: Arc<crate::http::WsConnectionState>) -> Result<SshPipe, Str
 }
 
 // ============================================================================
-// clay --ssh-bridge
+// Opening it from this machine: clay --ssh-bridge, and a Clay started with no host
 // ============================================================================
+
+/// Why this account's pipe couldn't be opened ([`open_local`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalPipe {
+    /// None there: the SSH Pipe is off or no Clay is running (a socket a crashed Clay left
+    /// behind counts). A start with no host then goes on without a word.
+    Absent,
+    /// One is there and can't be used (another account's, a file that won't open).
+    Problem(String),
+}
+
+impl LocalPipe {
+    pub fn message(&self) -> String {
+        match self {
+            LocalPipe::Absent => "no Clay with its SSH Pipe on is running here (Settings > Web > SSH Pipe)".to_string(),
+            LocalPipe::Problem(why) => why.clone(),
+        }
+    }
+}
+
+/// A connection to this account's running Clay.
+pub trait PipeIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PipeIo for T {}
+pub type PipeStream = Box<dyn PipeIo>;
+
+/// Open this account's running Clay through its pipe, checked to be this account's at both
+/// ends: what `--ssh-bridge` carries and what a Clay started here with no host attaches
+/// through. Logged in with the peer login (`ServerHello.peer_login`).
+pub async fn open_local() -> Result<PipeStream, LocalPipe> {
+    #[cfg(any(unix, windows))]
+    {
+        let pipe = open_own_pipe().await?;
+        Ok(Box::new(pipe))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(LocalPipe::Absent)
+    }
+}
 
 /// `clay --ssh-bridge`, as an SSH login runs it through the launcher: open the pipe, say
 /// [`BRIDGE_HELLO`], then carry stdin to the pipe and the pipe to stdout until either
 /// side ends. Nothing else of a start - no settings, no files, no terminal.
 pub async fn run_bridge() -> ! {
     use tokio::io::AsyncWriteExt;
-    #[cfg(any(unix, windows))]
-    let opened = open_own_pipe().await;
-    #[cfg(not(any(unix, windows)))]
-    let opened: Result<tokio::io::DuplexStream, String> = Err("not on this system".to_string());
-    let pipe = match opened {
+    let pipe = match open_local().await {
         Ok(pipe) => pipe,
         Err(e) => {
-            eprintln!("clay: {e}");
+            eprintln!("clay: {}", e.message());
             crate::crashlog::exit_process(1, "ssh bridge: no pipe");
         }
     };
@@ -700,6 +751,19 @@ mod tests {
     }
 
     /// The whole way in: a connection to the socket is this account's, its hello says
+    /// No socket, or one a Clay left behind when it ended, is no pipe at all: a start with
+    /// no host goes on without a word (user ruling 2026-12-03).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_or_stale_socket_is_no_pipe() {
+        let dir = scratch("stale");
+        assert_eq!(open_own_pipe_in(&dir).await.err(), Some(LocalPipe::Absent));
+        drop(std::os::unix::net::UnixListener::bind(dir.join("clay.sock")).unwrap());
+        assert!(dir.join("clay.sock").exists(), "the socket file stays behind");
+        assert_eq!(open_own_pipe_in(&dir).await.err(), Some(LocalPipe::Absent));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `peer_login`, and a login with no credential succeeds - with no password set at all.
     #[cfg(unix)]
     #[tokio::test]
@@ -723,7 +787,7 @@ mod tests {
         let pipe = start_in(&dir, state).unwrap();
         assert!(dir.join("bridge").exists(), "the launcher is written");
 
-        let stream = tokio::net::UnixStream::connect(dir.join("clay.sock")).await.unwrap();
+        let stream = open_own_pipe_in(&dir).await.unwrap();
         let (ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream).await.unwrap();
         let (mut sink, mut source) = ws.split();
         let read = |m: Option<Result<Raw, _>>| match m {

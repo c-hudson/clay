@@ -35,6 +35,8 @@ pub enum Kind {
     RevealSpeed,
     /// The colour scheme the Settings' New Indicator's "Custom" entry asks for.
     GlowScheme,
+    /// The Kokoro voice the Settings' TTS Engine "Custom" entry asks for.
+    TtsVoice,
     /// The MUD's simpleedit text, over the whole window.
     McpEdit,
     /// A file on the main instance's machine (`/note <file>`), over the whole window.

@@ -15,13 +15,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Spawns and monitors the bundled Clay binary (libclay.so) in --ssh-proxy mode (see
- * run_ssh_proxy_mode in src/ssh.rs) as a child process, for the Connection Settings "SSH"
- * option. Establishes one SSH session to the configured [user@]host:clayport:sshport target,
- * then forwards 127.0.0.1:&lt;local port&gt; to the remote clay port through it as a transparent
- * raw-TCP tunnel - carrying the CLAY-KNOCK preamble and any TLS bytes through untouched, so
- * NativeWebSocket/MainActivity need no changes of their own: they just connect to
- * 127.0.0.1:&lt;port&gt; instead of the real remote host, exactly as LocalServerManager already
- * does for the standalone/local run mode.
+ * run_ssh_proxy_mode in src/ssh.rs) as a child process, for the Remote Server page's "SSH"
+ * Connection Type. Establishes one SSH session to the configured [user@]host:sshport target,
+ * then forwards 127.0.0.1:&lt;local port&gt; to the server's SSH Pipe through it (a new pipe
+ * channel per connection; no Clay password). Every connection must start with this start's
+ * token (NativeWebSocket.connectThroughSshProxy), and nothing pre-WebSocket - no knock, no
+ * TLS - goes through: the pipe's far end is a plain WebSocket.
  *
  * start() is synchronous (spawns the process, then polls until the local port accepts
  * connections) — callers must invoke it off the main thread. Mirrors LocalServerManager's
@@ -90,14 +89,12 @@ public class SshProxyManager {
      * @param sshUser        SSH username (required)
      * @param sshHost        Remote host to SSH into (required)
      * @param sshPort        Remote SSH port (22 if &lt;= 0)
-     * @param clayPort       The Clay daemon's port on the remote host, reached via the tunnel
-     *                       (9000 if &lt;= 0)
      * @param privateKeyPem  PEM-encoded private key text, or null/empty if not using a key
      * @param keyPassphrase  Passphrase for privateKeyPem, or null/empty if the key isn't
      *                       encrypted (or no key is set)
      * @param password       SSH password, or null/empty if not using password auth
      */
-    public synchronized boolean start(String sshUser, String sshHost, int sshPort, int clayPort,
+    public synchronized boolean start(String sshUser, String sshHost, int sshPort,
                                        String privateKeyPem, String keyPassphrase, String password) {
         cancelRequested = false;
         if (isRunning()) {
@@ -126,12 +123,11 @@ public class SshProxyManager {
         }
 
         int resolvedSshPort = sshPort > 0 ? sshPort : 22;
-        int resolvedClayPort = clayPort > 0 ? clayPort : 9000;
         localPort = pickPort();
         token = new byte[32];
         new java.security.SecureRandom().nextBytes(token);
 
-        String target = sshUser + "@" + sshHost + ":" + resolvedClayPort + ":" + resolvedSshPort;
+        String target = sshUser + "@" + sshHost + ":" + resolvedSshPort;
 
         File home = appContext.getFilesDir();
         File logFile = new File(appContext.getCacheDir(), "clay-ssh-proxy-" + instanceId + ".log");

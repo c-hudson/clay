@@ -48,8 +48,8 @@ pub const SERVER: &str = "Server";
 /// any other number an alpha). Every update command installs the newest **stable** release
 /// unless `newest` is set, which takes the highest version there is, stable or alpha;
 /// `force` installs it even when it is not newer than this build - so `/update -f` on an
-/// alpha goes back to the stable version. `Settings::update_newest` (Settings' "/update to
-/// newest") sets `newest` on every update command ([`UpdateWant::with_setting`]).
+/// alpha goes back to the stable version. Only the command asks for `newest` (Settings'
+/// "/update to newest" was removed 2026-12-03).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpdateWant {
     pub force: bool,
@@ -82,12 +82,6 @@ impl UpdateWant {
             cmd.push_str(" --newest");
         }
         cmd
-    }
-
-    /// With Settings' "/update to newest" on, every update command is a `--newest` one.
-    pub fn with_setting(mut self, update_newest: bool) -> Self {
-        self.newest |= update_newest;
-        self
     }
 
     /// The WebView page's IPC body for its own half (`webview_gui::dispatch_ipc_message`;
@@ -183,7 +177,7 @@ pub async fn upgrade_cli(newest: bool) -> i32 {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let want = UpdateWant { force: false, newest }.with_setting(saved_update_newest());
+        let want = UpdateWant { force: false, newest };
         let downloaded = crate::platform::check_and_download_update(want, |version| async move {
             println!("{}", updating(None, &version));
         })
@@ -204,15 +198,6 @@ pub async fn upgrade_cli(newest: bool) -> i32 {
             }
         }
     }
-}
-
-/// Settings' "/update to newest" as this machine's settings.dat has it, for
-/// `clay --upgrade`, which runs with no `App` to ask.
-#[cfg(not(target_os = "android"))]
-fn saved_update_newest() -> bool {
-    crate::persistence::read_global_section(&crate::get_settings_path())
-        .get("update_newest")
-        .is_some_and(|v| v == "true")
 }
 
 /// `clay --upgrade` installed a release (no reload follows to say so).
@@ -358,15 +343,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_setting_makes_every_update_a_newest_one() {
-        let plain = UpdateWant::default();
-        assert_eq!(plain.with_setting(false), plain);
-        assert_eq!(plain.with_setting(true), UpdateWant { force: false, newest: true });
-        // -f too (user's answer 2026-11-23): the setting is `--newest` on every command.
-        assert_eq!(UpdateWant { force: true, newest: false }.with_setting(true), UpdateWant { force: true, newest: true });
-        assert_eq!(UpdateWant { force: false, newest: true }.with_setting(false), UpdateWant { force: false, newest: true });
-    }
+
 
     #[test]
     fn the_webview_ipc_bodies_carry_both_flags() {

@@ -25,9 +25,17 @@ pub const WEB_FIELD_REMOTE_LINES: FieldId = FieldId(12);
 /// before Auth Key (the last field) and above the button row. Hidden when there
 /// is nothing to say. See `validate_web_settings` below.
 pub const WEB_FIELD_VALIDATION_MSG: FieldId = FieldId(13);
-/// The SSH Pipe (src/sshpipe.rs): Off/On, after Port. Hidden where the server can't have
-/// one (`App::ssh_pipe_shown` is `None`).
+/// The SSH Pipe (src/sshpipe.rs): an On/Off toggle after Port (user request 2026-12-03).
+/// Hidden where the server can't have one (`App::ssh_pipe_shown` is `None`).
 pub const WEB_FIELD_SSH_PIPE: FieldId = FieldId(14);
+
+/// What a disabled web server doesn't use, hidden while Port is Disabled (user request
+/// 2026-12-03: Port, SSH Pipe and Remote Lines stay - the pipe's clients get Remote Lines
+/// too). Their values are kept and saved unchanged.
+pub const WEB_SERVER_ONLY_FIELDS: [FieldId; 8] = [
+    WEB_FIELD_WEB_PATH, WEB_FIELD_WS_PASSWORD, WEB_FIELD_WS_ALLOW_LIST, WEB_FIELD_CUSTOM_CERT,
+    WEB_FIELD_WS_CERT_FILE, WEB_FIELD_WS_KEY_FILE, WEB_FIELD_VALIDATION_MSG, WEB_FIELD_AUTH_KEY,
+];
 
 // Button IDs
 pub const WEB_BTN_SAVE: ButtonId = ButtonId(1);
@@ -43,14 +51,6 @@ pub fn port_options() -> Vec<SelectOption> {
         SelectOption::new("disabled", "Disabled"),
         SelectOption::new("9000", "9000"),
         SelectOption::new("custom", "Custom"),
-    ]
-}
-
-/// SSH Pipe options.
-pub fn ssh_pipe_options() -> Vec<SelectOption> {
-    vec![
-        SelectOption::new("off", "Off"),
-        SelectOption::new("on", "On"),
     ]
 }
 
@@ -103,7 +103,7 @@ pub fn create_web_popup(
             let mut field = Field::new(
                 WEB_FIELD_SSH_PIPE,
                 "SSH Pipe",
-                FieldKind::select(ssh_pipe_options(), usize::from(ssh_pipe == Some(true))),
+                FieldKind::toggle(ssh_pipe == Some(true)),
             );
             field.visible = ssh_pipe.is_some();
             field
@@ -209,11 +209,15 @@ fn web_help_text() -> Vec<String> {
         "  (shown in the Custom Port field below).",
         "",
         "SSH Pipe: On lets anyone logged in to this machine",
-        "  as this account (for example over SSH) use Clay",
-        "  without the Clay password: `clay --console --ssh`",
-        "  and `--gui --ssh` then just connect. Other",
-        "  accounts are refused. It works with the web server",
-        "  disabled, and is off by default.",
+        "  as this account use Clay without the Clay password:",
+        "  `clay`, `clay --gui` and `clay --console` started",
+        "  here attach to this Clay, and over SSH",
+        "  `clay --gui=user@host --ssh` does. Other accounts",
+        "  are refused. It works with the web server disabled,",
+        "  and is off by default.",
+        "",
+        "With Port Disabled only Port, SSH Pipe and Remote",
+        "Lines are shown: the rest is the web server's.",
         "",
         "Web Path: Stealth path prefix for the web UI (default",
         "  \"clay\" — UI served only at /clay/, everything else",
@@ -276,53 +280,76 @@ fn web_help_text() -> Vec<String> {
 }
 
 /// Update visibility of the Custom Port and cert/key fields based on the
-/// current Port / Custom Cert File selections, and recompute the validation
-/// message (see `validate_web_settings`). Returns whether Save should
-/// currently be blocked — callers at the Save button/hotkey sites use this to
-/// decide whether to close the popup, instead of re-deriving field values
+/// current Port / Custom Cert File selections, hide what a disabled web server doesn't
+/// use, and recompute the validation message (see `validate_web_settings`). Returns
+/// whether Save should currently be blocked — callers at the Save button/hotkey sites use
+/// this to decide whether to close the popup, instead of re-deriving field values
 /// themselves.
 pub fn update_web_visibility(state: &mut crate::popup::PopupState) -> bool {
-    let show_custom_port = state.get_selected(WEB_FIELD_PORT) == Some("custom");
-    if let Some(field) = state.field_mut(WEB_FIELD_CUSTOM_PORT) {
-        field.visible = show_custom_port;
-    }
-
-    let show_cert_fields = state.get_selected(WEB_FIELD_CUSTOM_CERT) == Some("yes");
-    if let Some(field) = state.field_mut(WEB_FIELD_WS_CERT_FILE) {
-        field.visible = show_cert_fields;
-    }
-    if let Some(field) = state.field_mut(WEB_FIELD_WS_KEY_FILE) {
-        field.visible = show_cert_fields;
-    }
-
-    apply_validation(&mut state.definition)
+    apply_visibility(&mut state.definition)
 }
 
 /// Same as `update_web_visibility` but operates directly on a `PopupDefinition`
 /// (used at creation time, before a `PopupState` wraps it).
 fn update_web_visibility_def(def: &mut PopupDefinition) {
-    let show_custom_port = def.get_field(WEB_FIELD_PORT)
-        .and_then(|f| if let FieldKind::Select { options, selected_index } = &f.kind {
-            options.get(*selected_index).map(|o| o.value == "custom")
-        } else { None })
-        .unwrap_or(false);
+    apply_visibility(def);
+}
+
+fn apply_visibility(def: &mut PopupDefinition) -> bool {
+    if def.custom_data.get(KEY_ONLY_KEY).is_some_and(|v| v == "1") {
+        return false;
+    }
+    let selected_is = |def: &PopupDefinition, id: FieldId, value: &str| {
+        def.get_field(id).and_then(|f| f.kind.get_selected()) == Some(value)
+    };
+    let server_on = !selected_is(def, WEB_FIELD_PORT, "disabled");
+    let show_custom_port = selected_is(def, WEB_FIELD_PORT, "custom");
+    let show_cert_fields = selected_is(def, WEB_FIELD_CUSTOM_CERT, "yes");
+    for id in WEB_SERVER_ONLY_FIELDS {
+        if let Some(field) = def.get_field_mut(id) {
+            field.visible = server_on;
+        }
+    }
     if let Some(field) = def.get_field_mut(WEB_FIELD_CUSTOM_PORT) {
         field.visible = show_custom_port;
     }
-
-    let show_cert_fields = def.get_field(WEB_FIELD_CUSTOM_CERT)
-        .and_then(|f| if let FieldKind::Select { options, selected_index } = &f.kind {
-            options.get(*selected_index).map(|o| o.value == "yes")
-        } else { None })
-        .unwrap_or(false);
-    if let Some(field) = def.get_field_mut(WEB_FIELD_WS_CERT_FILE) {
-        field.visible = show_cert_fields;
+    for id in [WEB_FIELD_WS_CERT_FILE, WEB_FIELD_WS_KEY_FILE] {
+        if let Some(field) = def.get_field_mut(id) {
+            field.visible = server_on && show_cert_fields;
+        }
     }
-    if let Some(field) = def.get_field_mut(WEB_FIELD_WS_KEY_FILE) {
-        field.visible = show_cert_fields;
+    for id in [WEB_BTN_MODIFY_KEY, WEB_BTN_REMOTE_ACCESS] {
+        if let Some(button) = def.get_button_mut(id) {
+            button.enabled = server_on;
+        }
     }
+    let blocks = apply_validation(def);
+    if !server_on {
+        if let Some(field) = def.get_field_mut(WEB_FIELD_VALIDATION_MSG) {
+            field.visible = false;
+        }
+    }
+    blocks
+}
 
-    apply_validation(def);
+/// `custom_data` key: a clay_multi user's view, the Auth Key and Modify Key alone.
+const KEY_ONLY_KEY: &str = "key_only";
+
+/// Attached to a clay_multi server: the user's Auth Key (and Modify Key) alone; the port,
+/// path, password, certificate, allow list and reachability are the operator's.
+pub fn mark_key_only(def: &mut PopupDefinition) {
+    for field in def.fields.iter_mut() {
+        field.visible = field.id == WEB_FIELD_AUTH_KEY;
+    }
+    for id in [WEB_BTN_SAVE, WEB_BTN_REMOTE_ACCESS] {
+        if let Some(button) = def.get_button_mut(id) {
+            button.enabled = false;
+        }
+    }
+    if let Some(button) = def.get_button_mut(WEB_BTN_MODIFY_KEY) {
+        button.enabled = true;
+    }
+    def.custom_data.insert(KEY_ONLY_KEY.to_string(), "1".to_string());
 }
 
 /// Pull the current field values out of the definition, run
@@ -494,21 +521,49 @@ mod tests {
         assert!(state.definition.buttons.iter().any(|b| b.id == WEB_BTN_REMOTE_ACCESS));
     }
 
-    /// The SSH Pipe's row: shown only where the server can have one (`Some`), selected
-    /// as it is, right after Port and its Custom Port.
+    /// The SSH Pipe's row: an On/Off toggle (user request 2026-12-03), shown only where
+    /// the server can have one (`Some`), as it is, right after Port and its Custom Port.
     #[test]
     fn the_ssh_pipe_row_shows_only_where_it_can_be() {
         let hidden = create_web_popup(true, 9000, "clay", "pw", "", "", "", "", 100, None);
         assert!(!hidden.get_field(WEB_FIELD_SSH_PIPE).unwrap().visible);
-        for (on, value) in [(false, "off"), (true, "on")] {
+        for on in [false, true] {
             let def = create_web_popup(false, 9000, "clay", "", "", "", "", "", 100, Some(on));
             let field = def.get_field(WEB_FIELD_SSH_PIPE).unwrap();
             assert!(field.visible, "shown with the web server off too");
-            assert_eq!(field.kind.get_selected(), Some(value));
+            assert!(matches!(field.kind, FieldKind::Toggle { value } if value == on));
             let ids: Vec<FieldId> = def.fields.iter().map(|f| f.id).collect();
             let at = ids.iter().position(|&id| id == WEB_FIELD_SSH_PIPE).unwrap();
             assert_eq!(ids[at - 2..at], [WEB_FIELD_PORT, WEB_FIELD_CUSTOM_PORT]);
         }
+    }
+
+    /// Port Disabled leaves Port, SSH Pipe and Remote Lines (user request 2026-12-03);
+    /// the web server's own rows and buttons come back with a port.
+    #[test]
+    fn a_disabled_web_server_shows_only_what_still_acts() {
+        let shown = |def: &PopupDefinition| -> Vec<FieldId> { def.fields.iter().filter(|f| f.visible).map(|f| f.id).collect() };
+        let off = create_web_popup(false, 9000, "clay", "pw", "", "/c", "/k", "key", 100, Some(true));
+        assert_eq!(shown(&off), vec![WEB_FIELD_PORT, WEB_FIELD_SSH_PIPE, WEB_FIELD_REMOTE_LINES]);
+        for id in [WEB_BTN_MODIFY_KEY, WEB_BTN_REMOTE_ACCESS] {
+            assert!(!off.buttons.iter().find(|b| b.id == id).unwrap().enabled);
+        }
+        let mut state = PopupState::new(off);
+        if let Some(FieldKind::Select { selected_index, .. }) = state.definition.get_field_mut(WEB_FIELD_PORT).map(|f| &mut f.kind) {
+            *selected_index = 1; // 9000
+        }
+        update_web_visibility(&mut state);
+        let back = shown(&state.definition);
+        for id in [WEB_FIELD_WEB_PATH, WEB_FIELD_WS_PASSWORD, WEB_FIELD_WS_ALLOW_LIST, WEB_FIELD_CUSTOM_CERT, WEB_FIELD_WS_CERT_FILE, WEB_FIELD_AUTH_KEY] {
+            assert!(back.contains(&id), "{id:?} is back with a port");
+        }
+        assert!(state.definition.buttons.iter().all(|b| b.enabled));
+        // A clay_multi user's view stays the key alone whatever the keys do.
+        let mut def = create_web_popup(true, 9000, "clay", "", "", "", "", "key", 100, None);
+        mark_key_only(&mut def);
+        let mut state = PopupState::new(def);
+        update_web_visibility(&mut state);
+        assert_eq!(shown(&state.definition), vec![WEB_FIELD_AUTH_KEY]);
     }
 
     #[test]
