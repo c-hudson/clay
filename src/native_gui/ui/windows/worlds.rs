@@ -95,6 +95,9 @@ struct Editor {
     /// The world's ANSI Music switch (per world since 2026-12-03); None from a server before
     /// it (no switch shown).
     ansi_music: Option<bool>,
+    /// Whether the server has the Walk Command (`WorldSettingsMsg::walk_command` is Some);
+    /// a server before it shows no row and Save sends none back.
+    walk_known: bool,
     /// The Gag Text checkbox.
     ka_gag: bool,
     /// The Login Command card's three lines (`WorldSettings::login_command`).
@@ -256,6 +259,7 @@ impl WorldsView {
         field("keep_alive_gag", &s.keep_alive_gag, "text in the MUD's reply", cx);
         field("first_command", &s.first_command, "REMOTE_HOST %host%", cx);
         field("gmcp", &s.gmcp_packages, "", cx);
+        field("walk", s.walk_command.as_deref().unwrap_or(""), "e.g. go %exit% (blank: the exit alone)", cx);
         let editor = Editor {
             index,
             from_selector,
@@ -272,6 +276,7 @@ impl WorldsView {
             status_panel: s.status_panel,
             pueblo: s.pueblo_enabled,
             ansi_music: s.ansi_music,
+            walk_known: s.walk_command.is_some(),
             ka_gag: s.keep_alive_gag_enabled,
             login_command: {
                 let c = s.login_command.clone();
@@ -377,6 +382,7 @@ impl WorldsView {
             status_panel: ed.status_panel,
             pueblo_enabled: ed.pueblo,
             ansi_music: ed.ansi_music,
+            walk_command: ed.walk_known.then(|| t("walk").trim().to_string()),
             hidden: ed.hidden,
             hide_input: ed.hide_input,
             chat: Some(ChatSettingsUpdate {
@@ -862,6 +868,10 @@ impl WorldsView {
                 );
             }
             options = options.child(row("Encoding", select(&ed.encoding))).child(row("GMCP", input("gmcp")));
+            // What a map walk sends for each step (`map::walk::step_command`).
+            if ed.walk_known {
+                options = options.child(row("Walk Command", input("walk")));
+            }
         }
         let toggle_cell = |label: &'static str, id: &'static str, on: bool, flip: fn(&mut Editor), cx: &mut Context<Self>| {
             div().flex().items_center().child(div().flex_1().text_right().pr(px(5.0)).text_color(t.fg2).child(label)).child(k.toggle(id, on, cx.listener(move |this, _, _w, cx| {

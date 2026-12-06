@@ -649,6 +649,9 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
         if world.settings.ansi_music {
             writeln!(file, "ansi_music=true")?;
         }
+        if !world.settings.walk_command.is_empty() {
+            writeln!(file, "walk_command={}", world.settings.walk_command)?;
+        }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
             writeln!(file, "hidden=true")?;
@@ -1405,6 +1408,7 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         "status_panel" => world.settings.status_panel = value == "true",
                         "pueblo_enabled" => world.settings.pueblo_enabled = value == "true",
                         "ansi_music" => world.settings.ansi_music = value == "true",
+                        "walk_command" => world.settings.walk_command = value.trim().to_string(),
                         "hidden" => world.settings.hidden = value == "true",
                         "hide_input" => world.settings.hide_input = value == "true",
                         "prompt_wait_ms" => {
@@ -2146,6 +2150,9 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
         }
         if world.settings.ansi_music {
             writeln!(file, "ansi_music=true")?;
+        }
+        if !world.settings.walk_command.is_empty() {
+            writeln!(file, "walk_command={}", world.settings.walk_command)?;
         }
         // Hide, a shell world's (written only when on).
         if world.settings.hidden {
@@ -3103,6 +3110,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             "status_panel" => tw.settings.status_panel = value == "true",
                             "pueblo_enabled" => tw.settings.pueblo_enabled = value == "true",
                             "ansi_music" => tw.settings.ansi_music = value == "true",
+                            "walk_command" => tw.settings.walk_command = value.trim().to_string(),
                             "hidden" => tw.settings.hidden = value == "true",
                             "hide_input" => tw.settings.hide_input = value == "true",
                             "prompt_wait_ms" => {
@@ -3689,6 +3697,7 @@ mod tests {
             status_panel: false,                           // default: true
             pueblo_enabled: true,                          // default: false
             ansi_music: true,                              // default: false
+            walk_command: "go %exit%".to_string(),         // default: ""
             hidden: true,                                  // default: false
             hide_input: true,                              // default: false
             mcp_enabled: false,                            // default: true
@@ -3817,6 +3826,7 @@ mod tests {
         assert_eq!(a.status_panel, b.status_panel, "{context}: status_panel");
         assert_eq!(a.pueblo_enabled, b.pueblo_enabled, "{context}: pueblo_enabled");
         assert_eq!(a.ansi_music, b.ansi_music, "{context}: ansi_music");
+        assert_eq!(a.walk_command, b.walk_command, "{context}: walk_command");
         assert_eq!(a.hidden, b.hidden, "{context}: hidden");
         assert_eq!(a.hide_input, b.hide_input, "{context}: hide_input");
         assert_eq!(a.mcp_enabled, b.mcp_enabled, "{context}: mcp_enabled");
@@ -4506,7 +4516,7 @@ mod tests {
             "discord".to_string(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), "Guild".to_string(), "#dev".to_string(), String::new(),
             Some(chat), None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
         let s = &app.worlds[0].settings;
         assert_eq!(s.discord_channel, "#dev");
@@ -5347,6 +5357,7 @@ pattern=foo
         assert_ne!(non_default.status_panel, default.status_panel, "status_panel should differ");
         assert_ne!(non_default.pueblo_enabled, default.pueblo_enabled, "pueblo_enabled should differ");
         assert_ne!(non_default.ansi_music, default.ansi_music, "ansi_music should differ");
+        assert_ne!(non_default.walk_command, default.walk_command, "walk_command should differ");
         assert_ne!(non_default.mcp_enabled, default.mcp_enabled, "mcp_enabled should differ");
         assert_ne!(non_default.mccp2_enabled, default.mccp2_enabled, "mccp2_enabled should differ");
         assert_ne!(non_default.prompt_wait_ms, default.prompt_wait_ms, "prompt_wait_ms should differ");

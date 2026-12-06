@@ -47,10 +47,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The window's title and size (webview_gui.rs `popup_window_spec`).
+    /// The window's title and size (webview_gui.rs `popup_window_spec`). Settings is 40 px
+    /// wider than the WebView's, whose page draws its choices smaller: at 520 the native
+    /// Archiver pick cut "World Output and Input" short (2026-12-04).
     fn spec(self) -> (&'static str, f32, f32) {
         match self {
-            Kind::Settings => ("Clay - Settings", 520.0, 680.0),
+            Kind::Settings => ("Clay - Settings", 560.0, 680.0),
             Kind::Help => ("Clay - Help", 640.0, 720.0),
             Kind::Actions => ("Clay - Actions", 760.0, 620.0),
             Kind::Worlds => ("Clay - Worlds", 640.0, 680.0),

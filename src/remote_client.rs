@@ -2634,8 +2634,7 @@ pub(crate) fn handle_remote_client_key(
                 app.settings.tts_mode = crate::tts::TtsMode::from_name(&settings.tts_mode);
                 app.settings.tts_speak_mode = crate::tts::TtsSpeakMode::from_name(&settings.tts_speak_mode);
                 app.settings.tts_voice = crate::kokoro::normalize_voice(&settings.tts_voice);
-                app.settings.scrollback_enabled = settings.scrollback;
-                app.settings.log_input_enabled = settings.log_input;
+                (app.settings.scrollback_enabled, app.settings.log_input_enabled) = settings.archive.settings(app.settings.log_input_enabled);
                 app.settings.clear_input_on_send = settings.clear_input_on_send;
                 // No local needs_output_redraw here — this is a remote console client; the
                 // master (which owns rendering for its own TUI) applies its own redraw when
@@ -2989,6 +2988,7 @@ pub(crate) fn handle_remote_client_key(
                     app.worlds[idx].settings.status_panel = settings.status_panel;
                     app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
                     app.worlds[idx].settings.ansi_music = settings.ansi_music;
+                    app.worlds[idx].settings.walk_command = settings.walk_command.clone();
                     app.worlds[idx].settings.hidden = settings.hidden;
                     if app.worlds[idx].settings.hide_input != settings.hide_input {
                         app.worlds[idx].settings.hide_input = settings.hide_input;
@@ -3042,6 +3042,7 @@ pub(crate) fn handle_remote_client_key(
                         status_panel: Some(settings.status_panel),
                         pueblo_enabled: Some(settings.pueblo_enabled),
                         ansi_music: Some(settings.ansi_music),
+                        walk_command: Some(settings.walk_command),
                         hidden: Some(settings.hidden),
                         hide_input: Some(settings.hide_input),
                         login_command: Some(settings.login_command),

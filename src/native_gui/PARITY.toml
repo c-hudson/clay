@@ -3028,6 +3028,14 @@ feature = "the Login Command card in Options (MUD worlds): three lines, run afte
 note = "app.js #world-edit-login-command-field; main.rs App::run_login_commands"
 
 [[item]]
+id = "ui:dialog.world_editor.walk_command"
+section = "dialogs"
+phase = 4
+status = "done"
+feature = "Walk Command in Options (MUD worlds): what a map walk sends for each step, the exit at %exit% (go %exit%; an exit with a space quoted), blank the exit alone; no row for a server before it"
+note = "app.js #world-edit-walk-command-field; map/walk.rs step_command"
+
+[[item]]
 id = "ui:output.keep_alive_reply_under_f2"
 section = "output"
 phase = 4

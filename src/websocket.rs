@@ -1022,6 +1022,10 @@ pub enum WsMessage {
         /// leaves it unchanged.
         #[serde(default)]
         ansi_music: Option<bool>,
+        /// Edit World's Walk Command (`WorldSettings::walk_command`). None - an older
+        /// client - leaves it; empty clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        walk_command: Option<String>,
         /// Edit World's Hide for a shell world (`WorldSettings::hidden`). None - an older
         /// client, or an editor without the row - leaves it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2249,6 +2253,10 @@ pub struct WorldSettingsMsg {
     /// before per-world ANSI Music: off, and the editor shows no switch.
     #[serde(default)]
     pub ansi_music: Option<bool>,
+    /// Mirrors `WorldSettings::walk_command` (Edit World's Walk Command). `None` from a
+    /// server before it: the editors have no field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_command: Option<String>,
     /// Mirrors `WorldSettings::hidden` (Edit World's Hide, a shell world's; ask the
     /// clients' `is_hidden`, which reads it with the type). `None` from a server before it:
     /// not hidden, and the editors have no Hide row.

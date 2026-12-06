@@ -870,6 +870,12 @@
                                     <input type="text" id="world-edit-gmcp-packages" class="editor-input" autocomplete="off">
                                 </div>
                             </div>
+                            <div class="setting-row type-gated" id="world-edit-walk-command-field" title="What a map walk sends for each step, the exit put at %exit%: go %exit% for a game that moves only with go (an exit with a space is quoted: go &quot;climb rope&quot;). Blank sends the exit alone.">
+                                <span class="setting-label">Walk Command</span>
+                                <div class="setting-value">
+                                    <input type="text" id="world-edit-walk-command" class="editor-input" autocomplete="off" spellcheck="false" placeholder="e.g. go %exit%">
+                                </div>
+                            </div>
                             <div class="we-toggle-grid">
                                 <div class="setting-row" id="world-edit-logging-field">
                                     <span class="setting-label">Logging</span>
@@ -961,7 +967,7 @@
                             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                                 <rect x="2" y="3" width="16" height="5" rx="1.2"/><rect x="2" y="12" width="16" height="5" rx="1.2"/><circle cx="15" cy="5.5" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="14.5" r="1" fill="currentColor" stroke="none"/>
                             </svg>
-                            <span class="side-tile-label">Remote Server</span>
+                            <span class="side-tile-label">Remote</span>
                         </button>
                         <div class="settings-tab-divider sidebar-divider"></div>
                         <button id="settings-theme-editor-btn" class="settings-tab-btn side-tile" title="Theme Editor (opens in browser)">
@@ -1060,28 +1066,6 @@
                                                 <div id="setup-more-mode-toggle" class="toggle"></div>
                                             </div>
                                         </div>
-                                        <div class="setting-row" title="How text that arrived while you were in another world is marked. Character: a green ▶ in front of each line. Background: a green glow behind its first 4 characters, fading to the theme's background. Custom: the same glow in another colour, picked from ten. None: not marked. Leaving the world or Ctrl+L clears the marks, in any style.">
-                                            <span class="setting-label">New Indicator</span>
-                                            <div class="setting-value">
-                                                <select id="setup-new-indicator-select" class="form-select">
-                                                    <option value="none">None</option>
-                                                    <option value="character">Character</option>
-                                                    <option value="background">Background</option>
-                                                    <option value="custom">Custom</option>
-                                                </select>
-                                            </div>
-                                        </div>
-                                        <div class="setting-row" title="For use with a screen reader (NVDA, JAWS, VoiceOver, Orca, TalkBack). Enable Locally: new lines are read out as they arrive, Text Reveal is off, and this interface's TTS stays quiet so nothing is read twice - kept for this interface only. Broadcast to MUD: tell the games you use a screen reader (the MTTS screen-reader flag), so a game can send simpler text - one setting for every interface, at the next connect. Both, or Off.">
-                                            <span class="setting-label" id="setup-screen-reader-label">Screen Reader</span>
-                                            <div class="setting-value">
-                                                <select id="setup-screen-reader-select" class="form-select">
-                                                    <option value="local">Enable Locally</option>
-                                                    <option value="mud">Broadcast to MUD</option>
-                                                    <option value="both">Both</option>
-                                                    <option value="off">Off</option>
-                                                </select>
-                                            </div>
-                                        </div>
                                         <div class="setting-row" title="Show the stats a game sends (HP, mana...) in a panel above the bar. Off hides it for every world, in every interface; Edit World has a switch for one world.">
                                             <span class="setting-label" id="setup-status-panel-label">Status Panel</span>
                                             <div class="setting-value">
@@ -1107,21 +1091,9 @@
                                             </div>
                                         </div>
                                         <div class="setting-row">
-                                            <span class="setting-label">Debug</span>
+                                            <span class="setting-label">Debug Mode</span>
                                             <div class="setting-value">
                                                 <div id="setup-debug-toggle" class="toggle"></div>
-                                            </div>
-                                        </div>
-                                        <div class="setting-row">
-                                            <span class="setting-label">Archive Input/Output</span>
-                                            <div class="setting-value">
-                                                <div id="setup-archive-toggle" class="toggle"></div>
-                                            </div>
-                                        </div>
-                                        <div class="setting-row" id="setup-log-input-field" style="display: none;">
-                                            <span class="setting-label">Log Input</span>
-                                            <div class="setting-value">
-                                                <div id="setup-log-input-toggle" class="toggle"></div>
                                             </div>
                                         </div>
                                         <div class="setting-row">
@@ -1151,6 +1123,16 @@
                                                 <select id="setup-tts-speak-mode-select" class="form-select">
                                                     <option value="all">All</option>
                                                     <option value="limit">Limit</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div class="setting-row" title="World Output: keep every world's output in the archive (~/.clay/scrollback.db on the server), for /recall -D and paging back past what's in memory; takes effect at the next restart or /reload. World Output and Input: also write the lines you type to the world's log file, when that world's Log is on.">
+                                            <span class="setting-label">Archiver</span>
+                                            <div class="setting-value">
+                                                <select id="setup-archive-select" class="form-select">
+                                                    <option value="off">Off</option>
+                                                    <option value="output">World Output</option>
+                                                    <option value="output_input">World Output and Input</option>
                                                 </select>
                                             </div>
                                         </div>
@@ -1211,6 +1193,17 @@
                                                 <select id="setup-preferred-interface-select" class="form-select"></select>
                                             </div>
                                         </div>
+                                        <div class="setting-row" title="How text that arrived while you were in another world is marked. Character: a green ▶ in front of each line. Background: a green glow behind its first 4 characters, fading to the theme's background. Custom: the same glow in another colour, picked from ten. None: not marked. Leaving the world or Ctrl+L clears the marks, in any style.">
+                                            <span class="setting-label">New Indicator</span>
+                                            <div class="setting-value">
+                                                <select id="setup-new-indicator-select" class="form-select">
+                                                    <option value="none">None</option>
+                                                    <option value="character">Character</option>
+                                                    <option value="background">Background</option>
+                                                    <option value="custom">Custom</option>
+                                                </select>
+                                            </div>
+                                        </div>
                                         <div class="setting-row" title="Type newly arrived lines, and the screen a world switch shows, onto the screen behind a glitching cursor: Slow 30, Normal 60, Fast 120, Super Fast 240 characters a second (200 in the Android app), or Custom, which asks for the number. New Only asks for a number too, but types on only text this interface hasn't shown yet: a world switch draws what you saw before whole, so new text stands out and the screen draws faster. Only how lines are drawn; scrolling and paging are unchanged. Kept per interface: this one's own.">
                                             <span class="setting-label">Text Reveal</span>
                                             <div class="setting-value">
@@ -1222,6 +1215,17 @@
                                                     <option value="superfast">Super Fast</option>
                                                     <option value="custom">Custom</option>
                                                     <option value="new">New Only</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div class="setting-row" title="For use with a screen reader (NVDA, JAWS, VoiceOver, Orca, TalkBack). Enable Locally: new lines are read out as they arrive, Text Reveal is off, and this interface's TTS stays quiet so nothing is read twice - kept for this interface only. Broadcast to MUD: tell the games you use a screen reader (the MTTS screen-reader flag), so a game can send simpler text - one setting for every interface, at the next connect. Both, or Off.">
+                                            <span class="setting-label" id="setup-screen-reader-label">Screen Reader</span>
+                                            <div class="setting-value">
+                                                <select id="setup-screen-reader-select" class="form-select">
+                                                    <option value="local">Enable Locally</option>
+                                                    <option value="mud">Broadcast to MUD</option>
+                                                    <option value="both">Both</option>
+                                                    <option value="off">Off</option>
                                                 </select>
                                             </div>
                                         </div>

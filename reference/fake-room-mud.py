@@ -3,7 +3,7 @@
 room you are in, and moves you when you type a direction.
 
     fake-room-mud.py <port> [--format ire|aard|generic|nocoords] [--lag MS]
-                     [--teleport-after N] [--wrongdir]
+                     [--teleport-after N] [--wrongdir] [--go]
 
 The world: a 5x5 town (ids 1-25, North Gate at the top left, Town Square in the middle,
 Far Corner at the bottom right) with one wall (no way between the Square and the room west
@@ -16,6 +16,9 @@ bottom left (ids 200-202, another area). `look` sends the room again; anything e
   --lag MS    wait this long before answering a move
   --teleport-after N   the Nth move lands you in the Town Square whatever you typed
   --wrongdir  a move with no exit is answered with GMCP Room.WrongDir too
+  --go        move only with `go <exit>`, an exit with a space in double quotes (anything
+              else is "I don't understand that."), and a `climb rope` exit from the Town
+              Square up to the Rope Loft (id 300): a world's Walk Command, `go %exit%`
 """
 import argparse
 import json
@@ -32,6 +35,7 @@ ap.add_argument("--format", choices=["ire", "aard", "generic", "nocoords"], defa
 ap.add_argument("--lag", type=int, default=0)
 ap.add_argument("--teleport-after", type=int, default=0)
 ap.add_argument("--wrongdir", action="store_true")
+ap.add_argument("--go", action="store_true")
 args = ap.parse_args()
 
 DIRS = {"n": (0, -1), "s": (0, 1), "e": (1, 0), "w": (-1, 0)}
@@ -70,6 +74,9 @@ for i, name in enumerate(["Mine Entrance", "Mine Shaft", "Deep Mine"]):
     ROOMS[200 + i] = {"name": name, "area": "Mines", "aid": 8, "x": i, "y": 0, "z": 0, "exits": exits}
 # An exit the game shows but doesn't say where to: unexplored.
 ROOMS[202]["exits"]["s"] = -1
+if args.go:
+    ROOMS[town_id(2, 2)]["exits"]["climb rope"] = 300
+    ROOMS[300] = {"name": "Rope Loft", "area": "Town", "aid": 7, "x": 2, "y": 2, "z": 1, "exits": {"d": town_id(2, 2)}}
 
 
 def gmcp(package, obj):
@@ -142,7 +149,16 @@ def handle(c):
                 if cmd == "look":
                     send_room()
                     continue
-                if cmd not in ("n", "s", "e", "w", "u", "d"):
+                if args.go:
+                    # `go <exit>`, `go "<exit with a space>"`: nothing else moves.
+                    arg = cmd[3:].strip() if cmd.startswith("go ") else ""
+                    if " " in arg:
+                        arg = arg[1:-1] if len(arg) > 2 and arg[0] == '"' and arg[-1] == '"' else ""
+                    if not arg:
+                        c.sendall(b"I don't understand that.\r\n> " + bytes([IAC, GA]))
+                        continue
+                    cmd = WORDS.get(arg, arg)
+                elif cmd not in ("n", "s", "e", "w", "u", "d"):
                     c.sendall(b"Huh?\r\n> " + bytes([IAC, GA]))
                     continue
                 to = ROOMS[state["room"]]["exits"].get(cmd)

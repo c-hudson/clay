@@ -33,6 +33,78 @@ pub enum WalkFx {
     Say(String),
 }
 
+/// The placeholder a world's Walk Command (`WorldSettings::walk_command`) puts the exit in.
+pub const EXIT_PLACEHOLDER: &str = "%exit%";
+
+/// What a walk step sends for `exit` on a world whose Walk Command is `template` (user
+/// request 2026-12-04: a game that moves only with `go <exit>`, and `go "<exit>"` for an
+/// exit with a space). A blank template sends the exit as the game named it; otherwise every
+/// `%exit%` (any case) becomes the exit, or the exit follows the template after a space when
+/// it has none, and an exit with a space in it goes in double quotes.
+pub fn step_command(template: &str, exit: &str) -> String {
+    let template = template.trim();
+    if template.is_empty() {
+        return exit.to_string();
+    }
+    let quoted;
+    let exit = if exit.contains(char::is_whitespace) && !is_quoted(exit) {
+        quoted = format!("\"{exit}\"");
+        quoted.as_str()
+    } else {
+        exit
+    };
+    let lower = template.to_ascii_lowercase();
+    if !lower.contains(EXIT_PLACEHOLDER) {
+        return format!("{template} {exit}");
+    }
+    let mut out = String::with_capacity(template.len() + exit.len());
+    let mut at = 0;
+    while let Some(i) = lower[at..].find(EXIT_PLACEHOLDER) {
+        out.push_str(&template[at..at + i]);
+        out.push_str(exit);
+        at += i + EXIT_PLACEHOLDER.len();
+    }
+    out.push_str(&template[at..]);
+    out
+}
+
+/// The exit a line sent to the game names, read back through the world's Walk Command, so a
+/// typed `go north` tells the mapper which way you went as `north` does: the text between the
+/// template's words before and after `%exit%` (any case), without its quotes. A line that
+/// doesn't fit the template, or a blank template, is the line itself.
+pub fn sent_exit<'a>(template: &str, sent: &'a str) -> &'a str {
+    let template = template.trim();
+    if template.is_empty() {
+        return sent;
+    }
+    let lower = template.to_ascii_lowercase();
+    let (before, after, spaced) = match lower.find(EXIT_PLACEHOLDER) {
+        Some(i) => (&template[..i], &template[i + EXIT_PLACEHOLDER.len()..], false),
+        None => (template, "", true),
+    };
+    let s = sent.trim();
+    let middle = (s.len() >= before.len() + after.len())
+        .then(|| {
+            let head = s.get(..before.len())?;
+            let tail = s.get(s.len() - after.len()..)?;
+            (head.eq_ignore_ascii_case(before) && tail.eq_ignore_ascii_case(after)).then(|| s.get(before.len()..s.len() - after.len()))?
+        })
+        .flatten();
+    match middle {
+        // A template without `%exit%` is followed by a space.
+        Some(m) if spaced && !m.starts_with(char::is_whitespace) => sent,
+        Some(m) if !m.trim().is_empty() => {
+            let m = m.trim();
+            if is_quoted(m) { &m[1..m.len() - 1] } else { m }
+        }
+        _ => sent,
+    }
+}
+
+fn is_quoted(s: &str) -> bool {
+    s.len() >= 2 && s.starts_with('"') && s.ends_with('"')
+}
+
 /// A walk as a hot reload keeps it (its deadline as the time left).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct KeptWalk {
@@ -218,6 +290,36 @@ mod tests {
         let mut after = Walker::default();
         after.restore(serde_json::from_str(&json).unwrap(), now);
         assert_eq!(after.on_room("K", &name, now), [WalkFx::Say("Arrived at Room M (#M).".into())]);
+    }
+
+    /// A world's Walk Command (user request 2026-12-04): `go %exit%`, quoted when the exit
+    /// has a space; blank sends the exit alone; and read back from a typed line.
+    #[test]
+    fn a_step_is_sent_through_the_worlds_walk_command() {
+        assert_eq!(step_command("", "north"), "north");
+        assert_eq!(step_command("  ", "climb rope"), "climb rope", "no template: as the game named it");
+        assert_eq!(step_command("go %exit%", "north"), "go north");
+        assert_eq!(step_command("go %exit%", "climb rope"), "go \"climb rope\"");
+        assert_eq!(step_command("go %exit%", "\"climb rope\""), "go \"climb rope\"", "already quoted");
+        assert_eq!(step_command("go", "north"), "go north", "no %exit%: after a space");
+        assert_eq!(step_command("go", "climb rope"), "go \"climb rope\"");
+        assert_eq!(step_command(" GO %Exit% ", "n"), "GO n");
+        assert_eq!(step_command("walk %exit%;look", "n"), "walk n;look");
+        assert_eq!(step_command("%exit% %exit%", "n"), "n n");
+
+        assert_eq!(sent_exit("", "north"), "north");
+        assert_eq!(sent_exit("go %exit%", "go north"), "north");
+        assert_eq!(sent_exit("go %exit%", "GO \"climb rope\""), "climb rope");
+        assert_eq!(sent_exit("go %exit%", "  go  n  "), "n");
+        assert_eq!(sent_exit("go %exit%", "north"), "north", "doesn't fit: the line itself");
+        assert_eq!(sent_exit("go %exit%", "go "), "go ", "no exit");
+        assert_eq!(sent_exit("go", "go west"), "west");
+        assert_eq!(sent_exit("go", "gowest"), "gowest", "a template without %exit% is followed by a space");
+        assert_eq!(sent_exit("walk %exit% now", "walk e now"), "e");
+        assert_eq!(sent_exit("go %exit%", "gé"), "gé");
+        for exit in ["north", "climb rope", "se"] {
+            assert_eq!(sent_exit("go %exit%", &step_command("go %exit%", exit)), exit);
+        }
     }
 
     #[test]

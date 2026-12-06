@@ -214,15 +214,19 @@ impl App {
         }
     }
 
-    /// One step of a walk to the game. Unlike `send_to_world`, whose answer is true even
-    /// when the queue refused the line, this says whether it really went.
-    fn send_walk_step(&mut self, world_idx: usize, cmd: &str) -> bool {
-        let Some(tx) = self.worlds.get(world_idx).and_then(|w| w.command_tx.clone()) else { return false };
-        if tx.try_send(WriteCommand::Text(cmd.to_string())).is_err() {
+    /// One step of a walk to the game: the exit through the world's Walk Command
+    /// (`walk::step_command`: `go %exit%` sends `go "climb rope"`). Unlike `send_to_world`,
+    /// whose answer is true even when the queue refused the line, this says whether it
+    /// really went.
+    fn send_walk_step(&mut self, world_idx: usize, exit: &str) -> bool {
+        let Some(world) = self.worlds.get(world_idx) else { return false };
+        let Some(tx) = world.command_tx.clone() else { return false };
+        let cmd = super::walk::step_command(&world.settings.walk_command, exit);
+        if tx.try_send(WriteCommand::Text(cmd.clone())).is_err() {
             return false;
         }
-        self.tf_echo_line(world_idx, "secho", "sprefix", cmd);
-        self.capture_sent_line(world_idx, cmd);
+        self.tf_echo_line(world_idx, "secho", "sprefix", &cmd);
+        self.capture_sent_line(world_idx, &cmd);
         self.worlds[world_idx].last_send_time = Some(Instant::now());
         true
     }
@@ -827,6 +831,44 @@ mod tests {
         next.map_ensure_loaded(0);
         assert_eq!(next.worlds[0].map.graph.len(), 5);
         assert_eq!(next.worlds[0].map.graph.get("K").map(|r| (r.x, r.y)), Some((2, 1)));
+    }
+
+    /// A world's Walk Command (user request 2026-12-04: a game that moves only with
+    /// `go <exit>`, an exit with a space in quotes): every step goes through it, the route
+    /// is still told in exits, and a typed `go north` explains the next room as `north` does.
+    #[test]
+    fn a_walk_sends_its_steps_through_the_worlds_walk_command() {
+        let mut app = App::new();
+        app.worlds.clear();
+        let mut w = World::new("Hold");
+        w.connected = true;
+        w.settings.walk_command = "go %exit%".to_string();
+        app.worlds.push(w);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WriteCommand>(16);
+        app.worlds[0].command_tx = Some(tx);
+
+        // The game never says where north leads: only the typed `go north` can.
+        room(&mut app, r#"{"num":"A","name":"Gate","area":"Hold","exits":{"north":""}}"#);
+        app.send_to_world(0, "go north".into());
+        room(&mut app, r#"{"num":"B","name":"Yard","area":"Hold","exits":{"south":"","climb rope":"C"}}"#);
+        assert_eq!(app.worlds[0].map.graph.get("A").unwrap().exits[0].to.as_deref(), Some("B"), "go north explained the move");
+        app.send_to_world(0, "go \"climb rope\"".into());
+        room(&mut app, r#"{"num":"C","name":"Loft","area":"Hold","exits":{"down":"B"}}"#);
+        room(&mut app, r#"{"num":"A","name":"Gate","area":"Hold","exits":{"north":""}}"#);
+        sent(&mut rx);
+
+        assert!(app.map_command(0, &MapCmd::Go("#C".into())).is_empty());
+        assert!(said(&app).iter().any(|l| l.starts_with("Walking to Loft (#C): north, climb rope (2 steps).")), "{:?}", said(&app));
+        assert_eq!(sent(&mut rx), ["go north"]);
+        room(&mut app, r#"{"num":"B","name":"Yard","area":"Hold","exits":{"south":"","climb rope":"C"}}"#);
+        assert_eq!(sent(&mut rx), ["go \"climb rope\""]);
+        room(&mut app, r#"{"num":"C","name":"Loft","area":"Hold","exits":{"down":"B"}}"#);
+        assert!(said(&app).iter().any(|l| l == "Arrived at Loft (#C)."));
+
+        // Blank: the exit as the game named it, as before.
+        app.worlds[0].settings.walk_command.clear();
+        app.map_command(0, &MapCmd::Go("#B".into()));
+        assert_eq!(sent(&mut rx), ["down"]);
     }
 
     /// The console's map pane: `/map` opens it at the top of the output area, the panes

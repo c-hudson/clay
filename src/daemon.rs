@@ -1286,7 +1286,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::DeleteWorld { world_index } => {
             app.delete_world(world_index);
         }
-        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input, ansi_music } => {
+        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input, ansi_music, walk_command } => {
             // A refused rename (not one word, or Activity) keeps the old name: say why.
             if let Some(refusal) = app.update_world_settings(
                 world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -1295,7 +1295,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace,
                 discord_token, discord_guild, discord_channel, discord_dm_user, chat,
                 keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden,
-                pueblo_enabled, hide_input, ansi_music,
+                pueblo_enabled, hide_input, ansi_music, walk_command,
             ) {
                 app.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
             }

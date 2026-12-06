@@ -2394,9 +2394,9 @@ pub struct Settings {
     pub scrollback_enabled: bool,
     /// Whether captured user-typed input (see `OutputLine::is_input`) additionally gets
     /// written to the per-world offline log file (`World::write_log_line`, gated there by
-    /// the world's own `log_enabled`). Only shown in Setup once `scrollback_enabled` is on
-    /// (see `update_setup_visibility` in `popup/definitions/setup.rs`) - purely a
-    /// discoverability nesting, not a functional dependency on the archive. Does NOT affect
+    /// the world's own `log_enabled`). Set by Archiver's "World Output and
+    /// Input" (`interface_settings::ArchiveChoice`, whose Off leaves it as it is) and by
+    /// `/log -i` - not a functional dependency on the archive. Does NOT affect
     /// `/recall`: the captured `OutputLine` always lands in `output_lines`/`pending_lines`
     /// regardless of this setting - only the file write is gated (see
     /// `World::record_input_line`'s `log_input` parameter). Default off since it writes
@@ -2751,6 +2751,11 @@ pub struct WorldSettings {
     /// Off by default - a world saved before it starts off too - so settings.dat writes it
     /// only when on.
     pub ansi_music: bool,
+    /// Edit World's Walk Command (user request 2026-12-04): what a map walk sends for each
+    /// step, the exit at `%exit%` - `go %exit%` on a game that moves only with `go`, an
+    /// exit with a space then quoted. Blank (the default; settings.dat writes it only when
+    /// set) sends the exit as the game named it. `map::walk::step_command`/`sent_exit`.
+    pub walk_command: String,
     /// Edit World's Hide, shown for a Shell world only (user request 2026-11-19): the world
     /// is left out of world cycling, every list of connected worlds and every activity
     /// count; `/sh` (and its name, and the World Selector) still reach it. Meaningful only
@@ -2815,6 +2820,7 @@ impl Default for WorldSettings {
             status_panel: true,
             pueblo_enabled: false,
             ansi_music: false,
+            walk_command: String::new(),
             hidden: false,
             hide_input: false,
             prompt_wait_ms: DEFAULT_PROMPT_WAIT_MS,
@@ -5423,9 +5429,8 @@ impl World {
     /// controls whether it's ALSO written to the per-world log file immediately (with
     /// `INPUT_LINE_PREFIX` baked into the logged text, since the `[HH:MM:SS] line` log
     /// format has no other way to carry the distinction). Pass
-    /// `App::settings.log_input_enabled` (the global "Log Input" setting, itself only
-    /// shown once "Archive Input/Output" is on - see `update_setup_visibility` in
-    /// `popup/definitions/setup.rs`); this is unrelated to `self.settings.log_enabled`
+    /// `App::settings.log_input_enabled` (Archiver's "World Output and Input",
+    /// `interface_settings::ArchiveChoice`); this is unrelated to `self.settings.log_enabled`
     /// (the per-world switch `write_log_line` itself checks), which still gates the write
     /// too - both must be true for the file write to happen.
     ///
@@ -8931,6 +8936,7 @@ impl App {
             status_panel: world.settings.status_panel,
             pueblo_enabled: world.settings.pueblo_enabled,
             ansi_music: world.settings.ansi_music,
+            walk_command: world.settings.walk_command.clone(),
             hidden: world.settings.hidden,
             hide_input: world.settings.hide_input,
             prompt_wait_ms: world.settings.prompt_wait_ms,
@@ -10046,6 +10052,8 @@ impl App {
                     w.settings.pueblo_enabled = settings.pueblo_enabled.unwrap_or(false);
                     // Absent from a server before per-world ANSI Music: off.
                     w.settings.ansi_music = settings.ansi_music.unwrap_or(false);
+                    // Absent from a server before the Walk Command: blank.
+                    w.settings.walk_command = settings.walk_command.unwrap_or_default();
                     w.settings.hidden = settings.hidden.unwrap_or(false);
                     // `/pause -w`: this mirror counts no unseen lines for it (no_activity).
                     w.activity_paused = settings.activity_paused;
@@ -10414,6 +10422,7 @@ impl App {
             // Absent from a server before Pueblo, which answers no banner: off.
             pueblo_enabled: w.settings.pueblo_enabled.unwrap_or(false),
             ansi_music: w.settings.ansi_music.unwrap_or(false),
+            walk_command: w.settings.walk_command.unwrap_or_default(),
             // Absent from a server before Hide: not hidden.
             hidden: w.settings.hidden.unwrap_or(false),
             // Absent from a server before Hide Input: the input shows.
@@ -10655,7 +10664,7 @@ impl App {
     /// world). `-D` first needs the archive on.
     fn recall_world(&self, opts: &tf::RecallOptions, fallback_idx: usize) -> Result<usize, String> {
         if opts.archive && !self.settings.scrollback_enabled {
-            return Err("Archive is off — enable \"Archive Input/Output\" in Setup first".to_string());
+            return Err("Archive is off — set \"Archiver\" in Settings first".to_string());
         }
         match &opts.world {
             tf::RecallWorld::Named(name) => self
@@ -11550,8 +11559,21 @@ impl App {
     /// `WsMessage::RequestScrollback` handling — shared by master-WS and daemon (T40).
     /// Confirmed byte-identical between the two previous copies — pure duplication.
     pub(crate) fn handle_request_scrollback(&mut self, client_id: u64, world_index: usize, count: usize, before_seq: Option<u64>, after_seq: Option<u64>, request_id: Option<u64>) {
-        // The Activity world's buffer is the console's own copy, never a client's.
-        if world_index >= self.worlds.len() || self.worlds[world_index].is_activity {
+        if world_index >= self.worlds.len() {
+            return;
+        }
+        // The Activity world's buffer is the console's own copy, never a client's: there is
+        // nothing to send, and saying so ends the asker's wait. Silence held the web page's
+        // scrollback download (and its badge) for its 15 s timeout at every start, since it
+        // asks every world in turn (user report 2026-12-05, "Scrollback 90%").
+        if self.worlds[world_index].is_activity {
+            self.ws_send_to_client(client_id, WsMessage::ScrollbackLines {
+                world_index,
+                lines: Vec::new(),
+                backfill_complete: true,
+                clamped_by_pending: false,
+                request_id,
+            });
             return;
         }
         let world = &self.worlds[world_index];
@@ -11764,7 +11786,7 @@ impl App {
     pub(crate) fn handle_grep_archive(&mut self, client_id: u64, request_id: u64, world: Option<String>, regex: String, original: bool) {
         let db_path = clay_config_path("scrollback.db");
         if !self.policy.user_paths || !self.settings.scrollback_enabled || !db_path.exists() {
-            self.send_grep_hits(client_id, request_id, Err("this Clay keeps no archive (\"Archive Input/Output\" is off in its Setup)".to_string()));
+            self.send_grep_hits(client_id, request_id, Err("this Clay keeps no archive (\"Archiver\" is Off in its Settings)".to_string()));
             return;
         }
         let Some(re) = scrollback::pattern_regex(&regex, scrollback::PatternKind::Regex) else {
@@ -12784,6 +12806,7 @@ impl App {
             status_panel: Some(world.settings.status_panel),
             pueblo_enabled: Some(world.settings.pueblo_enabled),
             ansi_music: Some(world.settings.ansi_music),
+            walk_command: Some(world.settings.walk_command.clone()),
             hidden: Some(world.settings.hidden),
             hide_input: Some(world.settings.hide_input),
             activity_paused: world.activity_paused,
@@ -13270,6 +13293,7 @@ impl App {
         pueblo_enabled: Option<bool>,
         hide_input: Option<bool>,
         ansi_music: Option<bool>,
+        walk_command: Option<String>,
     ) -> Option<String> {
         // The Activity world has no settings (every editor refuses to open it).
         if world_index >= self.worlds.len() || self.worlds[world_index].is_activity {
@@ -13334,6 +13358,10 @@ impl App {
         // None: a client from before per-world ANSI Music - leave it.
         if let Some(on) = ansi_music {
             self.worlds[world_index].settings.ansi_music = on;
+        }
+        // None: a client from before the Walk Command - leave it. One line.
+        if let Some(template) = walk_command {
+            self.worlds[world_index].settings.walk_command = template.lines().next().unwrap_or("").trim().to_string();
         }
         // None: a client from before the Status Panel switch - leave it.
         if let Some(on) = status_panel {
@@ -13426,6 +13454,7 @@ impl App {
             status_panel: Some(self.worlds[world_index].settings.status_panel),
             pueblo_enabled: Some(self.worlds[world_index].settings.pueblo_enabled),
             ansi_music: Some(self.worlds[world_index].settings.ansi_music),
+            walk_command: Some(self.worlds[world_index].settings.walk_command.clone()),
             hidden: Some(self.worlds[world_index].settings.hidden),
             hide_input: Some(self.worlds[world_index].settings.hide_input),
             activity_paused: self.worlds[world_index].activity_paused,
@@ -14340,8 +14369,11 @@ impl App {
         if world_idx >= self.worlds.len() || text.is_empty() {
             return; // matches InputArea::take_input, which also skips empty input
         }
-        // A movement sent explains the next room the game reports (src/map/layout.rs).
-        self.worlds[world_idx].map.note_sent(text, std::time::Instant::now());
+        // A movement sent explains the next room the game reports (src/map/layout.rs): read
+        // through the world's Walk Command, so `go north` counts as `north` does.
+        let world = &mut self.worlds[world_idx];
+        let moved = map::walk::sent_exit(&world.settings.walk_command, text);
+        world.map.note_sent(moved, std::time::Instant::now());
         // ECHO masking (plan Phase 3, step 3.4 / finding 7) - the strongest of the two
         // guards, checked first: the MUD itself told us (IAC WILL ECHO) that this is a
         // password/login prompt, not just the login_capture_guard's post-connect
@@ -21117,7 +21149,7 @@ impl App {
             WsMessage::SelectiveFlush { world_index } => {
                 self.selective_flush(world_index);
             }
-            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input, ansi_music } => {
+            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input, ansi_music, walk_command } => {
                 // A refused rename (not one word, or Activity) keeps the old name: say why.
                 if let Some(refusal) = self.update_world_settings(
                     world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -21126,7 +21158,7 @@ impl App {
                     world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace,
                     discord_token, discord_guild, discord_channel, discord_dm_user, chat,
                     keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden,
-                    pueblo_enabled, hide_input, ansi_music,
+                    pueblo_enabled, hide_input, ansi_music, walk_command,
                 ) {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
@@ -21859,6 +21891,7 @@ impl App {
                     status_panel: Some(world.settings.status_panel),
                     pueblo_enabled: Some(world.settings.pueblo_enabled),
                     ansi_music: Some(world.settings.ansi_music),
+                    walk_command: Some(world.settings.walk_command.clone()),
                     hidden: Some(world.settings.hidden),
                     hide_input: Some(world.settings.hide_input),
                     activity_paused: world.activity_paused,
@@ -23196,8 +23229,8 @@ pub(crate) struct SetupSettings {
     pub(crate) tts_mode: String,
     pub(crate) tts_speak_mode: String,
     pub(crate) tts_voice: String,
-    pub(crate) scrollback: bool,
-    pub(crate) log_input: bool,
+    /// Archiver: the archive and Log Input (`ArchiveChoice::settings`).
+    pub(crate) archive: interface_settings::ArchiveChoice,
     pub(crate) clear_input_on_send: bool,
     pub(crate) wrapspace: i64,
     pub(crate) keyboard_always_visible: bool,
@@ -23338,6 +23371,8 @@ pub(crate) struct WorldEditorSettings {
     pub(crate) pueblo_enabled: bool,
     /// ANSI Music (`WorldSettings::ansi_music`).
     pub(crate) ansi_music: bool,
+    /// Walk Command (`WorldSettings::walk_command`).
+    pub(crate) walk_command: String,
     /// A shell world's Hide (`WorldSettings::hidden`).
     pub(crate) hidden: bool,
     pub(crate) hide_input: bool,
@@ -23402,10 +23437,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         SETUP_FIELD_INPUT_HEIGHT, SETUP_FIELD_GUI_THEME,
         SETUP_FIELD_EDITOR_SIDE, SETUP_FIELD_ZWJ,
         SETUP_FIELD_NEW_LINE_INDICATOR, SETUP_FIELD_TTS, SETUP_FIELD_TTS_SPEAK_MODE,
-        SETUP_FIELD_SCROLLBACK, SETUP_FIELD_LOG_INPUT, SETUP_FIELD_WRAPSPACE, SETUP_FIELD_KEYBOARD_VISIBLE,
+        SETUP_FIELD_SCROLLBACK, SETUP_FIELD_WRAPSPACE, SETUP_FIELD_KEYBOARD_VISIBLE,
         SETUP_FIELD_TABS, SETUP_FIELD_ICON_BAR, SETUP_FIELD_PICTURE_HOST, SETUP_FIELD_CLEAR_INPUT, SETUP_FIELD_TEXT_REVEAL, SETUP_FIELD_SEPARATOR_STYLE,
         SETUP_BTN_SAVE, SETUP_BTN_CANCEL, SETUP_BTN_IMPORT,
-        update_setup_visibility,
     };
     use popup::definitions::web::{
         WEB_FIELD_PORT, WEB_FIELD_CUSTOM_PORT, WEB_FIELD_WEB_PATH,
@@ -23439,7 +23473,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         WORLD_FIELD_KEEP_ALIVE_GAG, WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,
         WORLD_FIELD_GMCP_PACKAGES, WORLD_FIELD_AUTO_RECONNECT, WORLD_FIELD_PROMPT_WAIT_MS,
         WORLD_FIELD_MSP_ENABLED, WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_TF_TYPE,
-        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT,
+        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_WALK_COMMAND, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT,
         WORLD_FIELD_SLACK_TOKEN, WORLD_FIELD_SLACK_CHANNEL, WORLD_FIELD_SLACK_WORKSPACE,
         WORLD_FIELD_DISCORD_TOKEN, WORLD_FIELD_DISCORD_GUILD, WORLD_FIELD_DISCORD_CHANNEL, WORLD_FIELD_DISCORD_DM_USER,
         WORLD_FIELD_DISCORD_CHANNELS, WORLD_FIELD_SLACK_APP_TOKEN, WORLD_FIELD_SLACK_CHANNELS,
@@ -23538,12 +23572,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             tts_mode: popup::definitions::setup::tts_engine_choice(state).0,
             tts_speak_mode: state.get_selected(SETUP_FIELD_TTS_SPEAK_MODE).unwrap_or("all").to_string(),
             tts_voice: popup::definitions::setup::tts_engine_choice(state).1,
-            scrollback: state.get_bool(SETUP_FIELD_SCROLLBACK).unwrap_or(false),
-            // Read regardless of the field's current visibility: if Archive
-            // Input/Output was just unchecked in this same edit (hiding Log
-            // Input), the field's last value should still round-trip rather than
-            // silently resetting to false.
-            log_input: state.get_bool(SETUP_FIELD_LOG_INPUT).unwrap_or(false),
+            archive: interface_settings::ArchiveChoice::from_name(state.get_selected(SETUP_FIELD_SCROLLBACK).unwrap_or("off")),
             clear_input_on_send: state.get_bool(SETUP_FIELD_CLEAR_INPUT).unwrap_or(false),
             wrapspace: state.get_number(SETUP_FIELD_WRAPSPACE).unwrap_or(0),
             keyboard_always_visible: state.get_bool(SETUP_FIELD_KEYBOARD_VISIBLE).unwrap_or(true),
@@ -23932,7 +23961,6 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                             state.start_edit();
                         } else {
                             state.toggle_current();
-                            update_setup_visibility(state);
                         }
                     }
                 }
@@ -23951,7 +23979,6 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     } else {
                         // Toggle current field
                         state.toggle_current();
-                        update_setup_visibility(state);
                     }
                 }
                 Up => {
@@ -25450,6 +25477,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     status_panel: state.get_bool(WORLD_FIELD_STATUS_LINE).unwrap_or(true),
                     pueblo_enabled: state.get_bool(WORLD_FIELD_PUEBLO).unwrap_or(false),
                     ansi_music: state.get_bool(WORLD_FIELD_ANSI_MUSIC).unwrap_or(false),
+                    walk_command: state.get_text(WORLD_FIELD_WALK_COMMAND).unwrap_or("").trim().to_string(),
                     hidden: state.get_bool(WORLD_FIELD_HIDE).unwrap_or(false),
                     hide_input: state.get_bool(WORLD_FIELD_HIDE_INPUT).unwrap_or(false),
                     // Text field parsed on save (same convention as port/auto-reconnect);
@@ -26429,7 +26457,7 @@ async fn main() -> io::Result<()> {
     if grep_mode && grep_arg.is_none() {
         let db_path = clay_config_path("scrollback.db");
         if !db_path.exists() {
-            eprintln!("Error: Archive database not found at {}. Enable \"Archive Input/Output\" in Clay Setup first.", db_path.display());
+            eprintln!("Error: Archive database not found at {}. Set \"Archiver\" in Clay's Settings first.", db_path.display());
             std::process::exit(1);
         }
         let regex = remote_client::grep_regex(grep_pattern.as_deref().unwrap_or("*"), grep_use_regex);
@@ -26468,7 +26496,7 @@ async fn main() -> io::Result<()> {
     if dump_mode {
         let db_path = clay_config_path("scrollback.db");
         if !db_path.exists() {
-            eprintln!("Error: Archive database not found at {}. Enable \"Archive Input/Output\" in Clay Setup first.", db_path.display());
+            eprintln!("Error: Archive database not found at {}. Set \"Archiver\" in Clay's Settings first.", db_path.display());
             std::process::exit(1);
         }
         let out_dir = match dump_out_dir {

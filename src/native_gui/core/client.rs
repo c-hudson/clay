@@ -221,6 +221,12 @@ pub struct World {
     /// Text after the last newline, held until the rest of its line arrives.
     partial: String,
     total_visible: usize,
+    /// The Scrollback badge's count of this download (app.js `world._bf`): `bf_left` is the
+    /// older visible lines the server holds that this client lacks (`total_visible` less the
+    /// server lines held at `start_backfill`, less every visible line a scrollback reply has
+    /// added since), `bf_got` the visible lines this download's own replies added.
+    bf_left: usize,
+    bf_got: usize,
     oldest_seq: Option<u64>,
     backfill_exhausted: bool,
     gap_fill_pending: bool,
@@ -295,6 +301,31 @@ impl World {
     /// Lines held that aren't archive lines read on demand.
     fn live_len(&self) -> usize {
         self.lines.len() - archive_lead(&self.lines)
+    }
+
+    /// The server's lines held that its `total_visible_lines` counts: visible, with a seq.
+    fn server_visible(&self) -> usize {
+        self.lines.iter().filter(|l| l.seq.is_some() && !l.gagged && !l.from_archive && l.archive.is_none()).count()
+    }
+
+    /// Whether the startup download may still ask for this world's history, up to `target`
+    /// lines (`pump_backfill`'s test, less its "no gap fill outstanding"). Never the
+    /// Activity world: the server holds no history of it for a client.
+    fn backfill_may_fetch(&self, target: usize) -> bool {
+        !self.is_activity
+            && self.live_len() < target
+            && self.total_visible > self.live_len()
+            && !self.backfill_exhausted
+            && self.history_inflight.is_none()
+    }
+
+    /// A scrollback reply added `added` visible lines: no longer owed as history, and
+    /// counted as fetched when it answered the download itself (`fetched`), not a gap fill.
+    fn note_backfill_lines(&mut self, added: usize, fetched: bool) {
+        self.bf_left = self.bf_left.saturating_sub(added);
+        if fetched {
+            self.bf_got += added;
+        }
     }
 
     /// Whether more history can be asked for (not done, nothing out).
@@ -722,21 +753,42 @@ impl ClientCore {
 
     /// How far the scrollback download after a connect has got, in tens of percent
     /// (the status bar's Scrollback badge, app.js `updateScrollbackProgress`); `None` once
-    /// it's done, or when there was nothing to fetch.
+    /// it's done, or when there was nothing to fetch. It counts the lines this download
+    /// fetches, never what a world holds (user ruling 2026-12-05): fetched over fetched plus
+    /// still owed, where a world the download is done with or will skip owes nothing, and
+    /// lines held before it began - InitialState's, a kept buffer, the disk cache - are in
+    /// neither number.
     pub fn backfill_progress(&self) -> Option<u32> {
         if self.backfill_phase == 0 {
             return None;
         }
-        let rows = self.view.map_or(24, |v| v.0);
-        let initial = self.settings.as_ref().map_or(0, |s| s.remote_initial_lines as usize);
-        let target = if initial == 0 { 100 } else { initial }.max(75.max(rows));
-        let (mut got, mut goal) = (0, 0);
-        for w in &self.worlds {
-            let g = target.min(w.total_visible);
-            goal += g;
-            got += w.lines.iter().filter(|l| !l.gagged).count().min(g);
+        let (_, total) = self.backfill_targets();
+        let (mut got, mut owed) = (0, 0);
+        for (i, w) in self.worlds.iter().enumerate() {
+            got += w.bf_got;
+            if self.backfill_still_fetching(i, total) {
+                owed += w.bf_left.min(total.saturating_sub(w.live_len()));
+            }
         }
-        (goal > 0 && got < goal).then(|| (got * 100 / goal) as u32 / 10 * 10)
+        (owed > 0).then(|| (got * 100 / (got + owed)) as u32 / 10 * 10)
+    }
+
+    /// The download's two targets in lines: a screenful for every world first (phase 1),
+    /// then Remote Lines (phase 2), as app.js `startBackfill` sets them.
+    fn backfill_targets(&self) -> (usize, usize) {
+        let rows = self.view.map_or(24, |v| v.0);
+        let phase1 = 75.max(rows);
+        let initial = self.settings.as_ref().map_or(0, |s| s.remote_initial_lines as usize);
+        (phase1, if initial == 0 { 100 } else { initial }.max(phase1))
+    }
+
+    /// Whether the download will still ask for world `i`: queued, asked, or still to be
+    /// queued once phase 1 is done.
+    fn backfill_still_fetching(&self, i: usize, total: usize) -> bool {
+        self.worlds[i].backfill_may_fetch(total)
+            && (self.backfill_phase == 1
+                || self.backfill_queue.contains(&i)
+                || self.requests.values().any(|&(k, w, _)| w == i && k != RequestKind::GapFill))
     }
 
     fn take(&mut self) -> Vec<Effect> {
@@ -2279,10 +2331,14 @@ impl ClientCore {
             RequestKind::GapFill => {
                 let w = &mut self.worlds[world_index];
                 let mut appended = false;
+                let mut visible = 0;
                 for line in new_lines {
                     let Some(s) = line.seq else { continue };
                     if w.seen.contains(s) {
                         continue;
+                    }
+                    if !line.gagged {
+                        visible += 1;
                     }
                     if s > w.seen.max_seen() || w.seen.is_empty() {
                         w.lines.push(line);
@@ -2296,6 +2352,8 @@ impl ClientCore {
                     w.trim(MAX_LINES);
                     w.touch();
                 }
+                // Newer lines the server's total counted: no longer owed as history.
+                w.note_backfill_lines(visible, false);
                 w.gap_no_progress = if appended || clamped { 0 } else { w.gap_no_progress + 1 };
                 if w.gap_no_progress >= GAPFILL_MAX_NO_PROGRESS {
                     // The server can't produce this hole (flushed, or past its buffer):
@@ -2322,6 +2380,7 @@ impl ClientCore {
             RequestKind::InitialFill | RequestKind::Backfill => {
                 self.backfill_inflight = false;
                 let w = &mut self.worlds[world_index];
+                let visible_before = w.lines.iter().filter(|l| !l.gagged).count();
                 if kind == RequestKind::InitialFill {
                     let mut add = Vec::new();
                     for line in new_lines {
@@ -2344,6 +2403,9 @@ impl ClientCore {
                 if complete {
                     w.backfill_exhausted = true;
                 }
+                // What this download fetched (the Scrollback badge's count).
+                let added = w.lines.iter().filter(|l| !l.gagged).count().saturating_sub(visible_before);
+                w.note_backfill_lines(added, true);
                 w.touch();
                 if self.backfill_phase == 2 && !self.backfill_queue.contains(&world_index) {
                     self.backfill_queue.push(world_index);
@@ -2482,10 +2544,12 @@ impl ClientCore {
     /// After `InitialState`: gap-fill the buffers kept across a reconnect that the server
     /// isn't replaying, then fetch history worlds are short of (app.js `startBackfill`).
     fn start_backfill(&mut self, now: Instant) {
-        let rows = self.view.map_or(24, |v| v.0);
-        let phase1 = 75.max(rows);
+        let (phase1, _) = self.backfill_targets();
         for i in 0..self.worlds.len() {
             let w = &mut self.worlds[i];
+            // What this client holds now is not downloaded (the Scrollback badge).
+            w.bf_left = w.total_visible.saturating_sub(w.server_visible());
+            w.bf_got = 0;
             if w.holes_only && w.seen.oldest_hole().is_none() {
                 // Merged up to the newest line with nothing missing below: caught up.
                 w.holes_only = false;
@@ -2510,13 +2574,8 @@ impl ClientCore {
         if self.backfill_inflight || self.backfill_at.is_none_or(|t| now < t) {
             return;
         }
-        let rows = self.view.map_or(24, |v| v.0);
-        let phase1 = 75.max(rows);
-        let initial = self.settings.as_ref().map_or(0, |s| s.remote_initial_lines as usize);
-        let total = if initial == 0 { 100 } else { initial }.max(phase1);
-        let wanted = |w: &World, target: usize| {
-            w.live_len() < target && w.total_visible > w.live_len() && !w.backfill_exhausted && !w.gap_fill_pending && w.history_inflight.is_none()
-        };
+        let (phase1, total) = self.backfill_targets();
+        let wanted = |w: &World, target: usize| w.backfill_may_fetch(target) && !w.gap_fill_pending;
         loop {
             if self.backfill_phase == 1 && self.backfill_queue.is_empty() {
                 self.backfill_phase = 2;

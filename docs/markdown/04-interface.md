@@ -188,12 +188,15 @@ Use PageUp/PageDown to scroll through output history:
 
 When scrolled back, the separator shows `Hist: XXXX` indicating lines from bottom.
 
-With Archive Input/Output on, PageUp at the top of what's in memory goes on into the
+With Archiver on (World Output, or World Output and Input), PageUp at the top of what's in memory goes on into the
 archive (`scrollback.db`), 500 lines at a time; archived lines are marked 🛢️.
 
 A GUI, a browser, the Android app or a console attached to another Clay scrolls back the
 same way. When it connects it downloads only the newest lines (the **Remote Lines**
-setting's worth), never the archive. Scrolling or paging up past the oldest line it holds
+setting's worth), never the archive. While that download runs, the GUIs, the browser page
+and the app show **Scrollback N%** on the status bar: how much of what it is fetching has
+arrived, in steps of ten. Lines it already holds (from before a reconnect, or its cache) are
+not counted, and the badge goes as soon as nothing is left to fetch. Scrolling or paging up past the oldest line it holds
 (the mouse wheel, a drag, PageUp) asks the server for more, 500 lines at a time: first the
 rest of the server's memory, then its archive. Each batch is asked for only when you reach
 it. A browser page or the app keeps 5000 lines on the page at once; going further back

@@ -1,6 +1,7 @@
 //! Choices shown the same way in every interface's General settings (user requests
-//! 2026-12-03): the one Screen Reader dropdown, and the " [All]" mark a Ctrl+click puts on a
-//! per-interface setting so its Save sets it for every interface.
+//! 2026-12-03/04): the one Screen Reader dropdown, the one Archiver dropdown, and the
+//! " [All]" mark a Ctrl+click puts on a per-interface setting so its Save sets it for every
+//! interface.
 
 /// The Screen Reader dropdown: this interface's own Screen Reader mode ("Enable Locally",
 /// `Settings::screen_reader` / `screen_reader_profiles`) and the one Clay-wide MTTS flag
@@ -55,6 +56,57 @@ impl ScreenReaderChoice {
     }
 }
 
+/// Archiver (user request 2026-12-04): "Archive Input/Output" (`Settings::
+/// scrollback_enabled`, the archive in scrollback.db) and "Log Input" (`Settings::
+/// log_input_enabled`, typed lines also written to the per-world log) as one choice. Stored
+/// and sent as the two values they always were, so an older peer is unchanged. Off leaves
+/// Log Input as it was, as switching the archive off always did (Log Input was then only
+/// hidden): `/log -i` sets it on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveChoice {
+    #[default]
+    Off,
+    Output,
+    OutputAndInput,
+}
+
+impl ArchiveChoice {
+    /// In the order the user listed them.
+    pub const OPTIONS: [(&'static str, &'static str); 3] =
+        [("off", "Off"), ("output", "World Output"), ("output_input", "World Output and Input")];
+
+    pub fn of(archive: bool, log_input: bool) -> Self {
+        match (archive, log_input) {
+            (false, _) => ArchiveChoice::Off,
+            (true, false) => ArchiveChoice::Output,
+            (true, true) => ArchiveChoice::OutputAndInput,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ArchiveChoice::Off => "off",
+            ArchiveChoice::Output => "output",
+            ArchiveChoice::OutputAndInput => "output_input",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        Self::OPTIONS.iter().position(|(v, _)| s.trim().eq_ignore_ascii_case(v))
+            .map_or(ArchiveChoice::Off, |i| [ArchiveChoice::Off, ArchiveChoice::Output, ArchiveChoice::OutputAndInput][i])
+    }
+
+    /// The two settings this choice sets, `(scrollback_enabled, log_input_enabled)`, given
+    /// Log Input's value now (which Off keeps).
+    pub fn settings(self, log_input_now: bool) -> (bool, bool) {
+        match self {
+            ArchiveChoice::Off => (false, log_input_now),
+            ArchiveChoice::Output => (true, false),
+            ArchiveChoice::OutputAndInput => (true, true),
+        }
+    }
+}
+
 /// What a row marked for every interface says after its value.
 pub const ALL_SUFFIX: &str = " [All]";
 
@@ -101,6 +153,24 @@ mod tests {
         assert_eq!(ScreenReaderChoice::from_name("nonsense"), ScreenReaderChoice::Off);
         let labels: Vec<&str> = ScreenReaderChoice::OPTIONS.iter().map(|(_, l)| *l).collect();
         assert_eq!(labels, ["Enable Locally", "Broadcast to MUD", "Both", "Off"]);
+    }
+
+    #[test]
+    fn the_archive_choice_is_its_two_settings() {
+        assert_eq!(ArchiveChoice::default(), ArchiveChoice::Off);
+        let labels: Vec<&str> = ArchiveChoice::OPTIONS.iter().map(|(_, l)| *l).collect();
+        assert_eq!(labels, ["Off", "World Output", "World Output and Input"]);
+        for (archive, log_input) in [(false, false), (true, false), (true, true)] {
+            let c = ArchiveChoice::of(archive, log_input);
+            assert_eq!(c.settings(log_input), (archive, log_input));
+            assert_eq!(ArchiveChoice::from_name(c.name()), c);
+        }
+        // Archive off with Log Input on (`/log -i`): shown as Off, and Off keeps Log Input.
+        assert_eq!(ArchiveChoice::of(false, true), ArchiveChoice::Off);
+        assert_eq!(ArchiveChoice::Off.settings(true), (false, true));
+        // Choosing World Output turns Log Input off.
+        assert_eq!(ArchiveChoice::Output.settings(true), (true, false));
+        assert_eq!(ArchiveChoice::from_name("nonsense"), ArchiveChoice::Off);
     }
 
     #[test]

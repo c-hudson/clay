@@ -30,15 +30,16 @@ pub const SETUP_FIELD_ZWJ: FieldId = FieldId(13);
 pub const SETUP_FIELD_NEW_LINE_INDICATOR: FieldId = FieldId(17);
 pub const SETUP_FIELD_TTS: FieldId = FieldId(18);
 pub const SETUP_FIELD_TTS_SPEAK_MODE: FieldId = FieldId(19);
+/// Archiver (`interface_settings::ArchiveChoice`, user request 2026-12-04): "Archive
+/// Input/Output" (`Settings::scrollback_enabled`) and "Log Input" (`Settings::
+/// log_input_enabled`) as one select (it was the archive's toggle; the id is kept).
 pub const SETUP_FIELD_SCROLLBACK: FieldId = FieldId(20);
 // Note: FieldId(21) was url_shortener, removed - /url now falls back across services automatically
 pub const SETUP_FIELD_WRAPSPACE: FieldId = FieldId(22);
 pub const SETUP_FIELD_KEYBOARD_VISIBLE: FieldId = FieldId(23);
 pub const SETUP_FIELD_TABS: FieldId = FieldId(24);
 pub const SETUP_FIELD_ICON_BAR: FieldId = FieldId(25);
-// Only visible while SETUP_FIELD_SCROLLBACK ("Archive Input/Output") is checked - see
-// update_setup_visibility/update_setup_visibility_def below.
-pub const SETUP_FIELD_LOG_INPUT: FieldId = FieldId(26);
+// Note: FieldId(26) was "Log Input", folded into Archiver 2026-12-04
 // Note: FieldId(27) was the Kokoro Voice text field, removed 2026-12-03 - the voice is part
 // of TTS Engine's choice now (`tts::engine`, the voice window `tts_voice.rs`)
 /// Import Picture's host (src/picture.rs, `PictureService::OPTIONS`).
@@ -282,6 +283,11 @@ pub fn field_value(state: &crate::popup::PopupState, field: FieldId) -> Option<S
     }
 }
 
+/// The Archiver options (`ArchiveChoice::OPTIONS`).
+pub fn archive_options() -> Vec<SelectOption> {
+    crate::interface_settings::ArchiveChoice::OPTIONS.iter().map(|(v, l)| SelectOption::new(*v, *l)).collect()
+}
+
 /// The Screen Reader options (`ScreenReaderChoice::OPTIONS`).
 pub fn screen_reader_options() -> Vec<SelectOption> {
     crate::interface_settings::ScreenReaderChoice::OPTIONS.iter().map(|(v, l)| SelectOption::new(*v, *l)).collect()
@@ -402,6 +408,8 @@ pub fn create_setup_popup(
     let picture_host_idx = picture_host_options().iter().position(|o| o.value == picture_host).unwrap_or(0);
     let separator_style_idx = separator_style_options().iter().position(|o| o.value == separator_style).unwrap_or(0);
     let new_indicator_idx = new_indicator_index(new_indicator);
+    let archive = crate::interface_settings::ArchiveChoice::of(scrollback, log_input);
+    let archive_idx = crate::interface_settings::ArchiveChoice::OPTIONS.iter().position(|(v, _)| *v == archive.name()).unwrap_or(0);
 
     let mut def = PopupDefinition::new(PopupId("setup"), "Setup")
         .with_field(Field::new(
@@ -426,7 +434,7 @@ pub fn create_setup_popup(
         ))
         .with_field(Field::new(
             SETUP_FIELD_DEBUG,
-            "Debug",
+            "Debug Mode",
             FieldKind::toggle(debug),
         ))
         .with_field(Field::new(
@@ -481,13 +489,8 @@ pub fn create_setup_popup(
         ))
         .with_field(Field::new(
             SETUP_FIELD_SCROLLBACK,
-            "Archive Input/Output",
-            FieldKind::toggle(scrollback),
-        ))
-        .with_field(Field::new(
-            SETUP_FIELD_LOG_INPUT,
-            "Log Input",
-            FieldKind::toggle(log_input),
+            "Archiver",
+            FieldKind::select(archive_options(), archive_idx),
         ))
         .with_field(Field::new(
             SETUP_FIELD_WRAPSPACE,
@@ -585,25 +588,9 @@ pub fn add_import_button(def: &mut PopupDefinition) {
     def.layout.min_width = def.layout.min_width.max(44);
 }
 
-/// Update visibility of the Log Input field based on the current Archive Input/Output
-/// (SETUP_FIELD_SCROLLBACK) toggle state - it's only shown once that's checked (see
-/// SETUP_FIELD_LOG_INPUT's doc comment). Mirrors update_web_visibility in web.rs.
-pub fn update_setup_visibility(state: &mut crate::popup::PopupState) {
-    let show_log_input = state.get_bool(SETUP_FIELD_SCROLLBACK).unwrap_or(false);
-    if let Some(field) = state.field_mut(SETUP_FIELD_LOG_INPUT) {
-        field.visible = show_log_input;
-    }
-}
-
-/// Same as `update_setup_visibility` but operates directly on a `PopupDefinition` (used
-/// at creation time, before a `PopupState` wraps it). Mirrors update_web_visibility_def.
+/// The rows Setup hides from the start (used at creation time, before a `PopupState`
+/// wraps it).
 fn update_setup_visibility_def(def: &mut PopupDefinition) {
-    let show_log_input = def.get_field(SETUP_FIELD_SCROLLBACK)
-        .and_then(|f| if let FieldKind::Toggle { value } = &f.kind { Some(*value) } else { None })
-        .unwrap_or(false);
-    if let Some(field) = def.get_field_mut(SETUP_FIELD_LOG_INPUT) {
-        field.visible = show_log_input;
-    }
     // Only what acts in a console: these are the web page's and the GUI's. Hidden rather
     // than left out, so Save sends their values back unchanged.
     for id in CONSOLE_HIDDEN_FIELDS {
@@ -641,7 +628,7 @@ fn setup_help_text() -> Vec<String> {
         "  'Unseen First' prioritizes worlds with new activity.",
         "  'Alphabetical' cycles worlds in name order.",
         "",
-        "Debug: Enables debug logging to ~/.clay/debug.log.",
+        "Debug Mode: Enables debug logging to ~/.clay/debug.log.",
         "",
         "Input Height: Number of input lines visible (1-10).",
         "",
@@ -704,17 +691,15 @@ fn setup_help_text() -> Vec<String> {
         "  text - one setting for every interface, at the next",
         "  connect. Both, or Off.",
         "",
-        "Archive Input/Output: Saves all world output to",
-        "  ~/.clay/scrollback.db for permanent storage.",
+        "Archiver: World Output saves all world output",
+        "  to ~/.clay/scrollback.db for permanent storage.",
         "  Enables /recall -D <pattern> to search the archive",
         "  and pg-up past the top of the scrollback buffer.",
         "  Changes take effect on next restart or /reload.",
-        "",
-        "Log Input: Only shown while Archive Input/Output is",
-        "  on. Also writes your typed commands to the",
-        "  per-world log file (if Log is on for that world).",
-        "  Off by default. Does not affect /recall -i, which",
-        "  always works regardless of this setting.",
+        "  World Output and Input also writes your typed",
+        "  commands to the per-world log file (if Log is on",
+        "  for that world); /recall -i works either way. Off",
+        "  by default.",
         "",
         "Wrap Space: Number of spaces to hang-indent wrapped",
         "  continuation lines of long MUD output (0 = off).",
@@ -820,8 +805,31 @@ mod tests {
 
         assert_eq!(state.definition.id, PopupId("setup"));
         assert_eq!(state.definition.title, "Setup");
-        assert_eq!(state.definition.fields.len(), 22);
+        assert_eq!(state.definition.fields.len(), 21);
         assert_eq!(state.definition.buttons.len(), 3); // ?, Cancel, Save
+    }
+
+    /// Archiver is one select over the archive and Log Input (user request
+    /// 2026-12-04), and Debug reads "Debug Mode".
+    #[test]
+    fn archive_output_is_one_select_of_the_two_settings() {
+        let open = |scrollback: bool, log_input: bool| PopupState::new(create_setup_popup(
+            true, true, false, "unseen_first",
+            false, 3, "dark", "left", false,
+            "none", "off", "words", "af_heart", scrollback, log_input, 0, true, "none", "app_tablet", "catbox", false,
+            "off", "web",
+        ));
+        let state = open(true, true);
+        let labels: Vec<&str> = state.definition.fields.iter().map(|f| f.label.as_str()).collect();
+        assert!(labels.contains(&"Archiver") && labels.contains(&"Debug Mode"), "{labels:?}");
+        assert!(!labels.iter().any(|l| *l == "Log Input" || *l == "Archive Input/Output" || *l == "Debug"), "{labels:?}");
+        for ((scrollback, log_input), want) in [((false, false), "off"), ((false, true), "off"), ((true, false), "output"), ((true, true), "output_input")] {
+            assert_eq!(open(scrollback, log_input).get_selected(SETUP_FIELD_SCROLLBACK), Some(want));
+        }
+        let field = state.definition.fields.iter().find(|f| f.id == SETUP_FIELD_SCROLLBACK).unwrap();
+        let FieldKind::Select { options, .. } = &field.kind else { panic!("Archiver is a select") };
+        let shown: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(shown, ["Off", "World Output", "World Output and Input"]);
     }
 
     #[test]

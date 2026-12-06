@@ -44,6 +44,9 @@ pub const WORLD_FIELD_PUEBLO: FieldId = FieldId(36);
 /// ANSI Music: play the game's ANSI music sequences (`WorldSettings::ansi_music`; was a
 /// global Setup switch until 2026-12-03).
 pub const WORLD_FIELD_ANSI_MUSIC: FieldId = FieldId(52);
+/// Walk Cmd: what a map walk sends for each step (`WorldSettings::walk_command`, user
+/// request 2026-12-04).
+pub const WORLD_FIELD_WALK_COMMAND: FieldId = FieldId(53);
 // Field IDs - Slack
 pub const WORLD_FIELD_SLACK_TOKEN: FieldId = FieldId(30);
 pub const WORLD_FIELD_SLACK_CHANNEL: FieldId = FieldId(31);
@@ -204,6 +207,8 @@ pub struct WorldSettings {
     pub pueblo_enabled: bool,
     /// ANSI Music (`WorldSettings::ansi_music`).
     pub ansi_music: bool,
+    /// Walk Command (`WorldSettings::walk_command`).
+    pub walk_command: String,
     /// A shell world's Hide (`WorldSettings::hidden`).
     pub hidden: bool,
     /// A shell world's Hide Input (`WorldSettings::hide_input`).
@@ -376,6 +381,11 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             WORLD_FIELD_GMCP_PACKAGES,
             "GMCP",
             FieldKind::text(&settings.gmcp_packages),
+        ))
+        .with_field(Field::new(
+            WORLD_FIELD_WALK_COMMAND,
+            "Walk Cmd",
+            FieldKind::text_with_placeholder(&settings.walk_command, "exit alone, or e.g. go %exit%"),
         ))
         .with_field(Field::new(
             WORLD_FIELD_AUTO_RECONNECT,
@@ -637,6 +647,11 @@ fn world_editor_help_text() -> Vec<String> {
         "  the server (e.g. Char 1, Room 1). Room is what the",
         "  map is built from.",
         "",
+        "Walk Cmd: What a map walk sends for each step, the",
+        "  exit put at %exit%: go %exit% for a game that moves",
+        "  only with go (an exit with a space is quoted:",
+        "  go \"climb rope\"). Blank sends the exit alone.",
+        "",
         "Reconnect: When/how to reconnect after disconnect.",
         "  0 = disabled, 30 = reconnect after 30 seconds,",
         "  web = reconnect when a web/Android client connects,",
@@ -682,6 +697,7 @@ pub fn update_field_visibility(def: &mut PopupDefinition, world_type: WorldType,
         WORLD_FIELD_HOSTNAME, WORLD_FIELD_PORT, WORLD_FIELD_USER, WORLD_FIELD_PASSWORD,
         WORLD_FIELD_USE_SSL, WORLD_FIELD_LOG_ENABLED, WORLD_FIELD_ENCODING,
         WORLD_FIELD_AUTO_CONNECT, WORLD_FIELD_TF_TYPE, WORLD_FIELD_KEEP_ALIVE, WORLD_FIELD_GMCP_PACKAGES,
+        WORLD_FIELD_WALK_COMMAND,
         WORLD_FIELD_MSP_ENABLED,
         WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO,
         WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,

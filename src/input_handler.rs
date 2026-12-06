@@ -850,13 +850,14 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                 if old_tts_mode == crate::tts::TtsMode::Off && app.settings.tts_mode != crate::tts::TtsMode::Off {
                     app.settings.tts_muted = false;
                 }
-                // Update scrollback setting; reinitialize DB if toggled on
-                let scrollback_changed = app.settings.scrollback_enabled != settings.scrollback;
-                app.settings.scrollback_enabled = settings.scrollback;
+                // Archiver: the archive (reinitialize the DB if it changed) and Log Input.
+                let (scrollback, log_input) = settings.archive.settings(app.settings.log_input_enabled);
+                let scrollback_changed = app.settings.scrollback_enabled != scrollback;
+                app.settings.scrollback_enabled = scrollback;
                 if scrollback_changed {
                     app.init_scrollback();
                 }
-                app.settings.log_input_enabled = settings.log_input;
+                app.settings.log_input_enabled = log_input;
                 app.settings.clear_input_on_send = settings.clear_input_on_send;
                 // Rewrap already-visible output immediately (mirrors a terminal resize) only
                 // when wrapspace actually changed, so an unrelated setup save doesn't force
@@ -1169,6 +1170,7 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     app.worlds[idx].settings.status_panel = settings.status_panel;
                     app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
                     app.worlds[idx].settings.ansi_music = settings.ansi_music;
+                    app.worlds[idx].settings.walk_command = settings.walk_command;
                     // Hide, a shell world's, after its type (set above).
                     app.set_world_hidden(idx, settings.hidden);
                     app.set_world_hide_input(idx, settings.hide_input);

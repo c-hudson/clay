@@ -71,6 +71,12 @@ commands do the same:
 A name is matched whole first, then by its start, then anywhere in the name; among rooms
 with the same name, the nearest is taken.
 
+Each step is the exit's name as the game lists it (`n`, `north`, `climb rope`), sent on
+its own. A game that moves another way gets its own **Walk Command** in the world editor's
+options, with `%exit%` where the exit goes: `go %exit%` sends `go north`, and an exit with
+a space in it goes in double quotes, `go "climb rope"`. The route and the "Walking to"
+line still name the exits. `/recall -i` shows what was sent.
+
 A walk sends one step, waits for the game to report the room it leads to, then sends the
 next. It stops by itself, saying why, when:
 

@@ -657,6 +657,8 @@
         worldEditLoggingToggle: document.getElementById('world-edit-logging-toggle'),
         worldEditGmcpField: document.getElementById('world-edit-gmcp-field'),
         worldEditGmcpPackages: document.getElementById('world-edit-gmcp-packages'),
+        worldEditWalkCommandField: document.getElementById('world-edit-walk-command-field'),
+        worldEditWalkCommand: document.getElementById('world-edit-walk-command'),
         worldEditAutoReconnectField: document.getElementById('world-edit-auto-reconnect-field'),
         worldEditAutoReconnect: document.getElementById('world-edit-auto-reconnect'),
         worldEditMspEnabledField: document.getElementById('world-edit-msp-enabled-field'),
@@ -757,9 +759,7 @@
         setupNewIndicatorSelect: document.getElementById('setup-new-indicator-select'),
         setupKeyboardVisibleToggle: document.getElementById('setup-keyboard-visible-toggle'),
         setupDebugToggle: document.getElementById('setup-debug-toggle'),
-        setupArchiveToggle: document.getElementById('setup-archive-toggle'),
-        setupLogInputField: document.getElementById('setup-log-input-field'),
-        setupLogInputToggle: document.getElementById('setup-log-input-toggle'),
+        setupArchiveSelect: document.getElementById('setup-archive-select'),
         setupWorldSwitchSelect: document.getElementById('setup-world-switch-select'),
         setupInputHeightValue: document.getElementById('setup-input-height-value'),
         setupHeightMinus: document.getElementById('setup-height-minus'),
@@ -1735,8 +1735,9 @@
     let setupSeparatorStyle = 'web';
     let setupNewIndicator = 'none';
     let setupKeyboardAlwaysVisible = true;
-    let setupArchive = false;
-    let setupLogInput = false;
+    // Archiver's choice (interface_settings::ArchiveChoice): 'off', 'output' or
+    // 'output_input'.
+    let setupArchive = 'off';
     let setupDebug = false;
     let setupInputHeightValue = 1;
     let setupWrapspace = 0;
@@ -2301,6 +2302,11 @@
     // (interface_settings::ScreenReaderChoice).
     function screenReaderChoiceName(local, mud) {
         return local ? (mud ? 'both' : 'local') : (mud ? 'mud' : 'off');
+    }
+    // The Archiver select's value for the archive and Log Input
+    // (interface_settings::ArchiveChoice): Off whenever the archive is off.
+    function archiveChoiceName(archive, logInput) {
+        return archive ? (logInput ? 'output_input' : 'output') : 'off';
     }
     function applyTtsSettings(settings) {
         if (settings.tts_profiles) {
@@ -6405,6 +6411,12 @@
                                     return received < backfillTotalTarget;
                                 });
                                 if (anyWorldNeedsMore) {
+                                    // A download of its own: the badge counts from 0 again
+                                    // (what each world still lacks, `left`, carries over).
+                                    worlds.forEach((w) => {
+                                        if (!w) return;
+                                        if (w._bf) w._bf.got = 0; else startBackfillCount(w);
+                                    });
                                     backfillInProgress = true;
                                     startBackfillPhase2();
                                 }
@@ -7082,6 +7094,7 @@
                     noteScrollCause('gapfill');
                     let appended = false;
                     let droppedCount = 0;
+                    let visibleAdded = 0;
 
                     // Accept any line whose exact seq we have not already been delivered
                     // (PROTOCOL-ROADMAP.md Phase C). This branch used to require the line to
@@ -7109,8 +7122,11 @@
                             markSeqRangeSeen(world, line.seq, line.seq);
                             world._max_seq = maxSeenSeq(world);
                         }
+                        if (!line.gagged) visibleAdded++;
                         appended = true;
                     });
+                    // Newer lines the server's total counted: no longer owed as history.
+                    noteBackfillLines(world, visibleAdded, false);
                     if (droppedCount > 0) {
                         console.warn('ScrollbackLines gap-fill reply: skipped lines already delivered', {
                             world_index: msg.world_index, skipped: droppedCount, msg_seq_range: (msg.lines || []).map(l => l.seq)
@@ -7224,6 +7240,7 @@
                         // and followBottom's declaration.
                         const wasBottom = followBottom;
                         noteScrollCause('backfill');
+                        let visibleAdded = 0;
 
                         if (kind === 'initial-fill') {
                             // Newest lines, not older history. Prepending them would bury the
@@ -7240,12 +7257,14 @@
                                     insertLinesBySeq(world, [line]);
                                 }
                                 if (line.seq !== undefined) markSeqRangeSeen(world, line.seq, line.seq);
+                                if (!line.gagged) visibleAdded++;
                             }
                             world._max_seq = maxSeenSeq(world);
                         } else {
                             // Prepend received lines (they are older than what we have; an
                             // archive block read on demand is older still)
                             prependLive(world, msg.lines);
+                            for (const line of msg.lines) if (!line.gagged) visibleAdded++;
 
                             // Deliberately NOT marked into _seenRanges. This branch is the
                             // downward-growing deep-history region (a before_seq request); the
@@ -7256,6 +7275,9 @@
                             // same reason. Harmless for dedup: a gap-fill only ever asks for
                             // seqs above the frontier, so it can't re-deliver these.
                         }
+
+                        // What this download fetched (the Scrollback badge's count).
+                        noteBackfillLines(world, visibleAdded, true);
 
                         // Update oldest seq for next backfill request
                         let minSeq = Infinity;
@@ -7314,8 +7336,7 @@
                         if (msg.world_index === currentWorldIndex) scheduleRenderWindowCheck();
                     }
                     if (backfillPhase === 2) {
-                        const received = visibleLineCount(world);
-                        if (received < backfillTotalTarget && !world._backfill_exhausted) {
+                        if (backfillMayFetch(world, visibleLineCount(world))) {
                             backfillWorldQueue.push(msg.world_index);
                         }
                     }
@@ -7624,6 +7645,56 @@
         return world.total_visible_lines || 0;
     }
 
+    // The Scrollback badge counts the lines this download fetches, never the scrollback a
+    // world holds (user ruling 2026-12-05: lines already here - InitialState's, a reconnect's
+    // kept buffer, the disk cache - and lines that won't be fetched for any reason are not
+    // in the numbers; the badge still moves in tens). `world._bf`, set at startBackfill:
+    //   left: older visible lines the server holds that this page lacks: its
+    //         total_visible_lines less the server lines held then, less every visible line
+    //         a scrollback reply has added since (a gap fill's newer lines were in that
+    //         total too);
+    //   got:  visible lines this download's own replies added.
+    // A world still being fetched is owed min(left, what the pump still asks for before
+    // reaching backfillTotalTarget); one it has finished with or will skip is owed nothing.
+    function serverLineCount(world) {
+        let count = 0;
+        for (const line of world.output_lines || []) {
+            if (!line.gagged && !line._archive && line._has_real_seq !== false && typeof line.seq === 'number') count++;
+        }
+        return count;
+    }
+
+    function startBackfillCount(world) {
+        world._bf = { left: Math.max(0, totalVisibleLines(world) - serverLineCount(world)), got: 0 };
+    }
+
+    // A scrollback reply added `added` visible lines to the world; `fetched` when it
+    // answered this download (a backfill or initial fill), not a gap fill.
+    function noteBackfillLines(world, added, fetched) {
+        if (!world._bf || added <= 0) return;
+        world._bf.left = Math.max(0, world._bf.left - added);
+        if (fetched) world._bf.got += added;
+    }
+
+    // Whether the download may still ask for this world's history: the test phase 2 queues
+    // a world by (startBackfillPhase2, which adds that no gap fill be outstanding). The
+    // Activity world never: the server holds no history of it for a client.
+    function backfillMayFetch(world, visible) {
+        return !world.is_activity && !world._backfill_exhausted
+            && !(world._history && (world._history.inflight || world._history.applied))
+            && visible < backfillTotalTarget;
+    }
+
+    // ...and whether it will: queued, asked, or still to be queued once phase 1 is done.
+    function backfillStillFetching(world, idx, visible) {
+        if (!backfillMayFetch(world, visible)) return false;
+        if (backfillPhase === 1 || backfillWorldQueue.includes(idx)) return true;
+        for (const entry of pendingScrollbackRequests.values()) {
+            if (entry.worldIndex === idx && entry.kind !== 'gapfill') return true;
+        }
+        return false;
+    }
+
     // Start backfill after InitialState is processed.
     // Phase 1: give every under-filled world a screenful, current world first,
     // one request per world, no waiting for full history.
@@ -7637,6 +7708,8 @@
         backfillPhase = 1;
         backfillPhase1Target = Math.max(75, getVisibleLineCount());
         backfillTotalTarget = Math.max(remoteInitialLines || 100, backfillPhase1Target);
+        // Before any gap fill below is asked: what this page holds now is not downloaded.
+        worlds.forEach((world) => { if (world) startBackfillCount(world); });
 
         // A world hydrated from a local buffer (in-memory reconnect, or the
         // persistent cache on a cold start - see the InitialState handler's
@@ -7740,11 +7813,14 @@
         backfillPhase = 2;
         const queue = [];
         worlds.forEach((world, idx) => {
-            const received = visibleLineCount(world);
             // !world._gapFillPending: same race-avoidance as the phase 1 queue builder
             // above - don't queue an ordinary backfill chunk request for a world that
-            // already has a gap-fill outstanding.
-            if (received < backfillTotalTarget && !world._backfill_exhausted && !world._gapFillPending) {
+            // already has a gap-fill outstanding. backfillMayFetch leaves out the Activity
+            // world, which every page holds a few lines of and the server has no history
+            // of: queued here, it was asked on every start and the pump (and the badge)
+            // waited out SCROLLBACK_REQUEST_TIMEOUT_MS for an answer older servers never
+            // send (user report 2026-12-05).
+            if (world && backfillMayFetch(world, visibleLineCount(world)) && !world._gapFillPending) {
                 if (idx === currentWorldIndex) {
                     queue.unshift(idx);
                 } else {
@@ -7764,54 +7840,46 @@
 
     // Aggregate scrollback-download indicator for the status bar - shows while
     // backfillInProgress is true (spans both phases, see startBackfill/
-    // startBackfillPhase2/backfillNextWorld above) AND there's an actual gap left
-    // to fetch. Global across all worlds, not just the current one, so it doesn't
-    // jump around as you switch worlds mid-backfill.
-    // Percentage is floored to a multiple of 10, so it can only ever read "100%"
-    // at true completion - which means the moment the numbers reach that point,
-    // there's nothing left to communicate and the badge should already be gone,
-    // not still sitting on screen. Hiding is therefore driven directly by
-    // totalReceived reaching totalGoal, not by backfillInProgress alone: the
-    // phase-transition state machine (startBackfill's 500ms settle delay, the
-    // backfillNextWorld()/startBackfillPhase2() empty-queue checks) can take a
-    // while longer to formally flip that flag to false, and this indicator
-    // shouldn't visibly linger for that bookkeeping to catch up - it was most
-    // noticeable right after a reconnect where a world is already fully
-    // hydrated from memory/cache: the ratio reads 100% immediately, so it must
-    // hide immediately too.
+    // startBackfillPhase2/backfillNextWorld above) AND some line is still to be fetched.
+    // Global across all worlds, not just the current one, so it doesn't jump around as you
+    // switch worlds mid-backfill.
     //
-    // This badge tracks the scrollback-DEPTH download and nothing else. It briefly also
-    // stayed up while a reconnect gap-fill was outstanding, on the reasoning that depth
-    // alone isn't completion - but that predicate was far too broad. It counted every entry
-    // in pendingScrollbackRequests, which holds ordinary 'backfill'/'initial-fill' chunks
-    // and not just 'gapfill', so it was true for essentially the whole download. The
-    // visible result: the ratio-met hide was suppressed and the badge sat on its last
-    // drawable number - 90% - after the download had genuinely finished.
+    // It is the lines THIS download fetches (the counts by serverLineCount above): fetched
+    // over fetched-plus-still-owed. Lines the page already held when it started - from
+    // InitialState, a kept buffer, the disk cache - are in neither number, and a world the
+    // download is done with or will skip (exhausted, taken over by the user's own scrolling,
+    // left out of phase 2, timed out, the Activity world) owes nothing, so the badge runs
+    // 0% to done over what is really being downloaded (user ruling 2026-12-05; it used to
+    // be lines held over every world's whole goal, which started high and could sit at 90%).
+    // Floored to a multiple of 10 (the user's choice: it moves in tens), so it can only read
+    // "100%" at true completion - which is when it hides, as soon as nothing is owed and not
+    // when backfillInProgress formally flips (startBackfill's 500ms settle delay and the
+    // empty-queue checks take longer, and the badge shouldn't linger for that bookkeeping).
     //
-    // The reason it was made to linger is also gone: it was compensating for a reconnect
-    // showing stale output, and that was fixed directly in the same change (gap-fill now
-    // renders on arrival, and the repaint debounce has a max-wait ceiling). So the badge
-    // is back to reporting exactly one thing, honestly: 0/10/.../90 while the depth
-    // download runs, hidden the moment it completes.
+    // This badge tracks the scrollback-DEPTH download and nothing else: a reconnect's gap
+    // fill is not in it (it once kept the badge up for any outstanding request, which held
+    // it at 90% after the download had finished).
     function updateScrollbackProgress() {
         if (!elements.statusScrollback) return;
         if (!backfillInProgress) {
             elements.statusScrollback.style.display = 'none';
             return;
         }
-        let totalReceived = 0;
-        let totalGoal = 0;
-        worlds.forEach((world) => {
-            const goal = Math.min(backfillTotalTarget, totalVisibleLines(world));
-            const received = visibleLineCount(world);
-            totalGoal += goal;
-            totalReceived += Math.min(received, goal);
+        let got = 0;
+        let owed = 0;
+        worlds.forEach((world, idx) => {
+            if (!world || !world._bf) return;
+            got += world._bf.got;
+            const visible = visibleLineCount(world);
+            if (backfillStillFetching(world, idx, visible)) {
+                owed += Math.max(0, Math.min(world._bf.left, backfillTotalTarget - visible));
+            }
         });
-        if (totalGoal <= 0 || totalReceived >= totalGoal) {
+        if (owed <= 0) {
             elements.statusScrollback.style.display = 'none';
             return;
         }
-        const pct = Math.floor((totalReceived / totalGoal) * 100 / 10) * 10;
+        const pct = Math.floor((got / (got + owed)) * 100 / 10) * 10;
         elements.statusScrollback.style.display = '';
         elements.statusScrollbackPct.textContent = pct + '%';
     }
@@ -11504,7 +11572,14 @@
             '  on-screen keyboard to stay up. Off lets the OS decide.',
             '  Always ignored (keyboard hidden) when a hardware',
             '  keyboard is attached.', '',
-            'Debug: Enables debug logging to ~/.clay/debug.log.', '',
+            'Debug Mode: Enables debug logging to ~/.clay/debug.log.', '',
+            'Archiver: World Output keeps every world\'s',
+            '  output in the archive (~/.clay/scrollback.db on the',
+            '  server) for /recall -D and paging back past what\'s',
+            '  in memory; at the next restart or /reload. World',
+            '  Output and Input also writes the lines you type to',
+            '  the world\'s log file, when its Log is on. Off by',
+            '  default.', '',
             'ZWJ Sequence (set in the console\'s /setup): For',
             '  terminals that support combined emoji (ZWJ). If',
             '  unsupported, shows two separate emoji instead of',
@@ -11649,6 +11724,10 @@
             '  doesn\'t repeat the command, such as Huh?.', '',
             'Encoding: UTF-8 (modern), Latin-1 (older MUDs), FANSI.', '',
             'GMCP: Comma-separated GMCP packages to request (e.g. Char 1, Room 1); Room is what the map is built from.', '',
+            'Walk Command: What a map walk sends for each step,',
+            '  the exit put at %exit%: go %exit% for a game that',
+            '  moves only with go (an exit with a space is quoted:',
+            '  go "climb rope"). Blank sends the exit alone.', '',
             'MCCP2: Accept the MUD\'s offer to compress output.',
             '  Turn off to decline compression - the connection',
             '  still works, just uncompressed. Toggling this on',
@@ -16704,8 +16783,10 @@
         }
     }
 
-    // The page's title in every interface (popup::definitions::server::TITLE).
+    // The page's title in every interface (popup::definitions::server::TITLE); its sidebar
+    // tile says only "Remote" (user request 2026-12-04, as the native GUI's).
     const REMOTE_SERVER_TITLE = 'Remote Server';
+    const REMOTE_SERVER_TILE = 'Remote';
 
     // The Remote Server tab's Connection Type (user request 2026-12-03): each type's own
     // rows shown, the other's hidden (their values kept) - Direct the web port and its
@@ -16749,7 +16830,7 @@
         if (clayServerTabBtn) {
             clayServerTabBtn.style.display = (isAndroid || CLIENT_CONF) ? '' : 'none';
             const label = clayServerTabBtn.querySelector('.side-tile-label');
-            if (label) label.textContent = REMOTE_SERVER_TITLE;
+            if (label) label.textContent = REMOTE_SERVER_TILE;
         }
         if (elements.settingsClayServerSection) {
             elements.settingsClayServerSection.classList.toggle('cs-desktop', !isAndroid && !!CLIENT_CONF);
@@ -18287,8 +18368,7 @@
         setupNewIndicator = newIndicator;
         setupKeyboardAlwaysVisible = keyboardAlwaysVisible;
         setupDebug = debugEnabled;
-        setupArchive = scrollbackEnabled;
-        setupLogInput = logInputEnabled;
+        setupArchive = archiveChoiceName(scrollbackEnabled, logInputEnabled);
         setupInputHeightValue = inputHeight;
         setupWrapspace = wrapspace;
         setupGuiTheme = guiTheme;
@@ -18452,21 +18532,9 @@
         } else {
             elements.setupDebugToggle.classList.remove('active');
         }
-        if (setupArchive) {
-            elements.setupArchiveToggle.classList.add('active');
-        } else {
-            elements.setupArchiveToggle.classList.remove('active');
-        }
-        // Log Input is only shown once Archive Input/Output is on - see
-        // update_setup_visibility's doc comment in popup/definitions/setup.rs (the
-        // console equivalent of this same conditional).
-        if (elements.setupLogInputField) {
-            elements.setupLogInputField.style.display = setupArchive ? 'flex' : 'none';
-        }
-        if (setupLogInput) {
-            elements.setupLogInputToggle.classList.add('active');
-        } else {
-            elements.setupLogInputToggle.classList.remove('active');
+        if (elements.setupArchiveSelect) {
+            elements.setupArchiveSelect.value = setupArchive;
+            updateCustomDropdown(elements.setupArchiveSelect);
         }
         // World switching dropdown
         elements.setupWorldSwitchSelect.value = setupWorldSwitchMode;
@@ -18809,8 +18877,9 @@
         keyboardAlwaysVisible = setupKeyboardAlwaysVisible;
         applyKeyboardForceState();
         debugEnabled = setupDebug;
-        scrollbackEnabled = setupArchive;
-        logInputEnabled = setupLogInput;
+        // Archiver: the archive, and Log Input (which Off leaves as it is).
+        scrollbackEnabled = setupArchive !== 'off';
+        if (setupArchive !== 'off') logInputEnabled = setupArchive === 'output_input';
         guiTheme = setupGuiTheme;
         // This page's own Color Offset (once it has one, or picks other than the shared
         // one; merely saving Settings doesn't make one), or the shared one for a server
@@ -19832,6 +19901,11 @@
         const ansiMusicKnown = typeof world.settings?.ansi_music === 'boolean';
         elements.worldEditAnsiMusicToggle.classList.toggle('active', world.settings?.ansi_music === true);
         elements.worldEditAnsiMusicField.style.display = ansiMusicKnown ? '' : 'none';
+        // The map walk's Walk Command (WorldSettings::walk_command, 2026-12-04): no row for
+        // a server from before it, and Save then sends none back.
+        const walkCommandKnown = typeof world.settings?.walk_command === 'string';
+        elements.worldEditWalkCommand.value = world.settings?.walk_command || '';
+        elements.worldEditWalkCommandField.style.display = walkCommandKnown ? '' : 'none';
         elements.worldEditKeepAliveCmd.value = world.settings?.keep_alive_cmd || '';
         elements.worldEditKeepAliveGagEnabled.checked = !!world.settings?.keep_alive_gag_enabled;
         elements.worldEditKeepAliveGag.value = world.settings?.keep_alive_gag || '';
@@ -19941,7 +20015,7 @@
     const WORLD_EDIT_MUD_FIELD_IDS = [
         'worldEditHostnameField', 'worldEditPortField', 'worldEditUserField',
         'worldEditPasswordField', 'worldEditSslField', 'worldEditAutoLoginField', 'worldEditTfTypeField',
-        'worldEditKeepAliveField', 'worldEditEncodingField', 'worldEditGmcpField',
+        'worldEditKeepAliveField', 'worldEditEncodingField', 'worldEditGmcpField', 'worldEditWalkCommandField',
         'worldEditMspEnabledField',
         'worldEditMcpEnabledField', 'worldEditMccp2EnabledField', 'worldEditStatusPanelField',
         'worldEditPuebloField', 'worldEditAnsiMusicField',
@@ -20083,6 +20157,7 @@
             status_panel: elements.worldEditStatusPanelField.style.display === 'none' ? null : elements.worldEditStatusPanelToggle.classList.contains('active'),
             pueblo_enabled: elements.worldEditPuebloField.style.display === 'none' ? null : elements.worldEditPuebloToggle.classList.contains('active'),
             ansi_music: elements.worldEditAnsiMusicField.style.display === 'none' ? null : elements.worldEditAnsiMusicToggle.classList.contains('active'),
+            walk_command: elements.worldEditWalkCommandField.style.display === 'none' ? null : elements.worldEditWalkCommand.value.trim(),
             hidden: worldEditHideKnown ? elements.worldEditHideToggle.classList.contains('active') : null,
             hide_input: worldEditHideInputKnown ? elements.worldEditHideInputToggle.classList.contains('active') : null,
             world_type: worldType,
@@ -20149,6 +20224,9 @@
         }
         if (elements.worldEditAnsiMusicField.style.display !== 'none') {
             world.settings.ansi_music = elements.worldEditAnsiMusicToggle.classList.contains('active');
+        }
+        if (elements.worldEditWalkCommandField.style.display !== 'none') {
+            world.settings.walk_command = elements.worldEditWalkCommand.value.trim();
         }
         world.settings.world_type = worldType;
         world.settings.prompt_wait_ms = promptWaitMs;
@@ -24198,14 +24276,11 @@
             setupDebug = !setupDebug;
             updateSetupPopupUI();
         };
-        elements.setupArchiveToggle.onclick = function() {
-            setupArchive = !setupArchive;
-            updateSetupPopupUI();
-        };
-        elements.setupLogInputToggle.onclick = function() {
-            setupLogInput = !setupLogInput;
-            updateSetupPopupUI();
-        };
+        if (elements.setupArchiveSelect) {
+            elements.setupArchiveSelect.onchange = function() {
+                setupArchive = this.value;
+            };
+        }
         elements.setupWorldSwitchSelect.onchange = function() {
             setupWorldSwitchMode = this.value;
         };

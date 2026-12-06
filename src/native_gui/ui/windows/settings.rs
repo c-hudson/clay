@@ -47,12 +47,22 @@ impl Tab {
         }
     }
 
+    /// The panel's title.
     fn title(self) -> &'static str {
         match self {
             Tab::General => "General",
             Tab::Web => "Web",
             Tab::Font => "Font",
             Tab::Server => "Remote Server",
+        }
+    }
+
+    /// The word under the sidebar's icon: "Remote" for the Remote Server panel, which has
+    /// the room for its whole name (user request 2026-12-04).
+    fn tile(self) -> &'static str {
+        match self {
+            Tab::Server => "Remote",
+            tab => tab.title(),
         }
     }
 }
@@ -123,6 +133,9 @@ pub struct SettingsView {
     tabs: Pick,
     icon_bar: Pick,
     picture_host: Pick,
+    /// Archiver (`interface_settings::ArchiveChoice`): the archive and Log Input in
+    /// one pick (two switches until 2026-12-04).
+    archive: Pick,
     /// The console's separator bar: one global setting, shown here too (user ruling
     /// 2026-10-27).
     separator: Pick,
@@ -279,6 +292,12 @@ impl SettingsView {
                 cx,
             ),
             picture_host: Pick::new(crate::picture::PictureService::OPTIONS, &edit.picture_host, window, cx),
+            archive: Pick::new(
+                &crate::interface_settings::ArchiveChoice::OPTIONS,
+                crate::interface_settings::ArchiveChoice::of(edit.scrollback_enabled, edit.log_input_enabled).name(),
+                window,
+                cx,
+            ),
             separator: Pick::new(crate::SeparatorStyle::OPTIONS, if edit.separator_style.is_empty() { "web" } else { edit.separator_style.as_str() }, window, cx),
             new_indicator,
             indicator_before: indicator_value,
@@ -627,6 +646,9 @@ impl SettingsView {
         s.set_tabs_for(crate::font_profile::native_key(), &self.tabs.value(cx));
         s.set_icon_bar_for(crate::font_profile::native_key(), &self.icon_bar.value(cx), true);
         s.picture_host = self.picture_host.value(cx);
+        // Archiver: the archive and Log Input (Off leaves Log Input as it is).
+        (s.scrollback_enabled, s.log_input_enabled) =
+            crate::interface_settings::ArchiveChoice::from_name(&self.archive.value(cx)).settings(s.log_input_enabled);
         s.separator_style = self.separator.value(cx);
         // The style by name, and the bool an older server reads (`settings_update`).
         s.new_indicator = crate::NewIndicator::from_name(&self.new_indicator.value(cx)).name();
@@ -779,7 +801,7 @@ impl SettingsView {
         let own_offset = e.color_offset_for(crate::font_profile::native_key());
         let offset = if own_offset == 0 { "OFF".to_string() } else { format!("{own_offset}%") };
         let (height, wrap) = (super::super::input_view::input_height_of(e).to_string(), e.wrapspace.to_string());
-        let (archive, transparency) = (e.scrollback_enabled, (e.gui_transparency * 100.0).round() as u32);
+        let transparency = (e.gui_transparency * 100.0).round() as u32;
         // Only what acts here: Keyboard Visible is the phone/tablet page's, ZWJ Sequence the
         // console's (Save sends their values back unchanged). The switches on the left, only
         // as wide as they need; the choices on the right with the rest of the width, which
@@ -788,12 +810,8 @@ impl SettingsView {
             ("More mode", e.more_mode_enabled, |s| s.more_mode_enabled = !s.more_mode_enabled),
             ("Clear Input on Send", e.clear_input_on_send, |s| s.clear_input_on_send = !s.clear_input_on_send),
             ("Taskbar Alert", e.taskbar_alert, |s| s.taskbar_alert = !s.taskbar_alert),
-            ("Debug", e.debug_enabled, |s| s.debug_enabled = !s.debug_enabled),
-            ("Archive Input/Output", e.scrollback_enabled, |s| s.scrollback_enabled = !s.scrollback_enabled),
+            ("Debug Mode", e.debug_enabled, |s| s.debug_enabled = !s.debug_enabled),
         ];
-        if archive {
-            switches.push(("Log Input", e.log_input_enabled, |s| s.log_input_enabled = !s.log_input_enabled));
-        }
         // The MUD's status display at all, one setting for the instance (each world has its
         // own in Edit World); a server from before it has none.
         if let Some(on) = e.status_panel {
@@ -812,6 +830,7 @@ impl SettingsView {
             .flex_col()
             .child(row(k, "TTS Engine", self.tts.view()))
             .child(row(k, "Speak Mode", self.speak.view()))
+            .child(row(k, "Archiver", self.archive.view()))
             .child(row(k, "Tabs", self.tabs.view()))
             .child(row(k, "Icon Bar", self.icon_bar.view()))
             .child(row(k, "Picture Host", self.picture_host.view()))
@@ -1108,7 +1127,7 @@ impl Render for SettingsView {
         // The sidebar: the three tabs, then the editors, each an icon over its word.
         let tab_btn = |tab: Tab, ic: &'static str, cx: &mut Context<Self>| {
             let active = self.tab == tab;
-            k.side_tile(tab.title(), icon(ic), tab.title(), active).on_click(cx.listener(move |this, _, _w, cx| {
+            k.side_tile(tab.title(), icon(ic), tab.tile(), active).on_click(cx.listener(move |this, _, _w, cx| {
                 this.tab = tab;
                 cx.notify();
             }))

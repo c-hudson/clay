@@ -1185,16 +1185,84 @@ fn live_text_is_what_the_mud_sends_now() {
     assert!(!t.core.take_live_text());
 }
 
+/// The one backfill request in `sent`: (world, request id, count, before_seq).
+fn backfill_request(sent: &[WsMessage]) -> (usize, u64, usize, Option<u64>) {
+    let asked: Vec<_> = sent
+        .iter()
+        .filter_map(|m| match m {
+            WsMessage::RequestScrollback { world_index, count, before_seq, after_seq: None, request_id: Some(id) } => Some((*world_index, *id, *count, *before_seq)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 1, "one backfill request: {sent:?}");
+    asked[0]
+}
+
 #[test]
-fn the_scrollback_badge_counts_down_to_done() {
+fn the_scrollback_badge_counts_only_the_lines_it_downloads() {
     let mut t = H::password();
     t.connect_and_login();
-    let mut w = world_msg(0, "w", 900..1000, 7);
-    w.output_lines_ts.drain(..80);
-    w.total_visible_lines = Some(1000);
-    t.initial(vec![w]);
-    // 20 of the 100 (remote_initial_lines' default) held: 20%.
-    assert_eq!(t.core.backfill_progress(), Some(20));
+    // "a" already holds all it has, and the Activity world has no history to fetch; "b"
+    // holds 20 of its 1000 lines, so this download fetches 80 (remote_initial_lines' default
+    // of 100). The 120 lines already here count for nothing: 0%, not 60% (user ruling
+    // 2026-12-05).
+    let a = world_msg(0, "a", 0..100, 7);
+    let mut b = world_msg(1, "b", 900..1000, 7);
+    b.output_lines_ts.drain(..80);
+    b.total_visible_lines = Some(1000);
+    let mut act = world_msg(2, "Activity", 0..5, 7);
+    act.is_activity = true;
+    act.total_visible_lines = Some(0);
+    t.initial(vec![a, b, act]);
+    assert_eq!(t.core.backfill_progress(), Some(0));
+    t.sent();
+
+    // Phase 1: b's screenful, 55 of the 80.
+    t.advance(Duration::from_millis(600));
+    let (world, id, count, before) = backfill_request(&t.sent());
+    assert_eq!((world, count, before), (1, 55, Some(980)));
+    let lines = (925..980).map(|s| tl(s, "old")).collect();
+    t.msg(WsMessage::ScrollbackLines { world_index: 1, lines, backfill_complete: false, clamped_by_pending: false, request_id: Some(id) });
+    assert_eq!(t.core.backfill_progress(), Some(60), "55 of 80, in tens");
+
+    // Phase 2: the last 25 - and never a request for "a" or the Activity world.
+    t.advance(Duration::from_millis(1));
+    let (world, id, count, before) = backfill_request(&t.sent());
+    assert_eq!((world, count, before), (1, 25, Some(925)));
+    let lines = (900..925).map(|s| tl(s, "old")).collect();
+    t.msg(WsMessage::ScrollbackLines { world_index: 1, lines, backfill_complete: false, clamped_by_pending: false, request_id: Some(id) });
+    assert_eq!(t.core.backfill_progress(), None, "done the moment nothing is owed");
+    t.advance(Duration::from_millis(100));
+    assert!(t.sent().iter().all(|m| !matches!(m, WsMessage::RequestScrollback { .. })));
+}
+
+#[test]
+fn the_scrollback_badge_leaves_out_what_will_not_be_fetched() {
+    let mut t = H::password();
+    t.connect_and_login();
+    // Two worlds owe 80 each; the server runs out of b's history after 20 more.
+    let mut a = world_msg(0, "a", 900..1000, 7);
+    a.output_lines_ts.drain(..80);
+    a.total_visible_lines = Some(1000);
+    let mut b = world_msg(1, "b", 900..1000, 7);
+    b.output_lines_ts.drain(..80);
+    b.total_visible_lines = Some(1000);
+    t.initial(vec![a, b]);
+    assert_eq!(t.core.backfill_progress(), Some(0));
+    t.sent();
+    t.advance(Duration::from_millis(600));
+    let (world, id, _, _) = backfill_request(&t.sent());
+    assert_eq!(world, 0, "the current world first");
+    let lines = (925..980).map(|s| tl(s, "old")).collect();
+    t.msg(WsMessage::ScrollbackLines { world_index: 0, lines, backfill_complete: false, clamped_by_pending: false, request_id: Some(id) });
+    assert_eq!(t.core.backfill_progress(), Some(30), "55 of 160");
+    t.advance(Duration::from_millis(1));
+    let (world, id, _, _) = backfill_request(&t.sent());
+    assert_eq!(world, 1);
+    let lines = (960..980).map(|s| tl(s, "old")).collect();
+    t.msg(WsMessage::ScrollbackLines { world_index: 1, lines, backfill_complete: true, clamped_by_pending: false, request_id: Some(id) });
+    // b is exhausted: its 60 unfetched lines leave the count. 75 fetched, 25 owed (a's).
+    assert_eq!(t.core.backfill_progress(), Some(70));
 }
 
 #[test]

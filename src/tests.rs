@@ -8440,6 +8440,75 @@ if you're more curious.\"";
         assert!(backfill_complete, "must report exhausted: only 10 visible lines exist despite 20 raw lines returned");
     }
 
+    /// The web page's Scrollback badge follows the native core's rule
+    /// (`ClientCore::backfill_progress`): the lines its download fetches, never what a world
+    /// holds, in tens; and the download never asks for the Activity world (user report and
+    /// ruling 2026-12-05).
+    #[test]
+    fn app_js_badge_counts_only_what_its_download_fetches() {
+        let js = include_str!("web/app.js");
+        let body = |name: &str| {
+            let at = js.find(&format!("function {name}(")).unwrap_or_else(|| panic!("app.js has no {name}"));
+            &js[at..at + js[at..].find("\n    }\n").expect("the function's end")]
+        };
+        let badge = body("updateScrollbackProgress");
+        assert!(badge.contains("world._bf.got") && badge.contains("backfillStillFetching("), "{badge}");
+        assert!(!badge.contains("totalVisibleLines"), "the whole scrollback is not the measure: {badge}");
+        assert!(badge.contains("* 100 / 10) * 10"), "it moves in tens: {badge}");
+        assert!(body("backfillMayFetch").contains("!world.is_activity"));
+        assert!(body("startBackfillPhase2").contains("backfillMayFetch("));
+        assert!(body("startBackfill").contains("startBackfillCount(world)"));
+    }
+
+    /// The Activity world is asked for its history like any other (the web page's download
+    /// goes through every world) and has none to give: the answer must still come, empty and
+    /// complete, with the asker's request id. Unanswered, the page waited out its 15 s
+    /// timeout at every start with its Scrollback badge frozen (user report 2026-12-05).
+    #[test]
+    fn the_activity_world_answers_a_scrollback_request_with_nothing() {
+        use crate::websocket::{WsClientInfo, WebSocketServer, RemoteClientType, Outbound};
+
+        let mut app = App::new();
+        app.worlds.clear();
+        let mut world = World::new("world0");
+        world.output_lines.push(OutputLine::new("hello".to_string(), 1));
+        app.worlds.push(world);
+        app.ensure_activity_world();
+        let act = app.activity_world().expect("an Activity world");
+        app.worlds[act].output_lines.push(OutputLine::new("world0: hello".to_string(), 1));
+
+        let server = WebSocketServer::new("", 0, "*", None, false, BanList::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
+        let client_id = 1u64;
+        server.clients.write().unwrap().insert(client_id, WsClientInfo {
+            authenticated: true, tx, current_world: None, username: None,
+            received_initial_state: true, client_type: RemoteClientType::Web,
+            viewport_height: 24, ip_address: "127.0.0.1".to_string(),
+            connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
+            paused: false, acked_seq: std::collections::HashMap::new(), audit_prev_acked: std::collections::HashMap::new(),
+            audit_fired_at: std::collections::HashMap::new(), audit_stall_ticks: std::collections::HashMap::new(),
+            push: None, needs_resync: std::collections::HashSet::new(),
+        });
+        app.ws_server = Some(server);
+
+        for (before_seq, after_seq) in [(None, None), (Some(50), None), (None, Some(0))] {
+            app.handle_request_scrollback(client_id, act, 100, before_seq, after_seq, Some(7));
+            let mut replies = Vec::new();
+            while let Ok(item) = rx.try_recv() {
+                if let Outbound::Message(msg) = item {
+                    if let WsMessage::ScrollbackLines { world_index, lines, backfill_complete, clamped_by_pending, request_id } = *msg {
+                        replies.push((world_index, lines.len(), backfill_complete, clamped_by_pending, request_id));
+                    }
+                }
+            }
+            assert_eq!(replies, vec![(act, 0, true, false, Some(7))], "before {before_seq:?} after {after_seq:?}");
+        }
+
+        // An index past the worlds still gets nothing (the client's own timeout covers it).
+        app.handle_request_scrollback(client_id, app.worlds.len(), 100, None, None, Some(8));
+        assert!(rx.try_recv().is_err());
+    }
+
     /// Gagged and visible lines from the same packet must keep their arrival order.
     ///
     /// The output path used to partition a packet into visible and gagged lines and add all
@@ -10694,6 +10763,7 @@ third
             status_panel: Some(false),
             pueblo_enabled: Some(false),
             ansi_music: None,
+            walk_command: None,
             hidden: Some(false),
             hide_input: Some(false),
             activity_paused: false,
@@ -10870,7 +10940,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Slack,
@@ -10897,7 +10967,7 @@ third
                 String::new(), 1000, None, String::new(), String::new(), String::new(),
                 String::new(), String::new(), String::new(), String::new(),
                 None, on, gag, None, None, None, None,
-                None, None, None,
+                None, None, None, None,
             );
         };
         save(&mut app, None, None);
@@ -10930,7 +11000,7 @@ third
                 String::new(), 1000, None, String::new(), String::new(), String::new(),
                 String::new(), String::new(), String::new(), String::new(),
                 None, None, None, None, commands, None, None,
-                None, None, None,
+                None, None, None, None,
             );
         };
         save(&mut app, None);
@@ -10946,6 +11016,45 @@ third
 
         save(&mut app, Some(String::new()));
         assert!(app.worlds[0].settings.login_command.is_empty(), "empty clears it");
+    }
+
+    /// Edit World's Walk Command (user request 2026-12-04): a save sets it (one line,
+    /// trimmed), None - an older client - leaves it, empty clears it, and every client is
+    /// told; an older client's message without the field reads as None.
+    #[test]
+    fn test_update_world_settings_walk_command() {
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("alpha"));
+        let save = |app: &mut App, walk: Option<String>| {
+            app.update_world_settings(
+                0, "alpha".to_string(), String::new(), String::new(), String::new(),
+                String::new(), false, false,
+                "utf8".to_string(), "connect".to_string(), "NOP".to_string(), String::new(),
+                String::new(), "0".to_string(), true, true, true,
+                String::new(), 1000, None, String::new(), String::new(), String::new(),
+                String::new(), String::new(), String::new(), String::new(),
+                None, None, None, None, None, None, None,
+                None, None, None, walk,
+            );
+        };
+        app.ws_broadcast_log.lock().unwrap().clear();
+        save(&mut app, Some("  go %exit% \nlook".to_string()));
+        assert_eq!(app.worlds[0].settings.walk_command, "go %exit%");
+        let log = app.ws_broadcast_log.lock().unwrap();
+        assert!(log.iter().any(|m| matches!(m, WsMessage::WorldSettingsUpdated { settings, .. }
+            if settings.walk_command.as_deref() == Some("go %exit%"))), "{log:?}");
+        drop(log);
+        save(&mut app, None);
+        assert_eq!(app.worlds[0].settings.walk_command, "go %exit%", "None leaves it");
+        save(&mut app, Some(String::new()));
+        assert!(app.worlds[0].settings.walk_command.is_empty(), "empty clears it");
+
+        let old = r#"{"type":"UpdateWorldSettings","world_index":0,"name":"alpha","hostname":"","port":"","user":"","password":"","use_ssl":false,"log_enabled":false,"encoding":"utf8","auto_login":"connect","keep_alive_type":"nop","keep_alive_cmd":"","gmcp_packages":"","auto_reconnect_secs":"0","msp_enabled":true,"mcp_enabled":true,"mccp2_enabled":true,"world_type":"mud","prompt_wait_ms":1000,"slack_token":"","slack_channel":"","slack_workspace":"","discord_token":"","discord_guild":"","discord_channel":"","discord_dm_user":""}"#;
+        match serde_json::from_str::<WsMessage>(old) {
+            Ok(WsMessage::UpdateWorldSettings { walk_command, .. }) => assert_eq!(walk_command, None),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A save that DOES send a real `world_type`/`prompt_wait_ms`/token must apply all
@@ -10964,7 +11073,7 @@ third
             "mud_timed_prompt".to_string(), 2500, None, "xoxb-new".to_string(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::MudTimedPrompt);
@@ -10989,7 +11098,7 @@ third
             "shell".to_string(), 0, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Shell);
@@ -11019,7 +11128,7 @@ third
             "mud".to_string(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.world_type, WorldType::Mud);
@@ -11210,7 +11319,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "hunter2",
@@ -11232,7 +11341,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "hunter2",
@@ -11254,7 +11363,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
 
         assert_eq!(app.worlds[0].settings.password, "newpassword",
@@ -11334,7 +11443,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
         assert!(!app.worlds[0].settings.mccp2_enabled);
         match rx.try_recv() {
@@ -11354,7 +11463,7 @@ third
             String::new(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(),
             None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
         assert!(rx.try_recv().is_err(), "an unchanged save must not re-send the toggle");
     }
@@ -11906,7 +12015,7 @@ third
                 String::new(), "0".to_string(), true, true, true, String::new(), 1000, None,
                 String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(),
                 None, None, None, None, None, None, None,
-                None, None, None,
+                None, None, None, None,
             );
             assert!(!app.worlds[0].settings.status_panel, "B={handler_b}: None leaves it");
             assert!(app.set_world_status_panel(0, true).contains("shown"));
@@ -18702,7 +18811,7 @@ third
         app.settings.scrollback_enabled = false;
         app.handle_grep_archive(client_id, 3, None, regex, false);
         let (hits, error) = grep_archive_reply(&mut rx);
-        assert!(hits.is_empty() && error.is_some_and(|e| e.contains("Archive Input/Output")));
+        assert!(hits.is_empty() && error.is_some_and(|e| e.contains("Archiver")));
     }
 
     // -- Searching (user request 2026-11-30) ---------------------------------------------
@@ -26247,6 +26356,21 @@ fn the_web_pages_screen_reader_and_ansi_music_rows() {
     assert!(js.contains("return local ? (mud ? 'both' : 'local') : (mud ? 'mud' : 'off');"));
 }
 
+/// The page's world editor has the Walk Command (user request 2026-12-04): a MUD row,
+/// hidden for a server that sends none, saved trimmed (null when hidden: unchanged), with the
+/// same placeholder and help as the console's.
+#[test]
+fn the_web_pages_walk_command_row() {
+    let html = include_str!("web/index.html");
+    assert!(html.contains(r#"<div class="setting-row type-gated" id="world-edit-walk-command-field""#));
+    assert!(html.contains(r#"<input type="text" id="world-edit-walk-command" class="editor-input""#));
+    let js = include_str!("web/app.js");
+    assert!(js.contains("'worldEditGmcpField', 'worldEditWalkCommandField',"), "a MUD row");
+    assert!(js.contains("const walkCommandKnown = typeof world.settings?.walk_command === 'string';"));
+    assert!(js.contains("walk_command: elements.worldEditWalkCommandField.style.display === 'none' ? null : elements.worldEditWalkCommand.value.trim(),"));
+    assert!(js.contains("'Walk Command: What a map walk sends for each step,',"));
+}
+
 /// Settings' " [All]" in the page: the per-interface controls it marks, by the names the
 /// server takes, and the Save that names them.
 #[test]
@@ -27343,7 +27467,7 @@ fn the_server_refuses_a_world_name_that_is_not_one_word() {
             "utf8".into(), "Connect".into(), "NOP".into(), String::new(), String::new(), "0".into(),
             false, false, true, "mud".into(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(), None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         )
     };
     let refusal = rename(&mut app, "my mud", "mud.example");
@@ -27469,7 +27593,7 @@ fn renaming_a_world_carries_the_actions_that_name_it() {
             "utf8".into(), "Connect".into(), "NOP".into(), String::new(), String::new(), "0".into(),
             false, false, true, "mud".into(), 1000, None, String::new(), String::new(), String::new(),
             String::new(), String::new(), String::new(), String::new(), None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         )
     };
     rename(&mut app, "my mud");
@@ -27788,6 +27912,35 @@ fn app_js_hides_the_input_like_the_server() {
     let input = css.split("body.shell-full #input {").nth(1).and_then(|r| r.split('}').next()).expect("a body.shell-full #input rule");
     assert!(input.contains("position: fixed;") && !input.contains("display") && !input.contains("visibility"), "{input}");
     assert!(include_str!("web/index.html").contains("<div id=\"world-edit-hide-input-toggle\" class=\"toggle\"></div>"));
+}
+
+/// The page's General tab (user request 2026-12-04): Archiver is one select of
+/// `interface_settings::ArchiveChoice`'s three choices in place of the archive and Log Input
+/// switches, Off leaving Log Input as it is; Debug reads "Debug Mode"; the Remote Server
+/// tile says "Remote" while its panel keeps the title.
+#[test]
+fn app_js_shows_archive_output_as_one_select() {
+    let js = crate::http::WEB_APP_JS;
+    let html = crate::http::WEB_INDEX_HTML;
+    let at = html.find(r#"<select id="setup-archive-select" class="form-select">"#).expect("the Archiver select");
+    let select = &html[at..at + html[at..].find("</select>").unwrap()];
+    let options: Vec<(String, String)> = select.match_indices("<option value=\"").map(|(i, m)| {
+        let rest = &select[i + m.len()..];
+        let (value, rest) = rest.split_once("\">").unwrap();
+        (value.to_string(), rest.split_once("</option>").unwrap().0.to_string())
+    }).collect();
+    let want: Vec<(String, String)> = crate::interface_settings::ArchiveChoice::OPTIONS.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
+    assert_eq!(options, want);
+    let label_at = html[..at].rfind("setting-label").unwrap();
+    assert!(html[label_at..at].contains(">Archiver</span>"));
+    for gone in ["setup-archive-toggle", "setup-log-input", "Archive Input/Output", ">Log Input<", r#"<span class="setting-label">Debug</span>"#] {
+        assert!(!html.contains(gone) && !js.contains(gone), "{gone} is gone");
+    }
+    assert!(html.contains(r#"<span class="setting-label">Debug Mode</span>"#));
+    assert!(js.contains("return archive ? (logInput ? 'output_input' : 'output') : 'off';"));
+    assert!(js.contains("scrollbackEnabled = setupArchive !== 'off';\n        if (setupArchive !== 'off') logInputEnabled = setupArchive === 'output_input';"));
+    assert!(html.contains(r#"<span class="side-tile-label">Remote</span>"#) && js.contains("const REMOTE_SERVER_TILE = 'Remote';"));
+    assert!(js.contains("label.textContent = REMOTE_SERVER_TILE;") && js.contains("'clay-server': REMOTE_SERVER_TITLE"));
 }
 
 /// The page's Web tab and Remote Server tab follow the console's rules (user requests
