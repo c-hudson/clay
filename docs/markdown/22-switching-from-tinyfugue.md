@@ -83,7 +83,8 @@ They are not saved as TF variables; Clay saves the settings themselves.
 Clay shows its own status bar until your `.tfrc` (or anything else) changes
 TF's status line - `/status_add`, `/status_rm`, `/status_edit`, `/clock`, or a
 `status_*` variable. (Setting `%clock_format` alone changes the clock on Clay's own
-bar.) From then on Clay draws TF's, with tfstatus.tf's formats:
+bar, when Settings > Show Clock is On; Custom keeps its own format, and Off, the default,
+shows no clock.) From then on Clay draws TF's, with tfstatus.tf's formats:
 in the console, in the web and desktop clients (next to their menu, notes and
 font controls), and on Android, each laid out to its own width.
 

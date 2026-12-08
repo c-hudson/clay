@@ -555,6 +555,7 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     writeln!(file, "announce_screen_reader={}", app.settings.announce_screen_reader)?;
     writeln!(file, "status_panel={}", app.settings.status_panel)?;
     writeln!(file, "ssh_pipe={}", app.settings.ssh_pipe)?;
+    writeln!(file, "show_clock={}", app.settings.show_clock.name())?;
     writeln!(file, "icon_bar={}", app.settings.icon_bar.name())?;
     for (key, place) in &app.settings.icon_bar_profiles {
         writeln!(file, "icon_bar.{key}={}", place.name())?;
@@ -1373,6 +1374,8 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                     // Retired 2026-12-03: `/update --newest` asks instead.
                     "update_newest" => {}
                     "ssh_pipe" => app.settings.ssh_pipe = value == "true",
+                    // Show Clock by name; anything it can't take (a hand-edited bad format) is Off.
+                    "show_clock" => app.settings.show_clock = crate::interface_settings::ShowClock::from_name(value),
                     "icon_bar" => {
                         app.settings.icon_bar = crate::IconBarMode::from_name(value);
                     }
@@ -1823,6 +1826,7 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     // The link marks in the lines kept below carry this key (src/linkmark.rs).
     writeln!(file, "link_key={}", app.link_key)?;
     writeln!(file, "ssh_pipe={}", app.settings.ssh_pipe)?;
+    writeln!(file, "show_clock={}", app.settings.show_clock.name())?;
     writeln!(file, "icon_bar={}", app.settings.icon_bar.name())?;
     for (key, place) in &app.settings.icon_bar_profiles {
         writeln!(file, "icon_bar.{key}={}", place.name())?;
@@ -2975,6 +2979,8 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                     // Retired 2026-12-03: `/update --newest` asks instead.
                     "update_newest" => {}
                     "ssh_pipe" => app.settings.ssh_pipe = value == "true",
+                    // Show Clock by name; anything it can't take (a hand-edited bad format) is Off.
+                    "show_clock" => app.settings.show_clock = crate::interface_settings::ShowClock::from_name(value),
                     "icon_bar" => {
                         app.settings.icon_bar = crate::IconBarMode::from_name(value);
                     }
@@ -3627,6 +3633,7 @@ mod tests {
             announce_screen_reader: true,      // default: false
             status_panel: false,               // default: true
             ssh_pipe: true,                    // default: false
+            show_clock: crate::interface_settings::ShowClock::Custom("%a %H:%M:%S".to_string()), // default: Off
             icon_bar: IconBarMode::All,        // default: AppTablet
             icon_bar_profiles: [
                 ("native-linux".to_string(), crate::IconBarPlace::Left),
@@ -3784,6 +3791,7 @@ mod tests {
         assert_eq!(a.announce_screen_reader, b.announce_screen_reader, "{context}: announce_screen_reader");
         assert_eq!(a.status_panel, b.status_panel, "{context}: status_panel");
         assert_eq!(a.ssh_pipe, b.ssh_pipe, "{context}: ssh_pipe");
+        assert_eq!(a.show_clock, b.show_clock, "{context}: show_clock");
         assert_eq!(a.icon_bar, b.icon_bar, "{context}: icon_bar");
         assert_eq!(a.picture_host, b.picture_host, "{context}: picture_host");
         assert_eq!(a.font_profiles, b.font_profiles, "{context}: font_profiles");
@@ -5304,6 +5312,7 @@ pattern=foo
         assert_ne!(non_default.announce_screen_reader, default.announce_screen_reader, "announce_screen_reader should differ");
         assert_ne!(non_default.status_panel, default.status_panel, "status_panel should differ");
         assert_ne!(non_default.ssh_pipe, default.ssh_pipe, "ssh_pipe should differ");
+        assert_ne!(non_default.show_clock, default.show_clock, "show_clock should differ");
         assert_ne!(non_default.icon_bar, default.icon_bar, "icon_bar should differ");
         assert_ne!(non_default.icon_bar_profiles, default.icon_bar_profiles, "icon_bar_profiles should differ");
         assert_ne!(non_default.picture_host, default.picture_host, "picture_host should differ");

@@ -10,6 +10,8 @@ use gpui_component::tooltip::Tooltip;
 use super::ClayView;
 use super::chrome::{MONO_LH, SANS_LH};
 use super::assets::icon;
+use crate::interface_settings::Bar;
+use crate::native_gui::core::client;
 use crate::stats::{StatEntry, StatValue};
 use crate::websocket::WsMessage;
 
@@ -77,7 +79,157 @@ fn scroll_by(handle: &gpui::ScrollHandle, step: f32) {
     handle.set_offset(point(px(x), handle.offset().y));
 }
 
+/// The icon bar's thickness as a row and as a column, roughly (the drop band's size).
+const ICON_BAR_ROW_HEIGHT: f32 = 62.0;
+const ICON_BAR_COLUMN_WIDTH: f32 = 68.0;
+/// Above the size box (10) is nothing; below it the drop band, over menus and popups (1-3).
+const BAR_DROP_PRIORITY: usize = 9;
+
+/// A press on the tabs or the icon bar (user request 2026-12-07; app.js `attachBarMove`):
+/// a click if it never moves `BAR_DRAG_SLOP_PX`, else a drag that drops the bar on the
+/// window's nearest edge (`interface_settings::bar_drop_place`) and saves that place as
+/// this GUI's own, as Settings' Save does (`client::move_bar`).
+pub struct BarMove {
+    bar: Bar,
+    from: gpui::Point<gpui::Pixels>,
+    /// Past the slop: a drag, and the click it ends with is no click.
+    dragging: bool,
+    /// Esc: the drag drops nothing, and its release is still no click.
+    cancelled: bool,
+    /// Where a drop now puts the bar: a place the server offers that isn't the bar's own.
+    target: Option<&'static str>,
+}
+
 impl ClayView {
+    /// A press on `bar`: a drag once it moves (`bar_move_drag`), else the click it is.
+    fn bar_press(&mut self, bar: Bar, at: gpui::Point<gpui::Pixels>) {
+        self.chrome.bar_move = Some(BarMove { bar, from: at, dragging: false, cancelled: false, target: None });
+    }
+
+    /// Whether a bar is being dragged: its tabs' and tiles' clicks are no clicks then.
+    pub(super) fn bar_dragging(&self) -> bool {
+        self.chrome.bar_move.as_ref().is_some_and(|m| m.dragging)
+    }
+
+    /// The pointer moved with a bar pressed: a drag past the slop, aimed at the edge
+    /// under it. A move with no button held is a release outside the window: no drop.
+    pub(super) fn bar_move_drag(&mut self, ev: &gpui::MouseMoveEvent, window: &gpui::Window, cx: &mut Context<Self>) {
+        let Some(m) = self.chrome.bar_move.as_ref() else { return };
+        if ev.pressed_button != Some(gpui::MouseButton::Left) {
+            self.chrome.bar_move = None;
+            cx.notify();
+            return;
+        }
+        if m.cancelled || (!m.dragging && ((ev.position - m.from).magnitude() as f32) < crate::interface_settings::BAR_DRAG_SLOP_PX) {
+            return;
+        }
+        let bar = m.bar;
+        let size = window.viewport_size();
+        let place = crate::interface_settings::bar_drop_place(f32::from(ev.position.x), f32::from(ev.position.y), f32::from(size.width), f32::from(size.height));
+        let target = place.filter(|p| {
+            self.session.core.settings.as_ref().is_some_and(|s| {
+                crate::interface_settings::bar_drop_offered(bar, client::bar_has_profiles(s, bar), p) && client::bar_place(s, bar) != *p
+            })
+        });
+        let Some(m) = self.chrome.bar_move.as_mut() else { return };
+        if !m.dragging || m.target != target {
+            m.dragging = true;
+            m.target = target;
+            cx.notify();
+        }
+    }
+
+    /// Esc while dragging a bar: it stays where it is (true: the key is taken).
+    pub(super) fn bar_move_cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.chrome.bar_move.as_mut() {
+            Some(m) if m.dragging && !m.cancelled => {
+                m.cancelled = true;
+                m.target = None;
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The press let go: a drag dropped on a new place moves the bar there and saves it.
+    /// Forgotten only once this release's other listeners have run, so a tab's or tile's
+    /// click from the same release still sees the drag, whatever the order.
+    pub(super) fn bar_move_release(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.chrome.bar_move.as_ref() else { return };
+        if let (true, Some(place)) = (m.dragging, m.target) {
+            let bar = m.bar;
+            if let Some(msg) = self.session.core.settings.as_mut().and_then(|s| client::move_bar(s, bar, place)) {
+                let fx = self.session.send(msg);
+                self.after(fx, cx);
+            }
+        }
+        let me = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = me.update(cx, |v, cx| {
+                v.chrome.bar_move = None;
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    /// `el` (a bar's outermost box) starts a `bar` drag when pressed; its tabs' and tiles'
+    /// own clicks still work, as nothing here stops the press.
+    fn bar_grip<E: gpui::InteractiveElement>(&self, el: E, bar: Bar, cx: &mut Context<Self>) -> E {
+        el.on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, _cx| this.bar_press(bar, ev.position)))
+    }
+
+    /// While a bar is dragged: the grabbing hand everywhere, and a band along the edge a
+    /// drop would put it on, saying which ("Tabs: Left"). No listeners and nothing
+    /// occluded, so the root's moves and the release still arrive.
+    pub(super) fn bar_drop_layer(&self) -> Option<AnyElement> {
+        let m = self.chrome.bar_move.as_ref().filter(|m| m.dragging)?;
+        let t = &self.chrome.tokens;
+        let mut layer = div().absolute().inset_0().cursor(gpui::CursorStyle::ClosedHand);
+        if let Some(place) = m.target {
+            let side = matches!(place, "left" | "right");
+            let thick = match (m.bar, side) {
+                (Bar::Tabs, false) => super::chrome::BAR_HEIGHT,
+                (Bar::Tabs, true) => TABS_COLUMN_WIDTH,
+                (Bar::IconBar, false) => ICON_BAR_ROW_HEIGHT,
+                (Bar::IconBar, true) => ICON_BAR_COLUMN_WIDTH,
+            }
+            .max(34.0);
+            let mut tint = t.accent;
+            tint.a = 0.18;
+            let name = crate::TabsMode::OPTIONS.iter().find(|(v, _)| *v == place).map_or(place, |(_, l)| *l);
+            let pill = div()
+                .px(px(8.0))
+                .py(px(3.0))
+                .bg(t.elevated)
+                .border_1()
+                .border_color(t.border)
+                .rounded(px(4.0))
+                .font_family(self.fonts.ui.clone())
+                .text_size(px(12.0))
+                .line_height(relative(1.2))
+                .text_color(t.fg)
+                .whitespace_nowrap()
+                .child(format!("{}: {name}", m.bar.label()));
+            let band = div().absolute().flex().items_center().justify_center().bg(tint).border_2().border_dashed().border_color(t.accent).child(pill);
+            let band = match place {
+                "top" => band.top_0().left_0().right_0().h(px(thick)),
+                "bottom" => band.bottom_0().left_0().right_0().h(px(thick)),
+                "left" => band.top_0().bottom_0().left_0().w(px(thick)),
+                _ => band.top_0().bottom_0().right_0().w(px(thick)),
+            };
+            layer = layer.child(band);
+        }
+        Some(gpui::deferred(layer).with_priority(BAR_DROP_PRIORITY).into_any_element())
+    }
+
+    /// The bars' places, as the snapshot harness's `bars` step prints them.
+    #[cfg(feature = "native-gui-snapshot")]
+    pub(super) fn bars_report(&self) -> String {
+        let dragging = self.chrome.bar_move.as_ref().filter(|m| m.dragging).map(|m| format!(" dragging={} target={}", m.bar.name(), m.target.unwrap_or("-")));
+        format!("tabs={} icon={}{}", self.tabs_mode(), self.icon_bar_place(), dragging.unwrap_or_default())
+    }
     /// Where this window's icon bar goes: "top", "bottom", "left", "right" or "none" - its
     /// own place (user request 2026-11-04), else the shared setting's, under which App/Tablet
     /// shows it here (this is the desktop app).
@@ -164,7 +316,12 @@ impl ClayView {
             .map(|&(action, icon_name, label, title)| {
                 let on = action == "toggle-tags" && show_tags;
                 self.tile(format!("tile-{action}").into(), icon_name, label.to_string(), title.to_string(), on)
-                    .on_click(cx.listener(move |this, _, w, cx| this.menu_action(action, w, cx)))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        // The release that ends dragging the bar is no click.
+                        if !this.bar_dragging() {
+                            this.menu_action(action, w, cx)
+                        }
+                    }))
             })
             .collect()
     }
@@ -185,6 +342,9 @@ impl ClayView {
             .map(|(i, name)| {
                 let title = name.clone();
                 self.tile(format!("shortcut-{i}").into(), "star", name.clone(), title, false).on_click(cx.listener(move |this, _, _w, cx| {
+                    if this.bar_dragging() {
+                        return;
+                    }
                     let command = format!("/{name}");
                     let world_index = this.session.core.current;
                     this.more_mut().caught_up();
@@ -220,15 +380,15 @@ impl ClayView {
                     w.refresh();
                 }));
         }
-        div()
+        let bar = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .bg(t.bar)
             .child(div().h(px(1.0)).bg(t.border))
             .child(row)
-            .child(div().h(px(1.0)).bg(t.border_subtle))
-            .into_any_element()
+            .child(div().h(px(1.0)).bg(t.border_subtle));
+        self.bar_grip(bar, Bar::IconBar, cx).into_any_element()
     }
 
     /// The icon bar as a column beside the output (Icon Bar: Left/Right): the built-in
@@ -257,7 +417,8 @@ impl ClayView {
         let line = div().w(px(1.0)).h_full().bg(t.border_subtle);
         let column = div().flex().flex_col().h_full().flex_shrink_0().bg(t.bar).child(list);
         let row = div().flex().flex_row().h_full().flex_shrink_0();
-        if left { row.child(column).child(line) } else { row.child(line).child(column) }.into_any_element()
+        let row = if left { row.child(column).child(line) } else { row.child(line).child(column) };
+        self.bar_grip(row, Bar::IconBar, cx).into_any_element()
     }
 
     /// Where this window's tabs go: "top", "bottom", "left", "right" or nowhere - its own
@@ -316,7 +477,12 @@ impl ClayView {
             } else {
                 tab.bg(gpui::Hsla { a: 0.07, ..t.fg }).border_color(t.border).text_color(t.fg2).hover(move |s| s.bg(hover).text_color(fg))
             };
-            tabs = tabs.child(tab.on_click(cx.listener(move |this, _, _w, cx| this.switch_to(i, cx))));
+            tabs = tabs.child(tab.on_click(cx.listener(move |this, _, _w, cx| {
+                // The release that ends dragging the tabs is no click.
+                if !this.bar_dragging() {
+                    this.switch_to(i, cx)
+                }
+            })));
         }
         let arrow = |id: &'static str, glyph: &'static str, title: &'static str, step: f32| {
             let (hover, fg) = (t.hover, t.fg);
@@ -353,16 +519,8 @@ impl ClayView {
             .child(arrow("tabs-ribbon-left", "◀", "Scroll left", -ARROW_STEP))
             .child(tabs)
             .child(arrow("tabs-ribbon-right", "▶", "Scroll right", ARROW_STEP));
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .bg(t.bar)
-                .child(row)
-                .child(div().h(px(1.0)).bg(t.border_subtle))
-                .into_any_element(),
-        )
+        let strip = div().flex().flex_col().flex_shrink_0().bg(t.bar).child(row).child(div().h(px(1.0)).bg(t.border_subtle));
+        Some(self.bar_grip(strip, Bar::Tabs, cx).into_any_element())
     }
 
     /// The world tabs as a column beside the output (Tabs: Left or Right; user request
@@ -412,13 +570,18 @@ impl ClayView {
             } else {
                 tab.bg(gpui::Hsla { a: 0.07, ..t.fg }).border_color(t.border).text_color(t.fg2).hover(move |s| s.bg(hover).text_color(fg))
             };
-            list = list.child(tab.on_click(cx.listener(move |this, _, _w, cx| this.switch_to(i, cx))));
+            list = list.child(tab.on_click(cx.listener(move |this, _, _w, cx| {
+                if !this.bar_dragging() {
+                    this.switch_to(i, cx)
+                }
+            })));
         }
         // The line between the column and the output, on the output's side.
         let line = div().w(px(1.0)).h_full().bg(t.border_subtle);
         let column = div().flex().flex_col().w(px(TABS_COLUMN_WIDTH)).h_full().flex_shrink_0().bg(t.bar).child(list);
         let row = div().flex().flex_row().h_full().flex_shrink_0();
-        if left { row.child(column).child(line) } else { row.child(line).child(column) }.into_any_element()
+        let row = if left { row.child(column).child(line) } else { row.child(line).child(column) };
+        self.bar_grip(row, Bar::Tabs, cx).into_any_element()
     }
 
     /// The MUD's status display (GMCP/MSDP vitals), when the world has any and neither

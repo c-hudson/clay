@@ -550,6 +550,29 @@ pub fn local_time_from_epoch(epoch_secs: i64) -> LocalTime {
     }
 }
 
+/// The local time zone's abbreviation at `epoch_secs` (`EST`, `CEST`), as `date`'s `%Z`
+/// prints it: the C library's own name for it. `None` where there is none to ask (Windows,
+/// whose zone names are whole phrases): `%Z` then prints the offset, as `%z` does.
+#[cfg(unix)]
+#[allow(deprecated)]
+pub fn local_zone_name(epoch_secs: i64) -> Option<String> {
+    let time_t = epoch_secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&time_t, &mut tm).is_null() };
+    let zone = tm.tm_zone as *const libc::c_char;
+    if !ok || zone.is_null() {
+        return None;
+    }
+    // SAFETY: localtime_r points tm_zone at a NUL-terminated name the C library keeps.
+    let name = unsafe { std::ffi::CStr::from_ptr(zone) }.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(not(unix))]
+pub fn local_zone_name(_epoch_secs: i64) -> Option<String> {
+    None
+}
+
 /// Get the current local time
 pub fn local_time_now() -> LocalTime {
     let epoch_secs = std::time::SystemTime::now()

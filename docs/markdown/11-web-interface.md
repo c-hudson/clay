@@ -84,6 +84,11 @@ On a phone or tablet, a row of buttons sits under the separator bar:
 - **▲** next world, **▼** previous world (as Ctrl+Up and Ctrl+Down)
 - On a phone, the hamburger menu (☰) and the font slider move into this row too
 
+The world tabs and the icon bar can be dragged to another edge of the page: with a mouse,
+press anywhere on the bar and move it; with a finger, hold it for half a second first (a quick
+swipe still scrolls the tabs). A band shows where it will land, and the new place is saved as
+this interface's Tabs or Icon Bar setting (see the Interface chapter).
+
 On a phone or tablet, and in the Android app, slide the separator bar up or down with a
 finger to make the input taller or shorter. It moves a row at a time and always leaves
 the output at least a line. The new height is saved as that device's Input height, so it

@@ -838,6 +838,10 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                 app.settings.icon_bar = IconBarMode::from_name(&settings.icon_bar);
                 app.settings.picture_host = crate::picture::PictureService::from_name(&settings.picture_host);
                 app.set_separator_style(SeparatorStyle::from_name(&settings.separator_style));
+                // Show Clock: one setting for the instance, drawn on the bar at once.
+                if let Some(clock) = settings.show_clock.as_deref().and_then(crate::interface_settings::ShowClock::parse) {
+                    app.settings.show_clock = clock;
+                }
                 // The console's own text-to-speech (every other interface keeps its own).
                 let old_tts_mode = app.settings.tts_mode;
                 let was_kokoro = app.local_kokoro_voice().is_some();

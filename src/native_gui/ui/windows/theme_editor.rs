@@ -755,8 +755,10 @@ impl ThemeEditor {
     }
 }
 
+/// The preview's clock: Clay's own 12-hour one, whatever Show Clock says (it shows what a
+/// theme colours, not the setting).
 fn chrono_now() -> String {
-    crate::native_gui::ui::chrome::clock_text("")
+    crate::util::get_current_time_12hr()
 }
 
 impl Host for ThemeEditor {

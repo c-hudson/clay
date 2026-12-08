@@ -1620,6 +1620,8 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
     // The text-reveal effect's next frame (src/reveal.rs), set only by a draw that found a
     // line still revealing on screen.
     let mut reveal_due: Option<tokio::time::Instant> = None;
+    // The bar's clock's next change (`App::console_clock_due`), while one shows.
+    let mut clock_due: Option<tokio::time::Instant> = None;
     // Draws that the server's messages ask for are paced (rendering::DrawPacer):
     // `ws_dirty` is such a draw wanted, `draw_due` when one that was held back is due.
     // `needs_redraw` stays what input, timers and everything else ask: at once, and
@@ -1747,6 +1749,13 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             }
             Some(_) => {}
             None => notes_list_armed = false,
+        }
+        // Show Clock: the bar is drawn again when its clock can next read differently
+        // (sooner, when a setting just changed its tick); nothing while none shows.
+        match app.console_clock_due().map(|d| tokio::time::Instant::now() + d) {
+            Some(due) if clock_due.is_none_or(|armed| due < armed) => clock_due = Some(due),
+            Some(_) => {}
+            None => clock_due = None,
         }
 
         tokio::select! {
@@ -2120,6 +2129,13 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             // Text reveal: the next frame of a line being typed onto the screen.
             // A draw that was held back is due (rendering::DrawPacer): back to the top.
             _ = tokio::time::sleep_until(draw_due.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if draw_due.is_some() => {}
+            // Show Clock: the bar's clock reads differently now.
+            // Only the bar changes, so the output area isn't repainted (`ws_dirty`, not
+            // `needs_redraw`, which always repaints it).
+            _ = tokio::time::sleep_until(clock_due.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if clock_due.is_some() => {
+                clock_due = None;
+                ws_dirty = true;
+            }
             _ = tokio::time::sleep_until(reveal_due.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if reveal_due.is_some() => {
                 reveal_due = None;
                 needs_redraw = true;
@@ -2631,6 +2647,10 @@ pub(crate) fn handle_remote_client_key(
                     app.settings.separator_style = separator_style;
                     app.needs_output_redraw = true;
                 }
+                // Show Clock: drawn on this bar at once; the server keeps it for every interface.
+                if let Some(clock) = settings.show_clock.as_deref().and_then(crate::interface_settings::ShowClock::parse) {
+                    app.settings.show_clock = clock;
+                }
                 app.settings.tts_mode = crate::tts::TtsMode::from_name(&settings.tts_mode);
                 app.settings.tts_speak_mode = crate::tts::TtsSpeakMode::from_name(&settings.tts_speak_mode);
                 app.settings.tts_voice = crate::kokoro::normalize_voice(&settings.tts_voice);
@@ -2726,6 +2746,8 @@ pub(crate) fn handle_remote_client_key(
                     update_newest: None,
                     // Web Settings' row, not this page's: unchanged.
                     ssh_pipe: None,
+                    // None when the server keeps no Show Clock (it had no row).
+                    show_clock: settings.show_clock.as_deref().and_then(crate::interface_settings::ShowClock::parse).map(|c| c.name()),
                     // An older server ignores it; `color_offset_percent` above stays the shared
                     // one, as it was sent.
                     color_offset_profile: app.settings.console_color_offset.map(|percent| crate::websocket::InterfaceChoice {
@@ -4076,6 +4098,7 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         update_newest: None,
         color_offset_profile: None,
         ssh_pipe,
+        show_clock: None,
         apply_all: Vec::new(),
     });
 }

@@ -251,6 +251,8 @@ pub struct Chrome {
     pub shortcuts_scroll: gpui::ScrollHandle,
     /// The icon bar as a column (Icon Bar: Left/Right), which scrolls as a whole.
     pub icon_column_scroll: gpui::ScrollHandle,
+    /// A press on the tabs or the icon bar, perhaps dragging it to another edge.
+    pub bar_move: Option<super::bars::BarMove>,
 }
 
 impl Chrome {
@@ -267,13 +269,19 @@ impl Chrome {
             tabs_scroll: gpui::ScrollHandle::new(),
             shortcuts_scroll: gpui::ScrollHandle::new(),
             icon_column_scroll: gpui::ScrollHandle::new(),
+            bar_move: None,
         }
     }
 }
 
-/// The clock as the status bar shows it: Clay's 12-hour H:MM, or TF's %clock_format.
-pub fn clock_text(format: &str) -> String {
-    if format.is_empty() { crate::util::get_current_time_12hr() } else { crate::util::format_clock(format) }
+/// The clock as the status bar shows it (`interface_settings::ShowClock`; empty for none):
+/// none when Show Clock is Off, Clay's 12-hour H:MM or TF's %clock_format when On, the
+/// user's own format when Custom. A server from before Show Clock sent none: On, as the
+/// clock always showed there.
+pub fn clock_text(settings: Option<&crate::websocket::GlobalSettingsMsg>) -> String {
+    let Some(s) = settings else { return String::new() };
+    let clock = s.show_clock.as_deref().map_or(crate::interface_settings::ShowClock::On, crate::interface_settings::ShowClock::from_name);
+    clock.text(&s.clock_format).unwrap_or_default()
 }
 
 /// A badge half: text on a colour, as the status bar's two-part badges are drawn.
@@ -578,9 +586,12 @@ impl ClayView {
                         .child(badge(format!("{pct}%"), gpui::white(), t.surface, (5.0, 6.0), (false, true)).border_1().border_l_0().border_color(t.accent)),
                 );
             }
-            row = row.child(
-                div().flex_shrink_0().font_family(mono.clone()).line_height(relative(MONO_LH)).text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(t.fg).whitespace_nowrap().child(self.chrome.clock.clone()),
-            );
+            // Show Clock Off: no clock at all.
+            if !self.chrome.clock.is_empty() {
+                row = row.child(
+                    div().flex_shrink_0().font_family(mono.clone()).line_height(relative(MONO_LH)).text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(t.fg).whitespace_nowrap().child(self.chrome.clock.clone()),
+                );
+            }
         }
         let _ = window;
 

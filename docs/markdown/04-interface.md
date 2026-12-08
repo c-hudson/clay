@@ -12,7 +12,7 @@ below):
 3. **Separator Bar** - Single line with status information
 4. **Input Area** - Bottom section for typing commands (1-15 lines)
 
-Example separator bar format:
+Example separator bar format (with Settings > Show Clock on; it is off by default):
 
     __________ * HeartOfGold     (Activity: 2)              14:30
     [status]   [world name]      [activity]                 [time]
@@ -53,12 +53,31 @@ colour, or underscores with Settings > Separator Style set to TinyFugue (see **S
 | After status | Connection | Green ball (🟢) + world name when connected |
 | Center | Activity | `(Activity: X)` count of worlds with unseen output |
 | Right, before the time | Notes | 📝 when the current world has notes (`/note`), once it has connected (like its name) |
-| Right | Time | Current time in HH:MM format (cyan) |
+| Right | Time | The clock, when Settings > Show Clock asks for one: On is Clay's 12-hour H:MM (or TF's `%clock_format`, once a script sets one), Custom your own `date` format (see **Settings**). Off, the default, shows none |
 
 **Status indicator formatting:**
 - Numbers up to 9999 shown as-is
 - 10000+ formatted as "10K", "999K"
 - 1000000+ shown as "Alot"
+
+### Moving the Tabs and the Icon Bar
+
+In the GUI, the web page and the Android app, the world tabs and the icon bar can be dragged
+to another edge of the window: Top, Bottom, Left or Right.
+
+- **With a mouse**, press anywhere on the bar (on a tab or an icon too) and move it. A press
+  that doesn't move is still a click.
+- **With a finger**, hold the bar still for half a second, then drag it. A quick swipe still
+  scrolls the tabs.
+
+While you drag, a band along the edge under the pointer shows where the bar will go
+("Tabs: Left"). Let go there to move it; let go in the middle of the window, or press `Esc`,
+and it stays where it was. The new place is saved as that interface's own Tabs or Icon Bar
+setting (Settings > General), exactly as if you had picked it there, so it comes back on the
+next start. A Settings window that is open at the time shows the new place, unless you had
+already changed that choice in it. Hiding a bar (None) is done in Settings. A Clay server
+older than the per-interface places offers only what its own Settings offered: the tabs at
+the top or the bottom, the icon bar at the top.
 
 ### Input Area
 

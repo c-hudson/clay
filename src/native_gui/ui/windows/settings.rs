@@ -22,6 +22,8 @@ use crate::native_gui::ui::ClayView;
 use crate::native_gui::ui::assets::icon;
 use crate::native_gui::ui::dialogs::{self, DialogEvent, Host};
 use crate::native_gui::ui::kit::{Btn, Kit, Pick};
+use crate::interface_settings::{Bar, bar_places};
+use crate::native_gui::core::client;
 use crate::websocket::{GlobalSettingsMsg, WsMessage};
 
 /// A switch of the General tab: its label, its state, and how to flip it.
@@ -132,6 +134,10 @@ pub struct SettingsView {
     marks: std::collections::BTreeSet<&'static str>,
     tabs: Pick,
     icon_bar: Pick,
+    /// What the Tabs and Icon Bar picks showed when this window opened, or last took from
+    /// a drag in the main window (`follow_bar_places`).
+    tabs_opened: String,
+    icon_bar_opened: String,
     picture_host: Pick,
     /// Archiver (`interface_settings::ArchiveChoice`): the archive and Log Input in
     /// one pick (two switches until 2026-12-04).
@@ -148,6 +154,11 @@ pub struct SettingsView {
     text_reveal: Pick,
     /// The Text Reveal value before Custom was picked, which the prompt's Cancel restores.
     reveal_before: String,
+    /// Show Clock (`interface_settings::ShowClock`): Off, On or Custom, whose format its
+    /// Custom entry asks for (`dialogs::small::ClockFormat`); `None` from a server before it.
+    show_clock: Option<Pick>,
+    /// The Show Clock value before Custom was picked, which the prompt's Cancel restores.
+    clock_before: String,
     port_mode: Pick,
     custom_cert: Pick,
     /// Preferred Interface (src/clientconf.rs): the interfaces this machine can start in,
@@ -214,11 +225,16 @@ impl SettingsView {
             }
         }));
         if let Some(m) = main.upgrade() {
-            subs.push(cx.subscribe(&m, |this, m, ev: &MainEvent, cx| {
+            subs.push(cx.subscribe_in(&m, window, |this, m, ev: &MainEvent, window, cx| {
                 // A new auth key (Regen, or another client's): the read-only box follows.
+                // So do Tabs and Icon Bar after a drag to another edge, if untouched here.
                 if let MainEvent::Settings = ev {
-                    if let Some(key) = m.read(cx).session.core.settings.as_ref().map(|s| s.auth_key.clone()) {
+                    let now = m.read(cx).session.core.settings.as_ref().map(|s| {
+                        (s.auth_key.clone(), client::bar_place(s, Bar::Tabs), client::bar_place(s, Bar::IconBar))
+                    });
+                    if let Some((key, tabs, icon_bar)) = now {
                         this.edit.auth_key = key;
+                        this.follow_bar_places(tabs, icon_bar, window, cx);
                     }
                 }
                 cx.notify();
@@ -265,6 +281,12 @@ impl SettingsView {
             let choice = crate::interface_settings::ScreenReaderChoice::of(edit.screen_reader_for(key), edit.announce_screen_reader);
             Pick::new(&crate::interface_settings::ScreenReaderChoice::OPTIONS, choice.name(), window, cx)
         });
+        // Show Clock: picking its Custom entry asks for the format.
+        let clock_value = edit.show_clock.as_deref().map(|v| crate::interface_settings::ShowClock::from_name(v).name());
+        let show_clock = clock_value.as_deref().map(|v| Self::clock_pick(v, window, cx));
+        if let Some(pick) = &show_clock {
+            subs.push(cx.subscribe_in(&pick.state, window, |this, _, _: &SelectEvent<Vec<SharedString>>, window, cx| this.show_clock_changed(window, cx)));
+        }
         let v = Self {
             world_switch: Pick::new(&[("Unseen First", "Unseen First"), ("Alphabetical", "Alphabetical")], &edit.world_switch_mode, window, cx),
             theme: Pick::new(&crate::theme::BUILTIN_THEMES, &edit.gui_theme, window, cx),
@@ -276,21 +298,13 @@ impl SettingsView {
             speak: Pick::new(&[("all", "All"), ("limit", "Limit")], tts.speak_mode.name(), window, cx),
             // This window's own tab location (user ruling 2026-11-01); a server before the
             // per-interface split keeps only None/Top/Bottom, so only those are offered there.
-            tabs: Pick::new(
-                if edit.tabs_profiles.is_some() { crate::TabsMode::OPTIONS } else { &[("top", "Top"), ("bottom", "Bottom"), ("none", "None")] },
-                &edit.tabs_for(crate::font_profile::native_key()),
-                window,
-                cx,
-            ),
+            tabs: Pick::new(bar_places(Bar::Tabs, edit.tabs_profiles.is_some()), &client::bar_place(&edit, Bar::Tabs), window, cx),
             // This window's own icon bar place (user request 2026-11-04); a server before
             // the per-interface split keeps only which interfaces show it, so only Top and
             // None are offered there.
-            icon_bar: Pick::new(
-                if edit.icon_bar_profiles.is_some() { crate::TabsMode::OPTIONS } else { &[("top", "Top"), ("none", "None")] },
-                &edit.icon_bar_for(crate::font_profile::native_key(), true),
-                window,
-                cx,
-            ),
+            icon_bar: Pick::new(bar_places(Bar::IconBar, edit.icon_bar_profiles.is_some()), &client::bar_place(&edit, Bar::IconBar), window, cx),
+            tabs_opened: client::bar_place(&edit, Bar::Tabs),
+            icon_bar_opened: client::bar_place(&edit, Bar::IconBar),
             picture_host: Pick::new(crate::picture::PictureService::OPTIONS, &edit.picture_host, window, cx),
             archive: Pick::new(
                 &crate::interface_settings::ArchiveChoice::OPTIONS,
@@ -303,6 +317,8 @@ impl SettingsView {
             indicator_before: indicator_value,
             text_reveal,
             reveal_before: reveal_value,
+            show_clock,
+            clock_before: clock_value.unwrap_or_default(),
             port_mode: Pick::new(&[("disabled", "Disabled"), ("9000", "9000"), ("custom", "Custom")], port_mode, window, cx),
             custom_cert: Pick::new(&[("no", "No"), ("yes", "Yes")], if edit.tls_configured { "yes" } else { "no" }, window, cx),
             preferred,
@@ -430,6 +446,24 @@ impl SettingsView {
     /// The user picked a New Indicator entry: the Custom one opens the scheme picker (the
     /// console's glow_scheme popup, app.js `showGlowSchemeDialog`), whose choice goes on the
     /// pick, and whose Cancel puts back the entry before.
+    /// A bar dragged to another edge (user request 2026-12-07) while this window is open:
+    /// its pick follows while it still shows what this window opened with, so a later Save
+    /// doesn't put the old place back. A pick changed (or marked " [All]") here wins.
+    fn follow_bar_places(&mut self, tabs: String, icon_bar: String, window: &mut Window, cx: &mut Context<Self>) {
+        let has = (self.edit.tabs_profiles.is_some(), self.edit.icon_bar_profiles.is_some());
+        for (bar, now, has_profiles) in [(Bar::Tabs, tabs, has.0), (Bar::IconBar, icon_bar, has.1)] {
+            let (pick, opened) = match bar {
+                Bar::Tabs => (&mut self.tabs, &mut self.tabs_opened),
+                Bar::IconBar => (&mut self.icon_bar, &mut self.icon_bar_opened),
+            };
+            if *opened == now || pick.is_marked() || pick.value(cx) != *opened {
+                continue;
+            }
+            pick.replace(bar_places(bar, has_profiles), &now, window, cx);
+            *opened = now;
+        }
+    }
+
     fn new_indicator_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.new_indicator.value(cx);
         if !crate::NewIndicator::is_custom_name(&value) {
@@ -546,6 +580,54 @@ impl SettingsView {
         dialogs::open(self, dialogs::Kind::RevealSpeed, d, window, cx);
     }
 
+    /// The Show Clock pick (`setup::show_clock_options`, the console's list): a custom value
+    /// sits on its Custom entry as "Custom (<format>)".
+    fn clock_pick(value: &str, window: &mut Window, cx: &mut Context<Self>) -> Pick {
+        let options = crate::popup::definitions::setup::show_clock_options(value);
+        let options: Vec<(&str, &str)> = options.iter().map(|o| (o.value.as_str(), o.label.as_str())).collect();
+        Pick::new(&options, &crate::interface_settings::ShowClock::from_name(value).name(), window, cx)
+    }
+
+    /// Put `value` on the Show Clock pick, asking nothing.
+    fn set_clock_value(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = crate::interface_settings::ShowClock::from_name(value).name();
+        let options = crate::popup::definitions::setup::show_clock_options(&name);
+        let options: Vec<(&str, &str)> = options.iter().map(|o| (o.value.as_str(), o.label.as_str())).collect();
+        if let Some(pick) = &mut self.show_clock {
+            pick.replace(&options, &name, window, cx);
+        }
+        self.clock_before = name;
+        cx.notify();
+    }
+
+    /// The user picked a Show Clock entry. Custom - bare, or carrying a format, picked again
+    /// to change it - asks for the format (the console's clock_format popup, app.js
+    /// `showClockFormatDialog`): the prompt's OK puts `custom:<format>` on the pick, its
+    /// Cancel the entry before.
+    fn show_clock_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::interface_settings::ShowClock;
+        let Some(value) = self.show_clock.as_ref().map(|p| p.value(cx)) else { return };
+        if !ShowClock::is_custom_entry(&value) {
+            self.clock_before = value;
+            return;
+        }
+        let previous = self.clock_before.clone();
+        let current = ShowClock::from_name(&value).format().map(str::to_string);
+        let me = cx.weak_entity();
+        let ok = {
+            let me = me.clone();
+            move |format: String, window: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |s, cx| s.set_clock_value(&ShowClock::Custom(format.clone()).name(), window, cx));
+            }
+        };
+        let cancel = move |window: &mut Window, cx: &mut App| {
+            let _ = me.update(cx, |s, cx| s.set_clock_value(&previous, window, cx));
+        };
+        let main = self.main.clone();
+        let d = cx.new(|cx| dialogs::small::ClockFormat::new(main, current.as_deref(), Box::new(ok), Box::new(cancel), window, cx));
+        dialogs::open(self, dialogs::Kind::ClockFormat, d, window, cx);
+    }
+
     /// What the Web tab says, and whether Save is blocked.
     fn web_problem(&self, cx: &App) -> (Option<String>, bool) {
         let f = &self.fields;
@@ -650,6 +732,11 @@ impl SettingsView {
         (s.scrollback_enabled, s.log_input_enabled) =
             crate::interface_settings::ArchiveChoice::from_name(&self.archive.value(cx)).settings(s.log_input_enabled);
         s.separator_style = self.separator.value(cx);
+        // Show Clock, as the pick has it (always a whole value: Custom's Cancel puts the one
+        // before back), for a server that keeps it.
+        if let Some(clock) = self.show_clock.as_ref().and_then(|p| crate::interface_settings::ShowClock::parse(&p.value(cx))) {
+            s.show_clock = Some(clock.name());
+        }
         // The style by name, and the bool an older server reads (`settings_update`).
         s.new_indicator = crate::NewIndicator::from_name(&self.new_indicator.value(cx)).name();
         s.new_line_indicator = crate::NewIndicator::from_name(&s.new_indicator).is_on();
@@ -834,7 +921,12 @@ impl SettingsView {
             .child(row(k, "Tabs", self.tabs.view()))
             .child(row(k, "Icon Bar", self.icon_bar.view()))
             .child(row(k, "Picture Host", self.picture_host.view()))
-            .child(row(k, "Separator Style", self.separator.view()))
+            .child(row(k, "Separator Style", self.separator.view()));
+        // Show Clock, beside Separator Style (both are the bar's); none from a server before it.
+        if let Some(pick) = &self.show_clock {
+            right = right.child(row(k, "Show Clock", pick.view()));
+        }
+        right = right
             .child(row(k, "Preferred Interface", self.preferred.view()))
             .child(row(k, "New Indicator", self.new_indicator.view()))
             .child(row(k, "Text Reveal", self.text_reveal.view()));

@@ -2777,6 +2777,8 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         announce_screen_reader: Some(s.announce_screen_reader),
         // None from a server before Status Panel: nothing to send back.
         status_panel: s.status_panel,
+        // Show Clock, as it was sent or as Settings set it (None: a server before it).
+        show_clock: s.show_clock.clone(),
         icon_bar_profile: s.icon_bar_profile_update(crate::font_profile::native_key()),
         update_newest: None,
         // This GUI's own Color Offset, once it has one; `color_offset_percent` above is
@@ -2785,6 +2787,39 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         // Settings' " [All]" marks: the Settings window's Save puts them in.
         apply_all: Vec::new(),
     }
+}
+
+/// Where this GUI puts `bar` now: its own place, else the one the shared setting gives it.
+pub fn bar_place(s: &GlobalSettingsMsg, bar: crate::interface_settings::Bar) -> String {
+    let key = crate::font_profile::native_key();
+    match bar {
+        crate::interface_settings::Bar::Tabs => s.tabs_for(key),
+        crate::interface_settings::Bar::IconBar => s.icon_bar_for(key, true),
+    }
+}
+
+/// Whether the server keeps each interface's own place for `bar` (else only the shared
+/// setting's places are offered: `interface_settings::bar_places`).
+pub fn bar_has_profiles(s: &GlobalSettingsMsg, bar: crate::interface_settings::Bar) -> bool {
+    match bar {
+        crate::interface_settings::Bar::Tabs => s.tabs_profiles.is_some(),
+        crate::interface_settings::Bar::IconBar => s.icon_bar_profiles.is_some(),
+    }
+}
+
+/// `bar` dragged to `place` (user request 2026-12-07): this GUI's own place set in `s`, as
+/// the Settings window's Save sets it, and the message that saves it - `None` when the
+/// place isn't one the server offers or is where the bar already is.
+pub fn move_bar(s: &mut GlobalSettingsMsg, bar: crate::interface_settings::Bar, place: &str) -> Option<WsMessage> {
+    if !crate::interface_settings::bar_drop_offered(bar, bar_has_profiles(s, bar), place) || bar_place(s, bar) == place {
+        return None;
+    }
+    let key = crate::font_profile::native_key();
+    match bar {
+        crate::interface_settings::Bar::Tabs => s.set_tabs_for(key, place),
+        crate::interface_settings::Bar::IconBar => s.set_icon_bar_for(key, place, true),
+    }
+    Some(settings_update(s))
 }
 
 /// `/update` with whatever flags, as the server echoes it back (src/selfupdate.rs).

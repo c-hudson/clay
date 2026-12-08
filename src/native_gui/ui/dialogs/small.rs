@@ -8,6 +8,7 @@
 //! - /import and its plaintext warning (`showImportDialog`, `showImportInsecureConfirmDialog`)
 //! - Recent Worlds (`showRecentWorldsModal`; the console's recent-worlds popup)
 //! - Custom Text Reveal Speed (`showRevealSpeedDialog`; the console's reveal_speed popup)
+//! - Custom Clock Format (`showClockFormatDialog`; the console's clock_format popup)
 
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
@@ -434,6 +435,88 @@ impl Render for RevealSpeed {
                 k.buttons()
                     .child(k.button("reveal-speed-cancel", "Cancel", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| this.dismiss(w, cx))))))
                     .child(k.button("reveal-speed-ok", "OK", Btn::Primary, Some(Box::new(cx.listener(|this, _, w, cx| this.accept(w, cx)))))),
+            )
+            .into_any_element()
+    }
+}
+
+// ---- Custom Clock Format -----------------------------------------------------------
+
+/// What OK does with the format.
+pub type OnFormat = Box<dyn Fn(String, &mut Window, &mut App)>;
+
+/// The format the Settings' Show Clock "Custom" entry asks for (the console's clock_format
+/// popup, app.js `showClockFormatDialog`), as the `date` command takes it: OK or Enter takes
+/// it once `interface_settings::parse_clock_format` finds nothing wrong with it, else says
+/// what is and stays; Cancel or Esc puts the choice before back.
+pub struct ClockFormat {
+    main: WeakEntity<ClayView>,
+    input: Entity<InputState>,
+    ok: OnFormat,
+    cancel: OnCancel,
+    pub error: Option<String>,
+}
+
+impl ClockFormat {
+    pub fn new(main: WeakEntity<ClayView>, current: Option<&str>, ok: OnFormat, cancel: OnCancel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        use crate::interface_settings::ShowClock;
+        let value = current.unwrap_or(ShowClock::EXAMPLE).to_string();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(ShowClock::EXAMPLE.to_string()));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.accept(window, cx);
+            }
+        })
+        .detach();
+        Self { main, input, ok, cancel, error: None }
+    }
+
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.input.read(cx).value().to_string();
+        match crate::interface_settings::parse_clock_format(&typed) {
+            Ok(format) => {
+                (self.ok)(format, window, cx);
+                cx.emit(DialogEvent::Close);
+            }
+            Err(problem) => {
+                self.error = Some(problem);
+                cx.notify();
+            }
+        }
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.cancel)(window, cx);
+        cx.emit(DialogEvent::Close);
+    }
+}
+
+impl EventEmitter<DialogEvent> for ClockFormat {}
+impl Focusable for ClockFormat {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+}
+
+impl Render for ClockFormat {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(k) = kit(&self.main, cx) else { return div().into_any_element() };
+        k.panel("clock-format")
+            .w(px(420.0))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    this.dismiss(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(k.heading(crate::interface_settings::ShowClock::PROMPT_TITLE))
+            .child(k.field("Format, as date +FORMAT takes it:", &self.input))
+            .child(k.note("Such as %H:%M:%S, %I:%M %p, %-I:%M or %a %b %e %R."))
+            .child(k.error(self.error.as_deref()))
+            .child(
+                k.buttons()
+                    .child(k.button("clock-format-cancel", "Cancel", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| this.dismiss(w, cx))))))
+                    .child(k.button("clock-format-ok", "OK", Btn::Primary, Some(Box::new(cx.listener(|this, _, w, cx| this.accept(w, cx)))))),
             )
             .into_any_element()
     }

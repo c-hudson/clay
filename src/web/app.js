@@ -753,6 +753,7 @@
         setupIconBarSelect: document.getElementById('setup-iconbar-select'),
         setupPictureHostSelect: document.getElementById('setup-picture-host-select'),
         setupSeparatorStyleSelect: document.getElementById('setup-separator-style-select'),
+        setupShowClockSelect: document.getElementById('setup-show-clock-select'),
         setupPreferredInterfaceRow: document.getElementById('setup-preferred-interface-row'),
         setupPreferredInterfaceSelect: document.getElementById('setup-preferred-interface-select'),
         setupTextRevealSelect: document.getElementById('setup-text-reveal-select'),
@@ -1682,6 +1683,8 @@
     let importDialogOpen = false;
     let revealSpeedDialogOpen = false;  // the Settings' Custom Text Reveal Speed prompt (showRevealSpeedDialog)
     let revealSpeedCancel = null;       // that prompt's Cancel, for Escape
+    let clockFormatDialogOpen = false;  // the Settings' Custom Clock Format prompt (showClockFormatDialog)
+    let clockFormatCancel = null;       // that prompt's Cancel, for Escape
     let importInsecureDialogOpen = false;
 
     // Web settings popup state (global state from server)
@@ -1731,8 +1734,12 @@
     let setupTtsVoice = 'af_heart';
     let setupTabsMode = 'none';
     let setupIconBarPlace = 'none';
+    // What the dialog's Tabs and Icon Bar showed when it opened (followOpenSetupPlaces).
+    let setupTabsOpened = 'none';
+    let setupIconBarOpened = 'none';
     let setupPictureHost = 'catbox';
     let setupSeparatorStyle = 'web';
+    let setupShowClock = 'off';         // Show Clock as Settings shows it (a ShowClock name, or the bare 'custom')
     let setupNewIndicator = 'none';
     let setupKeyboardAlwaysVisible = true;
     // Archiver's choice (interface_settings::ArchiveChoice): 'off', 'output' or
@@ -1992,6 +1999,7 @@
         if (settings.tabs !== undefined) tabsShared = settings.tabs || 'none';
         tabsProfiles = settings.tabs_profiles ? Object.assign({}, settings.tabs_profiles) : null;
         applyTabsMode(myTabsMode());
+        followOpenSetupPlaces();
     }
 
     // ─── Screen Reader mode (docs/markdown/24-accessibility.md) ───
@@ -5446,6 +5454,8 @@
                     }
                     applyWrapColumns(msg.settings.wrap_columns);
                     clockFormat = msg.settings.clock_format || '';
+                    // Show Clock (null: a server from before it - the clock as it always was).
+                    showClockSetting = (msg.settings.show_clock === undefined || msg.settings.show_clock === null) ? null : msg.settings.show_clock;
                     updateTime();
                     textdivMode = msg.settings.textdiv || '';
                     textdivStr = msg.settings.textdiv_str || '=====';
@@ -6364,6 +6374,8 @@
                     }
                     applyWrapColumns(msg.settings.wrap_columns);
                     clockFormat = msg.settings.clock_format || '';
+                    // Show Clock (null: a server from before it - the clock as it always was).
+                    showClockSetting = (msg.settings.show_clock === undefined || msg.settings.show_clock === null) ? null : msg.settings.show_clock;
                     updateTime();
                     {
                         const oldTextdiv = textdivMode + '\u0000' + textdivStr;
@@ -11591,6 +11603,13 @@
             '  /url\'s shortening. "(2d)": tmpfiles.org deletes it',
             '  after 2 days. Uploads are public. "Off" turns',
             '  picture uploads off.', '',
+            'Show Clock: The clock at the right end of the bar, in',
+            '  every interface. Off (the default): none. On: Clay\'s',
+            '  12-hour clock (or TF\'s %clock_format, once a script',
+            '  sets one). Custom: your own format, as the date',
+            '  command takes it (date +%H:%M:%S), asked for when you',
+            '  pick it: such as %H:%M:%S, %I:%M %p or %a %b %e %R.',
+            '  OK refuses a format that isn\'t one and says why.', '',
             'Preferred Interface (the GUIs): what Clay starts in on',
             '  this machine when the command line names none (a',
             '  bare clay): TUI, GUI or Web GUI, only those this',
@@ -16286,49 +16305,226 @@
     // reads as ftime() would show it. Empty: Clay's own 12-hour clock.
     let clockFormat = '';
 
-    // ftime()/strftime for the common conversions (%H %M %S %I %p %a %b %d %m %y %Y ...).
+    // ftime()'s formatting (tf::expressions::format_tf_time, one rule): glibc strftime's
+    // conversions in the C locale, with its flags (- no padding, _ spaces, 0 zeros, ^ upper
+    // case, # the other case) and TF's %@ and %. - for TF's %clock_format and Show Clock's
+    // Custom format. Unknown conversions stay as written.
+    let tfZoneFormat = null;
     function tfFormatTime(fmt, d) {
         const p2 = n => String(n).padStart(2, '0');
         const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
         const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
             'September', 'October', 'November', 'December'];
-        const h12 = d.getHours() % 12 || 12;
-        const start = new Date(d.getFullYear(), 0, 1);
-        const yday = Math.floor((d - start) / 86400000) + 1;
-        const conv = {
-            a: () => days[d.getDay()].slice(0, 3), A: () => days[d.getDay()],
-            b: () => months[d.getMonth()].slice(0, 3), h: () => months[d.getMonth()].slice(0, 3),
-            B: () => months[d.getMonth()], C: () => p2(Math.floor(d.getFullYear() / 100)),
-            d: () => p2(d.getDate()), e: () => String(d.getDate()).padStart(2, ' '),
-            D: () => `${p2(d.getMonth() + 1)}/${p2(d.getDate())}/${p2(d.getFullYear() % 100)}`,
-            F: () => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`,
-            H: () => p2(d.getHours()), I: () => p2(h12), j: () => String(yday).padStart(3, '0'),
-            k: () => String(d.getHours()).padStart(2, ' '), l: () => String(h12).padStart(2, ' '),
-            m: () => p2(d.getMonth() + 1), M: () => p2(d.getMinutes()), n: () => '\n',
-            p: () => (d.getHours() < 12 ? 'AM' : 'PM'), P: () => (d.getHours() < 12 ? 'am' : 'pm'),
-            r: () => `${p2(h12)}:${p2(d.getMinutes())}:${p2(d.getSeconds())} ${d.getHours() < 12 ? 'AM' : 'PM'}`,
-            R: () => `${p2(d.getHours())}:${p2(d.getMinutes())}`, S: () => p2(d.getSeconds()),
-            t: () => '\t', T: () => `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`,
-            u: () => String(d.getDay() || 7), w: () => String(d.getDay()),
-            y: () => p2(d.getFullYear() % 100), Y: () => String(d.getFullYear()), '%': () => '%',
+        const year = d.getFullYear(), mon = d.getMonth(), day = d.getDate();
+        const hour = d.getHours(), min = d.getMinutes(), sec = d.getSeconds(), wday = d.getDay();
+        const h12 = hour % 12 || 12, pm = hour >= 12;
+        // Rounded: a day with a DST change isn't 24 hours long.
+        const yday = Math.round((new Date(year, mon, day) - new Date(year, 0, 1)) / 86400000) + 1;
+        const isoWday = wday || 7;
+        const iso = tfIsoWeek(year, yday, isoWday);
+        const offset = -d.getTimezoneOffset();
+        const numericZone = () => {
+            const a = Math.abs(offset);
+            return (offset < 0 ? '-' : '+') + p2(Math.floor(a / 60)) + p2(a % 60);
         };
-        return fmt.replace(/%(.)/g, (m, c) => (conv[c] ? conv[c]() : m));
+        const zoneName = () => {
+            try {
+                if (!tfZoneFormat) tfZoneFormat = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' });
+                const part = tfZoneFormat.formatToParts(d).find(p => p.type === 'timeZoneName');
+                return part ? part.value : numericZone();
+            } catch (e) {
+                return numericZone();
+            }
+        };
+        const ampm = pm ? 'PM' : 'AM';
+        let out = '';
+        for (let i = 0; i < fmt.length; i++) {
+            const c = fmt[i];
+            if (c !== '%') { out += c; continue; }
+            let flags = '';
+            while (i + 1 < fmt.length && '-_0^#'.includes(fmt[i + 1])) flags += fmt[++i];
+            if (i + 1 >= fmt.length) { out += '%' + flags; break; }
+            const spec = fmt[++i];
+            // The last padding flag wins, as in glibc.
+            let pad = null;
+            for (const f of flags) if ('-_0'.includes(f)) pad = f;
+            const num = (v, width, fill) => {
+                const f = pad === '-' ? null : pad === '_' ? ' ' : pad === '0' ? '0' : fill;
+                const digits = String(v);
+                return f === null ? digits : digits.padStart(width, f);
+            };
+            let text;
+            switch (spec) {
+                case 'Y': text = num(year, 4, '0'); break;
+                case 'y': text = num(((year % 100) + 100) % 100, 2, '0'); break;
+                case 'C': text = num(Math.floor(year / 100), 2, '0'); break;
+                case 'G': text = num(iso[0], 4, '0'); break;
+                case 'g': text = num(((iso[0] % 100) + 100) % 100, 2, '0'); break;
+                case 'm': text = num(mon + 1, 2, '0'); break;
+                case 'd': text = num(day, 2, '0'); break;
+                case 'e': text = num(day, 2, ' '); break;
+                case 'H': text = num(hour, 2, '0'); break;
+                case 'k': text = num(hour, 2, ' '); break;
+                case 'I': text = num(h12, 2, '0'); break;
+                case 'l': text = num(h12, 2, ' '); break;
+                case 'M': text = num(min, 2, '0'); break;
+                case 'S': text = num(sec, 2, '0'); break;
+                case 'j': text = num(yday, 3, '0'); break;
+                case 'u': text = num(isoWday, 1, '0'); break;
+                case 'w': text = num(wday, 1, '0'); break;
+                case 'U': text = num(Math.floor((yday - 1 + 7 - wday) / 7), 2, '0'); break;
+                case 'W': text = num(Math.floor((yday - 1 + 7 - (isoWday - 1)) / 7), 2, '0'); break;
+                case 'V': text = num(iso[1], 2, '0'); break;
+                case 'q': text = num(Math.floor(mon / 3) + 1, 1, '0'); break;
+                case 's': text = num(Math.floor(d.getTime() / 1000), 1, '0'); break;
+                case 'p': text = ampm; break;
+                case 'P': text = ampm.toLowerCase(); break;
+                case 'a': text = days[wday].slice(0, 3); break;
+                case 'A': text = days[wday]; break;
+                case 'b': case 'h': text = months[mon].slice(0, 3); break;
+                case 'B': text = months[mon]; break;
+                case 'D': case 'x': text = `${p2(mon + 1)}/${p2(day)}/${p2(((year % 100) + 100) % 100)}`; break;
+                case 'F': text = `${String(year).padStart(4, '0')}-${p2(mon + 1)}-${p2(day)}`; break;
+                case 'T': case 'X': text = `${p2(hour)}:${p2(min)}:${p2(sec)}`; break;
+                case 'R': text = `${p2(hour)}:${p2(min)}`; break;
+                case 'r': text = `${p2(h12)}:${p2(min)}:${p2(sec)} ${ampm}`; break;
+                case 'c': text = `${days[wday].slice(0, 3)} ${months[mon].slice(0, 3)} ${String(day).padStart(2, ' ')} ${p2(hour)}:${p2(min)}:${p2(sec)} ${year}`; break;
+                case 'z': text = numericZone(); break;
+                case 'Z': text = zoneName(); break;
+                case 'n': text = '\n'; break;
+                case 't': text = '\t'; break;
+                case '@': text = `${Math.floor(d.getTime() / 1000)}.${String((d.getTime() % 1000) * 1000).padStart(6, '0')}`; break;
+                case '.': text = String((d.getTime() % 1000) * 1000).padStart(6, '0'); break;
+                case '%': text = '%'; break;
+                default: out += '%' + flags + spec; continue;
+            }
+            // ^ upper-cases anything; # upper-cases a name and lower-cases AM/PM and a zone.
+            if (flags.includes('^')) text = text.toUpperCase();
+            else if (flags.includes('#') && 'aAbBh'.includes(spec)) text = text.toUpperCase();
+            else if (flags.includes('#') && 'pZ'.includes(spec)) text = text.toLowerCase();
+            out += text;
+        }
+        return out;
     }
 
-    // Update time (Clay's 12-hour H:MM, no AM/PM - or %clock_format)
-    function updateTime() {
-        const now = new Date();
-        // Written only when it reads differently: this runs every second, and the same
-        // text set again still dirties the bar.
-        let text;
-        if (clockFormat) {
-            text = tfFormatTime(clockFormat, now);
-        } else {
+    // The ISO 8601 week-numbering year and week (%G, %V): format_tf_time's `iso_week`.
+    function tfIsoWeek(year, yday, wday) {
+        const p = y => (((y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400)) % 7) + 7) % 7;
+        const weeks = y => (p(y) === 4 || p(y - 1) === 3) ? 53 : 52;
+        const week = Math.floor((yday - wday + 10) / 7);
+        if (week < 1) return [year - 1, weeks(year - 1)];
+        if (week > weeks(year)) return [year + 1, 1];
+        return [year, week];
+    }
+
+    // Show Clock (interface_settings::ShowClock, user request 2026-12-08): the bar's clock is
+    // Off (the default), On (Clay's 12-hour clock, or TF's %clock_format) or Custom, the
+    // user's own `date` format, kept by the server for every interface as off / on /
+    // custom:<format>. A Custom format is checked before the prompt's OK takes it
+    // (clockFormatProblem, the console's and the native GUI's rule, pinned to
+    // interface_settings by app_js_checks_a_clock_format_by_the_same_rule).
+    const CLOCK_CONVERSIONS = 'aAbBcCdDeFgGhHIjklmMpPqrRsSTuUVwWxXyYzZ';
+    const CLOCK_FLAGS = '-_0^#';
+    const CLOCK_FORMAT_MAX = 40;
+    const CLOCK_EXAMPLE = '%H:%M:%S';
+    const CLOCK_EMPTY = 'Type a format, such as %H:%M';
+    const CLOCK_TOO_LONG = 'A format can be at most 40 characters long';
+    const CLOCK_CONTROL = "A format can't hold a tab, a new line or another control character";
+    const CLOCK_DANGLING = 'A % must be followed by a conversion, such as %H';
+    const CLOCK_NO_CONVERSION = 'A format needs at least one conversion, such as %H:%M';
+    const CLOCK_UNKNOWN = ' is not a date conversion';
+    const CLOCK_NOT_SHOWN = " can't be shown in the clock";
+    const CLOCK_WIDTH = "A field width (such as %10A) isn't supported";
+    // The server's Show Clock by name; null = a server from before it (the clock shows, as
+    // it always did there, and Settings has no row for it); undefined until the first
+    // settings arrive (no clock yet, so an Off clock never flashes up at a start).
+    let showClockSetting = undefined;
+    let clockStepKey = false;           // a key that steps the Show Clock select is down
+
+    // interface_settings::clock_format_problem: what is wrong with a format, or null.
+    function clockFormatProblem(format) {
+        if (format === '') return CLOCK_EMPTY;
+        const chars = Array.from(format);
+        if (chars.length > CLOCK_FORMAT_MAX) return CLOCK_TOO_LONG;
+        if (/[\u0000-\u001f\u007f-\u009f]/.test(format)) return CLOCK_CONTROL;
+        let conversions = 0;
+        for (let i = 0; i < chars.length; i++) {
+            if (chars[i] !== '%') continue;
+            let seq = '%';
+            while (i + 1 < chars.length && CLOCK_FLAGS.includes(chars[i + 1])) seq += chars[++i];
+            if (i + 1 >= chars.length) return CLOCK_DANGLING;
+            const x = chars[++i];
+            if (x === '%') continue;
+            if (/[0-9]/.test(x)) return CLOCK_WIDTH;
+            if (x === 'n' || x === 't' || x === 'N') return seq + x + CLOCK_NOT_SHOWN;
+            if (CLOCK_CONVERSIONS.includes(x)) { conversions++; continue; }
+            return seq + x + CLOCK_UNKNOWN;
+        }
+        return conversions === 0 ? CLOCK_NO_CONVERSION : null;
+    }
+
+    // interface_settings::parse_clock_format: the typed format as kept (the spaces at its
+    // ends and one leading '+', as `date +FORMAT` is typed, dropped), or what is wrong.
+    // Rust's char::is_whitespace, which str::trim drops (JS's trim differs at U+0085, U+FEFF).
+    const CLOCK_TRIM = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+    function parseClockFormat(typed) {
+        let format = String(typed).replace(CLOCK_TRIM, '');
+        if (format.startsWith('+')) format = format.slice(1);
+        const problem = clockFormatProblem(format);
+        return problem === null ? { format: format } : { problem: problem };
+    }
+
+    // ShowClock::parse: the name as kept, or null for anything it won't take.
+    function parseShowClock(name) {
+        if (typeof name !== 'string') return null;
+        if (name.startsWith('custom:')) {
+            const parsed = parseClockFormat(name.slice(7));
+            return parsed.problem === undefined ? 'custom:' + parsed.format : null;
+        }
+        const t = name.trim();
+        return t === 'off' || t === 'on' ? t : null;
+    }
+
+    // The format a Show Clock name carries, or null.
+    function showClockFormatOf(name) {
+        const parsed = parseShowClock(name);
+        return parsed && parsed.startsWith('custom:') ? parsed.slice(7) : null;
+    }
+
+    // ShowClock::text: what the bar's clock reads now, '' for none.
+    function clockText(now) {
+        if (showClockSetting === undefined) return '';
+        const clock = showClockSetting === null ? 'on' : (parseShowClock(showClockSetting) || 'off');
+        if (clock === 'off') return '';
+        if (clock === 'on') {
+            if (clockFormat) return tfFormatTime(clockFormat, now);
             let hours = now.getHours() % 12;
             if (hours === 0) hours = 12;
-            text = `${hours}:${now.getMinutes().toString().padStart(2, '0')}`;
+            return `${hours}:${now.getMinutes().toString().padStart(2, '0')}`;
         }
+        return tfFormatTime(clock.slice(7), now);
+    }
+
+    // Update time (Show Clock: none, Clay's 12-hour H:MM, %clock_format or the user's own)
+    function updateTime() {
+        // Written only when it reads differently: this runs every second, and the same
+        // text set again still dirties the bar.
+        const text = clockText(new Date());
         if (elements.statusTime.textContent !== text) elements.statusTime.textContent = text;
+        const display = text === '' ? 'none' : '';
+        if (elements.statusTime.style.display !== display) elements.statusTime.style.display = display;
+    }
+
+    // Show Clock's Custom entry: its label carries the format the value holds (the console's
+    // and the native GUI's `setup::show_clock_options`); the select's own value stays
+    // 'custom', the whole value in select._clockFormatted.
+    function showShowClockChoice(select, name) {
+        const format = showClockFormatOf(name);
+        setSelectOptionText(select, 'custom', format === null ? 'Custom' : 'Custom (' + format + ')');
+        select._clockFormatted = format === null ? null : 'custom:' + format;
+        select.value = format === null ? name : 'custom';
+        if (select.selectedIndex < 0) select.value = 'off';
+        updateCustomDropdown(select);
     }
 
     // Set input area height (number of lines)
@@ -18360,10 +18556,11 @@
         setupTtsEngine = ttsEngineValue(ttsMode, ttsVoice);
         // Where only Local is offered, any engine reads as Local (the device's voice spoke).
         if (ttsDeviceVoiceOnly && setupTtsEngine !== 'off') setupTtsEngine = 'local';
-        setupTabsMode = tabsMode;
-        setupIconBarPlace = iconBarPlace;
+        setupTabsMode = setupTabsOpened = tabsMode;
+        setupIconBarPlace = setupIconBarOpened = iconBarPlace;
         setupPictureHost = pictureHost || 'catbox';
         setupSeparatorStyle = separatorStyle || 'web';
+        setupShowClock = showClockSetting === null ? 'on' : (parseShowClock(showClockSetting) || 'off');
         setupTextReveal = textReveal || 'off';
         setupNewIndicator = newIndicator;
         setupKeyboardAlwaysVisible = keyboardAlwaysVisible;
@@ -18516,6 +18713,9 @@
             elements.setupSeparatorStyleSelect.value = setupSeparatorStyle;
             updateCustomDropdown(elements.setupSeparatorStyleSelect);
         }
+        if (elements.setupShowClockSelect) {
+            showShowClockChoice(elements.setupShowClockSelect, setupShowClock);
+        }
         if (elements.setupTextRevealSelect) {
             showTextRevealChoice(elements.setupTextRevealSelect, setupTextReveal);
         }
@@ -18576,6 +18776,8 @@
             ['setup-screen-reader-select', screenReaderProfiles !== null],
             // A server from before Status Panel keeps none.
             ['setup-status-panel-toggle', statusPanelSetting !== null],
+            // Nor one from before Show Clock.
+            ['setup-show-clock-select', showClockSetting !== null],
             // "/update to newest": none from a server before it, or one this login may
             // not update.
             ['setup-taskbar-alert-toggle', !!window.WEBVIEW_MODE],
@@ -18667,6 +18869,8 @@
             update_newest: null,
             // Web Settings' SSH Pipe; null = unchanged (no row shown here).
             ssh_pipe: sshPipeSetting,
+            // Settings' Show Clock by name; null = unchanged (a server from before it).
+            show_clock: showClockSetting,
             // The shared Icon Bar goes back as the server sent it (or as an older server's
             // one setting); this page's own place goes as icon_bar_profile (null = it has
             // none of its own, or the server keeps none).
@@ -18733,6 +18937,13 @@
         const revealEntry = revealSelect && revealSpeedEntry(revealSelect.value);
         if (revealEntry && revealSpeedEntry(setupTextReveal) !== revealEntry) {
             showRevealSpeedDialog(revealSelect, setupTextReveal, revealEntry, saveSettingsAll);
+            return;
+        }
+        // Show Clock stepped onto Custom by key and not given its format: the same.
+        if (clockFormatDialogOpen) return;
+        const clockSelect = elements.setupShowClockSelect;
+        if (clockSelect && showClockSetting !== null && clockSelect.value === 'custom' && showClockFormatOf(setupShowClock) === null) {
+            showClockFormatDialog(clockSelect, setupShowClock, saveSettingsAll);
             return;
         }
         // This machine's Server page and Preferred Interface (the WebView GUI): client.dat.
@@ -18871,6 +19082,11 @@
         applyIconBarPlace(myIconBarPlace());
         if (pictureHost) pictureHost = setupPictureHost;
         if (separatorStyle) separatorStyle = setupSeparatorStyle;
+        // Show Clock, one setting for every interface (a server from before it keeps none).
+        if (showClockSetting !== null && parseShowClock(setupShowClock)) {
+            showClockSetting = parseShowClock(setupShowClock);
+            updateTime();
+        }
         textReveal = setupTextReveal;
         newIndicator = setupNewIndicator;
         applyNewGlow();
@@ -21799,6 +22015,7 @@
         if (settings.icon_bar !== undefined) iconBarShared = settings.icon_bar || 'app_tablet';
         iconBarProfiles = settings.icon_bar_profiles ? Object.assign({}, settings.icon_bar_profiles) : null;
         applyIconBarPlace(myIconBarPlace());
+        followOpenSetupPlaces();
     }
 
     // Put the icon bar at its place (Icon Bar: top/bottom/left/right/none, per interface)
@@ -21827,6 +22044,195 @@
             row.appendChild(bar);
         }
         renderIconBar();
+    }
+
+    // ─── Dragging the tabs or the icon bar to another edge (user request 2026-12-07) ───
+    // A mouse or pen press on either bar, a tab or tile included, becomes a drag once it
+    // moves BAR_DRAG_SLOP_PX (less is the click it was); a finger must rest BAR_HOLD_MS first
+    // (moving sooner scrolls the strip, as before). The drop lands on the window's nearest
+    // edge within BAR_DROP_EDGE of it (barDropPlace; the middle is nowhere), and saves that
+    // place as this interface's own, as Settings' Save does (moveBarTo). The rules are
+    // src/interface_settings.rs's (bar_drop_place, bar_places), pinned by a test; the
+    // native GUI's drag is ui/bars.rs.
+    const BAR_DROP_EDGE = 0.3;
+    const BAR_DRAG_SLOP_PX = 8;
+    const BAR_HOLD_MS = 500;
+    const BAR_LABELS = { tabs: 'Tabs', icon_bar: 'Icon Bar' };
+    const BAR_PLACE_LABELS = { top: 'Top', bottom: 'Bottom', left: 'Left', right: 'Right' };
+    function barDropPlace(x, y, w, h) {
+        if (!(w > 0 && h > 0)) return null;
+        const fx = Math.min(1, Math.max(0, x / w));
+        const fy = Math.min(1, Math.max(0, y / h));
+        const edges = [['top', fy], ['bottom', 1 - fy], ['left', fx], ['right', 1 - fx]];
+        let best = null;
+        for (const e of edges) if (!best || e[1] < best[1]) best = e;
+        return best[1] <= BAR_DROP_EDGE ? best[0] : null;
+    }
+    // The places a drag may put `bar` on: every side once the server keeps each
+    // interface's own, else what the shared setting can say (the Settings dropdowns' rule).
+    function barPlacesOffered(bar) {
+        if (bar === 'tabs') return tabsProfiles ? ['top', 'bottom', 'left', 'right'] : ['top', 'bottom'];
+        return iconBarProfiles ? ['top', 'bottom', 'left', 'right'] : ['top'];
+    }
+    function barPlaceNow(bar) {
+        return bar === 'tabs' ? tabsMode : iconBarPlace;
+    }
+    // Where a drop at (x, y) would put `bar`: a place offered that isn't its own, else null.
+    function barDropTarget(bar, x, y) {
+        const place = barDropPlace(x, y, window.innerWidth, window.innerHeight);
+        return place && place !== barPlaceNow(bar) && barPlacesOffered(bar).includes(place) ? place : null;
+    }
+    // `bar` dropped on `place`: moved there and saved as this interface's own place, or on a
+    // server before the split as the shared setting.
+    function moveBarTo(bar, place) {
+        if (!place || place === barPlaceNow(bar) || !barPlacesOffered(bar).includes(place)) return false;
+        if (bar === 'tabs') {
+            if (tabsProfiles) tabsProfiles[fontProfileKey] = place; else tabsShared = place;
+            applyTabsMode(myTabsMode());
+        } else {
+            if (iconBarProfiles) iconBarProfiles[fontProfileKey] = place; else iconBarShared = 'all';
+            applyIconBarPlace(myIconBarPlace());
+            // The tabs' slot depends on where the icon bar is (it is always outside them).
+            applyTabsMode(myTabsMode());
+        }
+        sendGlobalSettings();
+        return true;
+    }
+    // The band along the edge a drop would put the bar on, saying which ("Tabs: Left").
+    function showBarDropZone(bar, place) {
+        const zone = document.getElementById('bar-drop-zone');
+        if (!zone) return;
+        if (!place) {
+            zone.style.display = 'none';
+            return;
+        }
+        const el = bar === 'tabs' ? elements.tabsRibbon : elements.iconBar;
+        const side = place === 'left' || place === 'right';
+        const nowSide = el.classList.contains(bar === 'tabs' ? 'tabs-vertical' : 'icon-bar-vertical');
+        // The bar's own thickness where it lands: as it is now if it keeps its direction.
+        const thick = side === nowSide ? (side ? el.offsetWidth : el.offsetHeight) : (side ? (bar === 'tabs' ? 150 : 68) : (bar === 'tabs' ? 26 : 62));
+        zone.className = 'zone-' + place;
+        zone.style.setProperty('--bar-drop-thick', Math.max(34, thick || 0) + 'px');
+        zone.firstElementChild.textContent = BAR_LABELS[bar] + ': ' + BAR_PLACE_LABELS[place];
+        zone.style.display = 'flex';
+    }
+    function attachBarMove(el, bar) {
+        if (!el) return;
+        let press = null;           // { id, x, y, touch, timer, dragging, target }
+        let swallowClickUntil = 0;  // a drag's own click, if one follows it
+        // The press is followed on the document, not the bar: a mouse is captured only once
+        // it drags (a captured click would land on the bar, not the tab or tile under it),
+        // and a pointer can leave the bar in one move, before it is.
+        const onMove = (e) => {
+            const p = press;
+            if (!p || e.pointerId !== p.id) return;
+            if (!p.dragging) {
+                if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < BAR_DRAG_SLOP_PX) return;
+                // A finger that moves before its hold is a scroll; a mouse that moves drags.
+                if (p.touch) { stop(); return; }
+                startDrag(p);
+            }
+            e.preventDefault();
+            const target = barDropTarget(bar, e.clientX, e.clientY);
+            if (target !== p.target) {
+                p.target = target;
+                showBarDropZone(bar, target);
+            }
+        };
+        const onUp = (e) => {
+            if (!press || e.pointerId !== press.id) return;
+            const p = stop();
+            if (p && p.dragging && p.target) moveBarTo(bar, p.target);
+        };
+        const onCancel = (e) => {
+            if (press && e.pointerId === press.id) stop();
+        };
+        // Esc while dragging: the bar stays where it is.
+        const onKey = (e) => {
+            if (e.key !== 'Escape' || !press || !press.dragging) return;
+            e.preventDefault();
+            e.stopPropagation();
+            stop();
+        };
+        const startDrag = (p) => {
+            p.dragging = true;
+            if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+            try { el.setPointerCapture(p.id); } catch (err) { /* already released */ }
+            document.body.classList.add('bar-moving');
+            document.addEventListener('keydown', onKey, true);
+            if (p.touch && navigator.vibrate) { try { navigator.vibrate(15); } catch (err) { /* not allowed */ } }
+        };
+        const stop = () => {
+            const p = press;
+            press = null;
+            if (!p) return null;
+            if (p.timer) clearTimeout(p.timer);
+            document.removeEventListener('pointermove', onMove, true);
+            document.removeEventListener('pointerup', onUp, true);
+            document.removeEventListener('pointercancel', onCancel, true);
+            if (p.dragging) {
+                swallowClickUntil = Date.now() + 500;
+                document.body.classList.remove('bar-moving');
+                document.removeEventListener('keydown', onKey, true);
+                showBarDropZone(bar, null);
+            }
+            return p;
+        };
+        el.addEventListener('pointerdown', (e) => {
+            swallowClickUntil = 0;
+            if (WEB_FRONT || press || (e.button !== undefined && e.button !== 0)) return;
+            const touch = e.pointerType === 'touch';
+            const p = { id: e.pointerId, x: e.clientX, y: e.clientY, touch: touch, timer: null, dragging: false, target: null };
+            press = p;
+            document.addEventListener('pointermove', onMove, true);
+            document.addEventListener('pointerup', onUp, true);
+            document.addEventListener('pointercancel', onCancel, true);
+            if (touch) {
+                p.timer = setTimeout(() => {
+                    p.timer = null;
+                    if (press === p) startDrag(p);
+                }, BAR_HOLD_MS);
+            }
+        });
+        // While a finger drags, the strip must not scroll under it, nor a long press open a
+        // menu.
+        el.addEventListener('touchmove', (e) => {
+            if (press && press.dragging && e.cancelable) e.preventDefault();
+        }, { passive: false });
+        el.addEventListener('contextmenu', (e) => {
+            if (press && press.touch) e.preventDefault();
+        });
+        // The click a drag ends with is no click: on the bar (a tab or tile under it) or,
+        // with the pointer captured, wherever the browser sends it.
+        const swallow = (e) => {
+            if (Date.now() >= swallowClickUntil) return;
+            swallowClickUntil = 0;
+            e.stopPropagation();
+            e.preventDefault();
+        };
+        el.addEventListener('click', swallow, true);
+    }
+
+    // A bar dragged to another edge while Settings is open (another window's drag; the
+    // WebView GUI's Settings is a window of its own): its Tabs and Icon Bar follow while
+    // they still show what the dialog opened with, so its Save doesn't put the old place
+    // back. A choice changed (or marked " [All]") in the dialog wins.
+    function followOpenSetupPlaces() {
+        if (!elements.settingsModal || !elements.settingsModal.classList.contains('visible')) return;
+        if (setupTabsMode === setupTabsOpened && tabsMode !== setupTabsOpened && !applyAllMarks.has('tabs')) {
+            setupTabsMode = setupTabsOpened = tabsMode;
+            if (elements.setupTabsSelect) {
+                elements.setupTabsSelect.value = setupTabsMode;
+                updateCustomDropdown(elements.setupTabsSelect);
+            }
+        }
+        if (setupIconBarPlace === setupIconBarOpened && iconBarPlace !== setupIconBarOpened && !applyAllMarks.has('icon_bar')) {
+            setupIconBarPlace = setupIconBarOpened = iconBarPlace;
+            if (elements.setupIconBarSelect) {
+                elements.setupIconBarSelect.value = setupIconBarPlace;
+                updateCustomDropdown(elements.setupIconBarSelect);
+            }
+        }
     }
 
     // Actions the user has flagged to show as a one-click shortcut tile in
@@ -22955,6 +23361,7 @@
                 !elements.worldEditorModal?.classList.contains('visible') &&
                 !importDialogOpen &&
                 !revealSpeedDialogOpen &&
+                !clockFormatDialogOpen &&
                 !importInsecureDialogOpen &&
                 !e.target.closest('#status-bar') &&
                 !e.target.closest('#stats-panel') &&
@@ -22985,6 +23392,7 @@
                     activeCustomDropdown !== null ||
                     importDialogOpen ||
                     revealSpeedDialogOpen ||
+                    clockFormatDialogOpen ||
                     importInsecureDialogOpen ||
                     menuOpen ||
                     worldMenuOpen;
@@ -23476,6 +23884,14 @@
                 if (e.key === 'Escape') {
                     e.preventDefault();
                     cancelRevealSpeedDialog();
+                }
+                return;
+            }
+            // The Custom Clock Format prompt: the same.
+            if (clockFormatDialogOpen) {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelClockFormatDialog();
                 }
                 return;
             }
@@ -23988,6 +24404,9 @@
             attachBarDrag(inputResizeHandle, Object.assign({ claimPress: true }, inputResizeDrag));
         }
         attachBarDrag(elements.statusBar, Object.assign({ canStart: separatorDragCanStart }, inputResizeDrag));
+        // The tabs and the icon bar drag to another edge of the window (attachBarMove).
+        attachBarMove(elements.tabsRibbon, 'tabs');
+        attachBarMove(elements.iconBar, 'icon_bar');
         if (elements.emojiSearch) elements.emojiSearch.oninput = updateEmojiFilter;
 
         // Actions Editor popup
@@ -24216,6 +24635,30 @@
         if (elements.setupSeparatorStyleSelect) {
             elements.setupSeparatorStyleSelect.onchange = function() {
                 setupSeparatorStyle = this.value;
+            };
+        }
+        if (elements.setupShowClockSelect) {
+            // Custom asks for its format when picked; stepped onto by key, when Enter is
+            // pressed or Save is (Text Reveal's rule). The prompt's Cancel puts the choice
+            // before back.
+            elements.setupShowClockSelect.onkeydown = function(e) {
+                clockStepKey = REVEAL_STEP_KEYS.has(e.key) || (e.key.length === 1 && e.key !== ' ');
+                if (e.key === 'Enter') {
+                    const select = this;
+                    setTimeout(function() {
+                        if (select.value === 'custom' && !clockFormatDialogOpen) showClockFormatDialog(select, setupShowClock);
+                    }, 0);
+                }
+            };
+            elements.setupShowClockSelect.onkeyup = function() {
+                setTimeout(function() { clockStepKey = false; }, 0);
+            };
+            elements.setupShowClockSelect.onchange = function() {
+                const stepped = clockStepKey;
+                clockStepKey = false;
+                if (this.value !== 'custom') setupShowClock = this.value;
+                else if (!stepped) showClockFormatDialog(this, setupShowClock);
+                else if (this._clockFormatted) setupShowClock = this._clockFormatted;
             };
         }
         if (elements.setupTextRevealSelect) {
@@ -25344,6 +25787,85 @@
             else if (e.key === 'Escape') { e.preventDefault(); cancelRevealSpeedDialog(); }
             e.stopPropagation();
         };
+    }
+
+    // Custom Clock Format (the console's clock_format popup, the native GUI's ClockFormat
+    // dialog): the format Show Clock's Custom entry asks for, as the `date` command takes
+    // it. OK or Enter takes it only when clockFormatProblem finds nothing wrong - else it
+    // says what is and stays - and makes the choice custom:<format>, shown on the entry as
+    // "Custom (<format>)"; Cancel or Escape puts `previous` back on the select. `afterOk`
+    // runs after OK (Save, when a Save asked).
+    function showClockFormatDialog(select, previous, afterOk) {
+        let dlg = document.getElementById('clock-format-dialog');
+        if (!dlg) {
+            dlg = document.createElement('div');
+            dlg.id = 'clock-format-dialog';
+            dlg.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:3000;display:flex;align-items:center;justify-content:center;';
+            document.body.appendChild(dlg);
+        }
+        dlg.innerHTML = sanitizeHtml(`
+            <div class="modal-content js-dialog" style="max-width:420px;width:90%;">
+                <div class="js-dialog-title">Custom Clock Format</div>
+                <label style="display:block;margin-bottom:6px;">Format, as date +FORMAT takes it<br>
+                    <input id="clock-format-input" type="text" style="width:100%;box-sizing:border-box;padding:6px;margin-top:4px;font-family:var(--mono);" autocomplete="off" autocapitalize="off" spellcheck="false">
+                </label>
+                <div style="opacity:0.75;font-size:0.9em;margin-bottom:6px;">Such as %H:%M:%S, %I:%M %p, %-I:%M or %a %b %e %R.</div>
+                <div id="clock-format-error" style="min-height:1.3em;margin-bottom:12px;color:var(--theme-error, #e06c75);"></div>
+                <div style="display:flex;gap:10px;justify-content:flex-end;">
+                    <button id="clock-format-cancel" class="btn">Cancel</button>
+                    <button id="clock-format-ok" class="btn btn-primary">OK</button>
+                </div>
+            </div>
+        `);
+        dlg.style.display = 'flex';
+        clockFormatDialogOpen = true;
+        const input = document.getElementById('clock-format-input');
+        // Prefilled with the format the choice before carried, else the example.
+        input.value = showClockFormatOf(previous) || (select._clockFormatted ? showClockFormatOf(select._clockFormatted) : null) || CLOCK_EXAMPLE;
+        input.focus();
+        input.select();
+        function accept() {
+            const parsed = parseClockFormat(input.value);
+            if (parsed.problem !== undefined) {
+                document.getElementById('clock-format-error').textContent = parsed.problem;
+                input.focus();
+                return;
+            }
+            setupShowClock = 'custom:' + parsed.format;
+            showShowClockChoice(select, setupShowClock);
+            hideClockFormatDialog();
+            backToSelect();
+            if (afterOk) afterOk();
+        }
+        // Keys go on where they were: on the select (shown on a desktop; a phone's is hidden).
+        function backToSelect() {
+            if (select.offsetParent !== null) select.focus();
+        }
+        clockFormatCancel = function() {
+            setupShowClock = previous;
+            showShowClockChoice(select, previous);
+            hideClockFormatDialog();
+            backToSelect();
+        };
+        document.getElementById('clock-format-cancel').onclick = clockFormatCancel;
+        document.getElementById('clock-format-ok').onclick = accept;
+        input.onkeydown = function(e) {
+            if (e.key === 'Enter') { e.preventDefault(); accept(); }
+            else if (e.key === 'Escape') { e.preventDefault(); cancelClockFormatDialog(); }
+            e.stopPropagation();
+        };
+    }
+
+    function cancelClockFormatDialog() {
+        if (clockFormatCancel) clockFormatCancel();
+        else hideClockFormatDialog();
+    }
+
+    function hideClockFormatDialog() {
+        clockFormatDialogOpen = false;
+        clockFormatCancel = null;
+        const dlg = document.getElementById('clock-format-dialog');
+        if (dlg) dlg.style.display = 'none';
     }
 
     // New Indicator's Custom entry: its value and label are the scheme it holds (or the

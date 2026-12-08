@@ -1185,6 +1185,16 @@
                                                 </select>
                                             </div>
                                         </div>
+                                        <div class="setting-row" title="The clock at the right end of the status bar, in every interface. Off: none. On: Clay's 12-hour clock (or TF's %clock_format, once a script sets one). Custom: your own format, as the date command takes it - such as %H:%M:%S, %I:%M %p or %a %b %e %R; picking it asks for the format, and one that isn't a date format is refused. One setting for every interface.">
+                                            <span class="setting-label">Show Clock</span>
+                                            <div class="setting-value">
+                                                <select id="setup-show-clock-select" class="form-select">
+                                                    <option value="off">Off</option>
+                                                    <option value="on">On</option>
+                                                    <option value="custom">Custom</option>
+                                                </select>
+                                            </div>
+                                        </div>
                                         <!-- This machine's own (src/clientconf.rs): shown only where the page's host
                                              starts Clay on this machine (the WebView GUI's CLIENT_CONF). -->
                                         <div class="setting-row" id="setup-preferred-interface-row" style="display:none" title="What Clay starts in on this machine when the command line names no interface (a bare clay): TUI, GUI or Web GUI - only those this machine can run are offered. Started where it can't run, Clay takes one that can. Kept on this machine, never on the server.">
@@ -1712,6 +1722,9 @@
     <!-- The size popup (app.js noteWindowResize): the output's size in characters, shown
          in the middle of the window while it is resized. Decoration: never announced. -->
     <div id="size-popup" aria-hidden="true"></div>
+    <!-- Where a dragged bar would land (app.js attachBarMove, showBarDropZone): a band along
+         that edge of the window, saying which ("Tabs: Left"). Decoration only. -->
+    <div id="bar-drop-zone" aria-hidden="true"><span></span></div>
     <!-- What a command link sends (app.js fillLinkBox): beside the link under the mouse, or
          link mode's chosen link. Text only; a press goes to what is under it. -->
     <div id="link-box" aria-hidden="true"></div>

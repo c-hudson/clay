@@ -1003,7 +1003,7 @@ impl ClayView {
         self.size_popup.tick();
         self.keep_tick(window, cx);
         self.save_cache();
-        let clock = chrome::clock_text(self.session.core.settings.as_ref().map_or("", |s| s.clock_format.as_str()));
+        let clock = chrome::clock_text(self.session.core.settings.as_ref());
         if clock != self.chrome.clock {
             self.chrome.clock = clock;
             cx.notify();
@@ -1140,7 +1140,7 @@ impl ClayView {
         if tokens != self.chrome.tokens {
             self.chrome.tokens = tokens;
         }
-        self.chrome.clock = chrome::clock_text(&s.clock_format);
+        self.chrome.clock = chrome::clock_text(Some(s));
         // The server's link key (it comes with each InitialState, which brings this here):
         // a new one makes other marks links, so every line is styled again.
         if self.style.link_key != self.session.core.server_link_key {
@@ -1736,6 +1736,11 @@ impl Render for ClayView {
             .flex_col()
             .bg(hsla(self.palette.bg))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                // Esc while dragging a bar leaves it where it was.
+                if ev.keystroke.key == "escape" && this.bar_move_cancel(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 // A text field (login, Find, Search) has the keys while it's focused.
                 if !this.focus.is_focused(window) {
                     return;
@@ -1745,9 +1750,10 @@ impl Render for ClayView {
                 }
             }))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _window, cx| this.wheel_scroll(ev, cx)))
-            // Dragging the font slider, the input's top edge or the scroll bar's thumb, and
-            // the end of a press.
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+            // Dragging the font slider, the input's top edge, the scroll bar's thumb or a
+            // bar (the tabs, the icon bar) to another edge, and the end of a press.
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                this.bar_move_drag(ev, window, cx);
                 this.bar_drag(ev, cx);
                 this.split_bar_drag(ev, cx);
                 if this.chrome.slider_drag {
@@ -1772,6 +1778,7 @@ impl Render for ClayView {
                     this.chrome.closed_by_press = None;
                     this.input_resize_end(cx);
                     this.bar_release(cx);
+                    this.bar_move_release(cx);
                     this.split_bar_up();
                 }),
             )
@@ -1814,6 +1821,7 @@ impl Render for ClayView {
             .children(debug_dialog)
             .children(self.surf.stack.render())
             .children(self.size_popup_layer())
+            .children(self.bar_drop_layer())
     }
 }
 

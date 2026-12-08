@@ -691,6 +691,14 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     std::thread::sleep(Duration::from_millis(nums.first().copied().unwrap_or(0.0) as u64));
                     Vec::new()
                 }
+                // Where the tabs and the icon bar are, and a drag of one in progress (its
+                // target edge), without drawing.
+                "bars" => {
+                    cx.run_until_parked();
+                    let report = cx.update(|app| view.read(app).bars_report());
+                    println!("snapshot-bars: {arg} {report}");
+                    Vec::new()
+                }
                 // The main view's zoom (Ctrl+plus/minus/0, ui/zoom.rs): its level, the text
                 // size it draws at and the target window's content size, without drawing.
                 "zoom" => {

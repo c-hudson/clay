@@ -72,6 +72,11 @@ pub const SETUP_FIELD_PREFERRED_INTERFACE: FieldId = FieldId(35);
 /// a dark blue line unreadable in the GUI and the console alike). See
 /// [`add_color_offset_field`].
 pub const SETUP_FIELD_COLOR_OFFSET: FieldId = FieldId(37);
+/// Show Clock (`Settings::show_clock`, `interface_settings::ShowClock`, user request
+/// 2026-12-08): Off, On or Custom, whose format Enter on it (or a Save while it has none)
+/// asks for (the clock_format popup). One setting for the instance. See
+/// [`add_show_clock_field`].
+pub const SETUP_FIELD_SHOW_CLOCK: FieldId = FieldId(38);
 
 // Button IDs
 pub const SETUP_BTN_SAVE: ButtonId = ButtonId(1);
@@ -357,6 +362,60 @@ pub fn set_new_indicator_value(state: &mut crate::popup::PopupState, value: &str
             if let Some(entry) = options.iter_mut().find(|o| crate::NewIndicator::is_custom_name(&o.value)) {
                 entry.value = name.clone();
                 entry.label = indicator.label();
+            }
+        }
+        if let Some(at) = options.iter().position(|o| o.value == name) {
+            *selected_index = at;
+        }
+    }
+}
+
+/// Show Clock options (`ShowClock::options`): Off, On, and the Custom entry carrying
+/// `current`'s format ("Custom (%H:%M:%S)") or bare. The native GUI's pick is built from the
+/// same list.
+pub fn show_clock_options(current: &str) -> Vec<SelectOption> {
+    crate::interface_settings::ShowClock::options(current).into_iter().map(|(v, l)| SelectOption::new(v, l)).collect()
+}
+
+/// The Show Clock row, after Separator Style (both are the bar's), showing `current` (a
+/// `ShowClock` name). Added to the popup `create_setup_popup` built, by both consoles -
+/// not by an SSH console whose server sent no Show Clock (`App::show_clock_known`).
+pub fn add_show_clock_field(def: &mut PopupDefinition, current: &str) {
+    let options = show_clock_options(current);
+    let name = crate::interface_settings::ShowClock::from_name(current).name();
+    let idx = options.iter().position(|o| o.value == name).unwrap_or(0);
+    let at = def.fields.iter().position(|f| f.id == SETUP_FIELD_SEPARATOR_STYLE).map_or(def.fields.len(), |i| i + 1);
+    def.fields.insert(at, Field::new(SETUP_FIELD_SHOW_CLOCK, "Show Clock", FieldKind::select(options, idx)));
+}
+
+/// The Setup select rests on Show Clock's Custom entry (bare or with a format): Enter on
+/// it asks for the format.
+pub fn show_clock_custom_picked(state: &crate::popup::PopupState) -> bool {
+    state.get_selected(SETUP_FIELD_SHOW_CLOCK).is_some_and(crate::interface_settings::ShowClock::is_custom_entry)
+}
+
+/// The Setup select rests on the bare Custom entry, which can't be saved: Save asks for the
+/// format first. Stepping past it never asks (Text Reveal's rule).
+pub fn show_clock_needs_format(state: &crate::popup::PopupState) -> bool {
+    state.get_selected(SETUP_FIELD_SHOW_CLOCK) == Some(crate::interface_settings::ShowClock::CUSTOM)
+}
+
+/// Put `value` (a ShowClock name, or the bare Custom entry) on the Setup select: a format
+/// takes the Custom entry over, relabelled; any other value selects its own entry. The
+/// clock_format popup's OK (`custom:<format>`) and Cancel (the value before) both come here.
+pub fn set_show_clock_value(state: &mut crate::popup::PopupState, value: &str) {
+    use crate::interface_settings::ShowClock;
+    let clock = ShowClock::parse(value);
+    let name = match &clock {
+        Some(c) => c.name(),
+        None if ShowClock::is_custom_entry(value) => ShowClock::CUSTOM.to_string(),
+        None => ShowClock::Off.name(),
+    };
+    if let Some(FieldKind::Select { options, selected_index }) = state.field_mut(SETUP_FIELD_SHOW_CLOCK).map(|f| &mut f.kind) {
+        if let Some(c @ ShowClock::Custom(_)) = &clock {
+            if let Some(entry) = options.iter_mut().find(|o| ShowClock::is_custom_entry(&o.value)) {
+                entry.value = name.clone();
+                entry.label = c.label();
             }
         }
         if let Some(at) = options.iter().position(|o| o.value == name) {
@@ -719,6 +778,15 @@ fn setup_help_text() -> Vec<String> {
         "  TinyFugue: gaps filled with underscores on the",
         "  terminal background. One setting for every",
         "  interface; only a console's bar changes.",
+        "",
+        "Show Clock: The clock at the right end of the bar,",
+        "  in every interface. Off (the default): none. On:",
+        "  Clay's 12-hour clock (or TF's %clock_format, once",
+        "  a script sets one). Custom: your own format, as the",
+        "  date command takes it (date +%H:%M:%S); press Enter",
+        "  on it to type one, such as %H:%M:%S, %I:%M %p or",
+        "  %a %b %e %R. A format that isn't one is refused.",
+        "  One setting for every interface.",
         "",
         "Preferred Interface: What Clay starts in on this",
         "  machine when the command line names none (a bare",

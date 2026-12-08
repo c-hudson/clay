@@ -3274,13 +3274,15 @@ fn get_hostname() -> String {
     crate::util::system_host_name()
 }
 
-/// Format a local time for the `ftime()` function, supporting real TF's
-/// documented specifiers that are cheap to add given `crate::util::LocalTime`
-/// (see `/help ftime` for the full table) plus its two nonstandard
-/// subsecond extensions, `%@` (raw epoch, to the microsecond) and `%.`
-/// (microseconds since the last whole second) - both needed by tf-lib's
-/// at.tf (`ftime("%F %T.%.", t)`). Unknown specifiers pass through
-/// literally, matching `util::format_local_time`'s own convention.
+/// Format a local time for the `ftime()` function, TF's %clock_format and Clay's own
+/// clock (Show Clock's Custom, `interface_settings::ShowClock`): the conversions of
+/// glibc's strftime, which real TF's `ftime()` and the `date` command use, with its flags
+/// (`-` no padding, `_` spaces, `0` zeros, `^` upper case, `#` the other case), plus real
+/// TF's two nonstandard subsecond extensions, `%@` (raw epoch, to the microsecond) and
+/// `%.` (microseconds since the last whole second) - both needed by tf-lib's at.tf
+/// (`ftime("%F %T.%.", t)`). Always the C locale's names and layouts. Unknown specifiers
+/// pass through literally, matching `util::format_local_time`'s own convention. app.js
+/// `tfFormatTime` draws the same (`interface_settings::CLOCK_CONVERSIONS`).
 pub(crate) fn format_tf_time(lt: &crate::util::LocalTime, epoch_secs: i64, frac_secs: f64, fmt: &str) -> String {
     const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MONTHS: [&str; 12] = [
@@ -3290,6 +3292,21 @@ pub(crate) fn format_tf_time(lt: &crate::util::LocalTime, epoch_secs: i64, frac_
     let usec = (frac_secs * 1_000_000.0).round() as i64;
     let weekday = (lt.weekday.rem_euclid(7)) as usize;
     let month_idx = ((lt.month - 1).rem_euclid(12)) as usize;
+    let yday = day_of_year(lt);
+    let h12 = match lt.hour % 12 { 0 => 12, h => h };
+    let pm = lt.hour >= 12;
+    // Monday is 1 and Sunday 7 (%u, and the ISO week).
+    let iso_wday = if weekday == 0 { 7 } else { weekday as i32 };
+    let (iso_year, iso_week) = iso_week(lt.year, yday, iso_wday);
+    // The zone's offset from UTC, from the local fields against the instant.
+    let offset = days_from_civil(lt.year, lt.month, lt.day) * 86_400
+        + (lt.hour * 3600 + lt.minute * 60 + lt.second) as i64
+        - epoch_secs;
+    let numeric_zone = || {
+        let sign = if offset < 0 { '-' } else { '+' };
+        let abs = offset.unsigned_abs();
+        format!("{sign}{:02}{:02}", abs / 3600, (abs % 3600) / 60)
+    };
 
     let mut result = String::with_capacity(fmt.len() + 8);
     let mut chars = fmt.chars().peekable();
@@ -3298,36 +3315,125 @@ pub(crate) fn format_tf_time(lt: &crate::util::LocalTime, epoch_secs: i64, frac_
             result.push(c);
             continue;
         }
-        match chars.next() {
-            Some('Y') => result.push_str(&format!("{:04}", lt.year)),
-            Some('y') => result.push_str(&format!("{:02}", lt.year.rem_euclid(100))),
-            Some('m') => result.push_str(&format!("{:02}", lt.month)),
-            Some('d') => result.push_str(&format!("{:02}", lt.day)),
-            Some('H') => result.push_str(&format!("{:02}", lt.hour)),
-            Some('I') => {
-                let h12 = match lt.hour % 12 { 0 => 12, h => h };
-                result.push_str(&format!("{:02}", h12));
+        let mut flags = String::new();
+        while let Some(&flag) = chars.peek().filter(|f| matches!(f, '-' | '_' | '0' | '^' | '#')) {
+            flags.push(flag);
+            chars.next();
+        }
+        // The last padding flag wins, as in glibc.
+        let pad = flags.chars().rev().find(|f| matches!(f, '-' | '_' | '0'));
+        // A number at `width`, filled with `fill` unless a flag says otherwise.
+        let num = |v: i64, width: usize, fill: char| -> String {
+            let fill = match pad {
+                Some('-') => None,
+                Some('_') => Some(' '),
+                Some('0') => Some('0'),
+                _ => Some(fill),
+            };
+            let digits = v.to_string();
+            match fill {
+                Some(f) if digits.len() < width => format!("{}{digits}", f.to_string().repeat(width - digits.len())),
+                _ => digits,
             }
-            Some('M') => result.push_str(&format!("{:02}", lt.minute)),
-            Some('S') => result.push_str(&format!("{:02}", lt.second)),
-            Some('p') => result.push_str(if lt.hour < 12 { "AM" } else { "PM" }),
-            Some('a') => result.push_str(&WEEKDAYS[weekday][..3]),
-            Some('A') => result.push_str(WEEKDAYS[weekday]),
-            Some('b') => result.push_str(&MONTHS[month_idx][..3]),
-            Some('B') => result.push_str(MONTHS[month_idx]),
-            Some('F') => result.push_str(&format!("{:04}-{:02}-{:02}", lt.year, lt.month, lt.day)),
-            Some('T') => result.push_str(&format!("{:02}:{:02}:{:02}", lt.hour, lt.minute, lt.second)),
-            Some('j') => result.push_str(&format!("{:03}", day_of_year(lt))),
-            Some('w') => result.push_str(&weekday.to_string()),
-            Some('s') => result.push_str(&epoch_secs.to_string()),
-            Some('@') => result.push_str(&format!("{}.{:06}", epoch_secs, usec)),
-            Some('.') => result.push_str(&format!("{:06}", usec)),
-            Some('%') => result.push('%'),
-            Some(x) => { result.push('%'); result.push(x); }
-            None => result.push('%'),
+        };
+        let Some(spec) = chars.next() else {
+            result.push('%');
+            result.push_str(&flags);
+            break;
+        };
+        let text = match spec {
+            'Y' => num(lt.year as i64, 4, '0'),
+            'y' => num(lt.year.rem_euclid(100) as i64, 2, '0'),
+            'C' => num(lt.year.div_euclid(100) as i64, 2, '0'),
+            'G' => num(iso_year as i64, 4, '0'),
+            'g' => num(iso_year.rem_euclid(100) as i64, 2, '0'),
+            'm' => num(lt.month as i64, 2, '0'),
+            'd' => num(lt.day as i64, 2, '0'),
+            'e' => num(lt.day as i64, 2, ' '),
+            'H' => num(lt.hour as i64, 2, '0'),
+            'k' => num(lt.hour as i64, 2, ' '),
+            'I' => num(h12 as i64, 2, '0'),
+            'l' => num(h12 as i64, 2, ' '),
+            'M' => num(lt.minute as i64, 2, '0'),
+            'S' => num(lt.second as i64, 2, '0'),
+            'j' => num(yday as i64, 3, '0'),
+            'u' => num(iso_wday as i64, 1, '0'),
+            'w' => num(weekday as i64, 1, '0'),
+            'U' => num(((yday - 1 + 7 - weekday as i32) / 7) as i64, 2, '0'),
+            'W' => num(((yday - 1 + 7 - (iso_wday - 1)) / 7) as i64, 2, '0'),
+            'V' => num(iso_week as i64, 2, '0'),
+            'q' => num((month_idx / 3 + 1) as i64, 1, '0'),
+            's' => num(epoch_secs, 1, '0'),
+            'p' => (if pm { "PM" } else { "AM" }).to_string(),
+            'P' => (if pm { "pm" } else { "am" }).to_string(),
+            'a' => WEEKDAYS[weekday][..3].to_string(),
+            'A' => WEEKDAYS[weekday].to_string(),
+            'b' | 'h' => MONTHS[month_idx][..3].to_string(),
+            'B' => MONTHS[month_idx].to_string(),
+            'D' | 'x' => format!("{:02}/{:02}/{:02}", lt.month, lt.day, lt.year.rem_euclid(100)),
+            'F' => format!("{:04}-{:02}-{:02}", lt.year, lt.month, lt.day),
+            'T' | 'X' => format!("{:02}:{:02}:{:02}", lt.hour, lt.minute, lt.second),
+            'R' => format!("{:02}:{:02}", lt.hour, lt.minute),
+            'r' => format!("{:02}:{:02}:{:02} {}", h12, lt.minute, lt.second, if pm { "PM" } else { "AM" }),
+            'c' => format!(
+                "{} {} {:>2} {:02}:{:02}:{:02} {}",
+                &WEEKDAYS[weekday][..3], &MONTHS[month_idx][..3], lt.day, lt.hour, lt.minute, lt.second, lt.year
+            ),
+            'z' => numeric_zone(),
+            'Z' => crate::util::local_zone_name(epoch_secs).unwrap_or_else(numeric_zone),
+            'n' => "\n".to_string(),
+            't' => "\t".to_string(),
+            '@' => format!("{}.{:06}", epoch_secs, usec),
+            '.' => format!("{:06}", usec),
+            '%' => "%".to_string(),
+            other => {
+                result.push('%');
+                result.push_str(&flags);
+                result.push(other);
+                continue;
+            }
+        };
+        // `^` upper-cases anything; `#` upper-cases a name and lower-cases AM/PM and a zone.
+        if flags.contains('^') {
+            result.push_str(&text.to_uppercase());
+        } else if flags.contains('#') && matches!(spec, 'a' | 'A' | 'b' | 'B' | 'h') {
+            result.push_str(&text.to_uppercase());
+        } else if flags.contains('#') && matches!(spec, 'p' | 'Z') {
+            result.push_str(&text.to_lowercase());
+        } else {
+            result.push_str(&text);
         }
     }
     result
+}
+
+/// The ISO 8601 week-numbering year and week of a day (`%G`, `%V`): `yday` 1-based, `wday`
+/// Monday 1 to Sunday 7.
+fn iso_week(year: i32, yday: i32, wday: i32) -> (i32, i32) {
+    // 53 weeks in a year that starts on a Thursday, or a leap year that starts on a Wednesday.
+    let weeks = |y: i32| {
+        let p = |y: i32| (y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400)).rem_euclid(7);
+        if p(y) == 4 || p(y - 1) == 3 { 53 } else { 52 }
+    };
+    let week = (yday - wday + 10) / 7;
+    if week < 1 {
+        (year - 1, weeks(year - 1))
+    } else if week > weeks(year) {
+        (year + 1, 1)
+    } else {
+        (year, week)
+    }
+}
+
+/// Days from 1970-01-01 to a civil date (proleptic Gregorian), for `%z`.
+fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// 1-based day of year, for ftime()'s "%j".
@@ -3662,6 +3768,36 @@ mod tests {
         // and produces a 4-digit year.
         let now_year = evaluate(&mut engine, "ftime(\"%Y\")").unwrap().to_string_value();
         assert_eq!(now_year.len(), 4);
+    }
+
+    /// Every conversion and flag as `date` prints it (vectors from `TZ=UTC date -d @<epoch>`,
+    /// 2026-12-08): four days, two of them in another ISO year than their own.
+    #[test]
+    fn ftime_draws_what_date_draws() {
+        let all = "%a|%A|%b|%B|%h|%C|%d|%D|%e|%F|%g|%G|%H|%I|%j|%k|%l|%m|%M|%p|%P|%q|%r|%R|%S|%T|%u|%U|%V|%w|%W|%x|%X|%y|%Y|%z|%s|%c";
+        let flags = "%-I|%_H|%0e|%^a|%#a|%#p|%-j|%^B|%_m|%-d";
+        let cases = [
+            ((2026, 12, 8, 14, 5, 9, 2), 1_796_738_709,
+             "Tue|Tuesday|Dec|December|Dec|20|08|12/08/26| 8|2026-12-08|26|2026|14|02|342|14| 2|12|05|PM|pm|4|02:05:09 PM|14:05|09|14:05:09|2|49|50|2|49|12/08/26|14:05:09|26|2026|+0000|1796738709|Tue Dec  8 14:05:09 2026",
+             "2|14|08|TUE|TUE|pm|342|DECEMBER|12|8"),
+            ((2027, 1, 1, 0, 30, 0, 5), 1_798_763_400,
+             "Fri|Friday|Jan|January|Jan|20|01|01/01/27| 1|2027-01-01|26|2026|00|12|001| 0|12|01|30|AM|am|1|12:30:00 AM|00:30|00|00:30:00|5|00|53|5|00|01/01/27|00:30:00|27|2027|+0000|1798763400|Fri Jan  1 00:30:00 2027",
+             "12| 0|01|FRI|FRI|am|1|JANUARY| 1|1"),
+            ((2024, 12, 30, 9, 7, 3, 1), 1_735_549_623,
+             "Mon|Monday|Dec|December|Dec|20|30|12/30/24|30|2024-12-30|25|2025|09|09|365| 9| 9|12|07|AM|am|4|09:07:03 AM|09:07|03|09:07:03|1|52|01|1|53|12/30/24|09:07:03|24|2024|+0000|1735549623|Mon Dec 30 09:07:03 2024",
+             "9| 9|30|MON|MON|am|365|DECEMBER|12|30"),
+            ((2021, 1, 3, 23, 59, 59, 0), 1_609_718_399,
+             "Sun|Sunday|Jan|January|Jan|20|03|01/03/21| 3|2021-01-03|20|2020|23|11|003|23|11|01|59|PM|pm|1|11:59:59 PM|23:59|59|23:59:59|7|01|53|0|00|01/03/21|23:59:59|21|2021|+0000|1609718399|Sun Jan  3 23:59:59 2021",
+             "11|23|03|SUN|SUN|pm|3|JANUARY| 1|3"),
+        ];
+        for ((year, month, day, hour, minute, second, weekday), epoch, want_all, want_flags) in cases {
+            let lt = crate::util::LocalTime { year, month, day, hour, minute, second, weekday };
+            assert_eq!(format_tf_time(&lt, epoch, 0.0, all), want_all, "{year}-{month}-{day}");
+            assert_eq!(format_tf_time(&lt, epoch, 0.0, flags), want_flags, "{year}-{month}-{day} flags");
+        }
+        // An hour east of UTC; unknown conversions, with or without flags, stay as written.
+        let lt = crate::util::LocalTime { year: 2026, month: 12, day: 8, hour: 15, minute: 5, second: 9, weekday: 2 };
+        assert_eq!(format_tf_time(&lt, 1_796_738_709, 0.0, "%z %Q %-Q %"), "+0100 %Q %-Q %");
     }
 
     #[test]

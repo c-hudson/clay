@@ -7199,6 +7199,159 @@
         }
     }
 
+    /// /setup's Show Clock (user request 2026-12-08): Off, On, and Custom, which asks for a
+    /// `date` format on Enter (or a Save while it has none) and takes it only once it checks
+    /// out - a bad one says why and stays - putting `custom:<format>` on the select.
+    #[test]
+    fn test_setup_show_clock_asks_for_a_checked_format() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use popup::definitions::clock_format::{CLOCK_FORMAT_FIELD, CLOCK_FORMAT_POPUP_ID};
+        use popup::definitions::setup::SETUP_FIELD_SHOW_CLOCK;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let selected = |app: &App| app.popup_manager.current().unwrap().get_selected(SETUP_FIELD_SHOW_CLOCK).map(str::to_string);
+        let popup = |app: &App| app.popup_manager.current().unwrap().definition.id.clone();
+        // Typed as a user types it: the box emptied with End and Backspace first.
+        let type_text = |app: &mut App, text: &str| {
+            let _ = handle_new_popup_key(app, key(KeyCode::End));
+            for _ in 0..60 {
+                let _ = handle_new_popup_key(app, key(KeyCode::Backspace));
+            }
+            for c in text.chars() {
+                let _ = handle_new_popup_key(app, key(KeyCode::Char(c)));
+            }
+        };
+        let mut app = App::new();
+        assert_eq!(app.settings.show_clock, interface_settings::ShowClock::Off, "Off by default");
+        app.open_setup_popup_new();
+        let labels: Vec<String> = app.popup_manager.current().unwrap().definition.fields.iter().filter(|f| f.visible).map(|f| f.label.clone()).collect();
+        let at = |l: &str| labels.iter().position(|x| x == l).unwrap_or_else(|| panic!("{l}: {labels:?}"));
+        assert_eq!(at("Show Clock"), at("Separator Style") + 1, "beside Separator Style: {labels:?}");
+        app.popup_manager.current_mut().unwrap().select_field(SETUP_FIELD_SHOW_CLOCK);
+        assert_eq!(selected(&app).as_deref(), Some("off"));
+        // Stepping past Custom asks nothing.
+        for (code, value) in [(KeyCode::Right, "on"), (KeyCode::Right, "custom"), (KeyCode::Right, "off"), (KeyCode::Left, "custom")] {
+            let _ = handle_new_popup_key(&mut app, key(code));
+            assert_eq!((popup(&app), selected(&app).as_deref()), (popup::PopupId("setup"), Some(value)), "{code:?}");
+        }
+        // Enter on it asks, prefilled with the example, typing straight into it.
+        let _ = handle_new_popup_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(popup(&app), CLOCK_FORMAT_POPUP_ID);
+        assert_eq!(app.popup_manager.current().unwrap().definition.title, "Custom Clock Format");
+        assert!(app.popup_manager.current().unwrap().editing);
+        assert_eq!(app.popup_manager.current().unwrap().get_text(CLOCK_FORMAT_FIELD), Some("%H:%M:%S"));
+        // A bad format: OK says why and stays.
+        type_text(&mut app, "HH:MM");
+        let _ = handle_new_popup_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(popup(&app), CLOCK_FORMAT_POPUP_ID, "a format with no conversion is refused");
+        assert_eq!(app.popup_manager.current().unwrap().error.as_deref(), Some(interface_settings::CLOCK_NO_CONVERSION));
+        type_text(&mut app, "%H:%Q");
+        let _ = handle_new_popup_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(popup(&app), CLOCK_FORMAT_POPUP_ID);
+        assert_eq!(app.popup_manager.current().unwrap().error.as_deref(), Some("%Q is not a date conversion"));
+        // A good one, typed as date takes it: on the select, relabelled.
+        type_text(&mut app, "+%a %I:%M %p");
+        let _ = handle_new_popup_key(&mut app, key(KeyCode::Enter));
+        assert_eq!((popup(&app), selected(&app).as_deref()), (popup::PopupId("setup"), Some("custom:%a %I:%M %p")));
+        let label = match &app.popup_manager.current().unwrap().field(SETUP_FIELD_SHOW_CLOCK).unwrap().kind {
+            popup::FieldKind::Select { options, selected_index } => options[*selected_index].label.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(label, "Custom (%a %I:%M %p)");
+        // Enter again: prefilled with it; Esc keeps it.
+        let _ = handle_new_popup_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.popup_manager.current().unwrap().get_text(CLOCK_FORMAT_FIELD), Some("%a %I:%M %p"));
+        let _ = handle_new_popup_key(&mut app, key(KeyCode::Esc));
+        assert_eq!(selected(&app).as_deref(), Some("custom:%a %I:%M %p"));
+        // Save carries it, and the console applies it.
+        match handle_new_popup_key(&mut app, key(KeyCode::Char('s'))) {
+            NewPopupAction::SetupSaved(settings) => assert_eq!(settings.show_clock.as_deref(), Some("custom:%a %I:%M %p")),
+            _ => panic!("Save"),
+        }
+        // A bare Custom asks before a Save, whose OK then saves.
+        app.open_setup_popup_new();
+        app.popup_manager.current_mut().unwrap().select_field(SETUP_FIELD_SHOW_CLOCK);
+        let _ = handle_new_popup_key(&mut app, key(KeyCode::Left)); // Off -> Custom (bare)
+        assert_eq!(selected(&app).as_deref(), Some("custom"));
+        assert!(matches!(handle_new_popup_key(&mut app, key(KeyCode::Char('s'))), NewPopupAction::None));
+        assert_eq!(popup(&app), CLOCK_FORMAT_POPUP_ID, "Save asks for the format first");
+        match handle_new_popup_key(&mut app, key(KeyCode::Enter)) {
+            NewPopupAction::SetupSaved(settings) => assert_eq!(settings.show_clock.as_deref(), Some("custom:%H:%M:%S")),
+            _ => panic!("OK on a prompt that Save asked for saves"),
+        }
+        assert!(app.popup_manager.current().is_none());
+        // An SSH console's server from before Show Clock has no row for it.
+        app.show_clock_known = false;
+        app.open_setup_popup_new();
+        assert!(app.popup_manager.current().unwrap().field(SETUP_FIELD_SHOW_CLOCK).is_none());
+    }
+
+    /// Show Clock on the console's bar: none when Off (the default), Clay's 12-hour clock
+    /// (or TF's %clock_format) when On, the user's own format when Custom; none in Screen
+    /// Reader mode whatever it says. The loops' timer is armed only while one shows.
+    #[test]
+    fn test_console_bar_shows_the_clock_show_clock_asks_for() {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+        let mut app = App::new();
+        app.worlds = vec![World::new("A")];
+        app.current_world_index = 0;
+        let bar = |app: &App| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+            terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, 60, 1))).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..60u16).map(|x| buf.get(x, 0).symbol().to_string()).collect()
+        };
+        let fill = app.settings.separator_style.fill_char().to_string();
+        assert!(bar(&app).ends_with(&fill.repeat(5)), "Off: no clock: {:?}", bar(&app));
+        assert_eq!(app.console_clock(), None);
+        assert_eq!(app.console_clock_due(), None, "nothing to redraw");
+        app.settings.show_clock = interface_settings::ShowClock::On;
+        assert!(bar(&app).ends_with(&crate::util::get_current_time_12hr()), "On: {:?}", bar(&app));
+        assert!(app.console_clock_due().is_some_and(|d| d <= std::time::Duration::from_millis(60_005)));
+        app.settings.clock_format = "[%%]".to_string();
+        assert!(bar(&app).ends_with("[%]"), "On follows TF's %clock_format: {:?}", bar(&app));
+        app.settings.show_clock = interface_settings::ShowClock::Custom("<%Y>".to_string());
+        let year = crate::util::local_time_now().year;
+        assert!(bar(&app).ends_with(&format!("<{year}>")), "Custom is the user's own: {:?}", bar(&app));
+        app.settings.show_clock = interface_settings::ShowClock::Custom("%T".to_string());
+        assert!(app.console_clock_due().is_some_and(|d| d <= std::time::Duration::from_millis(1_005)), "a format with seconds ticks each second");
+        app.settings.screen_reader = true;
+        assert_eq!(app.console_clock(), None, "Screen Reader mode: none");
+        assert_eq!(app.console_clock_due(), None);
+    }
+
+    /// Show Clock travels: the server sends it, keeps what a client saves (checked again
+    /// there) and refuses a bad format; an SSH console takes it from the server, and from a
+    /// server before it shows the clock as it always did.
+    #[test]
+    fn test_show_clock_is_kept_and_checked_by_the_server() {
+        use interface_settings::ShowClock;
+        let mut app = App::new();
+        assert_eq!(app.build_global_settings_msg().show_clock.as_deref(), Some("off"));
+        let save = |app: &mut App, name: &str| {
+            save_tabs_from(app, "none", crate::websocket::SettingsAdditions { show_clock: Some(name.to_string()), ..Default::default() });
+        };
+        save(&mut app, "custom:%R");
+        assert_eq!(app.settings.show_clock, ShowClock::Custom("%R".to_string()));
+        assert_eq!(app.build_global_settings_msg().show_clock.as_deref(), Some("custom:%R"));
+        save(&mut app, "custom:%Q");
+        assert_eq!(app.settings.show_clock, ShowClock::Custom("%R".to_string()), "a bad format is refused");
+        save(&mut app, "on");
+        assert_eq!(app.settings.show_clock, ShowClock::On);
+        save_tabs_from(&mut app, "none", crate::websocket::SettingsAdditions::default());
+        assert_eq!(app.settings.show_clock, ShowClock::On, "an older client's save leaves it");
+        // The SSH console's side.
+        let mut msg = app.build_global_settings_msg();
+        msg.show_clock = Some("custom:%T".to_string());
+        let mut remote = App::new();
+        remote.apply_global_settings(&msg);
+        assert!(remote.show_clock_known);
+        assert_eq!(remote.settings.show_clock, ShowClock::Custom("%T".to_string()));
+        msg.show_clock = None;
+        remote.apply_global_settings(&msg);
+        assert!(!remote.show_clock_known);
+        assert_eq!(remote.settings.show_clock, ShowClock::On, "a server before it: the clock as always");
+    }
+
     /// The text-reveal effect (src/reveal.rs) types the screen a world switch shows on:
     /// a real switch stamps the world's `console_shown_at`; the first draw after a start or
     /// a reload, and a redraw of the same world, do not.
@@ -11181,6 +11334,7 @@ third
         let mut app = App::new();
         app.worlds = vec![World::new("alpha")];
         app.current_world_index = 0;
+        app.settings.show_clock = interface_settings::ShowClock::On;
         app.settings.clock_format = "NOW".to_string();
         let fill = app.settings.separator_style.fill_char().to_string();
         let f = fill.as_str();
@@ -16229,6 +16383,7 @@ third
         app.worlds.push(w);
         app.current_world_index = 0;
         app.settings.text_reveal = TextReveal::Fast;
+        app.settings.show_clock = interface_settings::ShowClock::On;
         let bar = |app: &App| -> String {
             let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
             terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, 60, 1))).unwrap();
@@ -26454,6 +26609,91 @@ fn the_web_tabs_options_are_the_enums_options_and_kept_per_interface() {
     assert!(js.contains("return (tabsProfiles && tabsProfiles[fontProfileKey]) || tabsShared || 'none';"));
     assert!(js.contains("tabs: tabsProfiles ? tabsShared : tabsMode,"));
     assert!(js.contains("tabs_profile: (tabsProfiles && tabsProfiles[fontProfileKey]) ? { key: fontProfileKey, value: tabsProfiles[fontProfileKey] } : null,"));
+}
+
+/// Dragging the tabs or the icon bar to another edge (user request 2026-12-07) follows one
+/// rule in both GUIs: app.js's constants are `interface_settings`'s, its edge test is
+/// `bar_drop_place`'s (the nearest edge by fraction, within the edge band), its offered
+/// places are `bar_places`' less None, both bars start a drag, a drop saves through the
+/// one settings message, and an open Settings dialog follows the drop.
+#[test]
+fn app_js_moves_a_bar_by_the_same_rule() {
+    use crate::interface_settings::{BAR_DRAG_SLOP_PX, BAR_DROP_EDGE, BAR_HOLD_MS, Bar, bar_places};
+    let js = include_str!("web/app.js");
+    assert!(js.contains(&format!("const BAR_DROP_EDGE = {BAR_DROP_EDGE};")), "BAR_DROP_EDGE");
+    assert!(js.contains(&format!("const BAR_DRAG_SLOP_PX = {BAR_DRAG_SLOP_PX};")), "BAR_DRAG_SLOP_PX");
+    assert!(js.contains(&format!("const BAR_HOLD_MS = {BAR_HOLD_MS};")), "BAR_HOLD_MS");
+    let func = |name: &str| -> &str {
+        let start = js.find(&format!("function {name}(")).unwrap_or_else(|| panic!("{name}"));
+        let end = start + js[start..].find("\n    }\n").expect("its end");
+        &js[start..end]
+    };
+    // The edges in Rust's order, the nearest by fraction, within the band.
+    let drop = func("barDropPlace");
+    assert!(drop.contains("const edges = [['top', fy], ['bottom', 1 - fy], ['left', fx], ['right', 1 - fx]];"));
+    assert!(drop.contains("return best[1] <= BAR_DROP_EDGE ? best[0] : null;"));
+    // What the page offers is what Settings offers, None aside.
+    let offered = func("barPlacesOffered");
+    let list = |bar, has| {
+        let v: Vec<String> = bar_places(bar, has).iter().filter(|(v, _)| *v != "none").map(|(v, _)| format!("'{v}'")).collect();
+        format!("[{}]", v.join(", "))
+    };
+    assert!(offered.contains(&format!("return tabsProfiles ? {} : {};", list(Bar::Tabs, true), list(Bar::Tabs, false))), "{offered}");
+    assert!(offered.contains(&format!("return iconBarProfiles ? {} : {};", list(Bar::IconBar, true), list(Bar::IconBar, false))), "{offered}");
+    let labels = format!("const BAR_LABELS = {{ {}: '{}', {}: '{}' }};", Bar::Tabs.name(), Bar::Tabs.label(), Bar::IconBar.name(), Bar::IconBar.label());
+    assert!(js.contains(&labels), "{labels}");
+    // Both bars drag, and a drop saves as this interface's own place.
+    assert!(js.contains("attachBarMove(elements.tabsRibbon, 'tabs');"));
+    assert!(js.contains("attachBarMove(elements.iconBar, 'icon_bar');"));
+    let mv = func("moveBarTo");
+    assert!(mv.contains("tabsProfiles[fontProfileKey] = place") && mv.contains("iconBarProfiles[fontProfileKey] = place"));
+    assert!(mv.contains("sendGlobalSettings();"));
+    // An open Settings dialog takes the new places, and the band has its element.
+    assert!(func("receiveTabs").contains("followOpenSetupPlaces();"));
+    assert!(func("receiveIconBar").contains("followOpenSetupPlaces();"));
+    assert!(include_str!("web/index.html").contains("<div id=\"bar-drop-zone\""));
+}
+
+/// Show Clock's format check is one rule in Rust and app.js (`interface_settings::
+/// clock_format_problem`, `clockFormatProblem`): the conversions and flags offered, the
+/// limit and every complaint word for word, the Settings row's three entries, the prompt's
+/// title, and the setting on the wire. The formatter's conversions are drawn by both
+/// (`a_clock_format_is_checked_before_it_is_taken` checks the Rust side draws each).
+#[test]
+fn app_js_checks_a_clock_format_by_the_same_rule() {
+    use crate::interface_settings::{self as is, ShowClock};
+    let js = include_str!("web/app.js");
+    for (name, value) in [
+        ("CLOCK_CONVERSIONS", is::CLOCK_CONVERSIONS),
+        ("CLOCK_FLAGS", is::CLOCK_FLAGS),
+        ("CLOCK_EXAMPLE", ShowClock::EXAMPLE),
+        ("CLOCK_EMPTY", is::CLOCK_EMPTY),
+        ("CLOCK_TOO_LONG", is::CLOCK_TOO_LONG),
+        ("CLOCK_CONTROL", is::CLOCK_CONTROL),
+        ("CLOCK_DANGLING", is::CLOCK_DANGLING),
+        ("CLOCK_NO_CONVERSION", is::CLOCK_NO_CONVERSION),
+        ("CLOCK_UNKNOWN", is::CLOCK_UNKNOWN),
+        ("CLOCK_NOT_SHOWN", is::CLOCK_NOT_SHOWN),
+        ("CLOCK_WIDTH", is::CLOCK_WIDTH),
+    ] {
+        let quoted = if value.contains('\'') { format!("\"{value}\"") } else { format!("'{value}'") };
+        assert!(js.contains(&format!("const {name} = {quoted};")), "{name} = {quoted}");
+    }
+    assert!(js.contains(&format!("const CLOCK_FORMAT_MAX = {};", is::CLOCK_FORMAT_MAX)));
+    // The formatter draws every conversion offered (a `case` each).
+    let start = js.find("function tfFormatTime(").expect("tfFormatTime");
+    let formatter = &js[start..start + js[start..].find("\n    }\n").expect("its end")];
+    for c in is::CLOCK_CONVERSIONS.chars() {
+        assert!(formatter.contains(&format!("case '{c}':")), "tfFormatTime draws %{c}");
+    }
+    let html = include_str!("web/index.html");
+    let row = &html[html.find("id=\"setup-show-clock-select\"").expect("the Show Clock row")..];
+    let row = &row[..row.find("</select>").unwrap()];
+    for (value, label) in ShowClock::OPTIONS {
+        assert!(row.contains(&format!("<option value=\"{value}\">{label}</option>")), "{value}");
+    }
+    assert!(js.contains(&format!("<div class=\"js-dialog-title\">{}</div>", ShowClock::PROMPT_TITLE)));
+    assert!(js.contains("show_clock: showClockSetting,"), "a save sends it back (null = unchanged)");
 }
 
 /// The web page's Screen Reader mode (docs/markdown/24-accessibility.md): the output is a

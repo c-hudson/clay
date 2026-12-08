@@ -4,6 +4,7 @@
 //! with all fields, buttons, and layout configured.
 
 pub mod actions;
+pub mod clock_format;
 pub mod confirm;
 pub mod connections;
 pub mod emoji;

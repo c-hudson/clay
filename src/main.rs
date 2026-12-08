@@ -2278,8 +2278,14 @@ pub struct Settings {
     // it is a TF variable (`App::apply_tf_wrap`).
     pub wrap_columns: usize,
     // TF's %clock_format, once a script sets it: how the status bar's clock reads (empty =
-    // Clay's own 12-hour clock). Not saved here - it is a TF variable.
+    // Clay's own 12-hour clock). Not saved here - it is a TF variable. Show Clock's On
+    // follows it; Custom has its own format.
     pub clock_format: String,
+    /// Show Clock (user request 2026-12-08; `interface_settings::ShowClock`): whether the
+    /// status bar shows a clock in every interface, and how it reads - Off (the default),
+    /// On (Clay's 12-hour clock, or `clock_format`) or Custom, the user's own `date`
+    /// format. One setting for the instance, shown in every interface's Settings.
+    pub show_clock: interface_settings::ShowClock,
     // TF's %textdiv, once a script sets it ("off", "on", "always" or "clear"): what a world
     // brought forward shows between text already seen and new text, in place of Clay's ▶
     // markers (empty = Clay's own). `textdiv_str` is the divider (%textdiv_str). Not saved
@@ -2525,6 +2531,7 @@ impl Default for Settings {
             wrapspace: 0,   // 0 = no hanging indent (current behavior); TF itself defaults differently
             wrap_columns: 0,
             clock_format: String::new(),
+            show_clock: interface_settings::ShowClock::Off,
             textdiv: String::new(),
             textdiv_str: "=====".to_string(),
             font_name: String::new(),  // Empty means use system default
@@ -6965,6 +6972,10 @@ pub struct App {
     /// `None`: one from before it, or one that can't have it), so Web Settings shows no row
     /// for it and a save sends none. Always true in a Clay of its own.
     pub ssh_pipe_known: bool,
+    /// Remote client mode: the server sent no Show Clock (`GlobalSettingsMsg.show_clock`
+    /// `None`, one from before it): the clock shows as it always did and Setup has no row
+    /// for it. Always true in a Clay of its own.
+    pub show_clock_known: bool,
     /// The SSH Pipe while it runs (src/sshpipe.rs; `App::apply_ssh_pipe`). Dropping it
     /// stops it and removes its files.
     pub ssh_pipe_server: Option<sshpipe::SshPipe>,
@@ -7259,6 +7270,7 @@ impl App {
             echo_tls_proxy: true,
             echo_ansi_music: true,
             ssh_pipe_known: true,
+            show_clock_known: true,
             ssh_pipe_server: None,
             pending_note_open: None,
             pending_note_list: None,
@@ -7490,6 +7502,7 @@ impl App {
             // Gone since 2026-12-03 (`/update --newest` asks): an older client shows no switch.
             update_newest: None,
             ssh_pipe: self.ssh_pipe_shown(),
+            show_clock: Some(self.settings.show_clock.name()),
             theme_colors_json: self.gui_theme_colors().to_json(),
             keybindings_json: self.keybindings.to_json(),
             tf_bound_keys_json: self.tf_bound_keys_json(),
@@ -7614,6 +7627,10 @@ impl App {
         // Web Settings' SSH Pipe (absent: a server that can't have it - no row).
         self.ssh_pipe_known = settings.ssh_pipe.is_some();
         self.settings.ssh_pipe = settings.ssh_pipe.unwrap_or(false);
+        // Settings' Show Clock (absent from a server before it: the clock as it always was).
+        self.show_clock_known = settings.show_clock.is_some();
+        self.settings.show_clock = settings.show_clock.as_deref()
+            .map_or(interface_settings::ShowClock::On, interface_settings::ShowClock::from_name);
         let old_tts_mode = self.settings.tts_mode;
         match &settings.tts_profiles {
             // This attached console's own text-to-speech, kept by the server under its key
@@ -8831,6 +8848,11 @@ impl App {
         // is attached to: what it shows is kept, so Save writes only a change.
         let shown = clientconf::shown_preference(&clientconf::ClientConf::load());
         popup::definitions::setup::add_preferred_interface_field(&mut def, &clientconf::offered(), shown);
+        // Show Clock, right after Separator Style (both are the bar's), unless an older server
+        // keeps none (it would be lost on its next save).
+        if self.show_clock_known {
+            popup::definitions::setup::add_show_clock_field(&mut def, &self.settings.show_clock.name());
+        }
         if self.is_master {
             add_import_button(&mut def);
         }
@@ -13518,6 +13540,29 @@ impl App {
         self.refresh_tf_status();
     }
 
+    /// The clock on the console's bar now (both consoles; `Settings::show_clock`), `None`
+    /// when it shows none: Show Clock Off, or Screen Reader mode - a clock that changes
+    /// every minute repaints the bar, and a terminal screen reader reads the change out.
+    pub(crate) fn console_clock(&self) -> Option<String> {
+        if self.settings.screen_reader {
+            return None;
+        }
+        self.settings.show_clock.text(&self.settings.clock_format)
+    }
+
+    /// How long until the console's clock can next read differently - the next whole
+    /// second or minute (`ShowClock::tick_secs`), a few ms past it - for the loops' clock
+    /// timer; `None` while it shows none, so the default (Off) arms nothing.
+    pub(crate) fn console_clock_due(&self) -> Option<Duration> {
+        if self.settings.screen_reader {
+            return None;
+        }
+        let secs = self.settings.show_clock.tick_secs(&self.settings.clock_format)?;
+        let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let into = Duration::from_secs(now.as_secs() % secs) + Duration::from_nanos(now.subsec_nanos() as u64);
+        Some(Duration::from_secs(secs).saturating_sub(into) + Duration::from_millis(5))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_global_settings(
         &mut self,
@@ -13579,7 +13624,7 @@ impl App {
         taskbar_alert: Option<bool>,
         more: websocket::SettingsAdditions,
     ) {
-        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, apply_all } = more;
+        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, apply_all } = more;
         self.settings.more_mode_enabled = more_mode_enabled;
         self.settings.spell_check_enabled = spell_check_enabled;
         self.settings.temp_convert_enabled = temp_convert_enabled;
@@ -13717,6 +13762,15 @@ impl App {
         // this Clay may have one at all).
         if let Some(on) = ssh_pipe {
             self.set_ssh_pipe(on);
+        }
+        // Show Clock, one setting for the instance. A name this server can't take (a format
+        // its check refuses) leaves the clock as it was: every interface checks the format
+        // before its OK takes it, so only a hand-made message gets here.
+        if let Some(name) = show_clock {
+            match interface_settings::ShowClock::parse(&name) {
+                Some(choice) => self.settings.show_clock = choice,
+                None => debug_log(true, &format!("SETTINGS: Show Clock {name:?} refused")),
+            }
         }
         self.settings.icon_bar = IconBarMode::from_name(&icon_bar);
         // One interface's own icon bar place (user request 2026-11-04); a client that knows
@@ -21163,7 +21217,7 @@ impl App {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
             }
-            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, apply_all } => {
+            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, show_clock, apply_all } => {
                 self.update_global_settings(
                     client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                     world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -21174,7 +21228,7 @@ impl App {
                     ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                     zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                     log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, apply_all },
+                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, apply_all },
                 );
             }
             WsMessage::UpdateActions { actions } => {
@@ -23250,6 +23304,9 @@ pub(crate) struct SetupSettings {
     /// Color Offset (`Settings::color_offset_percent`), one setting for the instance;
     /// `None` when the popup had no row for it.
     pub(crate) color_offset: Option<i64>,
+    /// Show Clock by name (`interface_settings::ShowClock`), one setting for the instance;
+    /// `None` when the popup had no row for it.
+    pub(crate) show_clock: Option<String>,
     /// The rows marked " [All]" (`interface_settings` names): set for every interface.
     pub(crate) apply_all: Vec<String>,
 }
@@ -23537,6 +23594,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
     let is_web = popup_id == Some(popup::PopupId("web"));
     let is_modify_key = popup_id == Some(popup::PopupId("modify_key"));
     let is_reveal_speed = popup_id == Some(popup::PopupId("reveal_speed"));
+    let is_clock_format = popup_id == Some(popup::definitions::clock_format::CLOCK_FORMAT_POPUP_ID);
     let is_glow_scheme = popup_id == Some(popup::PopupId("glow_scheme"));
     let is_tts_voice = popup_id == Some(popup::definitions::tts_voice::TTS_VOICE_POPUP_ID);
     let is_remote_access = popup_id == Some(popup::PopupId("remote_access"));
@@ -23585,6 +23643,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             announce_screen_reader: screen_reader.mud(),
             status_panel: state.get_bool(popup::definitions::setup::SETUP_FIELD_STATUS_LINE).unwrap_or(true),
             color_offset: state.get_number(popup::definitions::setup::SETUP_FIELD_COLOR_OFFSET),
+            show_clock: state.get_selected(popup::definitions::setup::SETUP_FIELD_SHOW_CLOCK).map(str::to_string),
             apply_all: popup::definitions::setup::apply_all_names(state),
         }
     }
@@ -23596,6 +23655,12 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         if popup::definitions::setup::text_reveal_needs_number(state) {
             let current = state.get_selected(SETUP_FIELD_TEXT_REVEAL).unwrap_or("off").to_string();
             popup::definitions::reveal_speed::open_reveal_speed_prompt(&mut app.popup_manager, &current, true);
+            return NewPopupAction::None;
+        }
+        // Show Clock rests on Custom with no format: asked for first, as Text Reveal's number.
+        if popup::definitions::setup::show_clock_needs_format(state) {
+            let current = state.get_selected(popup::definitions::setup::SETUP_FIELD_SHOW_CLOCK).unwrap_or("off").to_string();
+            popup::definitions::clock_format::open_clock_format_prompt(&mut app.popup_manager, &current, true);
             return NewPopupAction::None;
         }
         let settings = setup_settings(state);
@@ -23955,6 +24020,13 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         // asks, so both can be passed and the field left (user ruling 2026-10-26).
                         let current = state.get_selected(SETUP_FIELD_TEXT_REVEAL).unwrap_or("off").to_string();
                         popup::definitions::reveal_speed::open_reveal_speed_prompt(&mut app.popup_manager, &current, false);
+                    } else if state.selected == popup::ElementSelection::Field(popup::definitions::setup::SETUP_FIELD_SHOW_CLOCK)
+                        && popup::definitions::setup::show_clock_custom_picked(state)
+                    {
+                        // Enter on Show Clock's Custom asks for the format (prefilled with
+                        // the one it carries); on Off or On it cycles, as Text Reveal's does.
+                        let current = state.get_selected(popup::definitions::setup::SETUP_FIELD_SHOW_CLOCK).unwrap_or("off").to_string();
+                        popup::definitions::clock_format::open_clock_format_prompt(&mut app.popup_manager, &current, false);
                     } else {
                         // Toggle current field or start editing text field
                         if is_text_field {
@@ -24167,23 +24239,30 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             return NewPopupAction::None;
         }
 
-        // The Custom / New Only Text Reveal Speed prompt over /setup (reveal_speed.rs): OK
-        // puts the number on the Setup select (and saves, when a Save asked), Cancel and Esc
-        // put back the value it was opened on.
-        if is_reveal_speed {
-            use popup::definitions::reveal_speed::{REVEAL_SPEED_BTN_CANCEL, REVEAL_SPEED_BTN_OK, REVEAL_SPEED_PREVIOUS, REVEAL_SPEED_THEN_SAVE, typed_value};
-            use popup::definitions::setup::set_text_reveal_value;
+        // The Custom / New Only Text Reveal Speed prompt over /setup (reveal_speed.rs), and
+        // Show Clock's Custom Clock Format (clock_format.rs): OK puts the typed value on the
+        // Setup select (and saves, when a Save asked) - or, when it isn't one, says why and
+        // stays - Cancel and Esc put back the value it was opened on.
+        if is_reveal_speed || is_clock_format {
+            use popup::definitions::clock_format::{CLOCK_FORMAT_BTN_CANCEL, CLOCK_FORMAT_BTN_OK, CLOCK_FORMAT_FIELD, CLOCK_FORMAT_PREVIOUS, CLOCK_FORMAT_THEN_SAVE};
+            use popup::definitions::reveal_speed::{REVEAL_SPEED_BTN_CANCEL, REVEAL_SPEED_BTN_OK, REVEAL_SPEED_FIELD_CPS, REVEAL_SPEED_PREVIOUS, REVEAL_SPEED_THEN_SAVE};
+            use popup::definitions::setup::{set_show_clock_value, set_text_reveal_value};
+            let (ok_btn, cancel_btn, field, previous_key, then_save_key) = if is_clock_format {
+                (CLOCK_FORMAT_BTN_OK, CLOCK_FORMAT_BTN_CANCEL, CLOCK_FORMAT_FIELD, CLOCK_FORMAT_PREVIOUS, CLOCK_FORMAT_THEN_SAVE)
+            } else {
+                (REVEAL_SPEED_BTN_OK, REVEAL_SPEED_BTN_CANCEL, REVEAL_SPEED_FIELD_CPS, REVEAL_SPEED_PREVIOUS, REVEAL_SPEED_THEN_SAVE)
+            };
             enum SpeedAction { Ok, Cancel, None }
             let on_button = |state: &popup::PopupState| {
-                if state.is_button_focused(REVEAL_SPEED_BTN_OK) { SpeedAction::Ok }
-                else if state.is_button_focused(REVEAL_SPEED_BTN_CANCEL) { SpeedAction::Cancel }
+                if state.is_button_focused(ok_btn) { SpeedAction::Ok }
+                else if state.is_button_focused(cancel_btn) { SpeedAction::Cancel }
                 else { SpeedAction::None }
             };
             let action = match key.code {
                 Esc => SpeedAction::Cancel,
                 Enter => {
                     if state.editing {
-                        // Typing the number and pressing Enter is the whole prompt.
+                        // Typing the value and pressing Enter is the whole prompt.
                         state.commit_edit();
                         SpeedAction::Ok
                     } else if state.is_on_button() {
@@ -24200,8 +24279,8 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         SpeedAction::None
                     } else {
                         match state.find_button_by_shortcut(c) {
-                            Some(id) if id == REVEAL_SPEED_BTN_OK => SpeedAction::Ok,
-                            Some(id) if id == REVEAL_SPEED_BTN_CANCEL => SpeedAction::Cancel,
+                            Some(id) if id == ok_btn => SpeedAction::Ok,
+                            Some(id) if id == cancel_btn => SpeedAction::Cancel,
                             _ => SpeedAction::None,
                         }
                     }
@@ -24219,29 +24298,44 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                 _ => SpeedAction::None,
             };
             match action {
-                SpeedAction::Ok => match typed_value(state) {
-                    Ok(value) => {
-                        let then_save = state.definition.custom_data.contains_key(REVEAL_SPEED_THEN_SAVE);
-                        app.popup_manager.close();
-                        if let Some(setup) = app.popup_manager.current_mut() {
-                            set_text_reveal_value(setup, &value.name());
+                SpeedAction::Ok => {
+                    let typed = if is_clock_format {
+                        popup::definitions::clock_format::typed_value(state)
+                    } else {
+                        popup::definitions::reveal_speed::typed_value(state).map(|v| v.name()).map_err(str::to_string)
+                    };
+                    match typed {
+                        Ok(value) => {
+                            let then_save = state.definition.custom_data.contains_key(then_save_key);
+                            app.popup_manager.close();
+                            if let Some(setup) = app.popup_manager.current_mut() {
+                                if is_clock_format {
+                                    set_show_clock_value(setup, &value);
+                                } else {
+                                    set_text_reveal_value(setup, &value);
+                                }
+                            }
+                            if then_save {
+                                return save_setup(app);
+                            }
                         }
-                        if then_save {
-                            return save_setup(app);
+                        Err(problem) => {
+                            state.error = Some(problem);
+                            state.error_at = Some(std::time::Instant::now());
+                            state.select_field(field);
+                            state.start_edit();
                         }
                     }
-                    Err(problem) => {
-                        state.error = Some(problem.to_string());
-                        state.error_at = Some(std::time::Instant::now());
-                        state.select_field(popup::definitions::reveal_speed::REVEAL_SPEED_FIELD_CPS);
-                        state.start_edit();
-                    }
-                },
+                }
                 SpeedAction::Cancel => {
-                    let previous = state.definition.custom_data.get(REVEAL_SPEED_PREVIOUS).cloned().unwrap_or_default();
+                    let previous = state.definition.custom_data.get(previous_key).cloned().unwrap_or_default();
                     app.popup_manager.close();
                     if let Some(setup) = app.popup_manager.current_mut() {
-                        set_text_reveal_value(setup, &previous);
+                        if is_clock_format {
+                            set_show_clock_value(setup, &previous);
+                        } else {
+                            set_text_reveal_value(setup, &previous);
+                        }
                     }
                 }
                 SpeedAction::None => {}
@@ -27635,6 +27729,12 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
     // its walk. Armed at the bottom of every iteration from `next_walk_deadline`.
     let walk_sleep = tokio::time::sleep(FAR_FUTURE);
     tokio::pin!(walk_sleep);
+    // Show Clock: the bar is drawn again when its clock can next read differently
+    // (`App::console_clock_due`). Armed before every wait while a clock shows;
+    // `clock_armed` is the deadline it holds.
+    let clock_sleep = tokio::time::sleep(FAR_FUTURE);
+    tokio::pin!(clock_sleep);
+    let mut clock_armed: Option<tokio::time::Instant> = None;
 
     // The text-reveal effect's next frame (src/reveal.rs) — armed only by a draw that
     // found a line still revealing on screen (render_output_crossterm's return value), so
@@ -27708,6 +27808,18 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
         // This is a fast non-blocking call that prevents defunct processes from accumulating
         #[cfg(all(unix, not(target_os = "android")))]
         reap_zombie_children();
+
+        // Show Clock: armed before every wait for the clock's next change (sooner, when a
+        // setting just changed its tick) - before the first one too, or an idle console's
+        // clock would wait for the 15 s keepalive.
+        match app.console_clock_due().map(|d| tokio::time::Instant::now() + d) {
+            Some(due) if clock_armed.is_none_or(|armed| due < armed) => {
+                clock_sleep.as_mut().reset(due);
+                clock_armed = Some(due);
+            }
+            Some(_) => {}
+            None => clock_armed = None,
+        }
 
         // Use tokio::select! to efficiently wait for events without busy-polling
         tokio::select! {
@@ -28626,6 +28738,11 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
             _ = &mut walk_sleep => {
                 app.map_expire_walks();
                 walk_sleep.as_mut().reset(tokio::time::Instant::now() + FAR_FUTURE);
+            }
+            // The bar's clock reads differently now.
+            _ = &mut clock_sleep, if clock_armed.is_some() => {
+                clock_armed = None;
+                urgent_draw = true;
             }
             _ = &mut reconnect_sleep => {
                 app.start_due_reconnects(&event_tx);

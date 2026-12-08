@@ -1131,6 +1131,44 @@ fn icon_bar_saves_from_the_native_settings_under_its_own_key() {
     assert_eq!(old.icon_bar, "all");
 }
 
+/// A bar dragged to an edge (user request 2026-12-07) saves this GUI's own place, as its
+/// Settings' Save does: the server applies it under the native key and leaves the shared
+/// value; a drop where the bar already is, or on a place the server doesn't offer, sends
+/// nothing; a server before the split gets the shared field.
+#[test]
+fn a_dragged_bar_saves_its_place_under_the_native_key() {
+    use crate::interface_settings::Bar;
+    let key = crate::font_profile::native_key();
+    let mut app = crate::App::new();
+    app.settings.tabs = crate::TabsMode::Top;
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let mut s = app.build_global_settings_msg();
+    assert_eq!(bar_place(&s, Bar::Tabs), "top");
+    assert_eq!(bar_place(&s, Bar::IconBar), "top", "App/Tablet shows it in the GUI");
+    assert!(move_bar(&mut s, Bar::Tabs, "top").is_none(), "where it already is");
+    assert!(move_bar(&mut s, Bar::Tabs, "none").is_none(), "a drag never hides a bar");
+    let msg = move_bar(&mut s, Bar::Tabs, "left").expect("a new place");
+    assert!(matches!(&msg, WsMessage::UpdateGlobalSettings { tabs_profile: Some(c), tabs, .. } if c.key == key && c.value == "left" && tabs == "top"));
+    let _ = app.handle_ws_client_msg(1, msg, &tx);
+    assert_eq!(app.settings.tabs_for(key), crate::TabsMode::Left);
+    assert_eq!(app.settings.tabs, crate::TabsMode::Top, "the shared value is untouched");
+    let msg = move_bar(&mut s, Bar::IconBar, "bottom").expect("a new place");
+    let _ = app.handle_ws_client_msg(1, msg, &tx);
+    assert_eq!(app.settings.icon_bar_profiles.get(key), Some(&crate::IconBarPlace::Bottom));
+    assert_eq!(app.settings.icon_bar, crate::IconBarMode::AppTablet, "the shared value is untouched");
+    assert_eq!(app.settings.tabs_for(key), crate::TabsMode::Left, "the tabs' place was sent back as it is");
+    // A server before the split: the places it can say, in the shared fields.
+    let mut old = app.build_global_settings_msg();
+    old.tabs_profiles = None;
+    old.icon_bar_profiles = None;
+    old.tabs = "top".to_string();
+    old.icon_bar = "none".to_string();
+    assert!(move_bar(&mut old, Bar::Tabs, "left").is_none(), "no side tabs there");
+    assert!(move_bar(&mut old, Bar::IconBar, "bottom").is_none(), "the icon bar only at the top there");
+    assert!(matches!(move_bar(&mut old, Bar::Tabs, "bottom"), Some(WsMessage::UpdateGlobalSettings { tabs_profile: None, ref tabs, .. }) if tabs == "bottom"));
+    assert!(matches!(move_bar(&mut old, Bar::IconBar, "top"), Some(WsMessage::UpdateGlobalSettings { icon_bar_profile: None, ref icon_bar, .. }) if icon_bar == "all"));
+}
+
 /// Clear Input on Send (TF's %cleardone) round-trips through this GUI's Settings save, as
 /// a value the server applies - never left out, which would mean "unchanged".
 #[test]

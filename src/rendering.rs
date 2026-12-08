@@ -19,7 +19,7 @@ use crate::{
     strip_ansi_codes, display_width, chars_for_display_width,
     is_ansi_only_line, is_visually_empty, has_background_color,
     colorize_square_emojis, wrap_urls_with_osc8, convert_discord_emojis_with_links,
-    strip_mud_tag, convert_temperatures, get_current_time_12hr, color_name_to_ansi_bg,
+    strip_mud_tag, convert_temperatures, color_name_to_ansi_bg,
     compile_action_patterns, line_matches_compiled_patterns,
     is_debug_enabled, output_debug_log,
     popup,
@@ -3178,16 +3178,9 @@ pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
     let bar_bg = bar_background(app, focused);
 
     // Build bar components
-    // Clay's 12-hour clock, or TF's %clock_format once a script has set one.
-    // None in Screen Reader mode: a clock that changes every minute repaints the bar, and
-    // a terminal screen reader reads the change out.
-    let time_str = if app.settings.screen_reader {
-        String::new()
-    } else if app.settings.clock_format.is_empty() {
-        get_current_time_12hr()
-    } else {
-        crate::util::format_clock(&app.settings.clock_format)
-    };
+    // Show Clock (`App::console_clock`): none when Off or in Screen Reader mode, Clay's
+    // 12-hour clock (or TF's %clock_format) when On, the user's own format when Custom.
+    let time_str = app.console_clock().unwrap_or_default();
 
     let (status_str, status_active) = status_indicator(app, world_index);
 

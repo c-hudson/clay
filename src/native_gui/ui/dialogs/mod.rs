@@ -33,6 +33,8 @@ pub enum Kind {
     RemoteAccess,
     /// The number the Settings' Text Reveal "Custom" asks for.
     RevealSpeed,
+    /// The format the Settings' Show Clock "Custom" entry asks for.
+    ClockFormat,
     /// The colour scheme the Settings' New Indicator's "Custom" entry asks for.
     GlowScheme,
     /// The Kokoro voice the Settings' TTS Engine "Custom" entry asks for.

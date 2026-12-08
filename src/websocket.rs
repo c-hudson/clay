@@ -1209,6 +1209,11 @@ pub enum WsMessage {
         /// instance. `None` (an older client, or one shown no switch) = unchanged.
         #[serde(default)]
         ssh_pipe: Option<bool>,
+        /// Settings' Show Clock (`Settings::show_clock`, `interface_settings::ShowClock` by
+        /// name: `off`, `on`, `custom:<format>`), one setting for the instance. `None` (an
+        /// older client) = unchanged; a name the server can't parse (a bad format) is refused.
+        #[serde(default)]
+        show_clock: Option<String>,
         /// This client's own icon bar place (`IconBarPlace` name), under its interface key
         /// (user request 2026-11-04). `None` (an older client, one with none of its own, or
         /// a server before the split) = unchanged; such a client edits the shared `icon_bar`.
@@ -2363,6 +2368,8 @@ pub struct SettingsAdditions {
     pub icon_bar_profile: Option<InterfaceChoice>,
     pub color_offset_profile: Option<InterfaceChoice>,
     pub ssh_pipe: Option<bool>,
+    /// Show Clock by name (`interface_settings::ShowClock`).
+    pub show_clock: Option<String>,
     /// `UpdateGlobalSettings.apply_all`: the settings the sender marked " [All]".
     pub apply_all: Vec<String>,
 }
@@ -2724,6 +2731,11 @@ pub struct GlobalSettingsMsg {
     /// Android app's own server): Web Settings shows no switch.
     #[serde(default)]
     pub ssh_pipe: Option<bool>,
+    /// Settings' Show Clock (`Settings::show_clock`, `interface_settings::ShowClock` by
+    /// name). `None` from a server before it: the clock shows as it always did (On), and
+    /// Settings shows no row for it.
+    #[serde(default)]
+    pub show_clock: Option<String>,
     /// Theme colors from ~/.clay/theme.dat (serialized as hex strings)
     #[serde(default)]
     pub theme_colors_json: String,
