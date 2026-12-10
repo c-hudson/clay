@@ -247,10 +247,18 @@ native-gui-snapshot = ["native-gui", "gpui/test-support", "gpui_platform/test-su
 name = "clay-test-server"
 path = "src/bin/clay-test-server.rs"
 
-# Native GUI (branch native-gui): GPUI's Linux text system with one fix so the colour
-# emoji font can be requested by name. See vendor/gpui-pre-wgpu/CLAY-PATCH.md.
+# Native GUI: three GPUI crates are vendored, each with a CLAY-PATCH.md listing its changes
+# (an upgrade of GPUI re-vendors all three and reapplies them):
+# - gpui-pre-wgpu: the Linux text system, so the colour emoji font can be asked for by
+#   name, and combining marks keep their offsets.
+# - gpui-pre: image decoding cut to the formats a browser shows (OpenEXR, TIFF and others
+#   gone), and SVG without text shaping; about 1.3 MB of every GUI binary.
+# - gpui-pre-linux: no keyring client (oo7); Clay never stores credentials there. With the
+#   D-Bus type code it brought in, about 2.1 MB of the Linux GUI (measured 2026-12-10).
 [patch.crates-io]
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 
 # Debug builds default to full DWARF debug info (`debug = 2`), which is the bulk of
 # `target/*/debug` - tens of GB of dependency symbols across every debug target dir.

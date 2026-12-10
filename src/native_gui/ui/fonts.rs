@@ -175,7 +175,11 @@ macro_rules! jetbrains {
 }
 
 /// The bundled JetBrains Mono NL faces, upright then italic for each of
-/// [`BUNDLED_WEIGHTS`], indexed by [`bundled_index`].
+/// [`BUNDLED_WEIGHTS`], indexed by [`bundled_index`]. Every character of each face is
+/// kept - beyond the web's subset they are the fallback for a cluster the system's
+/// monospace font can't draw (output.rs `text_runs`) - but not the glyphs no character
+/// reaches or the glyph names (`tools/subset-fonts.sh`: 3.38 MB in all before, 2.84 MB
+/// after).
 pub const BUNDLED: [&[u8]; 16] = [
     jetbrains!("Thin"),
     jetbrains!("ThinItalic"),
@@ -385,6 +389,32 @@ mod tests {
             let name = |id| face.names().into_iter().filter(|n| n.name_id == id).find_map(|n| n.to_string());
             let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY).or_else(|| name(ttf_parser::name_id::FAMILY));
             assert_eq!(family.as_deref(), Some(PRIMARY_FAMILY), "face {k}");
+        }
+    }
+
+    /// tools/subset-fonts.sh dropped only what no character reaches: every face still maps
+    /// all 1,363 characters JetBrains Mono NL 2.304 has, the same in each, Vietnamese and
+    /// box drawing among them (`text_runs` falls back to these faces beyond the subset).
+    #[test]
+    fn bundled_faces_keep_every_character() {
+        let mapped = |data: &[u8]| -> Vec<u32> {
+            let face = ttf_parser::Face::parse(data, 0).unwrap();
+            let mut chars = Vec::new();
+            for sub in face.tables().cmap.unwrap().subtables.into_iter().filter(|s| s.is_unicode()) {
+                sub.codepoints(|c| chars.push(c));
+            }
+            chars.retain(|&c| face.glyph_index(char::from_u32(c).unwrap_or('\0')).is_some());
+            chars.sort_unstable();
+            chars.dedup();
+            chars
+        };
+        let regular = mapped(BUNDLED[bundled_index(400, false)]);
+        assert_eq!(regular.len(), 1363, "characters in the Regular face");
+        for c in ['a', 'é', 'ế', 'а', 'α', '─', '█', '→', '≤'] {
+            assert!(regular.binary_search(&(c as u32)).is_ok(), "the Regular face has no {c:?}");
+        }
+        for (k, data) in BUNDLED.iter().enumerate() {
+            assert_eq!(mapped(data), regular, "face {k} maps other characters than Regular");
         }
     }
 

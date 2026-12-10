@@ -87,3 +87,45 @@ Console, one line per packet at 2,000 a second: 273 → 47 µs a packet, 58 MB o
 - **A reload deferred for compressed worlds wakes its loop at the deadline** (`App::mccp2_reload_wake`, pulled into `prompt_check_sleep` by both loops next to the timed-prompt pull-in). `mccp2_reload_ready_to_exec` was polled once per loop pass and nothing woke the loop at the 2 s deadline, so an idle console waited for its 15 s keepalive (60 s headless) - a typed `/reload` hid it, the typist's next key being a wake-up; a signal to an idle console showed it.
 - **Every reload leaves its times in debug.log, Debug Mode or not**: `RELOAD-TIME: waited N ms for compressed (MCCP2) worlds[, gave up]` and `state saved: <lines>, <MB> in N ms` from the old process (`CLAY_RELOAD_BEGAN`, Unix ms, set for the successor), `state loaded: <MB> in N ms` and `ready N ms after the reload began` from the new one (`persistence::note_reload_ready`, before each loop starts: the console's `run_app`, `apploop::run_app_loop`). Debug Mode's own lines can't bracket the load: it is applied after it.
 - **Not changed, reported**: the attached clients' reconnect floor (native GUI 2 s, then 1 s steps; app.js 2 s), the native GUI master's 10 s start limit (`start_clay` gives up, and the state file is consumed by then), and the native GUI cache save's occasional `can't save .../native-gui-cache/server-<host>_<port>.json: No such file or directory` (two save threads sharing one `.json.tmp`, by reading; seen in this machine's debug.log).
+
+# Binary size: what was measured, and what was ruled (2026-12-10)
+
+User request 2026-12-09: smaller binaries by dropping libraries of little use or doing their
+job another way; compressing the binary was ruled out.
+
+**How to measure:**
+- `nm -S -C --size-sort` on an unstripped release binary (`target/x86_64-unknown-linux-musl/release/clay`;
+  `target/native-gui/x86_64-unknown-linux-gnu/release/clay`, which `build-linux-gui.sh` leaves behind),
+  summed by each symbol's first path segment. That is what cargo-bloat does; LTO's inlining
+  blurs the edges.
+- `cargo tree --offline --target <triple> --features <f> --prune <crate>` gives the crates only
+  one dependency brings in.
+- **Trap:** generic code a dependency instantiates in a shared crate shows only once the
+  dependency is gone. The keyring client measured 0.36 MB, and removing it saved 2.1 MB,
+  1.6 MB of that zvariant code for its D-Bus types.
+
+**v1.8.9, console musl (26.8 MB):**
+- Clay's own code 5.2 MB; the unwind tables 1.8 MB.
+- The embedded web client, 1.76 MB of text (0.48 MB comments, 0.33 MB indentation).
+- russh 1.7 MB that only it brings in.
+- igd-next about 0.4 MB: it alone turns on hyper's HTTP/2 (h2).
+- regex, serde, SQLite, reqwest, rustls and alacritty_terminal are all needed.
+
+**Done** (Linux GUI 76.3 → 69.6 MB; `.claude/rules/native-gui.md`, the vendored crates):
+- gpui-pre and gpui-pre-linux vendored without OpenEXR/TIFF/etc., SVG text and the keyring:
+  6.15 MB.
+- The bundled fonts without unreachable glyphs: 0.54 MB.
+
+**Declined, with their sizes:**
+- **System `ssh` in place of russh** (1.7 MB): the Android app has no ssh program, so two
+  transports would be kept.
+- **Rewriting gpui-component's widgets** (2.9 MB): its text input above all.
+- **Own UPnP code in place of igd-next** (0.4 MB).
+- **Stripping comments from the embedded web files** (0.8 MB): "not now".
+- **Cutting the fonts to the web's Latin subset** (2.8 MB): it breaks the GUI's fallback for
+  characters the system monospace font lacks.
+- **`panic = "abort"`**: never offered. `clay_multi`/`clay_web` catch one user's panic
+  (`instance.rs`), and the unwind tables are what crash backtraces read.
+
+**Not replaceable in the GUI:** naga/wgpu, accesskit (screen readers), and zbus (Clay's own app
+menu, notifications and badge use it).

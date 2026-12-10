@@ -58,12 +58,14 @@ world_type=mud
 hostname=127.0.0.1
 port=$PENN
 use_ssl=false
+pueblo_enabled=true
 
 [world:Mux]
 world_type=mud
 hostname=127.0.0.1
 port=$MUX
 use_ssl=false
+pueblo_enabled=true
 
 [action:connect-penn]
 command=/connect Penn
