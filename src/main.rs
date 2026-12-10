@@ -149,7 +149,7 @@ Options:
 ";
 
 // Version information
-pub(crate) const VERSION: &str = "1.8.8";
+pub(crate) const VERSION: &str = "1.8.9";
 /// The minimum Android app version this server considers fully compatible: the last
 /// release in which the Android app itself changed (the bundled web client in `src/web/`,
 /// or the native app in `android/app/`). `/release` sets it to the new `VERSION` exactly
