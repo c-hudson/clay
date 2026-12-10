@@ -161,6 +161,29 @@ Common issues and their solutions.
 2. TCP connections: Network may have dropped
 3. Check reload cleaned up stale connections
 
+### Reload Is Slow
+
+**Symptoms:** `/reload` (or `kill -USR1`) takes seconds before Clay is back
+
+Every reload writes four lines to `~/.clay/debug.log`, whether Debug Mode is on or not:
+
+```
+RELOAD-TIME: waited 2000 ms for compressed (MCCP2) worlds, gave up
+RELOAD-TIME: state saved: 1000001 lines, 120.8 MB in 225 ms
+RELOAD-TIME: state loaded: 120.8 MB in 320 ms
+RELOAD-TIME: ready 568 ms after the reload began
+```
+
+- **The first line appears only when a world uses compression.** Clay asks the game to stop
+  compressing and waits for it, at most 2 seconds. A game that never answers costs those 2
+  seconds, and that world is disconnected by the reload. Turning off MCCP2 in the world's
+  settings avoids the wait.
+- **The saved lines are every line Clay holds in memory**, for every world, since it last
+  started cold (a reload keeps them). A million lines takes about half a second to save and
+  load. Quitting and starting Clay again empties it; the archive keeps what was there.
+- **The ready time** is from the old Clay starting to save to the new one being ready for
+  clients. A GUI or phone attached to it waits a second or two more before reconnecting.
+
 ### State Incompatible
 
 **Symptoms:** Error about state version

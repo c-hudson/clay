@@ -1460,16 +1460,38 @@ pub async fn start_https_server(
 // ============================================================================
 
 /// Tracks violations and bans for IP addresses.
-/// Bans are in-memory only and last until server restart.
+///
+/// **A server's bans are kept in `bans.dat`** (user request 2026-12-09: "Implement 'clay'
+/// bans that survive restarts. This includes hot reloads as well as quitting and starting";
+/// ruling the same day: a ban never expires, only `/unban` lifts it). A server start makes
+/// its list with `BanList::kept(clay_root_config_path(BANS_FILE))` - the console's `run_app`,
+/// `apploop::prepare_app` for the main Clay (`-D`, the GUI masters, `--local-server`) and
+/// `server::run` (one list per `clay_multi`/`clay_web` process, `bans.dat` beside web.dat for
+/// clay_web) - so every way a Clay ends and starts again reads the same file, which no
+/// reload state could carry everywhere. A ban is appended when it is made and its lines are
+/// dropped when `/unban` removes it; nothing else rewrites the file, so a line deleted by
+/// hand stays gone (once the server restarts) and another Clay sharing `~/.clay` keeps its
+/// own. Strikes are not kept. `BanList::new()` is memory-only: every other App (a remote
+/// console's, an instance's, a test's) uses it.
 #[derive(Clone)]
 pub struct BanList {
-    /// Banned IPs — in-memory only, cleared on restart
+    /// Banned IPs
     banned: Arc<std::sync::RwLock<HashSet<String>>>,
     /// Violation count per IP (reset when banned)
     violations: Arc<std::sync::RwLock<HashMap<String, u32>>>,
     /// Last URL/reason that triggered the ban
     ban_reasons: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    /// The `bans.dat` this list is kept in (`kept`), else memory only.
+    store: Option<Arc<std::path::PathBuf>>,
 }
+
+/// The file a server keeps its bans in, in `clay_root_config_dir()`.
+pub const BANS_FILE: &str = "bans.dat";
+/// A ban's reason is cut to this many characters in `bans.dat` (it can be a path a scanner
+/// asked for).
+const BAN_REASON_MAX: usize = 200;
+/// One process's writes to its `bans.dat` go one at a time.
+static BANS_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl BanList {
     pub fn new() -> Self {
@@ -1477,6 +1499,69 @@ impl BanList {
             banned: Arc::new(std::sync::RwLock::new(HashSet::new())),
             violations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             ban_reasons: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            store: None,
+        }
+    }
+
+    /// A server's list: the bans in `path` (a missing file is none), and every later ban
+    /// and unban written there. See the type's doc.
+    pub fn kept(path: std::path::PathBuf) -> Self {
+        let mut list = Self::new();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        {
+            let mut banned = list.banned.write().unwrap();
+            let mut reasons = list.ban_reasons.write().unwrap();
+            for (ip, reason) in text.lines().filter_map(parse_ban_line) {
+                banned.insert(ip.clone());
+                reasons.insert(ip, reason);
+            }
+        }
+        let count = list.banned.read().unwrap().len();
+        if count > 0 {
+            crate::debug_log(crate::is_debug_enabled(), &format!("BANS: {count} kept in {}", path.display()));
+        }
+        list.store = Some(Arc::new(path));
+        list
+    }
+
+    /// Append a new ban to `bans.dat` (a header first when the file is new).
+    fn keep_ban(&self, ip: &str, reason: &str) {
+        let Some(path) = self.store.as_deref() else { return };
+        let _held = BANS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let new = std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+            let mut file = crate::util::secure_append_file(path)?;
+            let mut text = String::new();
+            if new {
+                text.push_str(BANS_FILE_HEADER);
+            }
+            text.push_str(&ban_line(ip, reason));
+            file.write_all(text.as_bytes())
+        })();
+        if let Err(e) = result {
+            crate::debug_log(true, &format!("BANS: couldn't keep the ban of {ip} in {}: {e}", path.display()));
+        }
+    }
+
+    /// Drop every line for `ip` from `bans.dat`, leaving the rest as it is.
+    fn forget_ban(&self, ip: &str) {
+        let Some(path) = self.store.as_deref() else { return };
+        let _held = BANS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let kept: String = text
+            .split_inclusive('\n')
+            .filter(|line| parse_ban_line(line).is_none_or(|(banned, _)| banned != ip))
+            .collect();
+        if kept.len() == text.len() {
+            return;
+        }
+        let tmp = path.with_extension("dat.tmp");
+        let result = crate::util::write_secret_file(&tmp, kept.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            crate::debug_log(true, &format!("BANS: couldn't remove {ip} from {}: {e}", path.display()));
         }
     }
 
@@ -1523,23 +1608,17 @@ impl BanList {
         };
 
         if count >= threshold {
-            self.banned.write().unwrap().insert(ip.to_string());
             self.violations.write().unwrap().remove(ip);
-            log_ban(ip, "BANNED", reason);
+            // Only the strike that actually made the ban logs and keeps it: two at once
+            // would both reach the threshold.
+            if self.banned.write().unwrap().insert(ip.to_string()) {
+                log_ban(ip, "BANNED", reason);
+                self.keep_ban(ip, reason);
+            }
             true
         } else {
             false
         }
-    }
-
-    /// Add a ban directly (e.g. from persistence load — no-op, bans are not persisted)
-    pub fn add_permanent_ban(&self, _ip: &str) {
-        // Bans are in-memory only and not loaded from disk
-    }
-
-    /// Get all banned IPs (no-op return — bans are not persisted)
-    pub fn get_permanent_bans(&self) -> Vec<String> {
-        Vec::new()
     }
 
     /// Clear violation history for an IP (called on successful auth)
@@ -1547,11 +1626,14 @@ impl BanList {
         self.violations.write().unwrap().remove(ip);
     }
 
-    /// Remove a ban for an IP. Returns true if a ban was removed.
+    /// Remove a ban for an IP, from `bans.dat` too. Returns true if a ban was removed.
     pub fn remove_ban(&self, ip: &str) -> bool {
         let removed = self.banned.write().unwrap().remove(ip);
         self.violations.write().unwrap().remove(ip);
         self.ban_reasons.write().unwrap().remove(ip);
+        if removed {
+            self.forget_ban(ip);
+        }
         removed
     }
 
@@ -1569,6 +1651,45 @@ impl Default for BanList {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The first lines of a new `bans.dat`.
+const BANS_FILE_HEADER: &str = "# Clay's banned addresses. A ban lasts until /unban, or until its line is deleted\n\
+     # here and Clay restarts. <address> <banned at, local time> <why>\n";
+
+/// One `bans.dat` line: the address, when, and why (control characters replaced, cut to
+/// `BAN_REASON_MAX` characters).
+fn ban_line(ip: &str, reason: &str) -> String {
+    let t = crate::util::local_time_now();
+    let why: String = reason
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(BAN_REASON_MAX)
+        .collect();
+    format!(
+        "{ip} {:04}-{:02}-{:02} {:02}:{:02}:{:02} {why}\n",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// A `bans.dat` line's address (as the accept loop writes one) and reason, or `None` for a
+/// comment, a blank line or one that doesn't start with an IP address. The date may be left
+/// out of a line added by hand.
+fn parse_ban_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    let (first, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let ip: std::net::IpAddr = first.parse().ok()?;
+    let rest = rest.trim_start();
+    // `YYYY-MM-DD HH:MM:SS ` written by `ban_line`.
+    let b = rest.as_bytes();
+    let dated = b.len() >= 19
+        && b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':' && b[16] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].iter().all(|&i| b[i].is_ascii_digit());
+    let reason = if dated { rest[19..].trim_start() } else { rest };
+    Some((ip.to_string(), reason.to_string()))
 }
 
 // ============================================================================
@@ -2277,6 +2398,122 @@ mod ban_exempt_tests {
         let ban_list = BanList::new();
         assert!(!ban_list.record_violation("8.8.8.8", "stealth-probe:/x"));
         assert!(ban_list.record_violation("8.8.8.8", "stealth-probe:/x"));
+    }
+}
+
+// ============================================================================
+// Kept bans (bans.dat): user request 2026-12-09, bans survive reloads, restarts and quits
+// and never expire. Each test uses its own file under the per-process test home.
+// ============================================================================
+
+#[cfg(test)]
+mod kept_ban_tests {
+    use super::*;
+
+    fn fresh(name: &str) -> std::path::PathBuf {
+        let dir = crate::test_home_dir().join("kept-bans");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn a_ban_outlives_the_list_that_made_it() {
+        let path = fresh("outlives.dat");
+        let list = BanList::kept(path.clone());
+        assert!(!list.record_violation("203.0.113.5", "/wp-login.php"));
+        assert!(list.record_violation("203.0.113.5", "/.env"));
+        for _ in 0..5 {
+            list.record_auth_failure("198.51.100.7", "password");
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Clay's banned addresses"), "{text}");
+        assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 2, "{text}");
+        // A restart: a new list from the same file.
+        let again = BanList::kept(path.clone());
+        assert!(again.is_banned("203.0.113.5"));
+        assert!(again.is_banned("198.51.100.7"));
+        let info = again.get_ban_info();
+        assert!(info.iter().any(|(ip, kind, why)| ip == "203.0.113.5" && kind == "banned" && why == "/.env"), "{info:?}");
+        // Strikes are not kept.
+        assert!(!again.record_violation("192.0.2.1", "x"));
+        assert!(!BanList::kept(path.clone()).is_banned("192.0.2.1"));
+    }
+
+    #[test]
+    fn unban_drops_its_lines_and_leaves_the_rest() {
+        let path = fresh("unban.dat");
+        std::fs::write(&path, "# mine\n203.0.113.5 2026-12-09 14:02:11 /a\n198.51.100.7 hand added\n203.0.113.5 2026-12-09 14:03:00 again\nnot an address\n").unwrap();
+        let list = BanList::kept(path.clone());
+        assert!(list.is_banned("203.0.113.5") && list.is_banned("198.51.100.7"));
+        assert!(list.remove_ban("203.0.113.5"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\n198.51.100.7 hand added\nnot an address\n");
+        assert!(!BanList::kept(path.clone()).is_banned("203.0.113.5"));
+        // Nothing to remove: the file is left alone.
+        assert!(!list.remove_ban("192.0.2.1"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\n198.51.100.7 hand added\nnot an address\n");
+    }
+
+    #[test]
+    fn another_writers_ban_and_a_hand_removal_are_respected() {
+        let path = fresh("shared.dat");
+        let one = BanList::kept(path.clone());
+        let two = BanList::kept(path.clone());
+        one.record_violation("203.0.113.5", "a");
+        one.record_violation("203.0.113.5", "a");
+        two.record_violation("198.51.100.7", "b");
+        two.record_violation("198.51.100.7", "b");
+        // Each appended its own; a restart sees both.
+        let both = BanList::kept(path.clone());
+        assert!(both.is_banned("203.0.113.5") && both.is_banned("198.51.100.7"));
+        // A line removed by hand stays gone when the other list unbans something.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.lines().filter(|l| !l.starts_with("203.0.113.5")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        two.remove_ban("198.51.100.7");
+        let after = BanList::kept(path.clone());
+        assert!(!after.is_banned("203.0.113.5") && !after.is_banned("198.51.100.7"));
+    }
+
+    #[test]
+    fn localhost_is_never_kept_and_a_reason_is_tamed() {
+        let path = fresh("tame.dat");
+        let list = BanList::kept(path.clone());
+        for _ in 0..10 {
+            list.record_violation("127.0.0.1", "x");
+            list.record_auth_failure("::1", "x");
+        }
+        assert!(!path.exists(), "nothing was banned, so nothing was written");
+        let long = format!("/a\r\nb\x1b[2J{}", "z".repeat(500));
+        list.record_violation("2001:db8::1", &long);
+        list.record_violation("2001:db8::1", &long);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = text.lines().find(|l| l.starts_with("2001:db8::1 ")).unwrap();
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        let (_, why) = parse_ban_line(line).unwrap();
+        assert_eq!(why.chars().count(), BAN_REASON_MAX);
+        assert!(why.starts_with("/a??b?[2J"), "{why}");
+        assert!(BanList::kept(path).is_banned("2001:db8::1"));
+    }
+
+    #[test]
+    fn a_memory_only_list_writes_nothing() {
+        let list = BanList::new();
+        list.record_violation("203.0.113.9", "x");
+        list.record_violation("203.0.113.9", "x");
+        assert!(list.is_banned("203.0.113.9"));
+        assert!(list.remove_ban("203.0.113.9"));
+        assert!(list.store.is_none());
+    }
+
+    #[test]
+    fn ban_lines_parse_as_written() {
+        let line = ban_line("203.0.113.5", "/wp-login.php");
+        assert_eq!(parse_ban_line(&line), Some(("203.0.113.5".to_string(), "/wp-login.php".to_string())));
+        assert_eq!(parse_ban_line("203.0.113.5"), Some(("203.0.113.5".to_string(), String::new())));
+        assert_eq!(parse_ban_line("  # 203.0.113.5"), None);
+        assert_eq!(parse_ban_line(""), None);
+        assert_eq!(parse_ban_line("example.com 2026-12-09 14:02:11 x"), None);
     }
 }
 

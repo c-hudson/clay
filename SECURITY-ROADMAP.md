@@ -53,8 +53,9 @@ connections. After this roadmap:
   `/favicon.ico` (204). Unknown → 404 + `log_http_404` + `ban_list.record_violation`
   (src/http.rs:428-432). Non-GET → 405 (src/http.rs:275). Assets embedded via
   `include_str!`/`include_bytes!` (src/http.rs:111-130).
-- `BanList` (src/http.rs:802-887): in-memory, 2 violations → ban, localhost never
-  banned, not persisted. Banned IPs are skipped at accept (src/http.rs:552).
+- `BanList` (src/http.rs): 2 violations → ban, localhost never banned. Banned IPs are
+  skipped at accept. (Since 2026-12-09 a server's bans are kept in `bans.dat` until
+  `/unban` - `BanList::kept`; see D6 point 4.)
   Connection caps: `MAX_HTTP_CONNECTIONS_PER_IP=10`, `MAX_WS_CONNECTIONS_PER_IP=20`.
 - WS auth (`handle_ws_client`, src/websocket.rs:1383-1712): server sends
   `ServerHello { multiuser_mode, challenge }` (random challenge). 30s auth timeout.
@@ -270,7 +271,9 @@ ever catch someone who was supposed to be let in).
    then falls back to a password prompt (e.g. the key was rotated on the phone) and gets
    it wrong twice, the pre-D6 code banned it — and a banned IP can't even knock (the ban
    check runs before accept), so the device would be locked out of its own recovery path
-   until the server restarts. `knocked: bool` is now threaded into `handle_ws_client`
+   until the server restarts. (Since 2026-12-09 not even a restart: bans are kept in
+   `bans.dat` until `/unban` - user request, `BanList::kept` - which makes this exemption
+   matter more, not less.) `knocked: bool` is now threaded into `handle_ws_client`
    (one call site, `route_connection`) specifically to skip that strike; the rejection
    itself is unchanged (still refused).
 5. **`redirect_http_to_https()` now calls `decide_route()` directly** instead of

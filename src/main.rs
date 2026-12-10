@@ -8395,8 +8395,8 @@ impl App {
             self.ws_send_to_client(client_id, WsMessage::UnbanResult { success: false, host, error: Some(why.to_string()) });
             return;
         }
+        // `remove_ban` takes it out of bans.dat too.
         if self.ban_list.remove_ban(&host) {
-            let _ = persistence::save_settings(self);
             self.ws_broadcast(WsMessage::BanListResponse { bans: self.ban_list.get_ban_info() });
             self.ws_send_to_client(client_id, WsMessage::UnbanResult { success: true, host, error: None });
         } else {
@@ -8486,9 +8486,8 @@ impl App {
             self.ws_tell(client_id, world_index, why);
             return;
         }
+        // `remove_ban` takes it out of bans.dat too.
         if self.ban_list.remove_ban(&host) {
-            // Save settings to persist the change
-            let _ = persistence::save_settings(self);
             self.ws_tell(client_id, world_index, &format!("Removed ban for: {}", host));
             self.ws_broadcast(WsMessage::BanListResponse { bans: self.ban_list.get_ban_info() });
             self.ws_send_to_client(client_id, WsMessage::UnbanResult { success: true, host, error: None });
@@ -18221,6 +18220,17 @@ impl App {
         deferred
     }
 
+    /// When a deferred reload must be looked at again: its drain deadline. Every loop that
+    /// polls `mccp2_reload_ready_to_exec` pulls its `prompt_check_sleep` in to this, or an
+    /// idle Clay - a console sent SIGUSR1 with nobody typing, a MUD that never ends its
+    /// stream - waited for its next keepalive (15 s console, 60 s headless) to notice the
+    /// deadline had passed (user report 2026-12-09: "console reloads ... specifically when
+    /// sent a signal" took a long time).
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn mccp2_reload_wake(&self) -> Option<std::time::Instant> {
+        self.mccp2_reload_deadline
+    }
+
     /// Poll (job 2 of 2): may a reload `should_defer_reload_for_mccp2` deferred now
     /// actually `exec()`? Safe and cheap to call unconditionally, once per pass, in every
     /// loop that can trigger a reload - returns `false` immediately whenever no reload is
@@ -18244,10 +18254,17 @@ impl App {
         let Some(deadline) = self.mccp2_reload_deadline else { return false };
         let still_draining = self.worlds.iter()
             .any(|w| w.mccp2_resume_after_reload && w.protocol.mccp2_active);
-        if still_draining && std::time::Instant::now() < deadline {
+        let now = std::time::Instant::now();
+        if still_draining && now < deadline {
             return false;
         }
         self.mccp2_reload_deadline = None;
+        let waited = Self::MCCP2_RELOAD_DRAIN_DEADLINE.saturating_sub(deadline.saturating_duration_since(now));
+        debug_log(true, &format!(
+            "RELOAD-TIME: waited {} ms for compressed (MCCP2) worlds{}",
+            waited.as_millis(),
+            if still_draining { ", gave up" } else { "" }
+        ));
         true
     }
 
@@ -27073,6 +27090,9 @@ fn perform_terminal_redraw(app: &mut App, terminal: &mut Terminal<CrosstermBacke
 async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     let mut app = App::new();
     app.console_tui = true;
+    // The web server's bans, kept across reloads, restarts and quits (`http::BanList::kept`);
+    // set before anything clones the list.
+    app.ban_list = crate::http::BanList::kept(clay_root_config_path(crate::http::BANS_FILE));
 
     // Check if we're in reload mode (via --reload command line argument)
     let is_reload = std::env::args().any(|a| a == "--reload");
@@ -27721,6 +27741,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
     // Pending count broadcast — only active when worlds have pending lines
     let pending_update_sleep = tokio::time::sleep(FAR_FUTURE);
     tokio::pin!(pending_update_sleep);
+    persistence::note_reload_ready();
 
     // Auto-reconnect timer — fires when a world is due for reconnection
     let reconnect_sleep = tokio::time::sleep(FAR_FUTURE);
@@ -29098,6 +29119,11 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
         // whatever prompt_check_sleep already had armed (covers this loop's own
         // batch-drain loop above, same as the stats pull-in just above it).
         if let Some(deadline) = app.next_timed_prompt_deadline() {
+            pull_in_deadline(prompt_check_sleep.as_mut(), deadline);
+        }
+        // A deferred reload's deadline wakes the loop even when nothing else will.
+        #[cfg(not(target_os = "android"))]
+        if let Some(deadline) = app.mccp2_reload_wake() {
             pull_in_deadline(prompt_check_sleep.as_mut(), deadline);
         }
 

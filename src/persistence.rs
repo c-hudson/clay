@@ -766,7 +766,7 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
         }
     }
 
-    // Note: bans are in-memory only and not persisted
+    // Bans are not settings: a server keeps them in bans.dat (`http::BanList::kept`).
 
     // TF's DEFAULT world (`/addworld DEFAULT <char> <pass> [<file>]`): the character,
     // password and macro file a world without its own uses. The password is encrypted at
@@ -1624,15 +1624,49 @@ pub fn count_import_entities(settings_dat: &str, theme_dat: &str, keybindings_da
 
 
 
+/// Set for a reload's successor: when the old process began saving its state (Unix
+/// milliseconds), so the new one can say in debug.log how long the whole reload took
+/// (`note_reload_ready`).
+pub(crate) const RELOAD_BEGAN_ENV: &str = "CLAY_RELOAD_BEGAN";
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn save_reload_state(app: &App) -> io::Result<()> {
+    let began = std::time::Instant::now();
+    let began_ms = unix_ms();
     // The exec that follows runs no destructors: the buffered log files go out now.
     app.flush_logs();
     let path = get_reload_state_path();
     // B2 (security remediation): reload state holds world passwords/tokens and the
     // encrypted auth key — create it owner-only (0600 on Unix), like settings.dat.
-    let mut file = crate::util::secure_create_file(&path)?;
-    save_reload_state_to(app, &mut file)
+    let file = crate::util::secure_create_file(&path)?;
+    // Buffered: each kept line is several small writes, and unbuffered every one was a
+    // system call - 0.73 s per 100,000 lines held (user report 2026-12-09: reloading "taking
+    // a lot of time"). Flushed here, so a failed write is an error before the exec.
+    let mut out = io::BufWriter::with_capacity(1 << 20, file);
+    save_reload_state_to(app, &mut out)?;
+    out.flush()?;
+    let bytes = out.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
+    let lines: usize = app.worlds.iter().map(|w| w.output_lines.len() + w.pending_lines.len()).sum();
+    debug_log(true, &format!(
+        "RELOAD-TIME: state saved: {lines} lines, {:.1} MB in {} ms",
+        bytes as f64 / 1_000_000.0,
+        began.elapsed().as_millis()
+    ));
+    // For the successor only once there is one to come: a failed save leaves no reload.
+    std::env::set_var(RELOAD_BEGAN_ENV, began_ms.to_string());
+    Ok(())
+}
+
+/// In a reload's (or crash restart's) successor, once it is ready for clients: how long
+/// since the old process began saving, always in debug.log. Says nothing after a cold start.
+pub(crate) fn note_reload_ready() {
+    let Some(began) = std::env::var(RELOAD_BEGAN_ENV).ok().and_then(|v| v.parse::<u128>().ok()) else { return };
+    std::env::remove_var(RELOAD_BEGAN_ENV);
+    debug_log(true, &format!("RELOAD-TIME: ready {} ms after the reload began", unix_ms().saturating_sub(began)));
 }
 
 /// The reload state's archive flags for a line: `a` for an archive block's line, `w<n>`
@@ -2394,8 +2428,14 @@ pub fn load_reload_state(app: &mut App) -> io::Result<bool> {
     }
 
     debug_log(is_debug_enabled(), &format!("LOAD_STATE: Reading state file: {:?}", path));
+    let began = std::time::Instant::now();
     let content = std::fs::read_to_string(&path)?;
     let loaded = load_reload_state_from_str(app, &content);
+    debug_log(true, &format!(
+        "RELOAD-TIME: state loaded: {:.1} MB in {} ms",
+        content.len() as f64 / 1_000_000.0,
+        began.elapsed().as_millis()
+    ));
     // Consume the file whether or not parsing succeeded: a state file that fails to parse
     // would otherwise be retried on every start.
     let _ = std::fs::remove_file(&path);

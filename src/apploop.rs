@@ -137,6 +137,12 @@ pub(crate) async fn prepare_app(opts: SetupOptions) -> io::Result<Prepared> {
     let mut app = App::new();
     app.gui_tx = gui_tx.clone();
     app.gui_repaint = gui_repaint.clone();
+    // A Clay that runs its own web server (`-D`, the GUI masters, `--local-server`) keeps its
+    // bans across reloads, restarts and quits (`http::BanList::kept`); an instance's front
+    // has the list (`server::run`). Set before anything clones it.
+    if !matches!(web_server, WebServer::None) {
+        app.ban_list = crate::http::BanList::kept(crate::clay_root_config_path(crate::http::BANS_FILE));
+    }
 
     let is_reload = load_reload_state && std::env::args().any(|a| a == "--reload");
     let is_crash = load_reload_state && std::env::args().any(|a| a == "--crash");
@@ -666,6 +672,7 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
     }
 
     debug_log(is_debug_enabled(), "HEADLESS: Entering main event loop");
+    crate::persistence::note_reload_ready();
 
     // Main event loop
     loop {
@@ -1234,6 +1241,11 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
         // Same pull-in, for a timed-prompt deadline that just became sooner than
         // whatever prompt_check_sleep already had armed.
         if let Some(deadline) = app.next_timed_prompt_deadline() {
+            crate::pull_in_deadline(prompt_check_sleep.as_mut(), deadline);
+        }
+        // A deferred reload's deadline wakes the loop even when nothing else will.
+        #[cfg(not(target_os = "android"))]
+        if let Some(deadline) = app.mccp2_reload_wake() {
             crate::pull_in_deadline(prompt_check_sleep.as_mut(), deadline);
         }
 

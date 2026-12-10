@@ -142,11 +142,15 @@ Once the server activates compression (`IAC SB MCCP2 IAC SE`), all further data 
 connection is a zlib stream that Clay decompresses transparently.
 
 **Compression and Hot Reload:** the zlib decompressor's sliding window lives only in the
-running process's memory and cannot survive a hot reload's `exec`. A world with active
-MCCP2 compression is disconnected during `/reload` (or crash recovery) with an explanatory
-message — `Compressed (MCCP2) connection was closed during reload. Use /worlds to
-reconnect.` — instead of being handed to a fresh process that would otherwise try to parse
-compressed bytes as plaintext and show garbage. Use `/worlds` to reconnect afterward.
+running process's memory and cannot survive a hot reload's `exec`. So at a `/reload` Clay
+first asks each compressed world's server to stop compressing (`IAC DONT MCCP2`), says
+"Waiting for compressed (MCCP2) connection(s) to finish before reloading...", and reloads as
+soon as every stream has ended, which takes a moment, or after 2 seconds at the most. The
+reloaded Clay asks for compression again. A world whose server never ended its stream is
+disconnected with an explanatory message — `Compressed (MCCP2) connection was closed during
+reload. Use /worlds to reconnect.` — instead of being handed to a fresh process that would
+otherwise try to parse compressed bytes as plaintext and show garbage. Use `/worlds` to
+reconnect afterward.
 
 ### MSP (Sound Effects)
 

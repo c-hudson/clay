@@ -30,6 +30,13 @@
 #                        zeros (T1.14: bomb guard must disconnect, not desync)
 #   --mccp2-unrequested  answer DO MCCP2 with WONT, then send IAC SB MCCP2 IAC SE anyway
 #                        followed by plaintext (T1.2: Clay must ignore it and stay up)
+#   --mccp2-real         offer WILL MCCP2 at connect and, once Clay says DO, compress
+#                        everything after IAC SB MCCP2 IAC SE (zlib, sync-flushed). A DONT
+#                        MCCP2 ends the stream with Z_FINISH, as a real server does.
+#   --mccp2-ignore-dont  with --mccp2-real: keep compressing after DONT MCCP2 (a server
+#                        that never ends its stream: a reload must give up waiting)
+#   --bursts=N           how many receive/send turns the session lasts (default 400, about
+#                        two minutes); raise it for a session that must outlive reloads
 #   --mssp-hostile       MSSP NAME value carrying ESC sequences (T1.5: /mssp must not
 #                        reach the terminal unsanitized)
 #   --msp-split=MS       send "Hello !!SOU", sleep MS ms, send "ND(bell.wav)\r\n"
@@ -63,6 +70,9 @@ ap.add_argument("--quiet", action="store_true")
 ap.add_argument("--mccp2-garbage", action="store_true")
 ap.add_argument("--mccp2-bomb", action="store_true")
 ap.add_argument("--mccp2-unrequested", action="store_true")
+ap.add_argument("--mccp2-real", action="store_true")
+ap.add_argument("--mccp2-ignore-dont", action="store_true")
+ap.add_argument("--bursts", type=int, default=400, metavar="N", help="receive/send turns before the session ends")
 ap.add_argument("--mssp-hostile", action="store_true")
 ap.add_argument("--msp-split", type=int, default=None, metavar="MS")
 ap.add_argument("--csi-split", type=int, default=None, metavar="MS")
@@ -205,6 +215,7 @@ def negotiate(c, data, state):
                 # --will-echo scenario) is the client confirming, not requesting -
                 # replying WONT here would tear the option straight back down.
                 if opt in state.get("offered_will", set()):
+                    state.setdefault("on", set()).add(opt)
                     i += 3
                     continue
                 enabled = ((opt == OPT_GMCP and args.gmcp)
@@ -214,6 +225,8 @@ def negotiate(c, data, state):
                 out += bytes([IAC, WILL if enabled else WONT, opt])
                 if enabled:
                     state.setdefault("on", set()).add(opt)
+            elif cmd == DONT and opt == OPT_MCCP2 and state.get("z") and not args.mccp2_ignore_dont:
+                state["end_z"] = True     # finish the stream after this reply
             elif cmd == WILL:              # peer offers to do `opt` itself
                 wanted = opt in (OPT_TTYPE, OPT_NAWS)
                 out += bytes([IAC, DO if wanted else DONT, opt])
@@ -240,6 +253,12 @@ def server_offer():
 
 def handle(c):
     state = {}
+
+    def send(data):
+        """Everything after an MCCP2 start goes through the compressor (--mccp2-real)."""
+        z = state.get("z")
+        c.sendall(z.compress(data) + z.flush(zlib.Z_SYNC_FLUSH) if z else data)
+
     try:
         c.settimeout(0.2)
         n, hp, sent_mssp = 0, 1000, False
@@ -247,18 +266,30 @@ def handle(c):
             # Give a reactive client a beat to prove it stays silent first, then offer.
             time.sleep(0.5)
             c.sendall(server_offer())
-        for burst in range(400):
+        if args.mccp2_real:
+            # Clay only answers a server's offer, never asks for MCCP2 itself.
+            state.setdefault("offered_will", set()).add(OPT_MCCP2)
+            c.sendall(bytes([IAC, WILL, OPT_MCCP2]))
+        for burst in range(args.bursts):
             try:
                 data = c.recv(4096)
                 if data:
                     rxlog(data)
                     reply = negotiate(c, data, state)
                     if reply:
-                        c.sendall(reply)
+                        send(reply)
+                    if state.pop("end_z", False):
+                        c.sendall(state.pop("z").flush(zlib.Z_FINISH))
+                        print("mud: MCCP2 stream ended on DONT", flush=True)
             except socket.timeout:
                 pass
             except OSError:
                 break
+            if args.mccp2_real and OPT_MCCP2 in state.get("on", set()) and not state.get("z_started"):
+                state["z_started"] = True
+                c.sendall(sb(OPT_MCCP2, b""))
+                state["z"] = zlib.compressobj()
+                print("mud: MCCP2 compression started", flush=True)
 
             on = state.get("on", set())
             chunk = b""
@@ -315,15 +346,18 @@ def handle(c):
             if args.flood and not state.get("flooded") and time.time() - state.setdefault("connected_at", time.time()) >= args.flood_delay:
                 state["flooded"] = True
                 if chunk:
-                    c.sendall(chunk)
+                    send(chunk)
                     chunk = b""
                 started = time.time()
+                # The 0.2 s receive timeout would also end a long send to a client that
+                # pauses to take in a big flood: send it blocking.
+                c.settimeout(None)
                 if args.rate > 0:
                     # Paced: one write per line, so a client sees the trickle a real
                     # combat spam is.
                     for i in range(args.flood):
                         n += 1
-                        c.sendall(f"FLOOD {n:05d} \x1b[1;32mthe quick brown fox\x1b[0m jumps over the lazy dog, again and again until it wraps\r\n".encode())
+                        send(f"FLOOD {n:05d} \x1b[1;32mthe quick brown fox\x1b[0m jumps over the lazy dog, again and again until it wraps\r\n".encode())
                         due = started + (i + 1) / args.rate
                         wait = due - time.time()
                         if wait > 0:
@@ -334,7 +368,8 @@ def handle(c):
                     for _ in range(args.flood):
                         n += 1
                         lines.append(f"FLOOD {n:05d} \x1b[1;32mthe quick brown fox\x1b[0m jumps over the lazy dog, again and again until it wraps\r\n")
-                    c.sendall("".join(lines).encode())
+                    send("".join(lines).encode())
+                c.settimeout(0.2)
                 print(f"mud: flood of {args.flood} lines sent in {time.time() - started:.2f} s", flush=True)
             if not args.quiet:
                 for _ in range(5):
@@ -368,7 +403,7 @@ def handle(c):
             if not args.quiet:
                 chunk += f"HP:{hp} MP:50 [{n}]> ".encode()     # trailing partial prompt
             if chunk:
-                c.sendall(chunk)
+                send(chunk)
             time.sleep(0.15)
         time.sleep(30)
     except Exception as e:

@@ -3394,9 +3394,7 @@ pub(crate) fn format_tf_time(lt: &crate::util::LocalTime, epoch_secs: i64, frac_
             }
         };
         // `^` upper-cases anything; `#` upper-cases a name and lower-cases AM/PM and a zone.
-        if flags.contains('^') {
-            result.push_str(&text.to_uppercase());
-        } else if flags.contains('#') && matches!(spec, 'a' | 'A' | 'b' | 'B' | 'h') {
+        if flags.contains('^') || (flags.contains('#') && matches!(spec, 'a' | 'A' | 'b' | 'B' | 'h')) {
             result.push_str(&text.to_uppercase());
         } else if flags.contains('#') && matches!(spec, 'p' | 'Z') {
             result.push_str(&text.to_lowercase());

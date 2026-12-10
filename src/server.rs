@@ -147,6 +147,10 @@ pub(crate) async fn run(kind: ServerKind) -> io::Result<()> {
     // The operator's own settings: clay_multi's settings.dat for the web server's fields,
     // clay_web's web.dat for everything.
     let mut operator = App::new();
+    // The process's bans, kept across restarts (`http::BanList::kept`): the operator's
+    // `~/.clay` for clay_multi, beside web.dat for clay_web (`clay_root_config_dir`). This
+    // list is the front's, shared by every instance (`InstanceManager::new`, the gate).
+    operator.ban_list = crate::http::BanList::kept(crate::clay_root_config_path(crate::http::BANS_FILE));
     let web = match kind {
         ServerKind::Multi => {
             if let Err(e) = persistence::load_settings(&mut operator) {

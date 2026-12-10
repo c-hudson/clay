@@ -111,8 +111,13 @@ fine for a game that is itself plain telnet on your own network, not for a publi
   allow-listed addresses — this is the one strike that actually protects something, so
   it doesn't get the allow-list exemption, but it gives more room than 2 for a typo
   before locking a legitimate device out. Only localhost is exempt.
-- Bans are in-memory only and last until the server restarts. A successful login clears
-  a host's accumulated strikes.
+- **A ban lasts until `/unban`, across reloads, updates, quits and reboots**: it is kept in
+  `~/.clay/bans.dat`, one `<address> <banned at> <why>` line per ban. `/ban` lists them.
+  `clay_multi` keeps the operator's `~/.clay/bans.dat` and `clay_web` a `bans.dat` beside
+  `web.dat`; neither has `/unban`, so delete the line and restart (or send `SIGUSR1`).
+  Strikes are not kept, and a successful login clears a host's accumulated strikes.
+- To turn Clay's bans into firewall rules with fail2ban, see
+  [README.fail2ban.md](README.fail2ban.md).
 
 ## Debugging
 

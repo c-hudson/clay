@@ -31,6 +31,12 @@ The hot reload process:
    - Pending lines cleared for disconnected worlds
    - Pause state cleared for disconnected worlds
 
+The output buffers are every line held in memory since Clay last started cold. A reload of
+a million lines takes about half a second; each reload writes how long it took to
+`~/.clay/debug.log` (`RELOAD-TIME:` lines; see **Troubleshooting**, "Reload Is Slow").
+Banned addresses aren't part of the state: they are kept in `~/.clay/bans.dat`, which every
+start reads.
+
 ## Triggering Reload
 
 ### /reload Command

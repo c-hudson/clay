@@ -49,8 +49,9 @@ connections is banned (see below).
 
 **Files.** The directory web.dat is in is the whole of clay_web's file world. Beside it
 Clay keeps `known_hosts.dat` (the pin of an SSL game's certificate, written on the first
-connection) and `remote.log` (connections, bans and floods). **Nothing is read from or
-written to `~/.clay`**, and there is no `debug.log`: a crash or a fatal signal is reported
+connection), `remote.log` (connections, bans and floods) and `bans.dat` (the banned
+addresses, kept across restarts; clay_web has no `/unban`, so delete an address's line and
+restart it, or send it `SIGUSR1`). **Nothing is read from or written to `~/.clay`**, and there is no `debug.log`: a crash or a fatal signal is reported
 on stderr, where a service manager keeps it.
 
 Start it with `./clay_web` in that directory (or `./clay_web --conf=/path/web.dat`). It

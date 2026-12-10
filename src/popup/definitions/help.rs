@@ -468,10 +468,13 @@ pub fn get_topic_help(topic: &str) -> Option<Vec<String>> {
             "/ban                       Show banned hosts",
             "",
             "Lists all hosts currently banned from connecting",
-            "to the WebSocket server.",
+            "to the WebSocket server. A ban is kept in",
+            "~/.clay/bans.dat across restarts until /unban.",
         ],
         "unban" => vec![
             "/unban <host>              Remove host from ban list",
+            "",
+            "Also removes it from ~/.clay/bans.dat.",
         ],
         "testmusic" => vec![
             "/testmusic                 Play test ANSI music",

@@ -1239,7 +1239,8 @@ pub enum WsMessage {
     /// Request current ban list (client -> server)
     BanListRequest,
     /// Current ban list (server -> client)
-    /// Each entry is (ip, ban_type, reason) where ban_type is "permanent" or "temporary"
+    /// Each entry is (ip, ban_type, reason); ban_type is always "banned" (a ban lasts until
+    /// `/unban`, kept in bans.dat across restarts: `http::BanList::kept`)
     BanListResponse { bans: Vec<(String, String, String)> },
     /// Request to unban a host (client -> server)
     UnbanRequest { host: String },

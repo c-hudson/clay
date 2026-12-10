@@ -20206,6 +20206,29 @@ third
 
     /// With no reload currently deferred, the poll must return false (cheap no-op) -
     /// nothing to fire.
+    /// A deferred reload asks to be woken at its deadline (`mccp2_reload_wake`, pulled into
+    /// both loops' `prompt_check_sleep`): without it an idle console sent SIGUSR1 waited for
+    /// its 15 s keepalive to notice the deadline (user report 2026-12-09, 12.9 s measured).
+    #[cfg(not(target_os = "android"))] // no hot reload on Android
+    #[test]
+    fn test_a_deferred_reload_asks_to_be_woken_at_its_deadline() {
+        let mut app = App::new();
+        assert_eq!(app.mccp2_reload_wake(), None, "nothing deferred, nothing to wake for");
+        app.worlds = vec![World::new("alpha")];
+        app.worlds[0].connected = true;
+        app.worlds[0].protocol.mccp2_active = true;
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<WriteCommand>(4);
+        app.worlds[0].command_tx = Some(cmd_tx);
+        let before = std::time::Instant::now();
+        assert!(app.should_defer_reload_for_mccp2());
+        let wake = app.mccp2_reload_wake().expect("a deferred reload asks to be woken");
+        assert!(wake >= before + std::time::Duration::from_millis(1900) && wake <= std::time::Instant::now() + std::time::Duration::from_secs(2));
+        // Once it fires, nothing more to wake for.
+        app.mccp2_reload_deadline = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        assert!(app.mccp2_reload_ready_to_exec());
+        assert_eq!(app.mccp2_reload_wake(), None);
+    }
+
     #[cfg(not(target_os = "android"))] // no hot reload on Android
     #[test]
     fn test_mccp2_reload_ready_to_exec_false_when_nothing_pending() {
@@ -28589,6 +28612,56 @@ fn bench_search_in_memory() {
     let lines = &app.worlds[0].output_lines;
     let (ms, n) = median_ms(|| lines.iter().map(|l| crate::util::strip_ansi_codes(&l.text).len()).sum::<usize>());
     eprintln!("bench_search {:<28} {ms:>9.1} ms  ({n} bytes)", "strip_ansi_codes x1M");
+}
+
+/// The reload state of a million kept lines (user report 2026-12-09: a reload "taking a lot
+/// of time"): saved as `save_reload_state` did until then (straight to the file, a system
+/// call for each piece of each line), as it does now (through a 1 MiB buffer), and loaded
+/// back. Writes `$CLAY_BENCH_DIR/bench-reload.state` (about 100 MB, so never /tmp) and
+/// removes it; skipped without the variable. Run with `CLAY_BENCH_DIR=... cargo test
+/// --release -- --ignored --nocapture bench_reload_state`.
+#[test]
+#[ignore]
+fn bench_reload_state() {
+    use crate::util::bench_text::{line, median_ms};
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("CLAY_BENCH_DIR") else {
+        eprintln!("bench_reload_state: set CLAY_BENCH_DIR to a directory on disk");
+        return;
+    };
+    let path = std::path::Path::new(&dir).join("bench-reload.state");
+    const N: usize = 1_000_000;
+    let mut app = App::new();
+    app.worlds.clear();
+    let mut world = World::new("bench");
+    for i in 0..N {
+        let seq = world.next_seq;
+        world.next_seq += 1;
+        world.output_lines.push(OutputLine::new(line(i as u64), seq));
+    }
+    app.worlds.push(world);
+
+    let (ms, _) = median_ms(|| {
+        let mut file = std::fs::File::create(&path).unwrap();
+        crate::persistence::save_reload_state_to(&app, &mut file).unwrap();
+    });
+    eprintln!("bench_reload_state save, unbuffered {ms:>9.1} ms");
+    let (ms, _) = median_ms(|| {
+        let file = std::fs::File::create(&path).unwrap();
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        crate::persistence::save_reload_state_to(&app, &mut out).unwrap();
+        out.flush().unwrap();
+    });
+    eprintln!("bench_reload_state save, buffered   {ms:>9.1} ms");
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let (ms, n) = median_ms(|| {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut fresh = App::new();
+        crate::persistence::load_reload_state_from_str(&mut fresh, &text).unwrap();
+        fresh.worlds.iter().map(|w| w.output_lines.len()).sum::<usize>()
+    });
+    eprintln!("bench_reload_state load             {ms:>9.1} ms  ({n} lines, {:.0} MB)", size as f64 / 1e6);
+    let _ = std::fs::remove_file(&path);
 }
 
 /// F4 and F5 call `matchesFilter` for every line; its test is built once per pattern

@@ -77,3 +77,7 @@ Logins are challenge-response, as on every Clay; an unknown user and a wrong pas
 the same answer, and five failures ban the address. Each user's Clay has its own
 certificate pins (`known_hosts.dat`) and its own machine key, and one user's Clay never
 sees another's. See the Security Notes for the connection-flood limit and the ban rules.
+
+Bans are the server's, one list for every user, kept in the operator's `~/.clay/bans.dat`
+across restarts. There is no `/unban` here: delete the address's line and restart the
+server, or send it `kill -USR1`.
