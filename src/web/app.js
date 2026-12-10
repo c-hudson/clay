@@ -106,7 +106,7 @@
         return text;
     }
 
-    // --- Delivered-seq tracking (PROTOCOL-ROADMAP.md Phase C) ------------------------
+    // --- Delivered-seq tracking (docs/design/PROTOCOL-ROADMAP.md Phase C) ------------------------
     // `world._seenRanges` is a sorted, coalesced, non-overlapping array of INCLUSIVE seq
     // ranges [{start, end}, ...] recording every seq the server has actually DELIVERED to
     // us for that world. It is the single source of truth for three things that used to be
@@ -256,7 +256,7 @@
         return !!(world && world._seenRanges && world._seenRanges.length > 0);
     }
 
-    // --- Resume/ack contract (PROTOCOL-ROADMAP.md Step 5) ----------------------------
+    // --- Resume/ack contract (docs/design/PROTOCOL-ROADMAP.md Step 5) ----------------------------
     // The reconnect and keepalive-ack contract needs the highest seq such that EVERY seq up
     // to and including it has actually been received - not the highest seq SEEN, which can
     // sit past an unrecovered hole. Telling the server "I have everything up to _max_seq"
@@ -422,7 +422,7 @@
     }
 
     // One-time dedup pass for lines that may already have been duplicated by the seq-drift
-    // bug Step 8/9 fix (PROTOCOL-ROADMAP.md's seq-drift fix): a client-side seq that had
+    // bug Step 8/9 fix (docs/design/PROTOCOL-ROADMAP.md's seq-drift fix): a client-side seq that had
     // drifted below the server's true value could record a phantom gap, and the server's
     // resume replay would then faithfully re-send lines the client already had, which got
     // appended as duplicates - both into a live reconnect's in-memory buffer and, once
@@ -438,7 +438,7 @@
     // never a product of the resume-replay duplication this targets.
     //
     // Residual case, not covered here: a duplicate that entered via a `seq: 0` release
-    // broadcast (before PROTOCOL-ROADMAP.md's Step 6 made release broadcasts carry real
+    // broadcast (before docs/design/PROTOCOL-ROADMAP.md's Step 6 made release broadcasts carry real
     // seqs) has no real seq at all and is invisible to this pass. Step 6 means no *new*
     // seq-less duplicates are produced going forward, so this is only a residual risk for
     // buffers/caches that predate that fix; add a bounded heuristic text-repeat pass here
@@ -1079,7 +1079,7 @@
     const BACKFILL_PHASE2_CHUNK_SIZE = 500;
     const BACKFILL_DELAY_MS = 30;
 
-    // --- ScrollbackLines request/reply correlation (PROTOCOL-ROADMAP.md's seq-drift fix,
+    // --- ScrollbackLines request/reply correlation (docs/design/PROTOCOL-ROADMAP.md's seq-drift fix,
     // Bug 2: the 90%-stuck scrollback indicator) --------------------------------------
     // Before this, a ScrollbackLines reply was routed purely on world._gapFillPending -
     // ambiguous whenever a gap-fill and an ordinary backfill chunk could both be
@@ -1630,7 +1630,7 @@
         } catch (e) { /* non-fatal: the next InitialState re-establishes our state */ }
     }
 
-    // --- ▶ new-text ownership (PROTOCOL-ROADMAP.md, per-line display_id model) -----------
+    // --- ▶ new-text ownership (docs/design/PROTOCOL-ROADMAP.md, per-line display_id model) -----------
     // How long an unanswered optimistic claim stays revocable. Far longer than any round
     // trip, far shorter than the gap to an unrelated later ClaimedNew.
     const OPTIMISTIC_CLAIM_TTL_MS = 5000;
@@ -1766,8 +1766,8 @@
     let searchMatchIndices = [];  // the output_lines objects that match (an index goes stale when older history is put in front)
     let searchCurrentPos = -1;    // which match is shown (in the middle of the output)
 
-    // Emoji picker popup state (Esc-e, EMOJI-PICKER-ROADMAP.md Step 7; navigation
-    // rework in EMOJI-PICKER-ROADMAP.md's "Navigation rework (v1.6.12)" section)
+    // Emoji picker popup state (Esc-e; design record
+    // .claude/rules/emoji-picker.md)
     let emojiPopupOpen = false;
     // Parsed once from InitialState.emoji_json: [{ch, name, keywords, category}, ...].
     // category is 0-7 in Category::all() order (Smileys..Flags), matching the
@@ -4278,7 +4278,7 @@
             }
         };
 
-        // PROTOCOL-ROADMAP.md Step 7: pull side of the ordered-queue Android bridge. Android's
+        // docs/design/PROTOCOL-ROADMAP.md Step 7: pull side of the ordered-queue Android bridge. Android's
         // MainActivity.java no longer pushes each WebSocket frame through evaluateJavascript()
         // (that was fire-and-forget and could execute out of order under load, even though the
         // underlying OkHttp WebSocket delivers frames in order) - it now just calls this as a
@@ -4985,7 +4985,7 @@
 
                 actions = msg.actions || [];
                 actionRegexCache.clear();
-                // Emoji picker dataset (EMOJI-PICKER-ROADMAP.md Step 6/7): sent once as
+                // Emoji picker dataset: sent once as
                 // a top-level InitialState field, never re-sent on settings changes.
                 // Must never throw - file:// origins (Android) sanitize an uncaught
                 // error to "Script error.", so an absent/empty/malformed value just
@@ -5162,7 +5162,7 @@
                     const resumeEntry = priorWorld && world.name ? resumeSentThisConnection.get(world.name) : undefined;
                     world._resumedFromServer = !!(priorWorld && resumeEntry && resumeEntry.index === idx);
                     // Delivered-seq ranges carried over from whichever source hydrates this
-                    // world below (PROTOCOL-ROADMAP.md Phase C). Without this the record of
+                    // world below (docs/design/PROTOCOL-ROADMAP.md Phase C). Without this the record of
                     // what the server already delivered is silently dropped here (only
                     // output_lines/_max_seq/_oldest_seq used to be preserved), so a real
                     // unrecovered hole becomes invisible to contiguousFrontier() and
@@ -5233,7 +5233,7 @@
                     // line anywhere in the buffer poisons _oldest_seq to a tiny value, making
                     // the first before_seq backfill request return almost nothing and
                     // permanently marking the world's history "exhausted" - deep scrollback
-                    // then silently stops working for that world (PROTOCOL-ROADMAP.md's
+                    // then silently stops working for that world (docs/design/PROTOCOL-ROADMAP.md's
                     // seq-drift fix). Deliberately `!== false` rather than requiring an
                     // explicit `true`: lines from server-authoritative sources this handler
                     // populates directly (output_lines_ts, the legacy plain-string
@@ -5737,7 +5737,7 @@
                         }
                     }
                     if (msg.data) {
-                        // Dedup by EXACT delivered-seq membership (PROTOCOL-ROADMAP.md
+                        // Dedup by EXACT delivered-seq membership (docs/design/PROTOCOL-ROADMAP.md
                         // Phase C). A batch is a genuine duplicate only when every seq it
                         // spans has already been delivered to us; anything else carries at
                         // least one line we've never had and must be accepted.
@@ -5836,7 +5836,7 @@
                         // grep mode). Deriving seq from a post-filter count let every filtered
                         // line permanently drift _max_seq below the server's true high-water
                         // seq, which then produced phantom gaps and duplicate lines on the next
-                        // reconnect (see PROTOCOL-ROADMAP.md's seq-drift fix).
+                        // reconnect (see docs/design/PROTOCOL-ROADMAP.md's seq-drift fix).
                         // The lines this message appends go into the DOM together (appendNewLine).
                         const appendBatchPrev = beginAppendBatch();
                         rawLines.forEach((line, rawIdx) => {
@@ -5952,7 +5952,7 @@
                         // filtered out client-side (a lone idler/gagged line, or every line
                         // stripped by grep mode) still consumed real seqs server-side. Marking
                         // only the lines we kept would punch phantom holes and make us
-                        // re-request data we were already sent (PROTOCOL-ROADMAP.md's
+                        // re-request data we were already sent (docs/design/PROTOCOL-ROADMAP.md's
                         // seq-drift fix, and see _seenRanges' doc comment).
                         if (hasBatchSeq) {
                             const batchEndSeq = msg.end_seq !== undefined ? msg.end_seq : msg.seq + rawLines.length - 1;
@@ -6053,7 +6053,7 @@
                     // The timestamped lines (same as InitialState)
                     world.output_lines = world.output_lines_ts || [];
                     // Seed the delivered-seq record from the lines this message carried
-                    // (PROTOCOL-ROADMAP.md Phase C). Without this the world starts claiming
+                    // (docs/design/PROTOCOL-ROADMAP.md Phase C). Without this the world starts claiming
                     // nothing delivered, so the first switch-time/audit check would ask the
                     // server to re-send history we were just handed. Also sets _max_seq.
                     rebuildSeenRanges(world, null);
@@ -6396,7 +6396,7 @@
                         if (remoteLinesChanged) {
                             worlds.forEach((w, idx) => { if (w && w.name) scheduleWorldCacheSave(idx); });
                         }
-                        // Recompute backfillTotalTarget live (PROTOCOL-ROADMAP.md's
+                        // Recompute backfillTotalTarget live (docs/design/PROTOCOL-ROADMAP.md's
                         // scrollback-reachability fix) - previously this was only ever
                         // computed once, inside startBackfill() at connect time, so raising
                         // Remote Lines without reconnecting had no visible effect: the
@@ -6485,7 +6485,7 @@
 
             case 'PingCheck':
                 // Server liveness check for /remote command - respond immediately, and
-                // piggyback our current per-world ack (PROTOCOL-ROADMAP.md Step 5) so this
+                // piggyback our current per-world ack (docs/design/PROTOCOL-ROADMAP.md Step 5) so this
                 // reply also counts as a fresh ack even if the periodic keepalive ack
                 // (see the setInterval below) hasn't fired recently.
                 send({ type: 'PongCheck', nonce: msg.nonce || 0, acked: buildResumeAckList() });
@@ -6903,7 +6903,7 @@
                 break;
 
             case 'WorldStateResponse':
-                // Switch-time delivery check (PROTOCOL-ROADMAP.md Phase C). switchWorldLocal()
+                // Switch-time delivery check (docs/design/PROTOCOL-ROADMAP.md Phase C). switchWorldLocal()
                 // sends RequestWorldState on every world switch, and the server now reports
                 // that world's authoritative deliverable_high_seq on the reply - so the exact
                 // moment the user looks at a world is also the moment we verify we actually
@@ -7038,7 +7038,7 @@
                 break;
 
             case 'ResyncRequired':
-                // Live-connection resync (PROTOCOL-ROADMAP.md Step 3/5): our outbound
+                // Live-connection resync (docs/design/PROTOCOL-ROADMAP.md Step 3/5): our outbound
                 // channel on the server overflowed and a ServerData batch for this world
                 // may have been dropped before ever reaching us - distinct from the
                 // reconnect path (AuthRequest.resume) above, this fires on an otherwise
@@ -7064,7 +7064,7 @@
 
                 // Resolve which outstanding request this reply answers, and route on THAT
                 // instead of the ambiguous world._gapFillPending flag alone (the stuck-at-90%
-                // scrollback indicator bug, PROTOCOL-ROADMAP.md's seq-drift fix Bug 2): a
+                // scrollback indicator bug, docs/design/PROTOCOL-ROADMAP.md's seq-drift fix Bug 2): a
                 // before_seq backfill reply landing while _gapFillPending happened to be true
                 // (e.g. stuck true after a RequestState resync that never sent a resume list)
                 // used to be misrouted into the gap-fill branch, which silently dropped its
@@ -7109,7 +7109,7 @@
                     let visibleAdded = 0;
 
                     // Accept any line whose exact seq we have not already been delivered
-                    // (PROTOCOL-ROADMAP.md Phase C). This branch used to require the line to
+                    // (docs/design/PROTOCOL-ROADMAP.md Phase C). This branch used to require the line to
                     // be either NEWER than world._max_seq or to overlap a *recorded* gap,
                     // and dropped everything else - which meant a repair aimed at a hole the
                     // client never noticed opening (the poisoned-high-water-mark case that
@@ -7145,7 +7145,7 @@
                         });
                     }
 
-                    // Termination guard (PROTOCOL-ROADMAP.md Phase F). A reply that delivered
+                    // Termination guard (docs/design/PROTOCOL-ROADMAP.md Phase F). A reply that delivered
                     // nothing new means the seqs we are actually missing were not in it - the
                     // server has no line for them. Since requestGapFill() re-anchors on the
                     // (unmoved) contiguousFrontier(), retrying asks the identical question and
@@ -7354,7 +7354,7 @@
                     }
                 }
 
-                // Shared tail (PROTOCOL-ROADMAP.md's seq-drift fix): both branches must
+                // Shared tail (docs/design/PROTOCOL-ROADMAP.md's seq-drift fix): both branches must
                 // advance the pump, not just the backfill one - the old bare `break` in the
                 // gap-fill branch is exactly what let backfillInProgress get stuck forever
                 // whenever a reply was misrouted there.
@@ -7734,7 +7734,7 @@
         // extend, so requesting an "everything since" gap-fill for it would be a
         // wasted round trip (the server has nothing newer to send).
         //
-        // PROTOCOL-ROADMAP.md Step 5: skip the explicit requestGapFill() call for a
+        // docs/design/PROTOCOL-ROADMAP.md Step 5: skip the explicit requestGapFill() call for a
         // world the server is already resuming unprompted (_resumedFromServer, set in
         // the InitialState handler from the AuthRequest.resume we sent on connect) -
         // asking again here would just be a redundant round trip for the exact same
@@ -8302,7 +8302,7 @@
             // archive is still there to read again.
             const lines = (w.output_lines || []).filter(l => !(l && l._archive)).slice(-cap);
             const maxSeq = w._max_seq || 0;
-            // Persist the delivered-seq record too (PROTOCOL-ROADMAP.md Phase C) - without
+            // Persist the delivered-seq record too (docs/design/PROTOCOL-ROADMAP.md Phase C) - without
             // this, a hole known mid-session is silently forgotten across a full reload
             // (cold-start hydrate from this cache), making contiguousFrontier() wrongly
             // report _max_seq as if the hole had never existed. `lines` is capped, so the
@@ -8328,7 +8328,7 @@
     // the persistent cache), asking only for lines newer than `fromSeq` (defaults to
     // its highest known seq - the reconnect/continuation case). Falls back to a normal
     // backfill if no anchor is available at all. `fromSeq` is passed explicitly by the
-    // ResyncRequired handler (PROTOCOL-ROADMAP.md Step 5), which has a server-supplied
+    // ResyncRequired handler (docs/design/PROTOCOL-ROADMAP.md Step 5), which has a server-supplied
     // seq to resync from that may differ from our own (possibly stale) world._max_seq -
     // 0 is a legitimate explicit value there (client hasn't acked anything yet for that
     // world), so it's distinguished from "no argument" rather than treated as falsy.
@@ -8336,7 +8336,7 @@
         const world = worlds[worldIndex];
         if (!world) return;
         const hasExplicitFromSeq = (fromSeq !== undefined && fromSeq !== null);
-        // contiguousFrontier(), NOT world._max_seq (PROTOCOL-ROADMAP.md Phase C). Asking
+        // contiguousFrontier(), NOT world._max_seq (docs/design/PROTOCOL-ROADMAP.md Phase C). Asking
         // from the high-water mark meant a hole BELOW it was never actually requested - the
         // client-driven repair path could only ever fetch what came after the damage, never
         // the damage itself. An explicit fromSeq (the ResyncRequired path, where the server
@@ -11896,9 +11896,8 @@
             '  connected to fetch the key from the server and',
             '  store it in the app for future logins.'
         ]
-        // No `emoji` entry: the picker dropped its help button in the navigation
-        // rework (EMOJI-PICKER-ROADMAP.md's "Navigation rework (v1.6.12)" section),
-        // same as the console.
+        // No `emoji` entry: the picker has no help button (see
+        // .claude/rules/emoji-picker.md), same as the console.
     };
 
     function openPopupHelp(key) {
@@ -12121,7 +12120,7 @@
         return CLIENT_LINE_PREFIX + text;
     }
 
-    // Expandable DOM render window (scrollback-reachability fix, PROTOCOL-ROADMAP.md
+    // Expandable DOM render window (scrollback-reachability fix, docs/design/PROTOCOL-ROADMAP.md
     // follow-on): the DOM used to hard-cap at the newest 500 lines regardless of how much
     // history a world actually held, with a stale comment claiming PageUp re-rendered to
     // reveal more (it only ever moved scrollTop - handlePgUp does not call renderOutput()).
@@ -17544,9 +17543,8 @@
         });
     }
 
-    // ---------- Emoji picker (Esc-e, EMOJI-PICKER-ROADMAP.md Step 7; navigation
-    // rework in the "Navigation rework (v1.6.12)" section; R13 gave the web picker
-    // full arrow-key zone parity with the console) ----------
+    // ---------- Emoji picker (Esc-e; .claude/rules/emoji-picker.md: the web
+    // picker has the console's arrow-key zones exactly) ----------
     // One implementation shared by web and the WebView GUI. Modelled on
     // openActionsListPopup/renderActionsList (search field + live-narrowed list),
     // with the list swapped for a 2-D grid and a tab strip for category narrowing.
@@ -23668,9 +23666,9 @@
             }
 
             // Handle emoji picker popup (Esc-e). Owns every key while open, same as
-            // the other popup blocks here. R13: mirrors the console's arrows-only,
-            // three-zone (Search/Tabs/Grid) key map from EMOJI-PICKER-ROADMAP.md's
-            // "Navigation rework" section exactly - see emoji_zone/emoji_focus/
+            // the other popup blocks here. It mirrors the console's arrows-only,
+            // three-zone (Search/Tabs/Grid) key map exactly
+            // (.claude/rules/emoji-picker.md) - see emoji_zone/emoji_focus/
             // grid_move/grid_cursor/grid_page/tabs_step in src/popup/mod.rs and
             // src/popup/definitions/emoji.rs. The one deliberate web-only carve-out:
             // DOM focus never leaves elements.emojiSearch, so Left/Right/Home/End in
@@ -25200,7 +25198,7 @@
         }
 
         // Keepalive ping every 30 seconds. Also piggybacks a PongCheck carrying our
-        // current per-world ack (PROTOCOL-ROADMAP.md Step 5) so the server's acked_seq
+        // current per-world ack (docs/design/PROTOCOL-ROADMAP.md Step 5) so the server's acked_seq
         // (used to target ResyncRequired.from_seq on a channel-overflow resync, see
         // websocket.rs reconcile_resync) stays current between reconnects rather than
         // only being refreshed on an explicit /remote PingCheck. PongCheck is handled by

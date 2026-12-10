@@ -5,7 +5,7 @@ communication between a Clay server (single-user master instance, `-D`
 headless daemon, or `--multiuser` server) and its clients (the web UI, the
 webview GUI, the Rust `--console`/`--grep` remote clients, and Android).
 
-It reflects the protocol as of PROTOCOL-ROADMAP.md Phase E (2026-08-08).
+It reflects the protocol as of docs/design/PROTOCOL-ROADMAP.md Phase E (2026-08-08).
 For field-level ground truth, always prefer `src/websocket.rs`'s `WsMessage`
 enum over this document — this file is prose describing that enum, not a
 replacement for it, and it has gone stale before.
@@ -17,7 +17,7 @@ first-byte peek that multiplexes CLAY-KNOCK, TLS, and plain HTTP/WebSocket
 upgrades on the same port for remote clients. The full security design
 (stealth path, accept-time IP gate, CLAY-KNOCK v1, TOFU pinning, ban
 exemptions) is documented in `CLAUDE.md`'s "Connection Security" section and
-`SECURITY-ROADMAP.md` — this file only covers what a client needs to know to
+`docs/design/SECURITY-ROADMAP.md` — this file only covers what a client needs to know to
 speak the WebSocket protocol itself:
 
 - The first byte received determines how the connection is handled:
@@ -29,7 +29,7 @@ speak the WebSocket protocol itself:
   frames — `serde_json`-serialized `WsMessage` values sent as
   `Message::Text`, framed by `tokio-tungstenite`. There is no binary framing
   and no compression; a `Message::Binary` frame is treated as a protocol
-  violation and the connection is dropped (see PROTOCOL-ROADMAP.md Step 12,
+  violation and the connection is dropped (see docs/design/PROTOCOL-ROADMAP.md Step 12,
   optional/not implemented, for a possible future negotiated-deflate path).
 - Size caps, set on `WebSocketConfig` when the connection is accepted
   (`src/websocket.rs`, `accept_async_with_config`):
@@ -115,7 +115,7 @@ synthesizes an empty `AuthRequest` on the client's behalf to trigger
 
 ## The ordering & reliability contract
 
-This is the core of what PROTOCOL-ROADMAP.md Steps 1-9 built, and the reason
+This is the core of what docs/design/PROTOCOL-ROADMAP.md Steps 1-9 built, and the reason
 this file needed a rewrite. TCP+WebSocket already guarantees in-order,
 lossless delivery on the wire — the problem this contract solves is
 everything *above* that layer: a server-side per-client queue that can
@@ -162,7 +162,7 @@ receive loop drains a message), the server makes a best-effort delivery of
 `from_seq` is that client's last-known-acked seq for it.
 
 **`ResyncRequired` has a second trigger: the periodic ack audit**
-(PROTOCOL-ROADMAP.md Phase C). Backpressure only catches loss the server
+(docs/design/PROTOCOL-ROADMAP.md Phase C). Backpressure only catches loss the server
 *caused and noticed*. On every `PongCheck.acked` — a ~30s per-client cadence —
 `App::audit_client_acks` compares each client's acked seq per world against
 `World::deliverable_high_seq()` (the highest seq in `output_lines` strictly
@@ -194,7 +194,7 @@ reconnect-time backfill request anchored only on "everything after my
 highest-seen seq," which could silently miss an older hole a later batch had
 leapfrogged.
 
-**Client-side seq tracking is now exact, not heuristic** (PROTOCOL-ROADMAP.md
+**Client-side seq tracking is now exact, not heuristic** (docs/design/PROTOCOL-ROADMAP.md
 Phase C). `app.js` keeps `world._seenRanges`: a sorted, coalesced,
 non-overlapping array of inclusive seq ranges recording every seq the server
 has actually delivered for that world. It replaces both `_max_seq` (now
@@ -223,7 +223,7 @@ not-yet-adjacent older chunk in would drag the frontier backwards.
 `insertLinesBySeq` remains, for the case where a recovered batch legitimately
 belongs mid-buffer and must be spliced rather than appended (the
 `ResyncRequired`/channel-overflow path above, and Android WebView bridge
-reordering — no longer the primary concern since PROTOCOL-ROADMAP.md Step 7
+reordering — no longer the primary concern since docs/design/PROTOCOL-ROADMAP.md Step 7
 replaced `evaluateJavascript` fire-and-forget push with an ordered-queue pull,
 `drainWsQueue()`).
 
@@ -244,7 +244,7 @@ whatever local heuristic it used before this field existed (`app.js`:
 `world._gapFillPending`; the `--console` client: `World::pending_gap`) —
 `request_id` is an optimization that removes an ambiguity those heuristics
 couldn't resolve on their own, not a replacement for them; both clients keep
-their heuristic as the fallback path. See PROTOCOL-ROADMAP.md's
+their heuristic as the fallback path. See docs/design/PROTOCOL-ROADMAP.md's
 seq-drift-fix Phase B, Steps 11-12b, for the full incident this closes (a
 scrollback-progress indicator that could get permanently stuck, and in the
 `--console` client's case, silently dropped backfill replies).
@@ -312,7 +312,7 @@ Field meanings:
   server didn't (ANSI-only lines, idler markers, grep-mode filtering) — this
   drift, compounding over a session, is what produced phantom seq gaps and
   spurious duplicate lines on reconnect before `end_seq` existed. See
-  PROTOCOL-ROADMAP.md's seq-drift-fix Phase B for the full incident.
+  docs/design/PROTOCOL-ROADMAP.md's seq-drift-fix Phase B for the full incident.
 - `is_viewed`: true if any connected interface is currently viewing this
   world. Note this does **not** mean the server only sends `ServerData` to
   clients focused on that world — every authenticated client receives every
@@ -321,7 +321,7 @@ Field meanings:
   This is deliberate: every client (every browser tab, GUI, Android) locally
   buffers all worlds' output so tab-switching is instant and unseen-line
   badges stay live for backgrounded worlds. Filtering server-side by focused
-  world was considered (PROTOCOL-ROADMAP.md Step 9) and rejected as a
+  world was considered (docs/design/PROTOCOL-ROADMAP.md Step 9) and rejected as a
   regression, not implemented.
 - `flush`: signals the client should treat this as a flush boundary (e.g.
   discard/replace buffered partial-line state) rather than an incremental
@@ -390,7 +390,7 @@ This replaced a per-world watermark pair (`new_from_seq`/`viewed_from_seq`,
 broadcast to everyone). A single shared pair per world cannot express "new for
 you but not for me": one client viewing a world suppressed ▶ there for every
 client, and one client leaving a world wiped every other client's markers. See
-PROTOCOL-ROADMAP.md Phase D.
+docs/design/PROTOCOL-ROADMAP.md Phase D.
 
 ## Message catalog
 
@@ -421,9 +421,9 @@ record of "worlds I asked the server to resume" must be consumed by the single
 `InitialState` that follows the `AuthRequest`, not held until the socket closes.
 Getting this wrong makes every resync look like a reconnect, so the client both
 skips its own catch-up fetch *and* waits forever for a replay the server will
-never send. See PROTOCOL-ROADMAP.md Phase E, Cause 1.
+never send. See docs/design/PROTOCOL-ROADMAP.md Phase E, Cause 1.
 
-`WorldStateResponse` carries **`deliverable_high_seq`** (PROTOCOL-ROADMAP.md
+`WorldStateResponse` carries **`deliverable_high_seq`** (docs/design/PROTOCOL-ROADMAP.md
 Phase C): the highest seq that world currently owes a caught-up client, i.e.
 `World::deliverable_high_seq()`, excluding anything still held in
 `pending_lines`. Since clients already send `RequestWorldState` on every world
@@ -485,7 +485,7 @@ For any message's exact field names and types, read the corresponding arm of
 daemon, or GUI/web against your own worlds): multiple usernames connect to
 one server, each owning a disjoint set of worlds (`world.owner ==
 username`). Every path that can read or replay world data is owner-scoped —
-including resume and scrollback (PROTOCOL-ROADMAP.md Step 6a):
+including resume and scrollback (docs/design/PROTOCOL-ROADMAP.md Step 6a):
 `AuthRequest.resume` and `PongCheck.acked` entries naming a `world_index` the
 connecting user doesn't own are silently filtered out before either seeding
 `acked_seq` or triggering replay (`owner_filtered_pairs`, `src/daemon.rs`),

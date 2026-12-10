@@ -1,96 +1,31 @@
-# Clay Incoming-Connection Hardening — Implementation Roadmap
+# Clay Connection Security — Design Record
 
-**Status: implemented (Phases 0–5), 2026-07-13. D6 (ban-exemption bugfix) added
-2026-07-13.** This is now a design record, not a TODO list. The wire protocol (D4), the
-routing matrix (D2), the gate rules (D3), and the ban-exemption rule (D6) are the
-authoritative spec for the code in `src/http.rs`. User-facing summary of the behavior
-change: `SECURITY-NOTES.md`.
+Decisions D1–D9 below are the authoritative spec for the gate in `src/http.rs` (stealth
+path, allow-list gate, CLAY-KNOCK, bans), the WebSocket login rules in `src/websocket.rs`,
+outbound TLS pinning, the always-TLS server and the SSH Pipe. Each was written when it was
+decided; where a later decision or a later note inside one changes an earlier rule, the
+later one wins. The rules for working on this code are in `.claude/rules/security.md`;
+what users are told is `docs/markdown/28-security.md`.
 
-This document is self-contained: each phase can be implemented without conversation
-context. All file:line references were verified against the codebase when this was
-written (July 2026); line numbers may drift — anchor on the named functions.
+The original implementation plan (July 2026: a snapshot of the code before the change,
+Phases 0–5 and their checklists) was removed on 2026-12-09 once it was long finished; git
+history has it (`git show 51f2c08:SECURITY-ROADMAP.md`).
 
-Build/verify after every phase:
+## The rules at a glance
 
-```bash
-cargo build --target x86_64-unknown-linux-musl --no-default-features --features rustls-backend,ssh-transport
-cargo test --no-default-features --features rustls-backend,ssh-transport
-```
-
-Also compile-check the native-tls and plain variants when touching src/http.rs — all
-three server paths are affected. NEVER use `println!`/`eprintln!`/`dbg!` (corrupts the
-TUI); use `debug_log()` / `log_remote_event()`.
-
-## Goal
-
-Today Clay's embedded HTTP+WebSocket server (one listener, default `0.0.0.0:9000`)
-serves the full web UI to any IP with no authentication — only the WebSocket layer
-requires a password or auth key. Scanners see a valid page, the plain-HTTP→HTTPS 301
-redirect confirms the server exists, and the allow list only gates password auth, not
-connections. After this roadmap:
+Clay's embedded HTTP+WebSocket server (one listener, default port 9000) used to serve the
+whole web UI to any address, with only the WebSocket login asking for a password. Since
+July 2026:
 
 | Scenario | Behavior |
 |---|---|
-| No allow list | Web UI served to any IP but only under `/clay`; WS auth accepts **password OR auth key** (CHANGES current behavior — today an empty allow list rejects password auth) |
+| No allow list | Web UI served to any IP but only under `/clay`; WS auth accepts **password OR auth key** |
 | Allow list set, IP matches | May fetch `/clay` UI; must still authenticate (password or auth key) — list membership never skips auth |
 | Allow list set, IP doesn't match | **Every** connection silently dropped (no TLS handshake, no redirect, zero bytes). Only entry: auth-key knock → WebSocket only; web UI stays locked |
 | Android + auth key | Always allowed (knock when not allow-listed; direct WS otherwise) |
 | Android + password | Only when no allow list, or IP matches allow list |
 | Random probes | Silent drop; invalid paths record a strike under the existing 2-strike ban; `/favicon.ico`/apple-touch-icon exempt from strikes |
 | Localhost | Always fully allowed, zero config (GUI WebView depends on `127.0.0.1`) |
-
-## Current architecture (reference — do not re-derive)
-
-- Unified server: one TCP listener on `0.0.0.0:{http_port}` serves static HTTP and WS.
-  `route_connection()` (src/http.rs:349) dispatches WS upgrade vs static HTTP →
-  `handle_http_routes` (src/http.rs:265). Three variants: native-tls
-  (`start_https_server` src/http.rs:489), rustls (src/http.rs:639), plain
-  (`start_http_server` src/http.rs:979). TLS variants peek the first byte
-  (src/http.rs:570/752): `0x16` = TLS ClientHello, else 301-redirect to HTTPS via
-  `redirect_http_to_https` (src/http.rs:143).
-- Static routes (GET only, no auth): `/`, `/index.html`, `/style.css`, `/app.js`,
-  `/theme-editor`, `/keybind-editor`, `/action-editor`, `/fonts/*.woff2`,
-  `/favicon.ico` (204). Unknown → 404 + `log_http_404` + `ban_list.record_violation`
-  (src/http.rs:428-432). Non-GET → 405 (src/http.rs:275). Assets embedded via
-  `include_str!`/`include_bytes!` (src/http.rs:111-130).
-- `BanList` (src/http.rs): 2 violations → ban, localhost never banned. Banned IPs are
-  skipped at accept. (Since 2026-12-09 a server's bans are kept in `bans.dat` until
-  `/unban` - `BanList::kept`; see D6 point 4.)
-  Connection caps: `MAX_HTTP_CONNECTIONS_PER_IP=10`, `MAX_WS_CONNECTIONS_PER_IP=20`.
-- WS auth (`handle_ws_client`, src/websocket.rs:1383-1712): server sends
-  `ServerHello { multiuser_mode, challenge }` (random challenge). 30s auth timeout.
-  Client sends `AuthRequest { password_hash?, username?, auth_key?, request_key,
-  challenge_response }`. Auth-key path forwarded to app via
-  `AppEvent::WsAuthKeyValidation` → `handle_ws_auth_key_validation`
-  (src/main.rs:6248-6307); challenge-response = SHA256(stored_key_hex + challenge) as
-  hex strings (`hash_with_challenge`, src/websocket.rs:1072). Password path inline
-  (src/websocket.rs:1591-1625). Current allow-list enforcement for password auth:
-  rejected if allow list EMPTY ("auth key required", src/websocket.rs:1564-1574);
-  rejected+violation if IP not listed (src/websocket.rs:1575-1586). Failed auth-key
-  deliberately records NO violation (src/main.rs:6293-6298).
-- Allow list: `websocket_allow_list` CSV setting; `is_in_allow_list`
-  (src/websocket.rs:1106): `*`, IP wildcards (`192.168.1.*`), exact IP, hostname
-  patterns via `reverse_dns_lookup` (src/websocket.rs:1148) when
-  `is_hostname_pattern` (src/websocket.rs:1081). Runtime `whitelisted_host`
-  (single IP auto-auth after successful login, never persisted).
-- Auth key: single `websocket_auth_key: Option<AuthKey>` (src/main.rs:1400,1451),
-  generated by `App::generate_auth_key` (src/main.rs:6325), AES-256-GCM encrypted in
-  `~/.clay/settings.dat` (src/persistence.rs:214-216, load ~734-753, reload ~2263).
-  Regen/revoke: `handle_ws_key_request`/`handle_ws_key_revoke` (src/main.rs:6309-6322)
-  and the TUI web popup.
-- Android: WebView loads UI from bundled APK assets
-  (`file:///android_asset/web/index.html`, MainActivity.java:883) — only the WS goes
-  over the network, via OkHttp in NativeWebSocket.java (`connect(String url)` at :46,
-  OkHttpClient built at :76 with a custom `SSLSocketFactory`). Auth key stored in
-  SharedPreferences (MainActivity.java:239-253); app.js presents it as
-  SHA256(key+challenge) (`tryAuthWithKey`, src/web/app.js:2945).
-- remote.log: `log_remote_event(event, ip, details)` (src/http.rs:66-83).
-- Multiuser mode (`--multiuser`): per-user passwords from multiuser.dat, auth keys
-  disabled, same web-server settings.
-- GUI mode (Windows/macOS default): local WebView loads `http://127.0.0.1:{port}/` —
-  localhost must always work with zero config.
-- Repo rule (CLAUDE.md): every new setting must appear in ALL THREE interfaces
-  (console TUI popup, web, webview-GUI) and be saved/loaded/reloaded in persistence.rs.
 
 ## Design decisions (locked — do not re-derive)
 
@@ -201,7 +136,7 @@ What is left, by design: a relayed knock can still open the allow-list gate, whi
 reaches the login.
 
 Server needs the plaintext auth key synchronously at accept time: share via
-`Arc<std::sync::RwLock<Option<String>>>` (see `SecurityGate`, Phase 0), updated by
+`Arc<std::sync::RwLock<Option<String>>>` (see `SecurityGate`), updated by
 `handle_ws_key_request`/`handle_ws_key_revoke` and settings load/reload. In multiuser
 mode the Arc holds `None` → every knock fails (documented limitation: non-allow-listed
 hosts cannot connect at all in multiuser).
@@ -503,231 +438,3 @@ and wants `0xC5` + its 32 bytes (made per start by `SshProxyManager.java`) befor
 
 **Setting:** Web Settings' SSH Pipe, an On/Off switch, off by default (user ruling), every
 interface.
-
-## Phase 0 — Refactor and plumbing (no behavior change)
-
-Files: `src/http.rs`, `src/websocket.rs`, `src/main.rs`.
-
-1. Add to src/http.rs:
-   ```rust
-   #[derive(Clone)]
-   pub struct SecurityGate {
-       pub allow_list: Arc<std::sync::RwLock<Vec<String>>>,        // SAME Arc as WebSocketServer.allow_list
-       pub whitelisted_host: Arc<std::sync::RwLock<Option<String>>>, // same Arc as WebSocketServer
-       pub auth_key: Arc<std::sync::RwLock<Option<String>>>,       // plaintext key; None in multiuser
-       pub web_path: String,                                       // fixed at server start (server restarts on change)
-       pub ban_list: BanList,
-   }
-   ```
-   Construct it in `restart_http_server` (src/main.rs:~11779) and both startup blocks
-   (console ~src/main.rs:12296-12345, GUI ~14124-14174). It must exist even when
-   `ws_state` is `None`.
-2. New `App` field `ws_auth_key_shared: Arc<std::sync::RwLock<Option<String>>>`,
-   initialized from `settings.websocket_auth_key` after settings load; written in
-   `handle_ws_key_request`, `handle_ws_key_revoke`, and the `/reload` auth-key loader
-   (persistence.rs:~2263). Pass clones into every `SecurityGate`.
-3. Thread `gate: &SecurityGate`, `knocked: bool`, `in_allow_list: bool` through
-   `route_connection` (src/http.rs:349). Phase 0 passes placeholders reproducing
-   current behavior.
-4. Extract a pure, unit-testable route decision:
-   `fn decide_route(method, path, web_path, is_localhost, in_allow_list, knocked) -> RouteDecision`
-   with `RouteDecision ∈ { Serve(inner_path), Redirect(location), SilentDrop { violation: Option<String> }, NotFoundLegacy, MethodNotAllowedLegacy }`.
-   Phase 0 implements only legacy outcomes; add `SilentDrop` handling scaffolding in
-   `route_connection`.
-5. Stub `async fn gate_connection(stream, client_ip, gate) -> GateResult`
-   (`GateResult::Proceed { knocked: bool, in_allow_list: bool } | Drop`) that always
-   Proceeds; call it in all three accept loops (native-tls src/http.rs:~568, rustls
-   ~750, plain ~1063) before the TLS peek / `route_connection`.
-
-**Verify:** all three feature builds compile; `curl -s http://127.0.0.1:9000/` returns
-index unchanged; `cargo test` passes.
-
-## Phase 1 — `web_path` stealth routing + settings/UI/persistence
-
-Files: `src/http.rs`, `src/persistence.rs`, `src/main.rs`,
-`src/popup/definitions/web.rs`, `src/websocket.rs` (messages), `src/web/app.js`.
-
-1. `Settings.web_path: String`, default `"clay"` (field near src/main.rs:1446, ctor
-   ~1502). Sanitize on save: allow `[A-Za-z0-9_-]`, trim slashes (so `/{P}/ws` can't
-   collide with an asset name).
-2. persistence.rs: write `web_path=` beside every `http_port=` write (~lines 201,
-   1185, 1346); parse `"web_path"` beside every `"http_port"` load arm (~760, ~1150
-   multiuser, ~1984 reload). Write the key unconditionally even when empty —
-   key-absent (old file) means default `"clay"`; present-but-empty means legacy mode.
-3. Implement D2 in `decide_route` + `handle_http_routes` (src/http.rs:265-343):
-   prefix strip + inner-path match; `/{P}` → Redirect; localhost dual roots; stealth
-   SilentDrop with favicon/apple-touch-icon exemption; non-GET drop+violation;
-   `P==""` → legacy 404/405. In `route_connection`: SilentDrop →
-   `log_remote_event("HTTP-DROP", ip, path)`, optional `record_violation`, return
-   without writing any bytes. WS upgrade path rule per D2 (`WS-PATH-DROP` log, no
-   violation); compute `in_allow_list` inline from `gate.allow_list` until Phase 2
-   wires the real gate. `redirect_http_to_https` gains `web_path`/`knocked` params
-   per D3.
-4. Template: inject `window.WEB_PATH = "{{WEB_PATH}}"` into the index/editor HTML
-   substitutions (src/http.rs:288-324).
-5. src/web/app.js:
-   - `function basePath()` → prefer `window.WEB_PATH ? '/'+window.WEB_PATH : ''`,
-     fallback derive from `location.pathname`. Use in the WS URL builder (~lines
-     1148-1170, `new WebSocket(url)` at 1474 → path `${basePath()}/ws` with a legacy
-     `/` fallback candidate) and every editor-window URL (~2581, 3224, 3244, 6073,
-     7602). Audit: `grep -n '"/theme-editor"\|"/keybind\|"/action-editor"\|location.origin' src/web/app.js`.
-   - Android branch (`window.Android`, page from `file:///android_asset`): WS path
-     candidates `['/clay/ws', '/ws']` when no configured path (safe: wrong-path WS
-     drops carry no violation).
-   - Settings UI: add "Web path" text input in the web-settings section; include
-     `web_path` in the `UpdateGlobalSettings` payload (~6231) and in incoming
-     `msg.settings` handlers (~1871-1881, ~2386-2396).
-6. Settings sync: add `web_path` to `WsMessage::UpdateGlobalSettings` (handled at
-   src/main.rs:~7957 — destructure + apply + set `web_restart_needed` on change), to
-   `GlobalSettingsMsg` (~9631) + `apply_global_settings` (~9649) + the settings map
-   built for clients (~3322), and to the daemon message path (mirror whatever
-   `ws_allow_list` does in src/daemon.rs).
-7. TUI popup (src/popup/definitions/web.rs):
-   `pub const WEB_FIELD_WEB_PATH: FieldId = FieldId(11);`, "Web Path" field after
-   "HTTP Port", new param on `create_web_popup` (call sites src/main.rs:~3762,
-   ~12244, ~14072), read in the save handler (~10146), help-text lines (stealth
-   semantics, empty = legacy). The webview-GUI inherits the app.js settings UI —
-   verify it renders (three-interface rule).
-8. Unit tests (`#[cfg(test)]` in http.rs) for `decide_route`: prefix serve,
-   `/clay`→`/clay/` redirect, root drop+violation, favicon drop-no-violation,
-   localhost dual roots, legacy `P==""`, non-GET drop, allow-listed grace redirect.
-
-**Verify (plain HTTP, port 9000):**
-- `curl -v http://HOST:9000/clay/` → 200 index; `/clay/app.js`, `/clay/style.css`,
-  `/clay/fonts/nunito-latin-400.woff2` → 200; `/clay` → 301 to `/clay/`.
-- `curl -v http://HOST:9000/` and `/admin.php` → `curl: (52) Empty reply from server`;
-  remote.log shows `HTTP-DROP`; a further probe from the same IP shows `BANNED`.
-- `curl -v http://HOST:9000/favicon.ico` twice → empty reply both times, NO ban.
-- From localhost: `curl http://127.0.0.1:9000/` still 200 (GUI path).
-- Browser at `http://HOST:9000/clay/` fully functional incl. theme editor; TUI popup
-  shows/saves Web Path; `/reload` preserves it; empty `web_path` restores `/` → 200.
-
-## Phase 2 — Allow-list IP gate + WS password-rule change
-
-Files: `src/http.rs`, `src/websocket.rs`.
-
-1. Implement `gate_connection` (still without knock): localhost → Proceed; allow list
-   empty → `Proceed{knocked:false, in_allow_list:false}`; listed/whitelisted →
-   `Proceed{in_allow_list:true}`; else log `GATE-DROP` (NO violation, per D3) → Drop.
-2. Wire into all three accept loops: on Drop, drop the stream before any TLS peek /
-   `redirect_http_to_https` / `route_connection`. A non-listed IP sending a
-   ClientHello must get zero handshake bytes back.
-3. `route_connection`: use the real `in_allow_list` from the gate (remove the Phase 1
-   inline computation).
-4. Apply D5 (remove the two websocket.rs blocks; update any tests asserting the old
-   "allow list empty → auth key required" rejection).
-
-**Verify (needs a second machine or non-127.0.0.1 alias):**
-- No allow list: `websocat ws://HOST:9000/clay/ws` + correct password
-  challenge-response auth → success (the behavior CHANGE).
-- `websocket_allow_list=192.168.1.50` (another IP): from a non-listed host,
-  `curl -v http://HOST:9000/clay/` → empty reply; `openssl s_client -connect HOST:9000`
-  (TLS build) → immediate EOF, no certificate; remote.log `GATE-DROP`, no BANNED.
-  From the listed host: everything works, password WS auth works.
-- Localhost unaffected in all configs.
-
-## Phase 3 — Server-side knock
-
-Files: `src/http.rs` (auth-key Arc already exists from Phase 0).
-
-1. Constants + pure helpers:
-   ```rust
-   const KNOCK_MAGIC: [u8; 4] = [0xC7, 0x4C, 0x41, 0x59];
-   const KNOCK_VERSION: u8 = 0x01;
-   const KNOCK_CHALLENGE_MAGIC: [u8; 2] = [0xC7, 0x4B];
-   const KNOCK_ACK: [u8; 2] = [0xC7, 0x06];
-   fn parse_knock_hello(buf: &[u8; 6]) -> bool;                        // magic + version + reserved==0
-   fn knock_expected_response(key: &str, challenge: &[u8; 32]) -> [u8; 32]; // SHA256(key||challenge), raw
-   fn constant_time_eq(a: &[u8], b: &[u8]) -> bool;
-   ```
-2. In `gate_connection`, BEFORE the allow-list branch: peek 1 byte (10s timeout;
-   EOF/timeout → Drop). If `0xC7` → run the D4 handshake (`read_exact` 6 / write 34 /
-   `read_exact` 32 / write 2), each read under `READ_TIMEOUT_SECS`; failures per D4.
-   Success → `KNOCK-OK`, `clear_violations`, `Proceed{knocked:true, in_allow_list}`
-   (still compute `in_allow_list`). Not `0xC7` → fall through to Phase 2 logic. Note:
-   the plain-HTTP variant now also peeks — peek is non-consuming, so
-   `route_connection`'s read (src/http.rs:363) is unaffected.
-3. `route_connection` with `knocked=true`: WS upgrade at any path → `handle_ws_client`
-   (normal WS auth follows — knock does NOT pre-authenticate); any static request →
-   silent drop, no violation, `KNOCK-HTTP-DENIED`.
-4. Multiuser: gate's `auth_key` is `None` → knock fails with violation; document.
-5. Unit tests: hello accept/reject vectors; `knock_expected_response` against a fixed
-   vector (key `"testkey"`, challenge 32×`0x01`, hard-code the expected digest);
-   constant-time-eq sanity; integration test via `tokio::io::duplex` driving
-   `gate_connection` end-to-end (good knock → Proceed{knocked:true}; bad digest → Drop).
-
-**Verify from a NON-allow-listed machine (scratch script):**
-```python
-# knock_test.py HOST PORT KEY
-import socket, hashlib, sys
-s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10)
-s.sendall(bytes([0xC7, 0x4C, 0x41, 0x59, 0x01, 0x00]))
-hdr = s.recv(34)
-assert hdr[:2] == bytes([0xC7, 0x4B]), hdr
-s.sendall(hashlib.sha256(sys.argv[3].encode() + hdr[2:34]).digest())
-print("ack:", s.recv(2).hex())   # expect c706
-# then send an HTTP WS upgrade (or wrap with ssl for TLS builds) on the same socket
-```
-- Correct key → `ack: c706`; then a WS upgrade on the same socket reaches ServerHello.
-- Wrong key → silent close after the 32-byte response; remote.log `KNOCK-FAIL`;
-  twice → `BANNED`.
-- `0xC7` + junk → `KNOCK-BAD-MAGIC` + violation.
-- Knocked socket sending `GET /clay/ HTTP/1.1` (no upgrade) → empty reply,
-  `KNOCK-HTTP-DENIED`, no ban.
-- Regen key in TUI popup → old key's knock fails immediately, no server restart
-  (shared Arc).
-
-## Phase 4 — Android client knock
-
-Files: `android/app/src/main/java/com/clay/mudclient/NativeWebSocket.java`,
-`MainActivity.java`. (app.js WS candidates already shipped in Phase 1 — confirm the
-APK asset-bundling step copies the updated `src/web/app.js`.)
-
-1. MainActivity: pass the stored auth key (SharedPreferences, ~lines 239-253) into
-   the socket layer — `ws.connect(url, authKey)` at the call site (~line 337).
-2. NativeWebSocket: add `connect(String url, String authKey)`. When the key is
-   non-empty, build the OkHttpClient with `.socketFactory(new KnockSocketFactory(authKey))`:
-   - `KnockSocketFactory extends javax.net.SocketFactory`, returns
-     `new KnockSocket(authKey)` from every `createSocket()` overload.
-   - `KnockSocket extends java.net.Socket`, overrides `connect(SocketAddress, int)`:
-     `super.connect(...)`, `setSoTimeout(10000)`, then over raw streams: write the
-     6-byte HELLO; `readFully` 34 bytes; verify `C7 4B`;
-     `MessageDigest.getInstance("SHA-256")` over `key.getBytes(UTF_8)` + challenge;
-     write the 32-byte digest; `readFully` 2 bytes; verify `C7 06`; restore
-     `setSoTimeout(0)`. Any mismatch/timeout → `throw new IOException("knock rejected")`.
-   - OkHttp creates the raw socket via `socketFactory`, connects it (knock runs), and
-     only then layers `sslSocketFactory` (wss) or writes the HTTP upgrade (ws) —
-     exactly the required ordering. Each pooled/retried connection knocks
-     independently (fine; the server treats every TCP connection separately).
-3. Old-server fallback: on knock IOException/timeout, retry the connection once
-   WITHOUT the knock factory (runtime per-session flag). Old servers never answer
-   `C7 4B`, so detection is reliable.
-
-**Verify:** `cd android && ./gradlew assembleDebug`. Matrix on a device NOT in the
-allow list, allow list configured: key present → connects (remote.log `KNOCK-OK` then
-`WS-KEY-OK`); key revoked → clean auth error, no UI leak; device IP added to allow
-list + key cleared + password set → password login works (no knock); old server + new
-app → fallback connects. Multiuser server → app cannot connect unless allow-listed
-(expected).
-
-## Phase 5 — Logging polish, docs, release notes
-
-1. Confirm all new remote.log events emit with IP + detail: `KNOCK-OK`, `KNOCK-FAIL`,
-   `KNOCK-BAD-MAGIC`, `KNOCK-HTTP-DENIED`, `GATE-DROP`, `HTTP-DROP`, `WS-PATH-DROP`.
-2. Help text: TUI popup help (src/popup/definitions/web.rs:~125) — Web Path
-   semantics, empty = legacy, Android knock note, multiuser limitation. Mirror in the
-   web settings tooltip.
-3. Release notes: the D1 compatibility-break paragraph, plus "an allow list now
-   hard-drops non-listed IPs at the TCP level".
-4. Update CLAUDE.md's web-server architecture notes.
-
-## Edge-case checklist (verify each before calling a phase done)
-
-- favicon/apple-touch-icon: dropped without strikes at root; `/clay/favicon.ico` → 204.
-- 301 HTTPS-redirect only for gated-through connections AND `/{P}`-prefixed paths.
-- Localhost: legacy `/` routes + WS at any path always work (GUI, no config).
-- Oversized-request violation (`n == buf.len()`, src/http.rs:371) unchanged.
-- Banned IPs skipped at accept (existing) — safe because gate drops don't ban.
-- `web_path` sanitized (`[A-Za-z0-9_-]`) so `/{P}/ws` can't collide with an asset.
-- Windows `/reload` inherited-socket path (plain server): re-test; gate/knock state
-  is per-connection so nothing extra persists.

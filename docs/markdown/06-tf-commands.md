@@ -624,7 +624,7 @@ special variables`, `/help kecho`. Those topics are case-sensitive, as in TF.
 ## Differences from TinyFugue (intentional)
 
 Clay is not a byte-for-byte TF clone. Where the two genuinely differ, this
-is the list — see `TINYFUGUE-COMPAT.md` for the full rationale and the
+is the list — see `docs/design/TINYFUGUE-COMPAT.md` for the full rationale and the
 per-key/per-command ruling tables this was decided from.
 
 - **Keys**: `^Q` stays spell suggestions (TF: literal-next, which Clay puts

@@ -25,7 +25,7 @@
 //! file and decrypt the Clay password, so nobody gets anything they didn't have. Never for
 //! the many Clays of `clay_multi`/`clay_web` (`Policy::ssh_pipe`): they share one account,
 //! which says nothing about which of their users connected. Not for the Android app's own
-//! server either. Design record: SECURITY-ROADMAP.md D9; rules: `.claude/rules/security.md`.
+//! server either. Design record: docs/design/SECURITY-ROADMAP.md D9; rules: `.claude/rules/security.md`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

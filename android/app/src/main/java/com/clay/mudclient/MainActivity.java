@@ -209,7 +209,7 @@ public class MainActivity extends AppCompatActivity {
     private Runnable backgroundShutdownRunnable;
     private final java.util.concurrent.ConcurrentHashMap<Integer, NativeWebSocket> nativeWebSockets =
         new java.util.concurrent.ConcurrentHashMap<>();
-    // PROTOCOL-ROADMAP.md Step 7: ordered-queue pull model replacing the old
+    // docs/design/PROTOCOL-ROADMAP.md Step 7: ordered-queue pull model replacing the old
     // base64-through-evaluateJavascript push-per-message relay. Each received text frame is
     // appended here (FIFO, thread-safe) instead of being carried as data inside an
     // evaluateJavascript() call — evaluateJavascript is documented as NOT guaranteeing that
@@ -908,7 +908,7 @@ public class MainActivity extends AppCompatActivity {
 
                     @Override
                     public void onMessage(String message) {
-                        // PROTOCOL-ROADMAP.md Step 7: enqueue, then send a content-free
+                        // docs/design/PROTOCOL-ROADMAP.md Step 7: enqueue, then send a content-free
                         // "go pull" signal instead of pushing the message itself through
                         // evaluateJavascript(). See the wsMessageQueue field doc comment for
                         // why: back-to-back evaluateJavascript calls carrying data can execute
@@ -1030,7 +1030,7 @@ public class MainActivity extends AppCompatActivity {
             return true;
         }
 
-        // PROTOCOL-ROADMAP.md Step 7: pull side of the ordered-queue relay. Called by JS in
+        // docs/design/PROTOCOL-ROADMAP.md Step 7: pull side of the ordered-queue relay. Called by JS in
         // response to the onNativeWsQueueReady() "go pull" signal (see wsMessageQueue's doc
         // comment above and the onMessage() override in connectWebSocket()). Atomically drains
         // every message queued since the last drain and returns them as a JSON array of

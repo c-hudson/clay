@@ -1151,18 +1151,18 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                     }
                 }
             }
-            // Record the client's per-world delivery ack (PROTOCOL-ROADMAP.md Step 2) so a
+            // Record the client's per-world delivery ack (docs/design/PROTOCOL-ROADMAP.md Step 2) so a
             // future resume/backpressure path knows how caught-up it already is.
             if !acked.is_empty() {
                 if let Some(ref server) = app.ws_server {
                     server.record_acked_seq(client_id, &acked);
                 }
             }
-            // ...then check it against what we owe (PROTOCOL-ROADMAP.md Phase C) - same
+            // ...then check it against what we owe (docs/design/PROTOCOL-ROADMAP.md Phase C) - same
             // audit the master-WS PongCheck handler runs, since `-D` serves the same
             // single-user clients over the same protocol.
             app.audit_client_acks(client_id);
-            // ...and the server's audit of itself (PROTOCOL-ROADMAP.md Phase F). Must be
+            // ...and the server's audit of itself (docs/design/PROTOCOL-ROADMAP.md Phase F). Must be
             // here as well as in the master-WS handler: `-D` is what Android's local-server
             // mode runs, so leaving it out would blind the detector on the platform this
             // whole bug class keeps showing up on.
@@ -1237,7 +1237,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::ReportGap { world_index, hole_start, hole_end, attempts, source } => {
             // Always-on, same reasoning as the sibling reports above: only fires when a
             // client has genuinely given up on a range of output, which is exactly the
-            // event that has been invisible in the field (PROTOCOL-ROADMAP.md Phase F).
+            // event that has been invisible in the field (docs/design/PROTOCOL-ROADMAP.md Phase F).
             let world_name = app.worlds.get(world_index).map(|w| w.name.as_str()).unwrap_or("?").to_string();
             let ip = app.ws_server.as_ref().and_then(|s| s.get_client_ip(client_id)).unwrap_or_else(|| "?".to_string());
             crate::http::log_remote_event("SEQ-HOLE", &ip, &format!("[{}] in '{}': gave up on seq {}..={} ({} line(s)) after {} gap-fill attempt(s) returned nothing for it",

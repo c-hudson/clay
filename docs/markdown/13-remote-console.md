@@ -270,7 +270,7 @@ own account can reach. With the SSH Pipe off, Clay not running there, or another
 no `--ssh`). `clay_multi` and `clay_web` never offer the pipe, so they are reached only
 that way. The older `host:clayport:sshport` form is refused with a message. The
 connection is plain `ws://` inside the SSH channel (SSH already provides confidentiality
-and integrity). See `SECURITY-NOTES.md`, "SSH Pipe", and `src/ssh.rs`; the Android app's
+and integrity). See [Security](28-security.md#the-ssh-pipe) and `src/ssh.rs`; the Android app's
 Remote Server page (Connection Type: SSH) is the mobile equivalent.
 
 The Remote Server page (`/server`, Settings > Remote Server) can make an SSH server the

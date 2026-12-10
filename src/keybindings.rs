@@ -375,7 +375,7 @@ impl KeyBindings {
         // defines every `key_meta_<x>` as an alias of `key_esc_<x>`. TF keeps its own
         // defaults in that same macro layer, so the alias covers them for free; Clay keeps
         // its defaults one level further down, in THIS table, which the level-2
-        // `key_meta_<x>` -> `key_esc_<x>` fallback (TINYFUGUE-COMPAT.md's dispatch order)
+        // `key_meta_<x>` -> `key_esc_<x>` fallback (docs/design/TINYFUGUE-COMPAT.md's dispatch order)
         // never reaches. That layer mismatch is why Alt-Left did nothing while Esc-Left
         // cycled worlds.
         //
@@ -1306,8 +1306,8 @@ mod tests {
     #[test]
     fn test_docs_key_table_matches_defaults() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        // TINYFUGUE-COMPAT.md is tracked in git, so this drift guard runs in every clone.
-        assert_key_table_matches(&root.join("TINYFUGUE-COMPAT.md"));
+        // docs/design/TINYFUGUE-COMPAT.md is tracked in git, so this drift guard runs in every clone.
+        assert_key_table_matches(&root.join("docs/design/TINYFUGUE-COMPAT.md"));
         // docs/ is gitignored (generated-PDF sources), so the user-facing chapter carries
         // the same marked table but is only checked on a machine that actually has it.
         let chapter = root.join("docs/markdown/07-keyboard-shortcuts.md");

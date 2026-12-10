@@ -332,7 +332,7 @@ const MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 30;
 ///
 /// Residual limitation (unchanged): a *hostname* that resolves to an internal address is
 /// not caught here (DNS rebinding) — closing that fully means resolving in-process and
-/// pinning the connection to the vetted IP (see SECURITY-ROADMAP.md). The redirect path,
+/// pinning the connection to the vetted IP (see docs/design/SECURITY-ROADMAP.md). The redirect path,
 /// which used to be wide open (`curl -L` followed a redirect to any host), is now closed.
 pub(crate) fn media_url_host_allowed(parsed: &url::Url) -> Result<(), &'static str> {
     match parsed.scheme() {

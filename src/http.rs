@@ -338,7 +338,7 @@ fn is_websocket_upgrade(request: &str) -> bool {
 }
 
 /// Pure routing decision, decoupled from response-body generation. Implements D2 (see
-/// SECURITY-ROADMAP.md): stealth `/{web_path}/...` prefix routing, localhost dual
+/// docs/design/SECURITY-ROADMAP.md): stealth `/{web_path}/...` prefix routing, localhost dual
 /// roots, the allow-listed grace redirect from `/`, and silent drops (with a
 /// favicon/apple-touch-icon strike exemption) for everything else in stealth mode.
 /// `knocked` (D4): `route_connection` only reaches `decide_route` for non-WS-upgrade
@@ -632,7 +632,7 @@ fn handle_http_routes(
 }
 
 /// Result of `gate_connection`. `knocked` is `true` when the connection presented a
-/// valid CLAY-KNOCK v1 preamble (D4, SECURITY-ROADMAP.md).
+/// valid CLAY-KNOCK v1 preamble (D4, docs/design/SECURITY-ROADMAP.md).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum GateResult {
     Proceed { knocked: bool, in_allow_list: bool },
@@ -640,7 +640,7 @@ enum GateResult {
 }
 
 // ============================================================================
-// CLAY-KNOCK v1 (D4, SECURITY-ROADMAP.md) — binary in-band auth-key preamble
+// CLAY-KNOCK v1 (D4, docs/design/SECURITY-ROADMAP.md) — binary in-band auth-key preamble
 // ============================================================================
 //
 // Wire protocol, all on the same raw TCP socket, before TLS/HTTP:
@@ -797,7 +797,7 @@ async fn run_knock_handshake(
     KnockOutcome::Success
 }
 
-/// Pure decision for the accept-time IP gate (D3, SECURITY-ROADMAP.md), split out from
+/// Pure decision for the accept-time IP gate (D3, docs/design/SECURITY-ROADMAP.md), split out from
 /// `gate_connection` purely so the branching logic is unit-testable without async I/O
 /// (allow-list lock reads, reverse-DNS). Localhost and an empty allow list both mean
 /// "let it through" but do NOT count as `in_allow_list` — `in_allow_list` only reflects
@@ -955,7 +955,7 @@ async fn route_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return;
     }
 
-    // TLS ClientHello arriving at a plain-HTTP server (D6/decision 3, SECURITY-ROADMAP.md):
+    // TLS ClientHello arriving at a plain-HTTP server (D6/decision 3, docs/design/SECURITY-ROADMAP.md):
     // browsers send these on their own (HSTS cache from an earlier web_secure=true run,
     // HTTPS-First mode) — log it, never strike. Checked on the raw first byte, BEFORE any
     // HTTP-shaped parsing of the bytes below: a real ClientHello's cipher-suite/extension
@@ -1226,7 +1226,7 @@ pub struct SecurityGate {
 
 /// Pure decision for `SecurityGate::is_ban_exempt`, split out for testability without
 /// reverse-DNS I/O — mirrors the `decide_gate`/`gate_ip_matches` split above. D6
-/// (SECURITY-ROADMAP.md): allow-listed IPs are never banned for probes, because once an
+/// (docs/design/SECURITY-ROADMAP.md): allow-listed IPs are never banned for probes, because once an
 /// allow list is configured the accept-time gate (D3) already drops every non-listed IP
 /// before it can reach any strike site — a scanner can never trigger one, so the only
 /// IPs a probe-strike can possibly ban are legitimate, allow-listed ones. A bare `*`
@@ -1576,7 +1576,7 @@ impl BanList {
     }
 
     /// Record a failed WebSocket password-auth attempt. Bans after 5 attempts instead
-    /// of 2 (D6, SECURITY-ROADMAP.md) — password auth is the one strike on this path
+    /// of 2 (D6, docs/design/SECURITY-ROADMAP.md) — password auth is the one strike on this path
     /// that actually protects something, so it earns room for a typo, and unlike probe
     /// strikes it applies to allow-listed IPs too (no allow-list exemption; a listed
     /// device brute-forcing the password is still a threat). Localhost stays exempt,
@@ -2272,7 +2272,7 @@ mod gate_tests {
 }
 
 // ============================================================================
-// D6 tests (SECURITY-ROADMAP.md): allow-listed IPs are never banned for probes.
+// D6 tests (docs/design/SECURITY-ROADMAP.md): allow-listed IPs are never banned for probes.
 // Covers SecurityGate::strike/is_ban_exempt, BanList::record_auth_failure, and the
 // redirect_http_to_https/decide_route parity regression for the reported bug.
 // ============================================================================
@@ -2684,7 +2684,7 @@ mod redirect_parity_tests {
 }
 
 // ============================================================================
-// CLAY-KNOCK v1 tests (D4, SECURITY-ROADMAP.md Phase 3)
+// CLAY-KNOCK v1 tests (D4 in docs/design/SECURITY-ROADMAP.md)
 // ============================================================================
 
 #[cfg(test)]
@@ -2694,7 +2694,7 @@ mod knock_tests {
 
     /// Hard-coded vector: raw SHA256("testkey" || [0x01;32]), computed independently
     /// via `python3 -c "import hashlib; print(hashlib.sha256(b'testkey'+bytes([1]*32)).hexdigest())"`
-    /// during development, per SECURITY-ROADMAP.md Phase 3 step 4.
+    /// during development.
     const TESTKEY_CHALLENGE_ALL_ONES_DIGEST: [u8; 32] = [
         0x61, 0xb6, 0x78, 0xd6, 0xc0, 0xed, 0x2d, 0xb5, 0x9e, 0xdb, 0x7e, 0x2d, 0xf9, 0xe8, 0x1d, 0xe3,
         0x04, 0x41, 0xd8, 0x88, 0xff, 0x11, 0x2a, 0xa2, 0x49, 0xfd, 0x1b, 0xfe, 0x01, 0x81, 0x1c, 0x3a,

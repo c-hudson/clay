@@ -212,7 +212,7 @@ pub(crate) async fn run_grep_client(
     let challenge_hash = hash_with_challenge(&password_hash, &server_challenge);
     // `resume` is intentionally empty: this process holds no prior per-world seq state at
     // this point (it's a one-shot invocation, not a reconnect - there is no persisted
-    // client-side state to resume from). See PROTOCOL-ROADMAP.md Step 6.
+    // client-side state to resume from). See docs/design/PROTOCOL-ROADMAP.md Step 6.
     let _ = ws_tx.send(WsMessage::AuthRequest {
         password_hash: challenge_hash,
         username: None,
@@ -372,7 +372,7 @@ pub(crate) async fn run_grep_client(
                                     // `acked` stays empty: --grep --follow never buffers or
                                     // tracks per-world seq state (it prints matches as an
                                     // ephemeral stream and keeps nothing to resume), so there is
-                                    // no contiguous-seq boundary to report. See PROTOCOL-ROADMAP.md
+                                    // no contiguous-seq boundary to report. See docs/design/PROTOCOL-ROADMAP.md
                                     // Step 6.
                                     let _ = ws_tx.send(WsMessage::PongCheck { nonce, acked: Vec::new() });
                                 }
@@ -441,7 +441,7 @@ pub(crate) async fn run_grep_client(
             // the server for its own most-recent lines - the same range InitialState already
             // covered) means this and every follow-up request below only ever fetch strictly
             // older, non-overlapping ranges, in order, so nothing is ever received twice
-            // (PROTOCOL-ROADMAP.md Step 6).
+            // (docs/design/PROTOCOL-ROADMAP.md Step 6).
             for &(world_index, _) in &search_worlds {
                 let before_seq = oldest.get(&world_index).copied().flatten().filter(|&s| s > 0);
                 // request_id: None - this client (history-search mode) has no correlator state
@@ -493,7 +493,7 @@ pub(crate) async fn run_grep_client(
                                 // any PingCheck could arrive we're either still actively backfilling
                                 // (no stable "caught up to N" boundary worth reporting) or about to
                                 // disconnect, and there's no reconnect path here to benefit from a
-                                // resume anchor. See PROTOCOL-ROADMAP.md Step 6.
+                                // resume anchor. See docs/design/PROTOCOL-ROADMAP.md Step 6.
                                 let _ = ws_tx.send(WsMessage::PongCheck { nonce, acked: Vec::new() });
                             }
                             _ => {}
@@ -1435,7 +1435,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                                 // there is no per-world state to resume from. Live gap recovery
                                 // for a connection that stays up is handled separately via
                                 // `ResyncRequired` in `App::handle_remote_ws_message`
-                                // (PROTOCOL-ROADMAP.md Step 6).
+                                // (docs/design/PROTOCOL-ROADMAP.md Step 6).
                                 let _ = ws_tx.send(WsMessage::AuthRequest { password_hash: challenge_hash, username: username.clone(), current_world: None, auth_key: None, request_key: false, challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: crate::REMOTE_CONSOLE_REVEAL_KEY.to_string() });
                                 break;
                             }
@@ -3730,7 +3730,7 @@ pub(crate) fn dispatch_remote_action(
                 }
             } else if app.viewport_at_top() {
                 let before_seq = app.current_world().output_lines.first().map(|l| l.seq);
-                // Registered as Backfill (PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b): a
+                // Registered as Backfill (docs/design/PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b): a
                 // scroll-triggered request must never be misrouted into the gap-fill splice
                 // path even if pending_gap happens to be set from an unrelated outstanding
                 // resync at the same time - the fix this client-side correlator exists for.

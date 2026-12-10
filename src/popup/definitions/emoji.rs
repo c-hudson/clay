@@ -5,7 +5,7 @@
 //! the selection and movement is arrows-only). Modelled on
 //! `world_selector.rs` — search field plus a live-narrowed list — with the
 //! list swapped for a `Grid` and a `Tabs` field added for category
-//! narrowing. See `EMOJI-PICKER-ROADMAP.md`'s Navigation rework.
+//! narrowing. Design record: `.claude/rules/emoji-picker.md`.
 
 use crate::emoji::{console_glyph, Category, EMOJI};
 use crate::popup::{
@@ -19,7 +19,7 @@ pub const EMOJI_FIELD_SEARCH: FieldId = FieldId(2);
 pub const EMOJI_FIELD_GRID: FieldId = FieldId(3);
 
 /// The three focus zones the arrows-only key map moves between (see
-/// `EMOJI-PICKER-ROADMAP.md`'s Navigation rework, "Key map — arrows only").
+/// the "Key map" table in `.claude/rules/emoji-picker.md`).
 /// Search is row 0, Tabs is rows 1-2, Grid is everything below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmojiZone {
@@ -47,7 +47,7 @@ fn tab_labels() -> Vec<String> {
 /// Build a `ListItem` for one emoji entry: `id` is the full character to
 /// insert on `Enter`, `columns[0]` is `console_glyph(entry.ch)` — the
 /// width-truthful display form the console grid actually paints (see
-/// `EMOJI-PICKER-ROADMAP.md` R14). These two deliberately diverge for VS16/
+/// "Console glyphs" in `.claude/rules/emoji-picker.md`). These two deliberately diverge for VS16/
 /// ZWJ entries (`id` keeps the selector/join, `columns[0]` does not); do not
 /// let them converge, or `Enter` starts inserting the stripped form.
 fn emoji_list_item(entry: &crate::emoji::EmojiEntry) -> ListItem {
@@ -87,7 +87,7 @@ pub fn filter_emoji(category: Option<Category>, query: &str) -> Vec<ListItem> {
 
 /// [`filter_emoji`] for the **console** grid.
 ///
-/// As of `EMOJI-PICKER-ROADMAP.md` R14 this returns exactly the same matches
+/// Since the console-glyph fix this returns exactly the same matches
 /// as `filter_emoji` — nothing is excluded any more. It used to drop every
 /// entry a terminal and `unicode_width` disagree about (VS16/ZWJ sequences),
 /// which made those 38 entries unreachable by search as well as invisible in
@@ -242,7 +242,7 @@ pub fn refilter_emoji_console(state: &mut PopupState) {
 /// The only thing that moves focus between the three zones: commits any
 /// in-progress edit (so leaving Search never strands text in `edit_buffer`
 /// — the exact bug `handle_popup_mouse_click` already relies on being
-/// fixed, see `EMOJI-PICKER-ROADMAP.md`'s "The search text" section),
+/// fixed, see "Traps" in `.claude/rules/emoji-picker.md`),
 /// selects the target field, and starts editing iff the target is Search.
 pub fn emoji_focus(state: &mut PopupState, zone: EmojiZone) {
     state.commit_edit();
@@ -573,9 +573,9 @@ mod tests {
         }
 
         // Draw order follows definition order, and the search box must
-        // render above the tab strip - see EMOJI-PICKER-ROADMAP.md's
-        // Navigation rework field-order rule. No Info/footer field any
-        // more (R8): the popup is exactly Search, Tabs, Grid.
+        // render above the tab strip - see
+        // `.claude/rules/emoji-picker.md`. No Info/footer field any
+        // more: the popup is exactly Search, Tabs, Grid.
         let ids: Vec<FieldId> = def.fields.iter().map(|f| f.id).collect();
         assert_eq!(
             ids,

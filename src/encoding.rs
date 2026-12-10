@@ -1475,8 +1475,8 @@ pub fn convert_discord_emojis_with_links(s: &str) -> String {
 
 /// Map common emoji names to Unicode characters.
 ///
-/// This is a lookup over `crate::emoji::EMOJI` (moved there in the emoji
-/// picker's Step 1 — see `EMOJI-PICKER-ROADMAP.md`), rather than a hand-written
+/// This is a lookup over `crate::emoji::EMOJI` (moved there when the emoji
+/// picker was built), rather than a hand-written
 /// match, so the table has exactly one source of truth.
 fn emoji_name_to_unicode(name: &str) -> Option<String> {
     let lower = name.to_lowercase();

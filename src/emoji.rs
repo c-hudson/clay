@@ -1,7 +1,7 @@
 //! Curated emoji table for the emoji picker popup (`Esc-e`).
 //!
 //! This is a deliberately small, hand-curated set (~400 entries), not the full
-//! Unicode emoji list. See `EMOJI-PICKER-ROADMAP.md` Step 1.
+//! Unicode emoji list. Design record: `.claude/rules/emoji-picker.md`.
 //!
 //! Every entry is guaranteed (by the tests below) to render as exactly 2
 //! terminal cells: narrow glyphs (bare arrows, `©`, `™`, `▪`, etc.) are
@@ -19,7 +19,7 @@
 //! The console grid used to hold those 38 sequences back from the picker
 //! entirely — excluded from the grid AND unreachable by search, which is how
 //! searching `heart` in the console came to return 17 results and not ❤️
-//! itself (`EMOJI-PICKER-ROADMAP.md` R14). Instead, [`console_glyph`] derives
+//! itself. Instead, [`console_glyph`] derives
 //! a *display* form whose rendered width `unicode_width` can state
 //! truthfully — strip the VS16 selector, truncate at the first ZWJ — while
 //! the value actually inserted on `Enter` stays the real, full glyph

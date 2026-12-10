@@ -7,7 +7,7 @@
 //!
 //! Not a high-water mark: the web client's old `_max_seq` ratchet, pushed past the
 //! client's real buffer by any server-side ordering slip, then ate that world's output
-//! permanently and re-dropped its own repair (PROTOCOL-ROADMAP.md Phase C).
+//! permanently and re-dropped its own repair (docs/design/PROTOCOL-ROADMAP.md Phase C).
 
 /// More than this many separate ranges and the two oldest are merged (app.js
 /// `MAX_SEEN_SEQ_RANGES`): giving up on the oldest hole bounds the record's size.

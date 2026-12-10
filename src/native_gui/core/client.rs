@@ -8,7 +8,7 @@
 //! does.
 //!
 //! The rules are app.js's, which is the protocol's reference client
-//! (PROTOCOL-ROADMAP.md, CLAUDE.md "Key Design Patterns"):
+//! (docs/design/PROTOCOL-ROADMAP.md, CLAUDE.md "Key Design Patterns"):
 //!
 //! - Output is deduped by exact seq membership ([`SeenRanges`]), and a batch's whole seq
 //!   span is recorded even when some of its lines are filtered out.

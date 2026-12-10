@@ -289,45 +289,11 @@ The web interface is optimized for mobile devices:
 
 ## Security
 
-### Password Protection
-
-- WebSocket password required for all connections
-- Password hashed with SHA-256 before transmission
-- Empty password disables the server
-- The desktop GUI's server uses the same password for other devices; until one is set
-  it runs with a random password of its own, so nothing else can connect
-
-### Allow List / Whitelisting
-
-Configure "WS Allow List" in `/web` as a CSV of IP addresses:
-
-```
-192.168.1.100,192.168.1.101
-```
-
-**Whitelisting behavior:**
-
-1. Client from allow-list IP connects → must authenticate with password
-2. After successful auth → that IP is whitelisted
-3. Future connections from that IP → auto-authenticated
-4. Different allow-list IP authenticates → previous whitelist cleared
-5. Non-allow-list IPs must always use password
-6. Only an entry that names the address (an exact IP or a pattern such as
-   `192.168.1.*`) whitelists it; a bare `*` lets anyone reach the login but whitelists
-   nobody, and this machine's own address (127.0.0.1) is never whitelisted
-
-**Use case:** Authenticate once from home, then reconnect without password. Moving locations automatically requires re-authentication.
-
-### TLS/SSL
-
-For secure connections:
-
-1. Obtain TLS certificate and key
-2. Configure paths in `/web`:
-   - TLS Cert File
-   - TLS Key File
-3. Enable "WS Use TLS"
-4. Use HTTPS and wss:// URLs
+Connections from other machines are always encrypted, reach the interface only under its
+Web Path (`/clay/` by default), and need the password or the auth key; with an allow list
+set, any other address is dropped before Clay answers. Repeated probes and wrong passwords
+ban an address until `/unban`. The [Security](28-security.md) chapter has the details:
+the allow list, the auth key, certificates, bans and the remote log.
 
 ## Reaching Clay from outside your network
 
@@ -384,7 +350,7 @@ forward the port to this machine (UPnP IGD), renews the lease every 20 minutes,
 and removes the mapping when you turn the toggle off, change the port, or quit.
 A hot reload keeps it; a crash leaves it until the one-hour lease expires. The
 router must have UPnP enabled. Off by default: it exposes the port to the whole
-internet (see `SECURITY-NOTES.md` for what protects it).
+internet (see [Security](28-security.md) for what protects it).
 
 **Manual port forward** — in the router's admin page, forward external TCP port
 9000 to the LAN address `/reach` shows, port 9000. Give the Clay machine a fixed

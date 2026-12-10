@@ -2463,8 +2463,8 @@ body.device-phone .side-tile-label {
 }
 
 /* Tab strip, modelled on .settings-tab-btn but laid out as a row rather than the
-   vertical sidebar that rule assumes. The navigation rework (see
-   EMOJI-PICKER-ROADMAP.md's "Navigation rework (v1.6.12)" section) dropped the
+   vertical sidebar that rule assumes. The navigation rework (v1.6.12; see
+   .claude/rules/emoji-picker.md) dropped the
    "All" tab in favor of global search and replaced the 8 named category tabs
    with 8 single-glyph ones, so all of them fit on one line with room to spare -
    no more wrapping/scrolling strip needed. */

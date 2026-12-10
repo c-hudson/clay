@@ -18,7 +18,7 @@ const WS_KEEPALIVE_INTERVAL_SECS: u64 = 60;
 /// Seconds to wait for a Pong response before treating the connection as dead and dropping it.
 const WS_PONG_TIMEOUT_SECS: u64 = 20;
 
-/// Bounded capacity of each client's outbound `WsMessage` channel (PROTOCOL-ROADMAP.md
+/// Bounded capacity of each client's outbound `WsMessage` channel (docs/design/PROTOCOL-ROADMAP.md
 /// Step 3). Previously `mpsc::unbounded_channel`, which let a stalled/slow client (a
 /// suspended mobile WebView, a congested SSH tunnel) accumulate server-side memory without
 /// bound and with no way to detect it was falling behind.
@@ -76,13 +76,13 @@ pub struct TfStatusEntry {
     pub view: crate::tf::status::StatusView,
 }
 
-/// Extract the `world_index` a `WsMessage` pertains to, if any (PROTOCOL-ROADMAP.md Step
+/// Extract the `world_index` a `WsMessage` pertains to, if any (docs/design/PROTOCOL-ROADMAP.md Step
 /// 3). Used to target a dropped-on-overflow message's `ResyncRequired` at the right world;
 /// messages with no single world (control/global messages) return `None` and are simply
 /// logged as dropped with no resync target — losing e.g. an `ActivityUpdate` doesn't
 /// corrupt any world's `seq` stream the way losing a `ServerData` would.
 ///
-/// **`ScrollbackBatch` is deliberately absent and must stay absent** (PROTOCOL-ROADMAP.md
+/// **`ScrollbackBatch` is deliberately absent and must stay absent** (docs/design/PROTOCOL-ROADMAP.md
 /// Phase J). It spans every world in one message, so there is no single index to return —
 /// but more importantly, a dropped batch must NOT trigger `ResyncRequired`. The push pump
 /// already handles `TrySendError::Full` correctly by leaving its cursors untouched and
@@ -129,7 +129,7 @@ pub(crate) fn message_world_index(msg: &WsMessage) -> Option<usize> {
     }
 }
 
-/// Item type for a client's outbound channel (PROTOCOL-ROADMAP.md Step 8). Before this
+/// Item type for a client's outbound channel (docs/design/PROTOCOL-ROADMAP.md Step 8). Before this
 /// step, every broadcast fan-out (`broadcast_to_owner`/`broadcast_to_all`/
 /// `broadcast_to_world_viewers`) sent a `WsMessage` clone into every recipient's channel,
 /// and each client's own `handle_ws_client` receive loop independently ran
@@ -157,7 +157,7 @@ pub(crate) enum Outbound {
     Message(Box<WsMessage>),
 }
 
-/// Serialize a `WsMessage` once for a broadcast (PROTOCOL-ROADMAP.md Step 8), returning the
+/// Serialize a `WsMessage` once for a broadcast (docs/design/PROTOCOL-ROADMAP.md Step 8), returning the
 /// shared JSON as an `Outbound::Shared`. On a serialization failure, logs
 /// `WS-SERIALIZE-FAIL` exactly once (not once per recipient — before this step, every
 /// client's receive loop ran the same failing `serde_json::to_string` independently and
@@ -179,7 +179,7 @@ pub(crate) fn serialize_for_broadcast(msg: &WsMessage) -> Option<std::sync::Arc<
     }
 }
 
-/// Shared PROTOCOL-ROADMAP.md Step 3 bookkeeping for every send site (the `WebSocketServer`
+/// Shared docs/design/PROTOCOL-ROADMAP.md Step 3 bookkeeping for every send site (the `WebSocketServer`
 /// fan-out methods below, and `handle_ws_client`'s own local sends and drain-triggered
 /// retry). `full` are client ids whose channel just rejected a `world_index`-bearing message
 /// with `TrySendError::Full`; `flush_candidates` are client ids that just had a *successful*
@@ -207,7 +207,7 @@ pub(crate) fn reconcile_resync(
         if let Some(client) = guard.get_mut(&id) {
             let from_seq = client.acked_seq.get(&wi).copied().unwrap_or(0);
             // ResyncRequired's `from_seq` is per-client (keyed off that client's own
-            // acked_seq), so it's always a `Message`, never `Shared` (PROTOCOL-ROADMAP.md
+            // acked_seq), so it's always a `Message`, never `Shared` (docs/design/PROTOCOL-ROADMAP.md
             // Step 8) - there is nothing to share across recipients here.
             match client.tx.try_send(Outbound::Message(Box::new(WsMessage::ResyncRequired { world_index: wi, from_seq }))) {
                 Ok(()) => {
@@ -236,7 +236,7 @@ fn try_send_local(
 ) {
     let world_index = message_world_index(&msg);
     // These are all genuinely per-client (or one-shot pre-auth) sends - Message, not
-    // Shared (PROTOCOL-ROADMAP.md Step 8).
+    // Shared (docs/design/PROTOCOL-ROADMAP.md Step 8).
     match tx.try_send(Outbound::Message(Box::new(msg))) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -295,7 +295,7 @@ pub enum WsMessage {
         #[serde(default)]
         resume: Vec<(usize, u64)>,  // Per-world (world_index, last_contiguous_seq) the client already
                                      // has, so the server can replay exactly the gap on reconnect.
-                                     // See PROTOCOL-ROADMAP.md Step 2 (single-user) and Step 6a
+                                     // See docs/design/PROTOCOL-ROADMAP.md Step 2 (single-user) and Step 6a
                                      // (multiuser, owner-scoped).
         /// Per-world `(world_index, seq_epoch)` for the buffers `resume` was built from -
         /// the client's copy of `World::seq_epoch` as it last saw it.
@@ -451,7 +451,7 @@ pub enum WsMessage {
         #[serde(default)]
         your_display_id: u64,
         /// Capability advertisement for the server-push scrollback download
-        /// (PROTOCOL-ROADMAP.md Phase J). `true` = this server understands
+        /// (docs/design/PROTOCOL-ROADMAP.md Phase J). `true` = this server understands
         /// `ScrollbackSyncRequest`/`ScrollbackContinue` and will push `ScrollbackBatch`.
         /// `serde(default)` = false against an older server, which is exactly the signal a
         /// new client needs to fall back to the legacy `RequestScrollback` bulk fetch —
@@ -590,7 +590,7 @@ pub enum WsMessage {
     /// real value (a world's first line), so "field absent" must stay distinguishable from
     /// "value 0", the same reason `seq`/`ts` are never `skip_serializing_if`-trimmed. Lets a
     /// client derive a batch's true line count/span without re-deriving it by counting
-    /// filtered lines locally (see PROTOCOL-ROADMAP.md's seq-drift fix) - the sender always
+    /// filtered lines locally (see docs/design/PROTOCOL-ROADMAP.md's seq-drift fix) - the sender always
     /// knows the true count; the receiver may not, once it applies its own line filters
     /// (ANSI-only lines, idler markers, grep mode).
     ServerData { world_index: usize, data: String, is_viewed: bool, #[serde(default)] ts: u64, #[serde(default = "default_true", skip_serializing_if = "is_true")] from_server: bool, #[serde(default)] seq: u64, #[serde(default, skip_serializing_if = "Option::is_none")] end_seq: Option<u64>, #[serde(default, skip_serializing_if = "is_false")] flush: bool, #[serde(default, skip_serializing_if = "is_false")] gagged: bool,
@@ -902,7 +902,7 @@ pub enum WsMessage {
         /// Recent output lines (only lines received since client's last known state)
         recent_lines: Vec<TimestampedLine>,
         /// Highest seq this world currently owes a caught-up client — `World::
-        /// deliverable_high_seq` (PROTOCOL-ROADMAP.md Phase C). Clients send
+        /// deliverable_high_seq` (docs/design/PROTOCOL-ROADMAP.md Phase C). Clients send
         /// `RequestWorldState` on every world switch, which makes this the cheapest place to
         /// verify a world the user is about to *look at*: if the client's own contiguous
         /// frontier is below this, it has a hole and asks for a gap-fill on the spot rather
@@ -1298,7 +1298,7 @@ pub enum WsMessage {
     },
 
     /// Report a hole in the delivered-seq stream that repeated gap-fill requests failed to
-    /// close (client -> server, PROTOCOL-ROADMAP.md Phase F). `[hole_start, hole_end]` is the
+    /// close (client -> server, docs/design/PROTOCOL-ROADMAP.md Phase F). `[hole_start, hole_end]` is the
     /// run of seqs the client has never received and the server did not return when asked
     /// for them; the client gives up on that run at this point and advances its
     /// `contiguousFrontier` past it, so the pair is a permanent-loss record, not a retry
@@ -1350,7 +1350,7 @@ pub enum WsMessage {
     /// buffer across the reconnect and only wants what accumulated while it was away.
     /// At most one of before_seq/after_seq should be set; before_seq takes precedence.
     /// request_id: client-chosen correlator, echoed back on the matching `ScrollbackLines`
-    /// reply (seq-drift fix, PROTOCOL-ROADMAP.md follow-on). `#[serde(default)]` so an old
+    /// reply (seq-drift fix, docs/design/PROTOCOL-ROADMAP.md follow-on). `#[serde(default)]` so an old
     /// client omitting it is unaffected; the server just echoes back whatever it received
     /// (including nothing, via the `Option`'s own default).
     RequestScrollback {
@@ -1626,18 +1626,18 @@ pub enum WsMessage {
     /// it has been seen with no gap. Lets the server replay exactly the missing range
     /// on reconnect instead of the client guessing. Live: `App::audit_client_acks`
     /// feeds this into `WebSocketServer::evaluate_ack_audit` on every keepalive and
-    /// fires `ResyncRequired` below when a client is stalled (PROTOCOL-ROADMAP.md).
+    /// fires `ResyncRequired` below when a client is stalled (docs/design/PROTOCOL-ROADMAP.md).
     PongCheck { nonce: u64, #[serde(default)] acked: Vec<(usize, u64)> },
 
     /// Server -> client: this world's stream has a gap the server can't (or won't)
     /// silently patch — e.g. the client's outbound queue overflowed and messages were
-    /// dropped (see PROTOCOL-ROADMAP.md Step 3). `from_seq` is the seq the client
+    /// dropped (see docs/design/PROTOCOL-ROADMAP.md Step 3). `from_seq` is the seq the client
     /// should request via `RequestScrollback { after_seq: Some(from_seq), .. }` to
     /// resync. Live: sent by `App::audit_client_acks` above and handled by both the
     /// web client and the SSH remote console (`App::handle_remote_ws_message`).
     ResyncRequired { world_index: usize, from_seq: u64 },
 
-    // ---- Server-push scrollback download (PROTOCOL-ROADMAP.md Phase J) ----
+    // ---- Server-push scrollback download (docs/design/PROTOCOL-ROADMAP.md Phase J) ----
     //
     // Replaces the client-pull backfill pump. The client reports, per world, the highest seq
     // below which it has NO gaps; the server pushes history newest-first until it reaches
@@ -2909,12 +2909,12 @@ impl RemoteClientType {
 /// Information about a connected WebSocket client
 pub struct WsClientInfo {
     pub authenticated: bool,
-    /// Bounded (PROTOCOL-ROADMAP.md Step 3, capacity `WS_CLIENT_CHANNEL_CAPACITY`) —
+    /// Bounded (docs/design/PROTOCOL-ROADMAP.md Step 3, capacity `WS_CLIENT_CHANNEL_CAPACITY`) —
     /// was `mpsc::UnboundedSender`. All send sites use `try_send` (non-blocking) rather
     /// than `.send().await`, both because the fan-out functions below are sync and
     /// because awaiting a send from inside `handle_ws_client`'s own select loop — the
     /// same task that drains this channel — would deadlock if the channel were ever full.
-    /// Item type is `Outbound`, not `WsMessage` (PROTOCOL-ROADMAP.md Step 8) — broadcasts
+    /// Item type is `Outbound`, not `WsMessage` (docs/design/PROTOCOL-ROADMAP.md Step 8) — broadcasts
     /// serialize once and share the JSON (`Outbound::Shared`) across every recipient
     /// instead of each recipient's receive loop re-serializing its own clone.
     pub(crate) tx: mpsc::Sender<Outbound>,
@@ -2938,17 +2938,17 @@ pub struct WsClientInfo {
     /// True when this session has been paused via /remote --pause.
     /// Paused sessions don't suppress activity notices for their world.
     pub paused: bool,
-    /// Per-world last-contiguous-acked seq (PROTOCOL-ROADMAP.md Step 2): world_index ->
+    /// Per-world last-contiguous-acked seq (docs/design/PROTOCOL-ROADMAP.md Step 2): world_index ->
     /// highest seq such that every seq up to and including it has been delivered with no
     /// gap. Updated from `PongCheck.acked` and seeded from `AuthRequest.resume` on
     /// (re)connect, via `WebSocketServer::record_acked_seq`.
     pub acked_seq: std::collections::HashMap<usize, u64>,
     /// Worlds whose outbound stream to this client dropped a message because the bounded
-    /// channel was full (PROTOCOL-ROADMAP.md Step 3). Each entry means a `ResyncRequired`
+    /// channel was full (docs/design/PROTOCOL-ROADMAP.md Step 3). Each entry means a `ResyncRequired`
     /// for that world is still owed to the client — set on a failed best-effort
     /// `try_send(ResyncRequired)` in `reconcile_resync`, cleared once one is delivered.
     pub needs_resync: std::collections::HashSet<usize>,
-    /// Snapshot of `acked_seq` taken at the previous ack audit (PROTOCOL-ROADMAP.md Phase C,
+    /// Snapshot of `acked_seq` taken at the previous ack audit (docs/design/PROTOCOL-ROADMAP.md Phase C,
     /// `App::audit_client_acks`): world_index -> the acked seq this client reported one audit
     /// ago. The audit only acts on a world whose ack has NOT advanced since, which is what
     /// distinguishes a client that is genuinely stuck from one that is merely a batch or two
@@ -2956,7 +2956,7 @@ pub struct WsClientInfo {
     /// every keepalive.
     pub audit_prev_acked: std::collections::HashMap<usize, u64>,
     /// The acked seq each world's last audit-driven `ResyncRequired` was fired at
-    /// (PROTOCOL-ROADMAP.md Phase C). Suppresses re-firing for a world that is stalled at the
+    /// (docs/design/PROTOCOL-ROADMAP.md Phase C). Suppresses re-firing for a world that is stalled at the
     /// same point — a seq the server can genuinely never deliver (trimmed out of the ring,
     /// or consumed by a line that never reached a broadcast) would otherwise produce one
     /// pointless resync per keepalive forever. Cleared for a world once its ack moves.
@@ -2973,7 +2973,7 @@ pub struct WsClientInfo {
     /// `AUDIT_REFIRE_INTERVAL` keepalives rather than one per keepalive.
     pub audit_stall_ticks: std::collections::HashMap<usize, u32>,
     /// In-flight server-push scrollback download for this client, if any
-    /// (PROTOCOL-ROADMAP.md Phase J). `None` before the client sends a
+    /// (docs/design/PROTOCOL-ROADMAP.md Phase J). `None` before the client sends a
     /// `ScrollbackSyncRequest`, and again once every world has finished.
     ///
     /// Lives here rather than in `App::ws_client_worlds`'s `ClientViewState` for three
@@ -3006,7 +3006,7 @@ pub(crate) const AUDIT_REFIRE_INTERVAL: u32 = 6;
 // REMOVE all nine of these then - anything still warning after step 7 is genuinely
 // unreachable and should be deleted rather than silenced.
 
-/// Which stage of the download a client is in (PROTOCOL-ROADMAP.md Phase J).
+/// Which stage of the download a client is in (docs/design/PROTOCOL-ROADMAP.md Phase J).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum PushPhase {
@@ -3017,7 +3017,7 @@ pub(crate) enum PushPhase {
     Cycling,
 }
 
-/// A client's in-flight scrollback download (PROTOCOL-ROADMAP.md Phase J).
+/// A client's in-flight scrollback download (docs/design/PROTOCOL-ROADMAP.md Phase J).
 ///
 /// One batch covers every unfinished world and is answered by a single `ScrollbackContinue`,
 /// so this is per-client rather than per-(client, world): with 20 worlds, per-world
@@ -3192,7 +3192,7 @@ impl WebSocketServer {
     /// Only sends to clients that have received their InitialState to prevent duplicates
     pub fn broadcast_to_all(&self, msg: WsMessage) {
         let world_index = message_world_index(&msg);
-        // PROTOCOL-ROADMAP.md Step 8 — see broadcast_to_owner.
+        // docs/design/PROTOCOL-ROADMAP.md Step 8 — see broadcast_to_owner.
         let Some(shared_json) = serialize_for_broadcast(&msg) else { return };
         let mut full: Vec<(u64, String)> = Vec::new();
         let mut flush_candidates: Vec<u64> = Vec::new();
@@ -3202,7 +3202,7 @@ impl WebSocketServer {
                 // Only broadcast to clients that are authenticated AND have received InitialState
                 // This prevents duplicate messages when a client connects while data is streaming
                 if client.authenticated && client.received_initial_state {
-                    // Bounded channel (PROTOCOL-ROADMAP.md Step 3) — see broadcast_to_owner.
+                    // Bounded channel (docs/design/PROTOCOL-ROADMAP.md Step 3) — see broadcast_to_owner.
                     match client.tx.try_send(Outbound::Shared(shared_json.clone())) {
                         Ok(()) => {
                             if let Some(wi) = world_index {
@@ -3236,7 +3236,7 @@ impl WebSocketServer {
     }
 
     /// Send a message to a specific client. Single-recipient by construction, so this
-    /// always carries `Outbound::Message` (PROTOCOL-ROADMAP.md Step 8) — there is no
+    /// always carries `Outbound::Message` (docs/design/PROTOCOL-ROADMAP.md Step 8) — there is no
     /// second recipient to share a pre-serialized `Shared` payload with.
     pub fn send_to_client(&self, client_id: u64, msg: WsMessage) {
         let world_index = message_world_index(&msg);
@@ -3274,7 +3274,7 @@ impl WebSocketServer {
             // whole-session bootstrap, not a per-world stream), so a `Full` here just gets
             // logged — nothing better to do than let the client hit its auth/keepalive
             // timeout and reconnect, at which point it gets a fresh InitialState anyway.
-            // Single-recipient send, so Outbound::Message (PROTOCOL-ROADMAP.md Step 8).
+            // Single-recipient send, so Outbound::Message (docs/design/PROTOCOL-ROADMAP.md Step 8).
             if let Err(mpsc::error::TrySendError::Full(_)) = client.tx.try_send(Outbound::Message(Box::new(msg))) {
                 log_channel_full(client_id, &client.ip_address,
                     &format!("client={} InitialState dropped - outbound channel full (capacity {})",
@@ -3284,7 +3284,7 @@ impl WebSocketServer {
         }
     }
 
-    /// Record (or seed) a client's per-world delivery ack (PROTOCOL-ROADMAP.md Step 2).
+    /// Record (or seed) a client's per-world delivery ack (docs/design/PROTOCOL-ROADMAP.md Step 2).
     /// Called from the `PongCheck.acked` handler on every liveness reply, and once from
     /// the `AuthRequest.resume` handler on (re)connect so a client that resumes and then
     /// reconnects again immediately isn't re-sent lines it already proved it has. Keeps
@@ -3303,7 +3303,7 @@ impl WebSocketServer {
     }
 
     /// Remove a client's in-flight download state so the caller can drive it without holding
-    /// the clients lock (PROTOCOL-ROADMAP.md Phase J).
+    /// the clients lock (docs/design/PROTOCOL-ROADMAP.md Phase J).
     ///
     /// Deliberately a `take` and not a clone. The lock must not be held across a send — a
     /// send can block on the outbound channel's internals, and every other WS operation
@@ -3377,7 +3377,7 @@ impl WebSocketServer {
 
 }
 
-/// Result of auditing one client's ack for one world (PROTOCOL-ROADMAP.md Phase C).
+/// Result of auditing one client's ack for one world (docs/design/PROTOCOL-ROADMAP.md Phase C).
 /// See `WebSocketServer::evaluate_ack_audit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AckAuditOutcome {
@@ -3445,7 +3445,7 @@ pub(crate) fn load_pem_cert_and_key(
 
 impl WebSocketServer {
     /// Decide, for one client, which worlds have fallen behind and need an audit-driven
-    /// resync (PROTOCOL-ROADMAP.md Phase C). `deliverables` is `(world_index,
+    /// resync (docs/design/PROTOCOL-ROADMAP.md Phase C). `deliverables` is `(world_index,
     /// deliverable_high_seq)` for every world with real seqs, from
     /// `World::deliverable_high_seq`.
     ///
@@ -3522,7 +3522,7 @@ impl WebSocketServer {
     }
 
     /// Read-only snapshot of every authenticated client's ack-audit state, for `/dump`
-    /// (PROTOCOL-ROADMAP.md Phase C): `(client_id, ip, acked_seq, audit_prev_acked,
+    /// (docs/design/PROTOCOL-ROADMAP.md Phase C): `(client_id, ip, acked_seq, audit_prev_acked,
     /// audit_fired_at)`. Cloned rather than borrowed so the caller isn't holding the clients
     /// lock while it walks `self.worlds` and writes to a file.
     #[allow(clippy::type_complexity)]
@@ -3622,7 +3622,7 @@ impl WebSocketServer {
 
     /// Broadcast a message to all authenticated clients (they filter by world_index client-side).
     ///
-    /// This is deliberate, not merely unimplemented (PROTOCOL-ROADMAP.md Step 9 investigated
+    /// This is deliberate, not merely unimplemented (docs/design/PROTOCOL-ROADMAP.md Step 9 investigated
     /// filtering this to `client.current_world == world_index` and rejected it): every connected
     /// client — every browser tab, the GUI, Android — maintains a full local buffer for *every*
     /// world simultaneously, not just the one currently focused (see `app.js`'s `ServerData`
@@ -3636,7 +3636,7 @@ impl WebSocketServer {
     /// same world are never reordered relative to one another (see D-Termux-lines investigation).
     pub fn broadcast_to_world_viewers(&self, _world_index: usize, msg: WsMessage) {
         let world_index = message_world_index(&msg);
-        // PROTOCOL-ROADMAP.md Step 8 — see broadcast_to_owner.
+        // docs/design/PROTOCOL-ROADMAP.md Step 8 — see broadcast_to_owner.
         let Some(shared_json) = serialize_for_broadcast(&msg) else { return };
         let mut full: Vec<(u64, String)> = Vec::new();
         let mut flush_candidates: Vec<u64> = Vec::new();
@@ -3644,7 +3644,7 @@ impl WebSocketServer {
             let clients = self.clients.read().unwrap();
             for (&id, client) in clients.iter() {
                 if client.authenticated && client.received_initial_state {
-                    // Bounded channel (PROTOCOL-ROADMAP.md Step 3) — see broadcast_to_owner.
+                    // Bounded channel (docs/design/PROTOCOL-ROADMAP.md Step 3) — see broadcast_to_owner.
                     match client.tx.try_send(Outbound::Shared(shared_json.clone())) {
                         Ok(()) => {
                             if let Some(wi) = world_index {
@@ -3970,7 +3970,7 @@ pub async fn handle_ws_client<S>(
     client_addr: std::net::SocketAddr,
     ban_list: BanList,
     // True when this connection already passed the CLAY-KNOCK v1 preamble (D4,
-    // SECURITY-ROADMAP.md) at accept time. A knocked device has proven it holds a
+    // docs/design/SECURITY-ROADMAP.md) at accept time. A knocked device has proven it holds a
     // currently-valid auth key (a revoked key fails the knock) — see the "not in allow
     // list" rejection below for why that matters here.
     knocked: bool,
@@ -4015,7 +4015,7 @@ where
         let allow_list_guard = allow_list.read().unwrap();
         is_in_allow_list(&client_ip, hostname.as_deref(), &allow_list_guard)
     };
-    // D5 (SECURITY-ROADMAP.md): an empty allow list means password auth is allowed from
+    // D5 (docs/design/SECURITY-ROADMAP.md): an empty allow list means password auth is allowed from
     // anywhere — it does NOT mean "in the list". Used below to skip the allow-list
     // rejection entirely when no list is configured.
     let allow_list_is_empty = !is_localhost && {
@@ -4048,7 +4048,7 @@ where
     };
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
-    // Create channel for sending messages to this client. Bounded (PROTOCOL-ROADMAP.md
+    // Create channel for sending messages to this client. Bounded (docs/design/PROTOCOL-ROADMAP.md
     // Step 3) — see WS_CLIENT_CHANNEL_CAPACITY for sizing rationale.
     let (tx, mut rx) = mpsc::channel::<Outbound>(WS_CLIENT_CHANNEL_CAPACITY);
 
@@ -4156,7 +4156,7 @@ where
                 }
                 let mut failed = false;
                 for outbound in batch {
-                    // PROTOCOL-ROADMAP.md Step 8: `Outbound::Shared` carries JSON that was
+                    // docs/design/PROTOCOL-ROADMAP.md Step 8: `Outbound::Shared` carries JSON that was
                     // already successfully serialized once, up front, by whichever broadcast
                     // call site produced it (see `serialize_for_broadcast`) - so there is no
                     // serialization step (and no WS-SERIALIZE-FAIL path) here for it, unlike
@@ -4174,7 +4174,7 @@ where
                                     Ok((json, msg_len))
                                 }
                                 Err(e) => {
-                                    // PROTOCOL-ROADMAP.md Step 4: was previously silent - a serialization
+                                    // docs/design/PROTOCOL-ROADMAP.md Step 4: was previously silent - a serialization
                                     // failure here (e.g. a NaN/Infinity float slipping into a settings
                                     // message) vanished with zero trace, right after successfully being
                                     // dequeued, as if the message had been delivered. Log which message
@@ -4219,7 +4219,7 @@ where
                 if failed {
                     break;
                 }
-                // PROTOCOL-ROADMAP.md Step 3: draining `outbound` out of `rx` just freed
+                // docs/design/PROTOCOL-ROADMAP.md Step 3: draining `outbound` out of `rx` just freed
                 // slots in this client's channel. If an earlier broadcast overflowed it
                 // and left a `ResyncRequired` undelivered (`needs_resync`), this is
                 // exactly the moment - right after a successful send, from the same
@@ -4371,14 +4371,14 @@ where
                                 continue;
                             }
 
-                            // Password-based auth: check allow list (D5, SECURITY-ROADMAP.md).
+                            // Password-based auth: check allow list (D5, docs/design/SECURITY-ROADMAP.md).
                             // - Empty allow list: password auth allowed from anywhere (no
                             //   rejection here — this is the D5 behavior change).
                             // - Non-empty allow list: IP must be in list or whitelisted.
                             if !allow_list_is_empty && !in_allow_list && !is_whitelisted {
                                 crate::http::log_remote_event("WS-REJECT", &client_ip,
                                     "not in allow list");
-                                // D6 (SECURITY-ROADMAP.md): with the accept-time gate
+                                // D6 (docs/design/SECURITY-ROADMAP.md): with the accept-time gate
                                 // active, the only way a non-listed IP reaches this
                                 // branch at all is a successful knock — proof it holds
                                 // a currently-valid auth key. Don't strike it: a banned
@@ -4500,7 +4500,7 @@ where
                                 log_ws_auth(&client_ip, false, None);
                                 // Record violation for failed auth attempt. Bans at 5
                                 // (not 2) and applies to allow-listed IPs too — see
-                                // `BanList::record_auth_failure` (D6, SECURITY-ROADMAP.md).
+                                // `BanList::record_auth_failure` (D6, docs/design/SECURITY-ROADMAP.md).
                                 ban_list.record_auth_failure(&client_ip, "WebSocket: failed auth");
                             }
                             // Send auth response

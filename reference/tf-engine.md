@@ -5,7 +5,7 @@ dispatches a command. In a loaded file, a line starting with `;` or `#` in
 column 0 is a **comment**, as in TF; typed at the console, a `#...` line is just
 sent to the current world like any other non-`/` text. See
 `docs/markdown/06-tf-commands.md` for the full command list grouped like
-`/help commands`, and `TINYFUGUE-COMPAT.md` for the rulings behind every
+`/help commands`, and `docs/design/TINYFUGUE-COMPAT.md` for the rulings behind every
 place Clay's behavior differs from real TF's.
 
 ## Command Dispatch
@@ -86,7 +86,7 @@ Within the TF engine itself, one name resolves in this order:
 - `$[expression]` and `$(command)` are real expression-primitive tokens (not textual pre-substitution): each is resolved **lazily**, so a ternary's untaken branch never runs its own side effects
 
 ### String Functions
-`strlen()` `substr(s, start[, len])` `strcat(...)` `strstr()` `strchr()` `strrchr()` `strcmp()` `strncmp()` `strrep(s, n)` `tolower()` `toupper()` `escape(meta, s)` `replace(old, new, s[, count])` — **TF's argument order** (Clay's own `/replace` command already used this order; the `replace()` *function* changed to match, see `TINYFUGUE-COMPAT.md`) `tr(domain, range, s)` `ascii()` `char()` `sprintf(fmt, ...)` `pad(s, w, ...)` `strip_attr()` `encode_attr()` `decode_attr(s[, attrs[, f]])` `encode_ansi()` `decode_ansi()` `strcmpattr()`
+`strlen()` `substr(s, start[, len])` `strcat(...)` `strstr()` `strchr()` `strrchr()` `strcmp()` `strncmp()` `strrep(s, n)` `tolower()` `toupper()` `escape(meta, s)` `replace(old, new, s[, count])` — **TF's argument order** (Clay's own `/replace` command already used this order; the `replace()` *function* changed to match, see `docs/design/TINYFUGUE-COMPAT.md`) `tr(domain, range, s)` `ascii()` `char()` `sprintf(fmt, ...)` `pad(s, w, ...)` `strip_attr()` `encode_attr()` `decode_attr(s[, attrs[, f]])` `encode_ansi()` `decode_ansi()` `strcmpattr()`
 
 ### Math Functions
 `abs()` `min()` `max()` `mod(i, j)` `trunc()` `rand([max])` / `rand(min, max)` `sin/cos/tan/asin/acos/atan()` `exp()` `pow()` `sqrt()` `log()` `log10()`

@@ -37,7 +37,7 @@ The full, generated-from-code table (every default, every chord, the numeric
 prefix, insert mode) lives in `docs/markdown/07-keyboard-shortcuts.md` and is
 kept honest by `cargo test test_docs_key_table_matches_defaults`
 (`src/keybindings.rs`). This section is a summary; see that file for
-anything not covered here, and `TINYFUGUE-COMPAT.md` for which defaults
+anything not covered here, and `docs/design/TINYFUGUE-COMPAT.md` for which defaults
 changed from Clay's pre-parity keymap and why.
 
 The web and GUI clients dispatch keys through the *same* four-level order as

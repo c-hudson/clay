@@ -10,11 +10,11 @@ paths:
 ---
 # TinyFugue compatibility
 
-Design record for the TF engine, its script-test suite, the key-name grammar and dispatch order, the status line. Claude Code loads this file when one of the paths above is read or edited; CLAUDE.md ("Rules That Bite Everywhere") keeps each rule as one sentence with a pointer here. The text below is the full detail, history and function names, moved verbatim from CLAUDE.md on 2026-11-08. Complements TINYFUGUE-COMPAT.md (design record) and reference/tf-engine.md.
+Design record for the TF engine, its script-test suite, the key-name grammar and dispatch order, the status line. Claude Code loads this file when one of the paths above is read or edited; CLAUDE.md ("Rules That Bite Everywhere") keeps each rule as one sentence with a pointer here. The text below is the full detail, history and function names, moved verbatim from CLAUDE.md on 2026-11-08. Complements docs/design/TINYFUGUE-COMPAT.md (design record) and reference/tf-engine.md.
 
 Clay's TinyFugue (TF) compatibility layer (`src/tf/`) and its keybinding grammar
 (`src/keynames.rs`, `src/chords.rs`, `src/keybindings.rs`) are specced against real TF
-5.0 in `TINYFUGUE-COMPAT.md` (design record — per-key and per-command ruling tables,
+5.0 in `docs/design/TINYFUGUE-COMPAT.md` (design record — per-key and per-command ruling tables,
 changed defaults, intentional differences) and `docs/markdown/06-tf-commands.md` /
 `docs/markdown/07-keyboard-shortcuts.md` (user-facing).
 

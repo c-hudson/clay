@@ -21,7 +21,7 @@ import javax.net.ssl.X509ExtendedTrustManager;
  * Trust-on-first-use (TOFU) certificate pinning for Android's TLS connections to a
  * user-configured Clay server (local or remote). Mirrors the same TOFU model already used by
  * every other Clay client (the Rust {@code TofuVerifier} — see {@code src/platform.rs},
- * {@code SECURITY-ROADMAP.md} design decision D7): pin the SHA-256 fingerprint of a host's leaf
+ * {@code docs/design/SECURITY-ROADMAP.md} design decision D7): pin the SHA-256 fingerprint of a host's leaf
  * certificate the first time it's seen, and reject any later connection whose certificate
  * doesn't match — rather than silently trusting whatever certificate is presented, which is
  * what an accept-all {@code X509TrustManager}/{@code HostnameVerifier} does. Accept-all trust

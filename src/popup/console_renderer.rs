@@ -1692,7 +1692,7 @@ fn render_grid_field(
 
     // Draw only as many rows as the content actually needs, capped at
     // visible_rows — a category/search result that half-fills the grid
-    // must not leave trailing blank rows (EMOJI-PICKER-ROADMAP.md R8).
+    // must not leave trailing blank rows (`.claude/rules/emoji-picker.md`).
     let drawn_rows = visible_rows.min(total_rows);
 
     for r in 0..drawn_rows {
@@ -1875,8 +1875,8 @@ pub fn grid_cell_at(cells: usize, columns: usize, scroll_offset: usize, visible_
 
 /// Render a `Tabs` field: two rows, the windowed label strip (with `‹`/`›`
 /// when either end is hidden) and, while `active`, a `═` underline beneath
-/// the active label. Three visual states (see `EMOJI-PICKER-ROADMAP.md`'s
-/// Navigation rework):
+/// the active label. Three visual states (see
+/// `.claude/rules/emoji-picker.md`):
 /// - **active + focused** (`active && is_selected`): the cursor glyph gets
 ///   `grid_cell_style`'s bright focus background, plus the underline.
 /// - **active + unfocused**: underline only, in `fg_accent()` — today's look.
@@ -2646,7 +2646,7 @@ mod tests {
         assert_eq!(active_label_width, 2);
     }
 
-    // ---- R4: grid cell styling (EMOJI-PICKER-ROADMAP.md Navigation rework) ----
+    // ---- Grid cell styling (`.claude/rules/emoji-picker.md`, "Traps") ----
 
     #[test]
     fn test_grid_cell_style_focused_and_unfocused_differ_in_both_themes() {

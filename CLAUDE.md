@@ -64,7 +64,7 @@ Clay is a terminal-based MUD client built with ratatui/crossterm for TUI and tok
 
 ### Rules That Bite Everywhere
 
-One bullet per rule; the arrow names the `.claude/rules/` file holding its history, call sites and wire plumbing. Design records: `PROTOCOL-ROADMAP.md` (output sync, Phases B-G), `SECURITY-ROADMAP.md`, `TINYFUGUE-COMPAT.md`.
+One bullet per rule; the arrow names the `.claude/rules/` file holding its history, call sites and wire plumbing. Design records: `docs/design/PROTOCOL-ROADMAP.md` (output sync, Phases B-G), `docs/design/SECURITY-ROADMAP.md`, `docs/design/TINYFUGUE-COMPAT.md`.
 
 - **Borrow checker with App**: clone data out of App before mutable borrows. **Async locks**: `try_read()`/`try_write()` on a tokio RwLock from sync code, never `blocking_read()`/`blocking_write()` inside the runtime. **Web content** is `include_str!()`'d: a change needs a rebuild + `/reload`. **TF macro bodies** split on `%;` through `split_body_preserving_control_flow()`.
 - **WebSocket InitialState** sends only `output_lines` (never `pending_lines` or a partial line); a client opens on its remembered world only if that world has connected since the server started (app.js `startWorldIndex` = client.rs `start_world`). **`RequestState` is not a reconnect**: a resume record is consumed by the one `InitialState` after the `AuthRequest`. → `.claude/rules/output-sync.md`
@@ -106,7 +106,7 @@ One bullet per rule; the arrow names the `.claude/rules/` file holding its histo
 
 ### Connection Security
 
-Incoming connections are gated in `src/http.rs` before anything is served. Design record `SECURITY-ROADMAP.md` (D1-D9), user-facing `SECURITY-NOTES.md`, full rules → `.claude/rules/security.md`.
+Incoming connections are gated in `src/http.rs` before anything is served. Design record `docs/design/SECURITY-ROADMAP.md` (D1-D9), user-facing `docs/markdown/28-security.md`, full rules → `.claude/rules/security.md`.
 
 - **The gate**: the stealth path (`web_path`, default `clay`) drops any other path from a non-localhost client (`decide_route()`); a non-empty allow list drops unlisted addresses before TLS; CLAY-KNOCK v1 (first byte `0xC7`) lets an auth key through, and **its answer must never be a login answer** (32-hex nonces refused, 64-hex login challenges). Connection floods strike. Allow-list membership never skips authentication.
 - **Bans and trust**: `SecurityGate::strike()` is the one strike site and never bans localhost, a whitelisted host or a *specific* allow-list match; **a whitelisted host is never loopback and never earned by a bare `*`** (`websocket::earns_whitelist`). A server's bans are kept in `bans.dat` until `/unban` (`BanList::kept`, at the start sites only). `remote.log` holds every event; `log_remote_event()` is a no-op under `#[cfg(test)]`.
@@ -117,7 +117,7 @@ Incoming connections are gated in `src/http.rs` before anything is served. Desig
 
 ### TinyFugue Compatibility
 
-Specced against real TF 5.0 in `TINYFUGUE-COMPAT.md` (design record) and `docs/markdown/06-tf-commands.md` / `07-keyboard-shortcuts.md`; full rules → `.claude/rules/tinyfugue.md`.
+Specced against real TF 5.0 in `docs/design/TINYFUGUE-COMPAT.md` (design record) and `docs/markdown/06-tf-commands.md` / `07-keyboard-shortcuts.md`; full rules → `.claude/rules/tinyfugue.md`.
 
 - **Script tests**: `tests/tf/cases/*.tf` + `.expected` (`cargo test tf_script`); make an `.expected` with `tools/tf-oracle.sh --write <name>.tf` from real `tf`, never by hand. `tests/tf/xfail.txt` lists known failures only with a real, understood gap.
 - **Keys**: every key name goes through `keynames::parse_key_name`/`KeySeq::canonical`; a key resolves `/bind`, then a `key_<name>` macro, then the action table, then literal input, the same everywhere. **A new action id goes in five places**: `ACTIONS`, `dispatch_action`, app.js `dispatchActionImpl`, `dispatch_remote_action` and the keybind editor's list (and its `order` array for a new category).

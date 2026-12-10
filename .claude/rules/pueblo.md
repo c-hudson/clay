@@ -89,7 +89,7 @@ The command is the game's text, not the user's: control characters out, then `se
 
 ## `/links` and the `link_mode` action
 
-Each interface's own, as `/split` is: `Command::Links`, app.js `INTERNAL_COMMANDS`, `UpdateViewState.links` (a client that has a link mode), `App::ws_links_is_the_clients` (a `/links` the server runs for a client goes back as `ExecuteLocalCommand`, or the client is told it is too old). Default key **Esc-k** (free in Clay and in TF's library; never a key with `=`). Adding the action meant, in one step: `ACTIONS`, `defaults()`, `PINNED_DEFAULTS`, the key tables in `TINYFUGUE-COMPAT.md` and `07-keyboard-shortcuts.md`, `dispatch_action_impl`, `dispatch_remote_action`, app.js `dispatchActionImpl`, native `run_action`, a PARITY row.
+Each interface's own, as `/split` is: `Command::Links`, app.js `INTERNAL_COMMANDS`, `UpdateViewState.links` (a client that has a link mode), `App::ws_links_is_the_clients` (a `/links` the server runs for a client goes back as `ExecuteLocalCommand`, or the client is told it is too old). Default key **Esc-k** (free in Clay and in TF's library; never a key with `=`). Adding the action meant, in one step: `ACTIONS`, `defaults()`, `PINNED_DEFAULTS`, the key tables in `docs/design/TINYFUGUE-COMPAT.md` and `07-keyboard-shortcuts.md`, `dispatch_action_impl`, `dispatch_remote_action`, app.js `dispatchActionImpl`, native `run_action`, a PARITY row.
 
 ## The per-world switch
 

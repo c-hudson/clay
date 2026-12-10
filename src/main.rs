@@ -2977,7 +2977,7 @@ pub(crate) const REMOTE_IMPORT_IS_MAIN_ONLY: &str = "Import Settings is only in 
 /// came (`App::open_notes_list`).
 const NOTES_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-// ---- Server-push scrollback download pacing (PROTOCOL-ROADMAP.md Phase J) ----
+// ---- Server-push scrollback download pacing (docs/design/PROTOCOL-ROADMAP.md Phase J) ----
 
 /// Extra lines beyond the client's viewport in the first cycle, so the visible output area is
 /// filled with a little margin before depth-filling begins.
@@ -4832,7 +4832,7 @@ pub struct World {
     pub seq_epoch: u64,
     /// Every seq this server has actually put on the wire for this world, as sorted,
     /// coalesced, inclusive ranges — the server-side mirror of app.js's `_seenRanges`
-    /// (PROTOCOL-ROADMAP.md Phase F).
+    /// (docs/design/PROTOCOL-ROADMAP.md Phase F).
     ///
     /// This exists because "the TUI shows a line that no remote client ever received" has now
     /// recurred through six independent code paths, and every fix so far has been a repair of
@@ -4937,7 +4937,7 @@ pub struct World {
     pub tts_speaker_whitelist: std::collections::HashSet<String>, // Per-world TTS speaker whitelist
     pub connection_id: u64,          // Incremented on each connection, used to ignore stale disconnect events
     pub max_received_seq: u64,       // Highest seq received from server (remote console dedup)
-    /// PROTOCOL-ROADMAP.md Step 6: set when incoming `ServerData` (or a server
+    /// docs/design/PROTOCOL-ROADMAP.md Step 6: set when incoming `ServerData` (or a server
     /// `ResyncRequired`) reveals a mid-stream seq gap - `(local output_lines index the
     /// gap starts at, last contiguous seq before the gap)`. Lets the eventual
     /// `ScrollbackLines` gap-fill reply (from `RequestScrollback{after_seq}`) splice
@@ -4948,7 +4948,7 @@ pub struct World {
     /// (a second gap opening before the first resolves keeps the first's position) -
     /// deliberately narrow scope, matching this client's "trust in-order delivery,
     /// no reordering compensation layer" design (unlike `app.js`'s `_seqGaps`, which
-    /// exists for a different, still-open problem - see PROTOCOL-ROADMAP.md Step 7).
+    /// exists for a different, still-open problem - see docs/design/PROTOCOL-ROADMAP.md Step 7).
     pub pending_gap: Option<(usize, u64)>,
     /// Remote console only: older history the server has been asked for (Page Up past
     /// the oldest line, `RequestHistory`) and not yet answered, by request id.
@@ -5461,7 +5461,7 @@ impl World {
     }
 
     /// Highest seq this world currently owes a caught-up remote client
-    /// (PROTOCOL-ROADMAP.md Phase C): the greatest seq in `output_lines` that is strictly
+    /// (docs/design/PROTOCOL-ROADMAP.md Phase C): the greatest seq in `output_lines` that is strictly
     /// below `pending_floor_seq()`. Returns `None` when there is nothing deliverable at all.
     ///
     /// The pending clamp is what makes this safe to compare a client's ack against. Lines
@@ -6527,7 +6527,7 @@ impl World {
     /// These used to be hardcoded to seqs 0-11 while the world's `next_seq` stayed at 0, so
     /// the first twelve lines of real MUD output re-used seqs 0-11 and `output_lines` briefly
     /// held two different texts under one seq. Harmless while nothing walked the buffer by
-    /// seq; fatal to the server-push download (PROTOCOL-ROADMAP.md Phase J), whose
+    /// seq; fatal to the server-push download (docs/design/PROTOCOL-ROADMAP.md Phase J), whose
     /// newest-first walk would deliver both and let the client drop one at random. Callers
     /// must advance `next_seq` past what this returns — the remote-console path at
     /// `handle_initial_state` has always done so, and is the pattern this follows.
@@ -6559,7 +6559,7 @@ impl World {
 }
 
 /// Kind of an outstanding client-initiated `RequestScrollback`, tracked by request_id so a
-/// `ScrollbackLines` reply can be routed correctly (PROTOCOL-ROADMAP.md's seq-drift fix,
+/// `ScrollbackLines` reply can be routed correctly (docs/design/PROTOCOL-ROADMAP.md's seq-drift fix,
 /// Step 12b - the Rust `--console` remote client's analog of app.js's request_id
 /// correlator). `GapFill` covers reconnect/resync catch-up (spliced via `World::pending_gap`,
 /// appended relative to it); `Backfill` covers an older-history request (prepended). The
@@ -7034,7 +7034,7 @@ pub struct App {
     /// Remote client backfill: next request to send (world_index, before_seq, count, request_id)
     pub backfill_next: Option<(usize, Option<u64>, usize, u64)>,
     /// Remote client (`--console`): next id to hand out via `register_scrollback_request`.
-    /// PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b - the Rust console client's analog of
+    /// docs/design/PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b - the Rust console client's analog of
     /// app.js's request_id correlator, disambiguating a `ScrollbackLines` reply from
     /// `World::pending_gap` alone (which stayed ambiguous whenever a gap-fill and an
     /// ordinary backfill chunk could both be outstanding for the same world).
@@ -9228,7 +9228,7 @@ impl App {
                     // Dedup: msg_seq <= max_received_seq means the server sent us something
                     // we've already fully processed (e.g. a resume/gap-fill reply overlapping
                     // live traffic, or the server retrying after a send it couldn't confirm).
-                    // Under this client's resume contract (PROTOCOL-ROADMAP.md Step 6) this is
+                    // Under this client's resume contract (docs/design/PROTOCOL-ROADMAP.md Step 6) this is
                     // a normal, recoverable overlap, not the unrecoverable loss the old
                     // permanent-drop framing implied — a genuine gap (msg_seq skipping ahead)
                     // is handled below via `pending_gap` + `ResyncRequired`, not by this check.
@@ -9272,7 +9272,7 @@ impl App {
                         // Store the SERVER's seq, not a locally-invented one. `msg_seq` is the
                         // first line's seq and each subsequent line in the batch is one higher,
                         // derived from the PRE-FILTER index `i` exactly as app.js does
-                        // (`msg.seq + rawIdx`, PROTOCOL-ROADMAP.md Phase B Step 8) - that fix
+                        // (`msg.seq + rawIdx`, docs/design/PROTOCOL-ROADMAP.md Phase B Step 8) - that fix
                         // was applied to the web client and never mirrored here. This mirror
                         // used to take `world.next_seq` instead and keep the real seq only for
                         // dedup, which left `output_lines` holding a MIXTURE of real seqs (from
@@ -9487,7 +9487,7 @@ impl App {
                 }
             }
             WsMessage::WorldStateResponse { world_index, pending_count, prompt, scroll_offset, recent_lines, deliverable_high_seq } => {
-                // Switch-time delivery check (PROTOCOL-ROADMAP.md Phase C), mirroring the
+                // Switch-time delivery check (docs/design/PROTOCOL-ROADMAP.md Phase C), mirroring the
                 // web/Android client's handler for the same message: if this world owes us
                 // more than we've received, ask for the difference now rather than waiting
                 // for the periodic server-side ack audit to notice. `max_received_seq > 0`
@@ -9517,7 +9517,7 @@ impl App {
                     world.paused = pending_count > 0;
                     // Append recent lines, skipping any already received. This is a genuine
                     // duplicate check (this world's resync/reconnect state already covers it
-                    // exactly, PROTOCOL-ROADMAP.md Step 6), not a best-effort guess — safe to
+                    // exactly, docs/design/PROTOCOL-ROADMAP.md Step 6), not a best-effort guess — safe to
                     // drop without risking permanent loss.
                     for tl in recent_lines {
                         if tl.seq > 0 && tl.seq <= world.max_received_seq {
@@ -9782,7 +9782,7 @@ impl App {
                 }
             }
             WsMessage::ScrollbackLines { world_index, lines, backfill_complete: _, clamped_by_pending: _, request_id } => {
-                // Resolve which outstanding request this reply answers (PROTOCOL-ROADMAP.md's
+                // Resolve which outstanding request this reply answers (docs/design/PROTOCOL-ROADMAP.md's
                 // seq-drift fix, Step 12b) instead of routing purely on World::pending_gap,
                 // which stays ambiguous whenever a gap-fill and an ordinary backfill chunk
                 // could both be outstanding for the same world: a before_seq backfill reply
@@ -9817,7 +9817,7 @@ impl App {
                 // ResyncRequired handler below) must be spliced back into the exact
                 // position the gap was first noticed (`World::pending_gap`), not prepended
                 // to the front like a normal older-history backfill reply — see that
-                // field's doc comment and PROTOCOL-ROADMAP.md Step 6. Handled first and
+                // field's doc comment and docs/design/PROTOCOL-ROADMAP.md Step 6. Handled first and
                 // returns early: it's unrelated to the historical-backfill state machine
                 // (backfill_queue/backfill_advance_to_next) below, which only concerns
                 // before_seq requests for the one-time initial screenful. If
@@ -9961,7 +9961,7 @@ impl App {
             }
             WsMessage::PingCheck { nonce } => {
                 // Server liveness check for /remote command - respond immediately, piggybacking
-                // our per-world resume/ack contract (PROTOCOL-ROADMAP.md Step 6) the same way
+                // our per-world resume/ack contract (docs/design/PROTOCOL-ROADMAP.md Step 6) the same way
                 // app.js's PongCheck replies do.
                 if let Some(ref tx) = self.ws_client_tx {
                     let _ = tx.send(WsMessage::PongCheck { nonce, acked: self.build_resume_ack_list() });
@@ -9990,7 +9990,7 @@ impl App {
                 };
                 if let Some(ref tx) = self.ws_client_tx {
                     // request_id: None for now - Step 12b of the seq-drift fix
-                    // (PROTOCOL-ROADMAP.md follow-on) wires real correlation IDs into this
+                    // (docs/design/PROTOCOL-ROADMAP.md follow-on) wires real correlation IDs into this
                     // client's requests generally; this specific reply is already
                     // unambiguously routed via world.pending_gap (set above).
                     let _ = tx.send(WsMessage::RequestScrollback {
@@ -10532,7 +10532,7 @@ impl App {
     }
 
     /// Registers a new outstanding client-initiated `RequestScrollback` and returns its
-    /// id (PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b). `kind` lets the `ScrollbackLines`
+    /// id (docs/design/PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b). `kind` lets the `ScrollbackLines`
     /// handler route the reply correctly instead of relying solely on `World::pending_gap`,
     /// which stays ambiguous whenever a gap-fill and an ordinary backfill chunk could both
     /// be outstanding for the same world (a `before_seq` backfill reply landing while
@@ -11425,7 +11425,7 @@ impl App {
         }
     }
 
-    /// Plan a client's server-push scrollback download (PROTOCOL-ROADMAP.md Phase J).
+    /// Plan a client's server-push scrollback download (docs/design/PROTOCOL-ROADMAP.md Phase J).
     ///
     /// Pure: reads `self.worlds` and the request, returns state. No sends, no mutation, no
     /// clock, no I/O — everything time-dependent lives in the pump (step 7), so the whole of
@@ -11632,7 +11632,7 @@ impl App {
             // behind it. If that ever happens again (here or via some future code path not yet
             // discovered), this clamp keeps a gap-fill reply from advancing a client's dedup
             // high-water-mark (_max_seq in app.js) past content it was never actually sent -
-            // the poisoning this whole audit round is about. See PROTOCOL-ROADMAP.md's
+            // the poisoning this whole audit round is about. See docs/design/PROTOCOL-ROADMAP.md's
             // seq-drift-fix notes and CLAUDE.md's output_lines-sorted-by-seq invariant.
             let pending_floor = world.pending_floor_seq();
             let eligible: Vec<_> = world.output_lines.iter()
@@ -12154,7 +12154,7 @@ impl App {
             }
         }
         if let Some(ref server) = self.ws_server {
-            // ActivityUpdate carries no world_index (PROTOCOL-ROADMAP.md Step 3's
+            // ActivityUpdate carries no world_index (docs/design/PROTOCOL-ROADMAP.md Step 3's
             // `message_world_index` returns None for it), so an overflowed channel here
             // just gets logged - there's no per-world resync target to flag.
             let mut full: Vec<(u64, String)> = Vec::new();
@@ -12174,7 +12174,7 @@ impl App {
                         };
                         let count = self.activity_count_excluding(&exclude);
                         // Genuinely per-client content (count excludes a different world
-                        // per client), so Outbound::Message not Shared (PROTOCOL-ROADMAP.md
+                        // per client), so Outbound::Message not Shared (docs/design/PROTOCOL-ROADMAP.md
                         // Step 8) - there's nothing to share across recipients here.
                         if let Err(mpsc::error::TrySendError::Full(_)) = client.tx.try_send(websocket::Outbound::Message(Box::new(WsMessage::ActivityUpdate { count }))) {
                             full.push((id, client.ip_address.clone()));
@@ -14060,7 +14060,7 @@ impl App {
     /// filter), so a seq gap also starts a new batch even when `from_server`/`gagged` don't
     /// change - otherwise a batch's `seq..=end_seq` span would claim to cover lines it doesn't
     /// actually contain. The ▶ new-text indicator is not part of this grouping either: it is
-    /// per-line ownership (`OutputLine::display_id`, PROTOCOL-ROADMAP.md Phase D) assigned by
+    /// per-line ownership (`OutputLine::display_id`, docs/design/PROTOCOL-ROADMAP.md Phase D) assigned by
     /// the claim at the END of this function, not a flag riding along with the content.
     ///
     /// `releaser` is the CONNECTION id of the WebSocket client that asked for this release
@@ -14624,7 +14624,7 @@ impl App {
         }
         writeln!(file)?;
 
-        // Per-client x per-world seq reconciliation (PROTOCOL-ROADMAP.md Phase C). This is
+        // Per-client x per-world seq reconciliation (docs/design/PROTOCOL-ROADMAP.md Phase C). This is
         // the table to read when a remote client is missing output: `behind` is how many
         // seqs this client has not acked that the server considers deliverable to it. A
         // non-zero `behind` that persists across two /dump runs is exactly what the periodic
@@ -14690,7 +14690,7 @@ impl App {
                 .map(|t| format!("{}ms ago", t.elapsed().as_millis()))
                 .unwrap_or_else(|| "None".to_string()))?;
             writeln!(file, "partial_in_pending: {}", world.partial_in_pending)?;
-            // Broadcast ledger (PROTOCOL-ROADMAP.md Phase F). Normally exactly one range
+            // Broadcast ledger (docs/design/PROTOCOL-ROADMAP.md Phase F). Normally exactly one range
             // spanning 0..=next_seq-1; more than one means seqs were consumed by lines that
             // never went out on the wire, which is the "the TUI shows it, the phone doesn't"
             // signature. `ledger_audited_upto` shows how far the self-audit has swept.
@@ -15357,7 +15357,7 @@ impl App {
 
     /// Broadcast a message to all authenticated WebSocket clients and the embedded GUI (if any)
     /// Record a fan-out `ServerData`'s real seq span into the target world's broadcast ledger
-    /// (PROTOCOL-ROADMAP.md Phase F). Called from the two helpers that actually fan a message
+    /// (docs/design/PROTOCOL-ROADMAP.md Phase F). Called from the two helpers that actually fan a message
     /// out to every client — `ws_broadcast` and `ws_broadcast_to_world`. Deliberately NOT
     /// called from `ws_send_to_client`: a single-recipient send is not delivery to everyone,
     /// and marking it as such would mask a real hole for every other client. (Every
@@ -15405,7 +15405,7 @@ impl App {
         // broadcast before an earlier one (see D-Termux-lines investigation).
         if let Some(ref server) = self.ws_server {
             let world_index = websocket::message_world_index(&msg);
-            // PROTOCOL-ROADMAP.md Step 8: serialize once for the whole broadcast (same
+            // docs/design/PROTOCOL-ROADMAP.md Step 8: serialize once for the whole broadcast (same
             // content to every recipient) instead of each client's own receive loop
             // re-serializing an identical clone. On a serialization failure,
             // `serialize_for_broadcast` already logs WS-SERIALIZE-FAIL once and nobody
@@ -15430,7 +15430,7 @@ impl App {
                     // InitialState, causing SEQ MISMATCH errors and duplicate/flickering
                     // messages once that InitialState arrives with the same lines.
                     if client.authenticated && client.received_initial_state {
-                        // Bounded channel (PROTOCOL-ROADMAP.md Step 3) — try_send instead
+                        // Bounded channel (docs/design/PROTOCOL-ROADMAP.md Step 3) — try_send instead
                         // of the old infallible unbounded send. A `Full` here is turned
                         // into a `ResyncRequired` via `reconcile_resync` below. The
                         // Arc<str> clone is cheap (refcount bump, no JSON re-copy).
@@ -15522,7 +15522,7 @@ impl App {
                 let clients_guard = server.clients.read().unwrap();
                 clients_guard.get(&client_id).map(|client| {
                     let was_flagged = world_index.map(|wi| client.needs_resync.contains(&wi)).unwrap_or(false);
-                    // Single-recipient send, so Outbound::Message (PROTOCOL-ROADMAP.md Step 8).
+                    // Single-recipient send, so Outbound::Message (docs/design/PROTOCOL-ROADMAP.md Step 8).
                     (client.tx.try_send(websocket::Outbound::Message(Box::new(msg))), client.ip_address.clone(), was_flagged)
                 })
             };
@@ -15580,7 +15580,7 @@ impl App {
             if let Some(client) = clients_guard.get_mut(&client_id) {
                 // InitialState carries no single world_index - see the identical note in
                 // WebSocketServer::send_initial_state_and_mark. Single-recipient send, so
-                // Outbound::Message (PROTOCOL-ROADMAP.md Step 8).
+                // Outbound::Message (docs/design/PROTOCOL-ROADMAP.md Step 8).
                 if let Err(mpsc::error::TrySendError::Full(_)) = client.tx.try_send(websocket::Outbound::Message(Box::new(msg))) {
                     crate::http::log_remote_event("WS-CHANNEL-FULL", &client.ip_address,
                         &format!("client={} InitialState dropped - outbound channel full (capacity {})",
@@ -19846,7 +19846,7 @@ impl App {
 
     /// Handle initial WsClientMessage (AuthRequest) after authentication.
     ///
-    /// `resume` (PROTOCOL-ROADMAP.md Step 2) is the client's per-world
+    /// `resume` (docs/design/PROTOCOL-ROADMAP.md Step 2) is the client's per-world
     /// `(world_index, last_contiguous_seq)` list from `AuthRequest.resume`: lines it
     /// already has, so instead of relying on the client to notice a gap after
     /// `InitialState`, the server proactively replays exactly the missing range for
@@ -19894,7 +19894,7 @@ impl App {
         // Signal event loop to trigger web reconnects
         self.web_reconnect_needed = true;
 
-        // Resume-driven replay (PROTOCOL-ROADMAP.md Step 2): reuse the exact same
+        // Resume-driven replay (docs/design/PROTOCOL-ROADMAP.md Step 2): reuse the exact same
         // gap-fill logic RequestScrollback{after_seq} already uses, once per named
         // world, instead of waiting for the client to notice and ask for it. Seed
         // acked_seq from the resume payload first so it reflects "caught up to N" even
@@ -19915,7 +19915,7 @@ impl App {
         }
     }
 
-    /// Per-client delivery audit (PROTOCOL-ROADMAP.md Phase C). Called once per
+    /// Per-client delivery audit (docs/design/PROTOCOL-ROADMAP.md Phase C). Called once per
     /// `PongCheck.acked` — a ~30s per-client cadence that already carries fresh per-world ack
     /// data, so this needs no timer of its own in any of the three event loops.
     ///
@@ -19936,7 +19936,7 @@ impl App {
     ///
     /// Not wired into multiuser: `daemon.rs` emits `seq: 0, end_seq: None` universally, so
     /// there are no real seqs there to audit.
-    /// Server-side self-audit (PROTOCOL-ROADMAP.md Phase F): find every line sitting in
+    /// Server-side self-audit (docs/design/PROTOCOL-ROADMAP.md Phase F): find every line sitting in
     /// `output_lines` whose seq this server never actually put on the wire, report it, and
     /// send it.
     ///
@@ -20019,7 +20019,7 @@ impl App {
             };
             for line in world.output_lines.iter().skip(start) {
                 // Archived scrollback is outside the seq contract entirely and must be
-                // skipped BEFORE any seq reasoning below (PROTOCOL-ROADMAP.md Phase J
+                // skipped BEFORE any seq reasoning below (docs/design/PROTOCOL-ROADMAP.md Phase J
                 // follow-up; reported against v1.5.22).
                 //
                 // `try_load_archive_lines` splices history out of scrollback.db onto the
@@ -21529,7 +21529,7 @@ impl App {
             WsMessage::ReportGap { world_index, hole_start, hole_end, attempts, source } => {
                 // Always-on, same reasoning as the sibling reports above: only fires when a
                 // client has genuinely given up on a range of output, which is exactly the
-                // event that has been invisible in the field (PROTOCOL-ROADMAP.md Phase F).
+                // event that has been invisible in the field (docs/design/PROTOCOL-ROADMAP.md Phase F).
                 let world_name = self.worlds.get(world_index).map(|w| w.name.as_str()).unwrap_or("?").to_string();
                 let ip = self.ws_server.as_ref().and_then(|s| s.get_client_ip(client_id)).unwrap_or_else(|| "?".to_string());
                 crate::http::log_remote_event("SEQ-HOLE", &ip, &format!("[{}] in '{}': gave up on seq {}..={} ({} line(s)) after {} gap-fill attempt(s) returned nothing for it",
@@ -21592,7 +21592,7 @@ impl App {
                         }
                     }
                 }
-                // Record the client's per-world delivery ack (PROTOCOL-ROADMAP.md Step 2)
+                // Record the client's per-world delivery ack (docs/design/PROTOCOL-ROADMAP.md Step 2)
                 // so a future resume/backpressure path knows how caught-up it already is.
                 if !acked.is_empty() {
                     if let Some(ref server) = self.ws_server {
@@ -21600,11 +21600,11 @@ impl App {
                     }
                 }
                 // ...then check that ack against what we actually owe this client
-                // (PROTOCOL-ROADMAP.md Phase C). Runs even when `acked` is empty: a client
+                // (docs/design/PROTOCOL-ROADMAP.md Phase C). Runs even when `acked` is empty: a client
                 // that has gone quiet is exactly the one worth auditing, and the audit reads
                 // the recorded state rather than this payload.
                 self.audit_client_acks(client_id);
-                // ...and check the server against ITSELF (PROTOCOL-ROADMAP.md Phase F). The
+                // ...and check the server against ITSELF (docs/design/PROTOCOL-ROADMAP.md Phase F). The
                 // ack audit only sees holes a client is aware of; this one catches lines that
                 // were never broadcast to anybody, which no client can report because it has
                 // no independent record of what it should have received. Idempotent and
@@ -22049,7 +22049,7 @@ impl App {
             server_version_detail: crate::version_detail(),
             android_app_version: crate::ANDROID_APP_VERSION.to_string(),
             // Stays false until the ScrollbackSyncRequest handler actually exists
-            // (PROTOCOL-ROADMAP.md Phase J, step 9). Advertising the capability before we
+            // (docs/design/PROTOCOL-ROADMAP.md Phase J, step 9). Advertising the capability before we
             // can answer it would strand a new client waiting on a batch that never comes,
             // so every intermediate build honestly reports "use the legacy path".
             scrollback_push: false,
@@ -23579,10 +23579,10 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
 
     // Generic help button handler: '?' shortcut or Enter/Space on help button.
     // Excludes the emoji popup: it has no help_lines/`?` button any more
-    // (R8 dropped `.with_help(...)`, so `?` should never have reached here
+    // (the navigation rework dropped `.with_help(...)`, so `?` should never have reached here
     // for it anyway), but once its zones can be unfocused-from-Search,
     // `!state.editing` stops implying "not the emoji popup's search box" -
-    // see EMOJI-PICKER-ROADMAP.md's Navigation rework "Traps" section.
+    // see `.claude/rules/emoji-picker.md`, "Traps".
     {
         let should_open_help = if is_emoji {
             false
@@ -23850,8 +23850,8 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         }
 
         // Emoji picker: arrows-only navigation across three zones (Search,
-        // Tabs, Grid) - see EMOJI-PICKER-ROADMAP.md's Navigation rework "Key
-        // map" table. `Tab`/`Shift-Tab` are explicitly inert (matched, but do
+        // Tabs, Grid) - see the "Key map" table in
+        // `.claude/rules/emoji-picker.md`. `Tab`/`Shift-Tab` are explicitly inert (matched, but do
         // nothing) so movement is reachable only by arrows, which is why the
         // popup carries no help text.
         if is_emoji {

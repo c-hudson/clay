@@ -141,7 +141,7 @@ pub enum FieldKind {
         scroll_offset: usize,
         /// Whether the tab strip currently reflects the active category —
         /// false while a search query is live, since "global search" has no
-        /// current tab (see `EMOJI-PICKER-ROADMAP.md`'s Navigation rework).
+        /// current tab (see `.claude/rules/emoji-picker.md`).
         /// Purely a rendering flag: `render_tabs_field` drops the `══`
         /// underline and dims every glyph while inactive, except the
         /// zone-focused cursor glyph, which still gets the bright
@@ -2408,7 +2408,7 @@ impl PopupState {
     /// or `None` if there is no `Grid` field or it is empty. Shared by
     /// anything that needs "is the cursor on the grid's top row" without
     /// duplicating the `selected_index / columns` arithmetic (e.g. the emoji
-    /// picker's `↑` key - see `EMOJI-PICKER-ROADMAP.md`'s Navigation rework).
+    /// picker's `↑` key - see `.claude/rules/emoji-picker.md`).
     pub fn grid_cursor(&self) -> Option<(usize, usize, usize)> {
         for field in &self.definition.fields {
             if let FieldKind::Grid { cells, selected_index, columns, .. } = &field.kind {

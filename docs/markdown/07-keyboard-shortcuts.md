@@ -3,7 +3,7 @@
 Clay's default keybindings follow TinyFugue (TF) 5.0's own defaults, with a
 short, deliberate list of exceptions (`^Q`, `^R`, and a handful of Clay-only
 extras — see the "Differences from TinyFugue" section of
-`docs/markdown/06-tf-commands.md` and `TINYFUGUE-COMPAT.md`). Every binding
+`docs/markdown/06-tf-commands.md` and `docs/design/TINYFUGUE-COMPAT.md`). Every binding
 below — including every chord — is stored in `~/.clay/keybindings.dat` and can
 be freely rebound there or from the browser-based keybind editor
 (`/keybind-editor`, once `/web` has a port and a password — see `/help web`;
@@ -176,7 +176,7 @@ overwrite). Mirrored the same way in the web/GUI client.
 | `Ctrl-End` / `Esc->` | Jump to the newest history entry (TF RECALLEND) |
 
 `Ctrl-Up`/`Ctrl-Down` recall history under the TF-parity defaults — they used
-to switch worlds; see "World Switching" above and `TINYFUGUE-COMPAT.md` for
+to switch worlds; see "World Switching" above and `docs/design/TINYFUGUE-COMPAT.md` for
 the full list of changed defaults.
 
 ## Output / Scrollback

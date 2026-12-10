@@ -9703,7 +9703,7 @@ third
         }
     }
 
-    // --- PROTOCOL-ROADMAP.md Step 2: resume-driven replay on (re)connect ---
+    // --- docs/design/PROTOCOL-ROADMAP.md Step 2: resume-driven replay on (re)connect ---
 
     /// A client that disconnects after acking up through seq N and reconnects with
     /// `AuthRequest { resume: vec![(world_index, N)], .. }` must receive exactly the
@@ -9734,7 +9734,7 @@ third
         // real send path (`ws_send_to_client`/`ws_send_initial_state_and_mark` read
         // from this same map).
         let server = WebSocketServer::new("", 0, "*", None, false, BanList::new());
-        // Bounded (PROTOCOL-ROADMAP.md Step 3) — matches the real per-client channel.
+        // Bounded (docs/design/PROTOCOL-ROADMAP.md Step 3) — matches the real per-client channel.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
         let client_id = 1u64;
         {
@@ -9765,7 +9765,7 @@ third
 
         let mut scrollback_lines = None;
         // ScrollbackLines is a single-recipient send, so Outbound::Message
-        // (PROTOCOL-ROADMAP.md Step 8).
+        // (docs/design/PROTOCOL-ROADMAP.md Step 8).
         while let Ok(item) = rx.try_recv() {
             if let Outbound::Message(msg) = item {
                 if let WsMessage::ScrollbackLines { world_index, lines, backfill_complete, request_id, .. } = *msg {
@@ -9799,7 +9799,7 @@ third
     }
 
     // ========================================================================
-    // PROTOCOL-ROADMAP.md Phase C — server-side delivery audit
+    // docs/design/PROTOCOL-ROADMAP.md Phase C — server-side delivery audit
     // ========================================================================
 
     /// Registers a fake authenticated WS client on `app`, returning its id and receiver.
@@ -10106,7 +10106,7 @@ third
     }
 
     /// `WorldStateResponse` carries the world's deliverable high seq so the client can
-    /// verify at the moment of a world switch (PROTOCOL-ROADMAP.md Phase C). Switching used
+    /// verify at the moment of a world switch (docs/design/PROTOCOL-ROADMAP.md Phase C). Switching used
     /// to be the one point where nothing checked: `SwitchWorld` sends no content and the
     /// client renders straight from its local buffer, so a world that had quietly lost
     /// lines just looked empty.
@@ -10159,7 +10159,7 @@ third
         app.current_world_index = 0;
 
         let server = WebSocketServer::new("", 0, "*", None, false, BanList::new());
-        // Bounded (PROTOCOL-ROADMAP.md Step 3) — matches the real per-client channel.
+        // Bounded (docs/design/PROTOCOL-ROADMAP.md Step 3) — matches the real per-client channel.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
         let client_id = 1u64;
         {
@@ -10188,7 +10188,7 @@ third
 
         let mut saw_scrollback = false;
         let mut saw_initial_state = false;
-        // Both are single-recipient sends, so Outbound::Message (PROTOCOL-ROADMAP.md Step 8).
+        // Both are single-recipient sends, so Outbound::Message (docs/design/PROTOCOL-ROADMAP.md Step 8).
         while let Ok(item) = rx.try_recv() {
             if let Outbound::Message(msg) = item {
                 match *msg {
@@ -10323,7 +10323,7 @@ third
         assert!(received.is_ok(), "the same broadcast must be delivered once received_initial_state is true");
     }
 
-    // --- PROTOCOL-ROADMAP.md Step 3: bounded channel + ResyncRequired on overflow ---
+    // --- docs/design/PROTOCOL-ROADMAP.md Step 3: bounded channel + ResyncRequired on overflow ---
 
     /// A client whose outbound channel overflows must not have the overflow silently
     /// dropped: the affected world gets flagged `needs_resync`, and once the channel has
@@ -10410,7 +10410,7 @@ third
 
         // Drain everything left and count ResyncRequired occurrences - must be exactly one.
         // ResyncRequired's from_seq is per-client, so it's always Outbound::Message
-        // (PROTOCOL-ROADMAP.md Step 8) - the ServerData broadcasts also sitting in this
+        // (docs/design/PROTOCOL-ROADMAP.md Step 8) - the ServerData broadcasts also sitting in this
         // channel are Outbound::Shared and simply don't match the Message pattern below.
         let mut resync_count = 0;
         while let Ok(item) = rx.try_recv() {
@@ -10425,7 +10425,7 @@ third
             "exactly one ResyncRequired should be observed for the affected world, not zero or several");
     }
 
-    // --- PROTOCOL-ROADMAP.md Step 6: Rust remote console client (receiving side) ---
+    // --- docs/design/PROTOCOL-ROADMAP.md Step 6: Rust remote console client (receiving side) ---
     // Exercises `App::handle_remote_ws_message`, the client-side handler for messages
     // received *from* a remote Clay server over `--console`. Unlike Step 2's tests above
     // (which drive the server's resume-replay path), these drive the client's reaction to
@@ -10448,7 +10448,7 @@ third
     }
 
     /// A `ServerData` batch that jumps ahead of `max_received_seq` (the server's outbound
-    /// channel dropped something in between, PROTOCOL-ROADMAP.md Step 3) must not be
+    /// channel dropped something in between, docs/design/PROTOCOL-ROADMAP.md Step 3) must not be
     /// treated as a duplicate or silently lose the gap: the client should record exactly
     /// where the gap starts (`World::pending_gap`), and once the server's `ResyncRequired`
     /// /`ScrollbackLines` round trip supplies the missing lines, splice them back into that
@@ -10594,7 +10594,7 @@ third
             chronological position, producing a complete, in-order buffer");
     }
 
-    /// PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b: a scroll-triggered `before_seq`
+    /// docs/design/PROTOCOL-ROADMAP.md's seq-drift fix, Step 12b: a scroll-triggered `before_seq`
     /// backfill reply arriving while `world.pending_gap` happens to be open (from an
     /// unrelated outstanding resync) must be routed by its own registered `request_id`
     /// kind, not misrouted into the gap-fill splice path purely because `pending_gap` is
@@ -13442,7 +13442,7 @@ third
         }
     }
 
-    /// Step 10 (PROTOCOL-ROADMAP.md): `ServerData.from_server` skips serialization when it
+    /// Step 10 (docs/design/PROTOCOL-ROADMAP.md): `ServerData.from_server` skips serialization when it
     /// equals its default (true), mirroring `flush`/`gagged`. Confirms the omission
     /// round-trips correctly: the common-case value is dropped from the JSON, and
     /// deserializing that trimmed JSON reconstructs the exact same struct via the
@@ -17057,7 +17057,7 @@ third
 
 
     // ==========================================================================
-    // Broadcast-coverage invariant (PROTOCOL-ROADMAP.md Phase F)
+    // Broadcast-coverage invariant (docs/design/PROTOCOL-ROADMAP.md Phase F)
     // ==========================================================================
 
     /// Accumulates every `ServerData` span the server has emitted for one world and answers
@@ -17383,7 +17383,7 @@ third
     }
 
     // ==========================================================================
-    // ▶ ownership on released pending lines (PROTOCOL-ROADMAP.md Phase H)
+    // ▶ ownership on released pending lines (docs/design/PROTOCOL-ROADMAP.md Phase H)
     // ==========================================================================
 
     /// Build a world holding `head` already-displayed-able lines plus `backlog` pending lines,
@@ -24256,7 +24256,7 @@ third
             "portal world must be set to auto-login (Connect) so standard auto-login fires");
     }
 
-    // ---- Emoji picker console wiring (EMOJI-PICKER-ROADMAP.md Step 4) ----
+    // ---- Emoji picker console wiring ----
 
     fn emoji_tab_index(app: &App) -> usize {
         let state = app.popup_manager.current().expect("emoji popup should be open");
@@ -24458,8 +24458,8 @@ third
         assert!(app.popup_manager.current().is_none(), "Esc should close the popup");
     }
 
-    // ---- R8: the focus model / arrows-only key map (EMOJI-PICKER-ROADMAP.md's
-    // Navigation rework "Key map — arrows only" table) ----
+    // ---- The focus model / arrows-only key map (the "Key map" table in
+    // `.claude/rules/emoji-picker.md`) ----
 
     #[test]
     fn test_emoji_down_from_search_reaches_tabs_then_grid() {

@@ -290,7 +290,7 @@ Open with `/web` command:
 
 There's a single server, not separate secure/non-secure WebSocket listeners — it
 serves the web UI and WebSocket connections on one port, and is TLS-capable for
-remote clients while always serving localhost plain (see `SECURITY-NOTES.md`). The
+remote clients while always serving localhost plain (see [Security](28-security.md)). The
 live settings keys (`persistence.rs`) are `http_port` (default 9000) and `web_path`
 (the stealth URL prefix, default `clay`).
 

@@ -141,7 +141,7 @@ pub fn remote_access_help_text() -> Vec<String> {
         "Port Mapping (UPnP): asks the router to forward the web",
         "  port to this machine and keeps the lease renewed. Off",
         "  by default - it exposes the port to the whole internet",
-        "  (see SECURITY-NOTES.md). If the router reports a",
+        "  (Clay docs: Security). If the router reports a",
         "  private WAN address it is itself behind another NAT",
         "  (carrier-grade NAT): use an SSH tunnel",
         "  (clay --gui=user@host --ssh) or a VPN instead.",

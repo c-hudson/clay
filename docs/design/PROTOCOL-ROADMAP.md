@@ -517,7 +517,7 @@ adapted to how each one actually connects.
   unbounded-count tracker, since the JS/Android bridge can reorder arbitrarily),
   this client tracks at most **one** outstanding gap per world — proportionate
   to its actual failure mode (a server-acknowledged drop, not client-side
-  reordering) per PROTOCOL-ROADMAP.md's Step 6 scoping note. A second gap
+  reordering) per docs/design/PROTOCOL-ROADMAP.md's Step 6 scoping note. A second gap
   opening before the first resolves keeps the first gap's recorded position
   (documented limitation, same spirit as `app.js`'s documented
   `MAX_TRACKED_SEQ_GAPS` tradeoff).
@@ -984,7 +984,7 @@ fresh read of `src/websocket.rs` (plus targeted checks of `src/main.rs`, `src/da
 `src/http.rs`, `src/web/app.js`), replacing a version that predated Steps 1-10 entirely.
 
 **Scope of the rewrite:** transport/framing (single-port first-byte multiplex summarized
-with a pointer to `CLAUDE.md`/`SECURITY-ROADMAP.md` for the full design, JSON-text-frame
+with a pointer to `CLAUDE.md`/`docs/design/SECURITY-ROADMAP.md` for the full design, JSON-text-frame
 format, size caps); the real challenge-response auth flow (`ServerHello.challenge` ->
 `AuthRequest` with `challenge_response`/`password_hash = SHA256(SHA256(password) +
 challenge)` -> `AuthResponse`), replacing the old doc's plain `password_hash` description;

@@ -35,7 +35,7 @@ import okhttp3.WebSocketListener;
  * Bridges WebSocket communication between Java and JavaScript.
  *
  * When an auth key is available, connections perform a CLAY-KNOCK v1 preamble
- * (see SECURITY-ROADMAP.md design decision D4) on the raw TCP socket before
+ * (see docs/design/SECURITY-ROADMAP.md design decision D4) on the raw TCP socket before
  * TLS/HTTP begins. This lets the server hard-drop connections from IPs that
  * aren't in its allow list unless they can prove possession of the auth key.
  */
@@ -199,7 +199,7 @@ public class NativeWebSocket {
                 @Override
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     if (useKnock && isKnockRejection(t)) {
-                        // Old-server fallback (SECURITY-ROADMAP.md Phase 4 point 3):
+                        // Old-server fallback (a server older than CLAY-KNOCK, D4 in docs/design/SECURITY-ROADMAP.md):
                         // the TCP connection succeeded but the knock handshake
                         // itself failed (bad/missing challenge magic, bad ack, or
                         // a timeout mid-handshake) — a strong signal the server on
@@ -440,7 +440,7 @@ public class NativeWebSocket {
 
     /**
      * A plain TCP socket that runs the CLAY-KNOCK v1 client handshake
-     * (SECURITY-ROADMAP.md design decision D4) immediately after the TCP
+     * (docs/design/SECURITY-ROADMAP.md design decision D4) immediately after the TCP
      * connection is established, before returning control to the caller
      * (OkHttp). OkHttp then layers TLS (wss) or writes the HTTP upgrade
      * request (ws) on this same, already-knocked socket.
