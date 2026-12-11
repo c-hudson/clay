@@ -3462,8 +3462,8 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
         // This console's own binary (the server's /reload is the server's); `--gui` starts
         // it again as a GUI attached to the same server, when one can open here.
         Command::Reload { ui, bad } if !from_server => {
-            if bad.is_some() {
-                app.add_output(crate::RELOAD_USAGE);
+            if let Some(bad) = bad {
+                app.add_output(&crate::util::bad_argument(crate::RELOAD_USAGE, &bad));
             } else if let Some(why) = ui.and_then(|kind| crate::platform::ui_switch_problem(kind, None)) {
                 app.add_output(&why);
             } else {
@@ -3486,6 +3486,12 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
                 app.open_server_popup();
             } else {
                 app.pending_remote_switch = Some(addr);
+            }
+        }
+        // An argument the command doesn't take: its usage line here, nothing sent.
+        Command::Usage { ref text } => {
+            for line in text.lines() {
+                app.add_output(line);
             }
         }
         // Import Settings stays the main instance's own (user ruling 2026-10-16).

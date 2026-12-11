@@ -235,14 +235,15 @@ pub fn cmd_sh(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     if engine.restrict_level >= super::RestrictLevel::Shell {
         return TfCommandResult::Error("SH: restricted".to_string());
     }
-    let mut args = args.trim_start();
-    let mut quiet = false;
-    if let Some(rest) = args.strip_prefix("-q") {
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            quiet = true;
-            args = rest.trim_start();
-        }
-    }
+    // tf's getopts: `-q`, `--`; another option is its error, never run (user request
+    // 2026-12-10; `/sh -z ...` used to run "-z ..." as the command).
+    let trimmed = args.trim_start();
+    let (opts, at) = match scan_options(trimmed, "q") {
+        Ok(found) => found,
+        Err(opt) => return invalid_option(engine, "SH", opt, "-q"),
+    };
+    let quiet = !opts.is_empty();
+    let args = &trimmed[at..];
     let command = (!args.trim().is_empty()).then(|| args.to_string());
     // Clay's: with no <command>, the shell is a world of its own, in every interface
     // (user request 2026-11-17, `commands::prepare_shell_world`) - TF's interactive shell
@@ -282,13 +283,69 @@ fn os_error_text(e: &std::io::Error) -> String {
 }
 
 /// TF's error for a bad option of `cmd`: which option, then the options there are.
-fn invalid_option(engine: &mut TfEngine, cmd: &str, opt: char, usage: &str) -> TfCommandResult {
-    engine.emit(super::effects::TfEffect::error(format!("{} -{}: invalid option", cmd, opt)));
-    TfCommandResult::Error(format!("{}: options: {}", cmd, usage))
+pub(crate) fn invalid_option(engine: &mut TfEngine, cmd: &str, opt: char, usage: &str) -> TfCommandResult {
+    let (first, second) = invalid_option_lines(cmd, opt, usage);
+    engine.emit(super::effects::TfEffect::error(first));
+    TfCommandResult::Error(second)
+}
+
+/// The two lines real tf says for a bad option, word for word (checked against tf 5.0b8 by
+/// `bad_options_answer_as_real_tf_does`): `<cmd> -<opt>: invalid option`, then
+/// `<cmd>: options: <usage>`. `cmd` keeps tf's case - upper for a builtin (`RECALL`),
+/// lower for a tf-lib macro (`echo`, `send`, `world`).
+pub(crate) fn invalid_option_lines(cmd: &str, opt: char, usage: &str) -> (String, String) {
+    (format!("{} -{}: invalid option", cmd, opt), format!("{}: options: {}", cmd, usage))
+}
+
+/// tf's matching styles, as its "Invalid -m value" error lists them.
+pub(crate) const MATCH_STYLES: &[&str] = &["simple", "glob", "regexp", "substr"];
+
+/// `/send`'s options in `scan_options`' form, and as tf lists them (tf-lib's `send`).
+pub(crate) const SEND_OPTIONS: &str = "hnWT:w:";
+pub(crate) const SEND_USAGE: &str = "-hnW -T<string> -w<string>";
+/// `/log`'s options.
+pub(crate) const LOG_OPTIONS: &str = "lgiw:";
+pub(crate) const LOG_USAGE: &str = "-lgi -w<string>";
+/// `/world`'s options (tf-lib's `world`); Clay's `/worlds -e` is checked before them.
+pub(crate) const WORLD_OPTIONS: &str = "nlqxfb";
+pub(crate) const WORLD_USAGE: &str = "-nlqxfb";
+
+/// TinyFugue's options at the front of a command's arguments, read as its getopts reads
+/// them: each word starting with `-` (a lone `-` is not one) is one or more letters of
+/// `spec`; a letter followed by `:` in `spec` takes the rest of its word as its value
+/// (attached only, and it may be empty: tf's `-w` alone is the current world); `--` ends
+/// the options. Returns the options in order and the byte offset in `args` where the rest
+/// begins, or the first letter `spec` doesn't have.
+pub(crate) fn scan_options(args: &str, spec: &str) -> Result<(Vec<(char, String)>, usize), char> {
+    let mut opts = Vec::new();
+    let mut pos = 0;
+    loop {
+        let rest = &args[pos..];
+        let start = pos + (rest.len() - rest.trim_start().len());
+        let word = args[start..].split_whitespace().next().unwrap_or("");
+        if word == "--" {
+            let after = start + 2;
+            let tail = &args[after..];
+            return Ok((opts, after + (tail.len() - tail.trim_start().len())));
+        }
+        if word.len() < 2 || !word.starts_with('-') {
+            return Ok((opts, start));
+        }
+        let letters = &word[1..];
+        for (i, c) in letters.char_indices() {
+            let at = spec.find(c).filter(|_| c != ':').ok_or(c)?;
+            if spec[at + c.len_utf8()..].starts_with(':') {
+                opts.push((c, letters[i + c.len_utf8()..].to_string()));
+                break;
+            }
+            opts.push((c, String::new()));
+        }
+        pos = start + word.len();
+    }
 }
 
 /// TF's error for an enumerated option value it doesn't know.
-fn invalid_enum_value(cmd: &str, opt: char, value: &str, valid: &[&str]) -> TfCommandResult {
+pub(crate) fn invalid_enum_value(cmd: &str, opt: char, value: &str, valid: &[&str]) -> TfCommandResult {
     let list: Vec<String> = valid.iter().enumerate().map(|(i, v)| format!("{} ({})", v, i)).collect();
     TfCommandResult::Error(format!("{} -{}: Invalid -{} value \"{}\".  Valid values are: {}",
         cmd, opt, opt, value, list.join(", ")))
@@ -666,7 +723,10 @@ fn looks_like_time(s: &str) -> bool {
     s.contains(':') && s.chars().all(|c| c.is_ascii_digit() || c == ':' || c == '.')
 }
 
-pub fn cmd_recall(args: &str) -> TfCommandResult {
+/// `/recall`'s options as tf lists them (`RECALL: options: ...`).
+const RECALL_USAGE: &str = "-lig -w<string> -a<string> -f<string> -t<string> -m<string> -vq -A<integer> -B<integer> -C<integer>";
+
+pub fn cmd_recall(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let args = args.trim();
 
     if args.is_empty() {
@@ -793,9 +853,11 @@ pub fn cmd_recall(args: &str) -> TfCommandResult {
                         let style = strip_quotes(&style_raw);
                         opts.match_style = match style.to_lowercase().as_str() {
                             "simple" => RecallMatchStyle::Simple,
-                            "glob" => RecallMatchStyle::Glob,
+                            // tf's substr: Clay's glob, as before (no substring style here).
+                            "glob" | "substr" => RecallMatchStyle::Glob,
                             "regexp" | "regex" => RecallMatchStyle::Regexp,
-                            _ => RecallMatchStyle::Glob,
+                            // tf's error (it used to be glob without a word).
+                            _ => return invalid_enum_value("RECALL", 'm', &style, &["simple", "glob", "regexp", "substr"]),
                         };
                         i = opt_chars.len();
                     } else {
@@ -837,16 +899,18 @@ pub fn cmd_recall(args: &str) -> TfCommandResult {
                     opts.archive = true;
                     i += 1;
                 }
+                // tf's -f<string>: accepted, not distinct.
+                'f' => i = opt_chars.len(),
                 _ => {
-                    // Unknown option or might be a negative range
-                    // Check if rest looks like a number (negative range like -4)
+                    // A negative range like -4, or an option tf doesn't have: tf's error
+                    // (user request 2026-12-10; the letter used to be skipped).
                     let rest: String = opt_chars[i..].iter().collect();
                     if rest.chars().all(|c| c.is_ascii_digit()) {
                         // This is a negative range, put it back
                         remaining = trimmed;
                         break;
                     }
-                    i += 1;
+                    return invalid_option(engine, "RECALL", opt_chars[i], RECALL_USAGE);
                 }
             }
         }
@@ -1477,7 +1541,8 @@ pub fn cmd_addworld(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                 }
                 // srchost: the OS picks Clay's local address.
                 's' => rest = "",
-                other => return TfCommandResult::Error(format!("addworld: invalid option -{}", other)),
+                // tf's two lines, as tf-lib's `addworld` says them.
+                other => return invalid_option(engine, "addworld", other, "-pxe -T<string> -s<string>"),
             }
         }
         i += 1;
@@ -1558,7 +1623,8 @@ pub fn cmd_connect(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                     'x' => req.ssl = true,
                     'b' => req.background = true,
                     'f' => foreground = true,
-                    other => return TfCommandResult::Error(format!("CONNECT -{}: invalid option", other)),
+                    // tf's two lines (the options line was missing).
+                    other => return invalid_option(engine, "CONNECT", other, "-lqxfb"),
                 }
             }
         } else {
@@ -1608,15 +1674,16 @@ pub fn cmd_load(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     }
 
     // Parse options
-    let mut quiet = false;
-    let mut filename = args;
-
-    if let Some(rest) = args.strip_prefix("-q") {
-        quiet = true;
-        filename = rest.trim_start();
-        if filename.is_empty() {
-            return TfCommandResult::Error("Usage: /load [-q] filename".to_string());
-        }
+    // tf's getopts: `-q`, `--`; another option is its error, named LOAD as tf names it
+    // (user request 2026-12-10; it used to be read as part of the file's name).
+    let (opts, at) = match scan_options(args, "q") {
+        Ok(found) => found,
+        Err(opt) => return invalid_option(engine, "LOAD", opt, "-q"),
+    };
+    let quiet = !opts.is_empty();
+    let filename = &args[at..];
+    if filename.is_empty() {
+        return TfCommandResult::Error("Usage: /load [-q] filename".to_string());
     }
 
     load_file_internal(engine, filename, quiet)
@@ -1638,15 +1705,16 @@ pub fn cmd_require(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     }
 
     // Parse options
-    let mut quiet = false;
-    let mut filename = args;
-
-    if let Some(rest) = args.strip_prefix("-q") {
-        quiet = true;
-        filename = rest.trim_start();
-        if filename.is_empty() {
-            return TfCommandResult::Error("Usage: /require [-q] filename".to_string());
-        }
+    // tf's getopts: `-q`, `--`; another option is its error, named LOAD as tf names it
+    // (user request 2026-12-10; it used to be read as part of the file's name).
+    let (opts, at) = match scan_options(args, "q") {
+        Ok(found) => found,
+        Err(opt) => return invalid_option(engine, "LOAD", opt, "-q"),
+    };
+    let quiet = !opts.is_empty();
+    let filename = &args[at..];
+    if filename.is_empty() {
+        return TfCommandResult::Error("Usage: /require [-q] filename".to_string());
     }
 
     // Note: We don't check loaded_tokens here - that's done by /loaded inside the file.
@@ -1817,6 +1885,14 @@ pub fn cmd_save(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     } else {
         false
     };
+    // Any other option is tf's error (user request 2026-12-10; `/save -z` used to write a
+    // file named "-z").
+    if let Err(opt) = scan_options(rest, "a") {
+        return invalid_option(engine, "SAVE", opt, "-a");
+    }
+    if let Some(after) = rest.strip_prefix("--").filter(|a| a.is_empty() || a.starts_with(char::is_whitespace)) {
+        rest = after.trim_start();
+    }
 
     let (filename, options) = match rest.find(char::is_whitespace) {
         Some(pos) => (&rest[..pos], rest[pos..].trim_start()),
@@ -1829,7 +1905,7 @@ pub fn cmd_save(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let default_style = super::macros::default_matching_style(engine);
     let filter = match super::macros::MacroFilter::parse(options, super::macros::FilterKind::List, default_style) {
         Ok(f) => f,
-        Err(e) => return TfCommandResult::Error(e),
+        Err(e) => return super::macros::option_error(engine, "SAVE", super::macros::DEF_USAGE, e),
     };
 
     let mut matched: Vec<&super::TfMacro> = engine.macros.iter().filter(|m| filter.matches(m)).collect();
@@ -1877,7 +1953,10 @@ pub fn cmd_save(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 /// `commands::execute_log_command`), the same way `/send`'s flag forms do. See
 /// `execute_log_command`'s doc comment for exactly what maps onto Clay's simpler
 /// one-log-per-world model and what's accepted but not distinct.
-pub fn cmd_log(args: &str) -> TfCommandResult {
+pub fn cmd_log(engine: &mut TfEngine, args: &str) -> TfCommandResult {
+    if let Err(opt) = scan_options(args.trim(), LOG_OPTIONS) {
+        return invalid_option(engine, "LOG", opt, LOG_USAGE);
+    }
     TfCommandResult::ClayCommand(format!("/log {}", args.trim()))
 }
 
@@ -1997,6 +2076,34 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             }
         }
 
+        // Bundled letters (`-nS`), `--`, or an option tf doesn't have: its error (user
+        // request 2026-12-10; it used to read as "invalid count").
+        let token = remaining.split_whitespace().next().unwrap_or("");
+        if token == "--" {
+            remaining = &remaining[2..];
+            break;
+        }
+        if token.len() > 1 && token.starts_with('-') && !token[1..].starts_with(|c: char| c.is_ascii_digit()) {
+            let (opts, _) = match scan_options(token, "nSPw:p:") {
+                Ok(found) => found,
+                Err(opt) => return invalid_option(engine, "REPEAT", opt, "-<time> -PS -w<string> -n"),
+            };
+            for (opt, value) in opts {
+                match opt {
+                    'n' => no_initial_delay = true,
+                    'S' => synchronous = true,
+                    'P' => on_prompt = true,
+                    'w' => world = Some(value),
+                    _ => match value.parse::<i32>() {
+                        Ok(p) => priority = p,
+                        Err(_) => return invalid_option(engine, "REPEAT", 'p', "-<time> -PS -w<string> -n"),
+                    },
+                }
+            }
+            remaining = &remaining[token.len()..];
+            continue;
+        }
+
         break;
     }
 
@@ -2085,7 +2192,7 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 /// a quote's disposition (s/e/x), world, the interval when one was given, the runs a
 /// /repeat has left, and the command. `-s` lists just the pids, one a line; `-r`/`-q`
 /// only /repeats or /quotes; `-w` one world's (bare: the current one); a <pid> just that.
-pub fn cmd_ps(engine: &TfEngine, args: &str) -> TfCommandResult {
+pub fn cmd_ps(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let mut remaining = args.trim();
     let mut short = false;
     let mut repeats_only = false;
@@ -2105,19 +2212,21 @@ pub fn cmd_ps(engine: &TfEngine, args: &str) -> TfCommandResult {
         }
         let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let (token, tail) = rest.split_at(token_end);
-        if !token.is_empty() && token.chars().all(|c| "srq".contains(c)) {
-            for c in token.chars() {
-                match c {
-                    's' => short = true,
-                    'r' => repeats_only = true,
-                    'q' => quotes_only = true,
-                    _ => unreachable!("filtered to srq above"),
-                }
-            }
+        if token == "-" {
+            // `--`: the end of the options.
             remaining = tail.trim_start();
-            continue;
+            break;
         }
-        break;
+        for c in token.chars() {
+            match c {
+                's' => short = true,
+                'r' => repeats_only = true,
+                'q' => quotes_only = true,
+                // tf's error (user request 2026-12-10; it used to read as "Invalid pid").
+                other => return invalid_option(engine, "PS", other, "-srq -w<string>"),
+            }
+        }
+        remaining = tail.trim_start();
     }
 
     let world_filter = match world_arg {
@@ -2725,14 +2834,20 @@ pub fn cmd_histsize(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         }
         let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let (token, tail) = rest.split_at(token_end);
-        if !token.is_empty() && token.chars().all(|c| "lig".contains(c)) {
-            if let Some(c) = token.chars().last() {
-                kind = match c { 'l' => "local", 'i' => "input", _ => "global" }.to_string();
-            }
+        if token == "-" {
+            // `--`: the end of the options.
             remaining = tail.trim_start();
-            continue;
+            break;
         }
-        break;
+        // tf's error for a letter it doesn't have (user request 2026-12-10; it used to read
+        // as "Invalid size").
+        if let Some(bad) = token.chars().find(|c| !"lig".contains(*c)) {
+            return invalid_option(engine, "HISTSIZE", bad, "-lgi -w<string>");
+        }
+        if let Some(c) = token.chars().last() {
+            kind = match c { 'l' => "local", 'i' => "input", _ => "global" }.to_string();
+        }
+        remaining = tail.trim_start();
     }
 
     engine.set_global("?", super::TfValue::Integer(0));
@@ -2976,12 +3091,13 @@ pub fn cmd_untrig(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let mut allowed: Option<String> = None;
     while let Some(word) = rest.split_whitespace().next().filter(|w| w.starts_with('-')) {
         rest = rest[word.len()..].trim_start();
-        if word == "-" {
+        if word == "-" || word == "--" {
             break;
         }
         match word.strip_prefix("-a") {
             Some(attrs) => allowed = Some(attrs.to_string()),
-            None => return TfCommandResult::Error(format!("untrig: invalid option {}", word)),
+            // tf's two lines, as tf-lib's `untrig` says them.
+            None => return invalid_option(engine, "untrig", word[1..].chars().next().unwrap_or('-'), "-a<string>"),
         }
     }
     let pattern = rest;
@@ -3159,7 +3275,8 @@ pub fn cmd_watchdog(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                         engine.watchdog_n1, engine.watchdog_n2
                     )))
                 } else {
-                    TfCommandResult::Error("Usage: /watchdog [-w<world>] [off|on|n1 [n2]]".to_string())
+                    // tf's words (user request 2026-12-10).
+                    TfCommandResult::Error("WATCHDOG: invalid or missing numeric argument".to_string())
                 }
             }
         }
@@ -3244,7 +3361,7 @@ pub fn cmd_ismacro(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     // so `/speedwalk` could only ever take the "enable" branch.
     let filter = match super::macros::MacroFilter::parse(&format!("-i {}", args), super::macros::FilterKind::List, default_style) {
         Ok(f) => f,
-        Err(e) => return TfCommandResult::Error(e),
+        Err(e) => return super::macros::option_error(engine, "LIST", super::macros::LIST_USAGE, e),
     };
     let last = engine.macros.iter()
         .filter(|m| filter.matches(m))
@@ -3521,37 +3638,23 @@ pub fn cmd_limit(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let mut attrs_only = false;
     let mut explicit_style: Option<super::TfMatchMode> = None;
 
-    loop {
-        if let Some(rest) = remaining.strip_prefix("-v") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                invert = true;
-                remaining = rest.trim_start();
-                continue;
-            }
+    // tf's getopts (bundled `-va`, `--`); an option or style it doesn't have is its error
+    // (user request 2026-12-10; `-z foo` used to become the pattern).
+    let (opts, at) = match scan_options(remaining, "avm:") {
+        Ok(found) => found,
+        Err(opt) => return invalid_option(engine, "LIMIT", opt, "-av -m<string>"),
+    };
+    for (opt, value) in opts {
+        match opt {
+            'v' => invert = true,
+            'a' => attrs_only = true,
+            _ => match super::TfMatchMode::parse(&value) {
+                Some(m) => explicit_style = Some(m),
+                None => return invalid_enum_value("LIMIT", 'm', &value, MATCH_STYLES),
+            },
         }
-        if let Some(rest) = remaining.strip_prefix("-a") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                attrs_only = true;
-                remaining = rest.trim_start();
-                continue;
-            }
-        }
-        if let Some(rest) = remaining.strip_prefix("-m") {
-            let (value, after) = match rest.find(char::is_whitespace) {
-                Some(pos) => (&rest[..pos], rest[pos..].trim_start()),
-                None => (rest, ""),
-            };
-            match super::TfMatchMode::parse(value) {
-                Some(m) => {
-                    explicit_style = Some(m);
-                    remaining = after;
-                    continue;
-                }
-                None => return TfCommandResult::Error(format!("Unknown match mode: {}", value)),
-            }
-        }
-        break;
     }
+    remaining = &remaining[at..];
 
     let pattern = if remaining.is_empty() { None } else { Some(remaining.to_string()) };
     if pattern.is_none() && !invert && !attrs_only && explicit_style.is_none() {
@@ -3586,10 +3689,25 @@ mod tests {
     use super::super::macros;
     use super::super::parser::execute_command;
 
+    /// tf's getopts as `scan_options` reads it: bundled letters, a value attached (and may
+    /// be empty), `--` ending the options, a lone `-` and text left alone, and the first
+    /// letter the spec doesn't have.
+    #[test]
+    fn options_are_scanned_as_tfs_getopts_reads_them() {
+        assert_eq!(scan_options("-nh  hi there", "hnWT:w:"), Ok((vec![('n', String::new()), ('h', String::new())], 5)));
+        assert_eq!(scan_options("-wfoo -T x", "hnWT:w:"), Ok((vec![('w', "foo".to_string()), ('T', String::new())], 9)));
+        assert_eq!(scan_options("-- -z", "hnWT:w:"), Ok((vec![], 3)));
+        assert_eq!(scan_options("- -z", "hnWT:w:"), Ok((vec![], 0)));
+        assert_eq!(scan_options("hello -z", "hnWT:w:"), Ok((vec![], 0)));
+        assert_eq!(scan_options("-nz hi", "hnWT:w:"), Err('z'));
+        assert_eq!(scan_options("-:", "a:"), Err(':'));
+        assert_eq!(scan_options("", "q"), Ok((vec![], 0)));
+    }
+
     // ---- /recall argument parsing tests ----
 
     fn recall_opts(args: &str) -> RecallOptions {
-        match cmd_recall(args) {
+        match cmd_recall(&mut TfEngine::new(), args) {
             TfCommandResult::Recall(opts) => opts,
             other => panic!("Expected Recall result, got {:?}", other),
         }
@@ -3733,7 +3851,7 @@ mod tests {
 
     #[test]
     fn test_recall_no_args_returns_usage() {
-        match cmd_recall("") {
+        match cmd_recall(&mut TfEngine::new(), "") {
             TfCommandResult::Success(Some(msg)) => assert!(msg.contains("Usage")),
             other => panic!("Expected usage message, got {:?}", other),
         }
@@ -4941,27 +5059,27 @@ mod tests {
             disposition: Default::default(),
         });
 
-        match cmd_ps(&engine, "-s") {
+        match cmd_ps(&mut engine, "-s") {
             TfCommandResult::Success(Some(s)) => assert_eq!(s, "1\n2"),
             other => panic!("expected both pids, got {:?}", other),
         }
-        match cmd_ps(&engine, "-r -s") {
+        match cmd_ps(&mut engine, "-r -s") {
             TfCommandResult::Success(Some(s)) => assert_eq!(s, "1"),
             other => panic!("expected only the repeat's pid, got {:?}", other),
         }
-        match cmd_ps(&engine, "-q -s") {
+        match cmd_ps(&mut engine, "-q -s") {
             TfCommandResult::Success(Some(s)) => assert_eq!(s, "2"),
             other => panic!("expected only the quote's pid, got {:?}", other),
         }
-        match cmd_ps(&engine, "-wmyworld -s") {
+        match cmd_ps(&mut engine, "-wmyworld -s") {
             TfCommandResult::Success(Some(s)) => assert_eq!(s, "1"),
             other => panic!("expected only the world-scoped process, got {:?}", other),
         }
-        match cmd_ps(&engine, "-wnosuchworld") {
+        match cmd_ps(&mut engine, "-wnosuchworld") {
             TfCommandResult::Error(e) => assert!(e.contains("No world nosuchworld")),
             other => panic!("expected a No world diagnostic, got {:?}", other),
         }
-        match cmd_ps(&engine, "1") {
+        match cmd_ps(&mut engine, "1") {
             TfCommandResult::Success(Some(s)) => {
                 assert!(s.lines().any(|line| line.trim_start().starts_with('1')),
                     "table should contain pid 1's row: {s:?}");

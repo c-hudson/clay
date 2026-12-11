@@ -970,19 +970,28 @@ impl ClayView {
         let trimmed = self.editor.text.trim().to_string();
         if trimmed == "/import" || trimmed.starts_with("/import ") {
             let args: Vec<&str> = trimmed[7..].split_whitespace().collect();
-            let addr = match args.as_slice() {
-                [host, port, ..] => format!("{host}:{port}"),
-                [host] => host.to_string(),
-                [] => String::new(),
-            };
             self.editor.remember(&trimmed, false);
             self.editor.clear();
-            self.open_import(&addr, window, cx);
+            // The server's parser: an option or a third word is its usage line.
+            match crate::parse_import_command(&args) {
+                crate::Command::Import { addr } => self.open_import(&addr, window, cx),
+                crate::Command::Usage { text } => self.client_line(&text, cx),
+                _ => {}
+            }
             return;
         }
         // `/window --grep ...` opens its window here (app.js sendCommand); plain
         // `/window [world]` goes to the server, which answers OpenWindow.
         if trimmed == "/window" || trimmed.starts_with("/window ") {
+            // A word the grep form doesn't take: its usage line (it used to be ignored).
+            if trimmed.contains("--grep") {
+                if let Some(usage) = crate::util::grep_window_problem(&trimmed[7..]) {
+                    self.editor.remember(&trimmed, false);
+                    self.editor.clear();
+                    self.client_line(&usage, cx);
+                    return;
+                }
+            }
             if let Some((pattern, world, regex)) = super::viewmode::parse_grep_window(&trimmed[7..]) {
                 self.editor.remember(&trimmed, false);
                 self.editor.clear();
@@ -1004,7 +1013,10 @@ impl ClayView {
         if first.eq_ignore_ascii_case("/links") {
             self.editor.remember(&trimmed, false);
             self.editor.clear();
-            self.links_command(cx);
+            match crate::util::no_arguments("Usage: /links", &trimmed.split_whitespace().skip(1).collect::<Vec<_>>()) {
+                Some(usage) => self.client_line(&usage, cx),
+                None => self.links_command(cx),
+            }
             self.input_touched(cx);
             return;
         }
@@ -1020,7 +1032,7 @@ impl ClayView {
             self.editor.clear();
             if first.eq_ignore_ascii_case("/reload") {
                 match crate::platform::reload_options(trimmed.split_whitespace().skip(1)) {
-                    (_, Some(_)) => self.client_line(crate::RELOAD_USAGE, cx),
+                    (_, Some(bad)) => self.client_line(&crate::util::bad_argument(crate::RELOAD_USAGE, &bad), cx),
                     (ui, None) => self.reload_as(ui, cx),
                 }
             } else {
@@ -1098,7 +1110,18 @@ impl ClayView {
         // first, then this GUI's own (Effect::SelfUpdate). Running Clay itself: the
         // server's update restarts this window with it, so it goes there like any command.
         if first.eq_ignore_ascii_case("/update") && !crate::native_gui::runs_clay() {
-            let want = crate::selfupdate::UpdateWant::parse(trimmed.split_whitespace().skip(1));
+            let want = match crate::selfupdate::UpdateWant::parse(trimmed.split_whitespace().skip(1)) {
+                Ok(want) => want,
+                // A word /update doesn't take: its usage line, and nothing updated (it
+                // used to be dropped and a plain /update run).
+                Err(usage) => {
+                    self.editor.remember(&cmd, masked);
+                    self.editor.clear();
+                    self.client_line(&usage, cx);
+                    self.input_touched(cx);
+                    return;
+                }
+            };
             let fx = self.session.core.start_update(want, Instant::now());
             let rest = self.session.apply(fx);
             self.after(rest, cx);
@@ -1116,6 +1139,14 @@ impl ClayView {
         // shared setting - voices, voice - still goes to the server.
         if first.eq_ignore_ascii_case("/tts") && !crate::native_gui::runs_clay() {
             let args: Vec<&str> = trimmed.split_whitespace().skip(1).collect();
+            // More words than the subcommand takes: the server's usage line, here.
+            if let Some(usage) = crate::tts_args_problem(&args) {
+                self.editor.remember(&cmd, masked);
+                self.editor.clear();
+                self.client_line(&usage, cx);
+                self.input_touched(cx);
+                return;
+            }
             if self.tts_command(&args, cx) {
                 self.editor.remember(&cmd, masked);
                 self.editor.clear();
@@ -1131,7 +1162,7 @@ impl ClayView {
             // A remote GUI's /reload restarts the GUI, not the server.
             "/reload" => Some(None),
             // A grep window with no pattern (parse_grep_window found none above).
-            "/window" if trimmed.contains("--grep") => Some(Some("Usage: /window --grep <pattern> [-w <world>] [--regexp]")),
+            "/window" if trimmed.contains("--grep") => Some(Some(crate::util::GREP_WINDOW_USAGE)),
             _ => None,
         };
         if let Some(note) = local {

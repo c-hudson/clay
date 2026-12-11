@@ -441,6 +441,12 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 // only (it used to go into the world's scrollback for every client).
                 Command::HelpTopic { ref raw, .. } => app.handle_ws_help_via_tf(client_id, world_index, raw),
                 Command::Help => app.handle_ws_help_via_tf(client_id, world_index, ""),
+                // An argument the command doesn't take: its usage line, to the asker only.
+                Command::Usage { text } => {
+                    for line in text.lines() {
+                        app.ws_tell(client_id, world_index, line);
+                    }
+                }
                 Command::Unknown { cmd } => {
                     // NOMACRO hook - see /help hooks and finding C.10 / plan step P1.9.
                     app.fire_tf_hook(Some(world_index), tf::TfHookEvent::Nomacro, &cmd, true);
@@ -620,6 +626,10 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 Command::Font | Command::Setup | Command::Web | Command::Actions { .. } |
                 Command::WorldsList | Command::WorldSelector | Command::WorldEdit { .. } => {
                     app.ws_send_to_client(client_id, WsMessage::ExecuteLocalCommand { command: command.clone() });
+                }
+                Command::Window { world } if app.window_world_refusal(world.as_deref()).is_some() => {
+                    let why = app.window_world_refusal(world.as_deref()).unwrap_or_default();
+                    app.ws_tell(client_id, world_index, &why);
                 }
                 Command::Window { world } => {
                     // The client opens the window; a named world that isn't connected is
@@ -2058,6 +2068,39 @@ mod client_parity_tests {
         handle_daemon_ws_message(app, 0, WsMessage::SendCommand { world_index: 0, command: line.into() }, tx).await;
     }
 
+    /// A command given an argument it doesn't take is answered with its usage line, to the
+    /// asker, and nothing is done (user request 2026-12-10): `/update --newestwerwe` used to
+    /// run a plain /update, `/flush otherworld` flushed this world, `/send -z hi` sent
+    /// "-z hi", `/window nosuch` opened an unlocked window.
+    #[tokio::test]
+    async fn a_bad_argument_is_answered_and_nothing_is_done() {
+        let (mut app, mut rx, _) = app_with_gui();
+        let (tx, mut events) = mpsc::channel::<AppEvent>(100);
+        let says = |msgs: &[WsMessage], text: &str| msgs.iter()
+            .any(|m| matches!(m, WsMessage::ServerData { data, .. } if data.contains(text)));
+        typed(&mut app, &tx, "/update --newestwerwe").await;
+        let msgs = sent(&mut rx);
+        assert!(says(&msgs, "Usage: /update [-f] [--newest] (no option --newestwerwe)"), "{msgs:?}");
+        // No UpdateOutcome: any one, ok or not, makes a client go on to update itself.
+        assert!(!msgs.iter().any(|m| matches!(m, WsMessage::UpdateOutcome { .. })), "{msgs:?}");
+        assert!(events.try_recv().is_err(), "no update started");
+
+        app.add_output("kept");
+        let lines = app.worlds[0].output_lines.len();
+        typed(&mut app, &tx, "/flush otherworld").await;
+        assert!(says(&sent(&mut rx), "Usage: /flush (unexpected otherworld)"));
+        assert_eq!(app.worlds[0].output_lines.len(), lines, "nothing flushed");
+
+        typed(&mut app, &tx, "/send -z hi").await;
+        let msgs = sent(&mut rx);
+        assert!(says(&msgs, "send -z: invalid option") && says(&msgs, "send: options: -hnW -T<string> -w<string>"), "{msgs:?}");
+
+        typed(&mut app, &tx, "/window nosuch").await;
+        let msgs = sent(&mut rx);
+        assert!(says(&msgs, "World 'nosuch' not found."), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, WsMessage::OpenWindow { .. })), "{msgs:?}");
+    }
+
     /// `/reload --console|--gui` switches the main Clay only from its own window, and only
     /// to an interface it has to switch from; another client's is answered, not acted on.
     #[tokio::test]
@@ -2077,7 +2120,7 @@ mod client_parity_tests {
         assert!(says(&msgs, "runs neither"), "{msgs:?}");
         // A word it doesn't know: the usage line.
         typed(&mut app, &tx, "/reload now").await;
-        assert!(says(&sent(&mut rx), crate::RELOAD_USAGE));
+        assert!(says(&sent(&mut rx), &crate::util::bad_argument(crate::RELOAD_USAGE, "now")));
         assert!(events.try_recv().is_err());
         // A plain /reload, from anyone, reloads.
         handle_daemon_ws_message(&mut app, 7, line("/reload"), &tx).await;

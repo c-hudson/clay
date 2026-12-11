@@ -609,6 +609,13 @@ impl ClayView {
     /// page: this machine's default server.
     pub(super) fn server_command(&mut self, args: &[&str], cx: &mut Context<Self>) {
         const CONFIRM_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+        // The server's parser decides what the words are: an option it doesn't know, a
+        // third word or a port that isn't a number is its usage line (they used to be
+        // taken as a host to attach to).
+        if let crate::Command::Usage { text } = crate::parse_remote_attach_command(args) {
+            self.client_line(&text, cx);
+            return;
+        }
         match args {
             // This machine's default server (src/clientconf.rs).
             [] => self.open_settings(super::windows::settings::Tab::Server, cx),

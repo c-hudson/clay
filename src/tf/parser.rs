@@ -335,17 +335,26 @@ fn execute_tf_command(engine: &mut TfEngine, cmd_name: &str, args: &str, skip_su
         }
 
         // Mapped to Clay commands
-        "quit" => TfCommandResult::ClayCommand("/quit".to_string()),
+        // tf's /quit takes -y (it never asks here). Another option is tf's two lines; a
+        // word tf doesn't quit for either, and Clay says why (judgment call 2026-12-10:
+        // tf says nothing). The same rule as Clay's own parser (`parse_command`).
+        "quit" => match builtins::scan_options(args.trim(), "y") {
+            Err(opt) => builtins::invalid_option(engine, "QUIT", opt, "-y"),
+            Ok((_, at)) if at < args.trim().len() => TfCommandResult::Error("QUIT: options: -y".to_string()),
+            Ok(_) => TfCommandResult::ClayCommand("/quit".to_string()),
+        },
         "exit" => builtins::cmd_exit(engine, args),
         // /dc [<world>|-ALL] - forward args (plan Job 14b); this used to hardcode
         // "/disconnect" with no arguments at all, silently dropping a named-world
         // or -ALL target typed at the console.
         "dc" | "disconnect" => TfCommandResult::ClayCommand(format!("/disconnect {}", args).trim_end().to_string()),
-        "world" => cmd_world(args),
+        "world" => cmd_world(engine, args),
         "connect" => builtins::cmd_connect(engine, args),
         "listworlds" => cmd_listworlds(engine, args),
         "loadworld" => cmd_loadworld(engine, args),
-        "listsockets" | "connections" | "l" => cmd_connections(engine, args),
+        "listsockets" | "connections" | "l" => cmd_connections(engine, &lower_cmd.to_uppercase(), args),
+        // `/ban` takes no arguments: with any, Clay's own parser says its usage line.
+        "ban" if !args.trim().is_empty() => TfCommandResult::ClayCommand(format!("/ban {}", args.trim())),
         "ban" => cmd_banlist(engine, args),
         "addworld" => builtins::cmd_addworld(engine, args),
         // stdlib.tf's typed shorthands: `/def -i addtiny = /addworld -T"tiny" %*` etc.
@@ -404,14 +413,14 @@ fn execute_tf_command(engine: &mut TfEngine, cmd_name: &str, args: &str, skip_su
         "pwd" => builtins::cmd_pwd(engine),
         "sh" => builtins::cmd_sh(engine, args),
         "quote" => builtins::cmd_quote(engine, args),
-        "recall" => builtins::cmd_recall(args),
+        "recall" => builtins::cmd_recall(engine, args),
         "gag" => builtins::cmd_gag(engine, args),
         "ungag" => builtins::cmd_ungag(engine, args),
         "load" => builtins::cmd_load(engine, args),
         "require" => builtins::cmd_require(engine, args),
         "loaded" => builtins::cmd_loaded(engine, args),
         "save" => builtins::cmd_save(engine, args),
-        "log" => builtins::cmd_log(args),
+        "log" => builtins::cmd_log(engine, args),
         "repeat" => builtins::cmd_repeat(engine, args),
         "ps" => builtins::cmd_ps(engine, args),
         "kill" => builtins::cmd_kill(engine, args),
@@ -751,12 +760,19 @@ fn cmd_prompt(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         if token.is_empty() || token == "-" {
             break;
         }
-        if let Some(a) = token.strip_prefix('a') {
-            attrs = a.to_string();
-        } else if token.chars().all(|c| c == 'p') {
-            inline = true;
-        } else {
-            return TfCommandResult::Error(format!("PROMPT -{}: invalid option", token.chars().next().unwrap_or('?')));
+        // tf's getopts (`-pa<attrs>` too); a letter it doesn't have is its two lines, named
+        // as tf-lib's `prompt` is (it said "PROMPT -z" with no options line).
+        match builtins::scan_options(&format!("-{token}"), "a:p") {
+            Err(opt) => return builtins::invalid_option(engine, "prompt", opt, "-a<string> -p"),
+            Ok((opts, _)) => {
+                for (opt, value) in opts {
+                    if opt == 'a' {
+                        attrs = value;
+                    } else {
+                        inline = true;
+                    }
+                }
+            }
         }
     }
     let vars = AttrVars::of(engine);
@@ -830,9 +846,8 @@ fn cmd_echo(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         let token = &remaining[1..token_end];
         let after_token = remaining[token_end..].trim_start();
 
-        if token.is_empty() {
-            // A bare "-" (or "--", whose first char after the leading '-' is itself '-'
-            // and falls through the same way below) - end of options.
+        if token.is_empty() || token == "-" {
+            // A bare "-" or "--" - end of options.
             remaining = after_token;
             break;
         }
@@ -854,10 +869,8 @@ fn cmd_echo(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                     raw = true;
                     i += 1;
                 }
-                // Unknown flag character - skip the rest of this token (matches the old
-                // "unknown option, skip it" fallback) rather than erroring, since a future
-                // TF option landing here should degrade gracefully.
-                _ => i = chars.len(),
+                // tf's error (user request 2026-12-10; the letter used to be skipped).
+                other => return builtins::invalid_option(engine, "echo", other, "-a<string> -poerA -w<string>"),
             }
         }
         remaining = after_token;
@@ -980,12 +993,20 @@ fn cmd_substitute(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         } else if remaining == "-p" || remaining.starts_with("-p ") || remaining.starts_with("-p\t") {
             remaining = remaining[2..].trim_start();
         } else if remaining.starts_with('-') && remaining.len() > 1 {
-            // Unknown option, skip it
-            if let Some(space_pos) = remaining.find(' ') {
-                remaining = remaining[space_pos..].trim_start();
-            } else {
-                remaining = "";
+            // Bundled letters (`-pa<attrs>`) as tf's getopts reads them; one it doesn't
+            // have is tf's error (user request 2026-12-10; it used to be skipped).
+            let token = remaining.split_whitespace().next().unwrap_or("");
+            match builtins::scan_options(token, "a:p") {
+                Err(opt) => return builtins::invalid_option(engine, "substitute", opt, "-a<string> -p"),
+                Ok((opts, _)) => {
+                    for (opt, value) in opts {
+                        if opt == 'a' {
+                            attrs = value;
+                        }
+                    }
+                }
             }
+            remaining = remaining[token.len()..].trim_start();
         } else {
             break;
         }
@@ -1431,16 +1452,21 @@ pub(crate) fn encode_attr(text: &str) -> String {
 /// engine-only function does not have, and `parse_send_command` already speaks this exact
 /// attached-flag token grammar, so it is not reimplemented a second time here. A plain,
 /// flag-free send (the overwhelming common case) skips that round trip.
-fn cmd_send(_engine: &TfEngine, args: &str) -> TfCommandResult {
+fn cmd_send(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let trimmed = args.trim_start();
 
     if trimmed.is_empty() {
         return TfCommandResult::Error("Usage: /send [-W] [-T<type>] [-w[<world>]] [-n] [-h] text".to_string());
     }
 
-    let first_token = trimmed.split_whitespace().next().unwrap_or("");
-    let is_flag = first_token == "-W" || first_token == "-n" || first_token == "-h"
-        || first_token.starts_with("-w") || first_token.starts_with("-T");
+    // tf's getopts reads the options (bundled letters, `--` ends them): one tf doesn't
+    // have is its two lines, never text for the MUD (`/send -z hi` used to send "-z hi").
+    let (opts, at) = match builtins::scan_options(trimmed, builtins::SEND_OPTIONS) {
+        Ok(found) => found,
+        Err(opt) => return builtins::invalid_option(engine, "send", opt, builtins::SEND_USAGE),
+    };
+    let is_flag = !opts.is_empty();
+    let trimmed = if is_flag { trimmed } else { &trimmed[at..] };
     if !is_flag {
         // A telnet command written into the line (char(255) and its byte) goes out as that
         // command (telnet::script_send_bytes); a line with no U+00FF is sent the same
@@ -1456,9 +1482,17 @@ fn cmd_send(_engine: &TfEngine, args: &str) -> TfCommandResult {
     TfCommandResult::ClayCommand(format!("/send {}", trimmed))
 }
 
-/// /world [name] - Switch to or connect to a world
-fn cmd_world(args: &str) -> TfCommandResult {
+/// /world [name] - Switch to or connect to a world. Its options are checked here as tf's
+/// getopts reads them (Clay's `parse_world_command` reads them the same way), so a script's
+/// bad option is tf's two lines where it was typed; Clay's `-e` is Clay's.
+fn cmd_world(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let name = args.trim();
+    let clay_edit = name.split_whitespace().next() == Some("-e");
+    if !clay_edit {
+        if let Err(opt) = builtins::scan_options(name, builtins::WORLD_OPTIONS) {
+            return builtins::invalid_option(engine, "world", opt, builtins::WORLD_USAGE);
+        }
+    }
 
     if name.is_empty() {
         // No argument: list worlds (same as /worlds)
@@ -1610,7 +1644,33 @@ struct WorldSelection {
 /// `[-cus] [-m<style>] [-S<field>] [-T<type>] [<name>]` (`/help listworlds`): name and
 /// type patterns use `-m` or %matching; temporary worlds only with -u; sorted by name
 /// (any case) unless -S says otherwise.
-fn select_worlds(engine: &TfEngine, args: &str) -> Result<WorldSelection, String> {
+/// Why `select_worlds` refused: an option or matching style tf's `/listworlds` doesn't
+/// have (tf's own errors, named LISTWORLDS for `/purgeworld` too, as tf names them), or
+/// anything else.
+enum WorldSelectError {
+    Option(char),
+    Style(String),
+    Other(String),
+}
+
+impl WorldSelectError {
+    /// The command's answer: tf's words for a bad option or style, else `<cmd>: <why>`.
+    fn answer(self, engine: &mut TfEngine, cmd: &str) -> TfCommandResult {
+        match self {
+            WorldSelectError::Option(opt) => builtins::invalid_option(engine, "LISTWORLDS", opt, "-T<string> -usc -m<string> -S<string>"),
+            WorldSelectError::Style(value) => builtins::invalid_enum_value("LISTWORLDS", 'm', &value, builtins::MATCH_STYLES),
+            WorldSelectError::Other(e) => TfCommandResult::Error(format!("{}: {}", cmd, e)),
+        }
+    }
+}
+
+impl From<String> for WorldSelectError {
+    fn from(e: String) -> Self {
+        WorldSelectError::Other(e)
+    }
+}
+
+fn select_worlds(engine: &TfEngine, args: &str) -> Result<WorldSelection, WorldSelectError> {
     let mut short = false;
     let mut command = false;
     let mut unnamed = false;
@@ -1618,8 +1678,13 @@ fn select_worlds(engine: &TfEngine, args: &str) -> Result<WorldSelection, String
     let mut style = macros::default_matching_style(engine);
     let mut type_pattern: Option<String> = None;
     let mut name_pattern: Option<String> = None;
+    let mut options_done = false;
     for word in args.split_whitespace() {
-        let Some(flags) = word.strip_prefix('-').filter(|f| !f.is_empty() && name_pattern.is_none()) else {
+        if word == "--" && !options_done && name_pattern.is_none() {
+            options_done = true;
+            continue;
+        }
+        let Some(flags) = word.strip_prefix('-').filter(|f| !f.is_empty() && name_pattern.is_none() && !options_done) else {
             name_pattern = Some(word.to_string());
             continue;
         };
@@ -1635,14 +1700,14 @@ fn select_worlds(engine: &TfEngine, args: &str) -> Result<WorldSelection, String
                     rest = "";
                 }
                 'm' => {
-                    style = super::TfMatchMode::parse(rest).ok_or_else(|| format!("invalid matching style: {}", rest))?;
+                    style = super::TfMatchMode::parse(rest).ok_or_else(|| WorldSelectError::Style(rest.to_string()))?;
                     rest = "";
                 }
                 'T' => {
                     type_pattern = Some(rest.to_string());
                     rest = "";
                 }
-                other => return Err(format!("invalid option -{}", other)),
+                other => return Err(WorldSelectError::Option(other)),
             }
         }
     }
@@ -1680,7 +1745,7 @@ fn select_worlds(engine: &TfEngine, args: &str) -> Result<WorldSelection, String
 fn cmd_listworlds(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let selection = match select_worlds(engine, args) {
         Ok(s) => s,
-        Err(e) => return TfCommandResult::Error(format!("LISTWORLDS: {}", e)),
+        Err(e) => return e.answer(engine, "LISTWORLDS"),
     };
     engine.set_global("?", TfValue::Integer(selection.rows.len() as i64));
     let lines: Vec<String> = if selection.short {
@@ -1704,14 +1769,14 @@ fn cmd_saveworld(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     if engine.restrict_level >= super::RestrictLevel::File {
         return TfCommandResult::Error("SAVEWORLD: restricted".to_string());
     }
-    let mut append = false;
-    let mut file = None;
-    for word in args.split_whitespace() {
-        match word {
-            "-a" if file.is_none() => append = true,
-            _ => file = Some(word.to_string()),
-        }
-    }
+    // tf's getopts: `-a`, `--`; another option is its error (user request 2026-12-10;
+    // `/saveworld -z` used to write a file named "-z").
+    let (opts, at) = match builtins::scan_options(args.trim(), "a") {
+        Ok(found) => found,
+        Err(opt) => return builtins::invalid_option(engine, "SAVEWORLD", opt, "-a"),
+    };
+    let append = !opts.is_empty();
+    let file = args.trim()[at..].split_whitespace().last().map(str::to_string);
     let file = file.unwrap_or_else(|| default_world_file(engine));
     let path = engine.expand_tilde(&file);
     let rows: Vec<WorldRow> = world_rows(engine).into_iter().filter(|w| !w.temporary).collect();
@@ -1750,7 +1815,7 @@ fn cmd_loadworld(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 fn cmd_purgeworld(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let selection = match select_worlds(engine, args) {
         Ok(s) => s,
-        Err(e) => return TfCommandResult::Error(format!("PURGEWORLD: {}", e)),
+        Err(e) => return e.answer(engine, "PURGEWORLD"),
     };
     let names: Vec<String> = selection.rows.into_iter()
         .filter(|w| w.name != "DEFAULT")
@@ -1785,37 +1850,38 @@ fn cmd_purgeworld(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 /// "numeric form" to toggle), always matches by substring (no glob/regexp style
 /// selector), and has no per-world "type" field to filter or sort by (see
 /// cmd_listworlds's identical rulings on the same three letters).
-fn cmd_connections(engine: &TfEngine, args: &str) -> TfCommandResult {
+fn cmd_connections(engine: &mut TfEngine, name: &str, args: &str) -> TfCommandResult {
     let mut short = false;
     let mut sort_field = "-";
     let mut name_pattern: Option<String> = None;
 
-    for part in args.split_whitespace() {
-        if let Some(flags) = part.strip_prefix('-') {
-            if let Some(rest) = flags.strip_prefix('S') {
-                sort_field = match rest.chars().next() {
+    // tf's getopts reads the options; one it doesn't have, or a sort it doesn't know, is
+    // tf's error, named by the command typed (they used to be skipped).
+    let (opts, at) = match builtins::scan_options(args.trim(), "m:sT:nS:") {
+        Ok(found) => found,
+        Err(opt) => return builtins::invalid_option(engine, name, opt, "-m<string> -s -T<string> -n -S<string>"),
+    };
+    for (opt, value) in opts {
+        match opt {
+            'S' => {
+                sort_field = match value.chars().next() {
                     Some('n') => "name",
                     Some('h') => "host",
                     Some('p') => "port",
                     Some('c') => "character",
                     Some('l') => "lines",
                     Some('i') => "idle",
-                    _ => "-",
+                    // tf's "type" and "no sort": nothing to sort by here.
+                    None | Some('t') | Some('-') => "-",
+                    Some(_) => return TfCommandResult::Error(format!("{name} -S: invalid sort criterion")),
                 };
-            } else if flags.starts_with('T') || flags.starts_with('m') {
-                // -T<type> / -m<style>: accepted, not distinct (see doc comment).
-            } else {
-                for c in flags.chars() {
-                    match c {
-                        's' => short = true,
-                        'n' => {} // accepted, not distinct (see doc comment)
-                        _ => {}
-                    }
-                }
             }
-        } else {
-            name_pattern = Some(part.to_string());
+            's' => short = true,
+            _ => {} // -T<type>, -m<style>, -n: accepted, not distinct (see doc comment)
         }
+    }
+    if let Some(pattern) = args.trim()[at..].split_whitespace().last() {
+        name_pattern = Some(pattern.to_string());
     }
 
     // A hidden shell world isn't one of the connected worlds listed.
@@ -3160,7 +3226,10 @@ fn cmd_expr(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 /// TF's own "goes through substitution, and is executed" description of
 /// `eval()`/`/eval`.
 fn cmd_eval(engine: &mut TfEngine, args: &str) -> TfCommandResult {
-    let (level, text) = parse_eval_level(args);
+    let (level, text) = match parse_eval_level(engine, args) {
+        Ok(found) => found,
+        Err(error) => return *error,
+    };
     let text = text.trim();
     if text.is_empty() {
         return TfCommandResult::Success(None);
@@ -3186,7 +3255,10 @@ fn cmd_eval(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 /// same reason `cmd_eval` itself is here. An `Error` result is passed through as-is,
 /// without touching %? - there's no legitimate return value to negate in that case.
 fn cmd_not(engine: &mut TfEngine, args: &str) -> TfCommandResult {
-    let (level, text) = parse_eval_level(args);
+    let (level, text) = match parse_eval_level(engine, args) {
+        Ok(found) => found,
+        Err(error) => return *error,
+    };
     let text = text.trim();
     if text.is_empty() {
         return TfCommandResult::Error("Usage: /not [-s<level>] <command>".to_string());
@@ -3226,20 +3298,24 @@ fn cmd_not(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 
 /// Parse `/eval`'s (and `/not`'s, which shares the same option) leading
 /// `-s<level>` option: `"-s0 %{*}"` -> `(0, "%{*}")`; `"/echo hi"` (no flag)
-/// -> `(1, "/echo hi")`. Only recognises a `-s` immediately followed by
-/// digits (then whitespace or end of string) as the flag, so eval'd text
-/// that happens to start with a literal "-s..." (unlikely, but not
-/// impossible) is left alone.
-fn parse_eval_level(args: &str) -> (u32, &str) {
+/// -> `(1, "/echo hi")`. The options are read as tf's getopts reads them (`--` ends
+/// them), and the level is one of tf's (off/on/full or 0-2): another option or level is
+/// tf's error, named EVAL for `/not` too as tf names it (user request 2026-12-10; `-z hi`
+/// used to be run, and so sent to the MUD).
+fn parse_eval_level<'a>(engine: &mut TfEngine, args: &'a str) -> Result<(u32, &'a str), Box<TfCommandResult>> {
     let trimmed = args.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("-s") {
-        let digit_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        if digit_end > 0 && (digit_end == rest.len() || rest[digit_end..].starts_with(char::is_whitespace)) {
-            let level: u32 = rest[..digit_end].parse().unwrap_or(1);
-            return (level, rest[digit_end..].trim_start());
-        }
+    let (opts, at) = builtins::scan_options(trimmed, "s:")
+        .map_err(|opt| Box::new(builtins::invalid_option(engine, "EVAL", opt, "-s<string>")))?;
+    let mut level = 1;
+    for (_, value) in opts {
+        level = match value.to_ascii_lowercase().as_str() {
+            "0" | "off" => 0,
+            "1" | "on" => 1,
+            "2" | "full" => 2,
+            _ => return Err(Box::new(builtins::invalid_enum_value("EVAL", 's', &value, &["off", "on", "full"]))),
+        };
     }
-    (1, trimmed)
+    Ok((level, &trimmed[at..]))
 }
 
 /// /test expression - Evaluate expression and return its value, setting %?
@@ -3496,7 +3572,7 @@ fn cmd_def(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             expand_def_attributes(engine, &mut macro_def);
             apply_macro_def(engine, macro_def)
         }
-        Err(e) => TfCommandResult::Error(e),
+        Err(e) => macros::option_error(engine, "DEF", macros::DEF_USAGE, e),
     }
 }
 
@@ -3644,7 +3720,7 @@ fn cmd_edit(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     // Parse the edit args the same way as /def
     let mut edit_def = match macros::parse_def(args_trimmed) {
         Ok(d) => d,
-        Err(e) => return TfCommandResult::Error(e),
+        Err(e) => return macros::option_error(engine, "EDIT", macros::DEF_USAGE, e),
     };
     if let Err(e) = macros::resolve_priority_expr(engine, &mut edit_def) {
         return TfCommandResult::Error(e);
@@ -3852,7 +3928,7 @@ fn cmd_list(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             // Nothing matched: no output at all, as real tf (tests/tf/cases/listdef.tf).
             TfCommandResult::Success((!text.is_empty()).then_some(text))
         }
-        Err(e) => TfCommandResult::Error(e),
+        Err(e) => macros::option_error(engine, "LIST", macros::LIST_USAGE, e),
     }
 }
 
@@ -3872,7 +3948,7 @@ fn cmd_purge(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             macros::purge_macros_with_filter(engine, &filter);
             TfCommandResult::Success(None)
         }
-        Err(e) => TfCommandResult::Error(e),
+        Err(e) => macros::option_error(engine, "PURGE", macros::DEF_USAGE, e),
     }
 }
 
@@ -3907,6 +3983,11 @@ fn cmd_hook(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         Some(pos) => (args[..pos].trim(), Some(args[pos + 1..].trim())),
         None => (args, None),
     };
+    // tf's words for an event it doesn't have (it said "Unknown hook event: -z").
+    let events = event_and_pattern.split_whitespace().next().unwrap_or("");
+    if let Some(bad) = events.split('|').find(|name| TfHookEvent::parse(name).is_none()) {
+        return TfCommandResult::Error(format!("HOOK: invalid hook event \"{}\"", bad));
+    }
     let escaped = event_and_pattern.replace('\\', "\\\\").replace('"', "\\\"");
     let def_args = match body {
         Some(b) => format!("-h\"{}\" = {}", escaped, b),
@@ -3933,7 +4014,8 @@ fn cmd_unhook(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 
     let event = match TfHookEvent::parse(event_str) {
         Some(e) => e,
-        None => return TfCommandResult::Error(format!("Unknown hook event: {}", event_str)),
+        // tf's words: its /unhook is a /purge -h.
+        None => return TfCommandResult::Error(format!("PURGE -h: invalid hook event \"{}\"", event_str)),
     };
 
     let removed = hooks::unregister_hooks(engine, event, pattern);
@@ -4045,13 +4127,13 @@ fn cmd_unbind(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 ///
 /// Bare `/fg` (no args at all) is unchanged: shows the current world/
 /// connections list, same as `/connections`/`/l` (see cmd_connections).
-fn cmd_fg(engine: &TfEngine, args: &str) -> TfCommandResult {
+fn cmd_fg(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let trimmed = args.trim();
     if trimmed.is_empty() {
         // No argument - show current world or list. Call cmd_connections directly
         // (same as /connections/l) instead of bouncing through ClayCommand, so
         // `/quote `` `/fg` `` can capture it — see cmd_connections's own doc comment.
-        return cmd_connections(engine, "");
+        return cmd_connections(engine, "FG", "");
     }
 
     let mut silent = false;
@@ -4066,13 +4148,14 @@ fn cmd_fg(engine: &TfEngine, args: &str) -> TfCommandResult {
             cycle = Some(1);
         } else if let Some(n) = tok.strip_prefix("-c").filter(|n| !n.is_empty()).and_then(|n| n.parse::<i32>().ok()) {
             cycle = Some(n);
-        } else if tok.len() > 1 && tok.starts_with('-') && tok[1..].chars().all(|c| "nsql".contains(c)) {
+        } else if tok.len() > 1 && tok.starts_with('-') && !tok.starts_with("-c") {
             for c in tok[1..].chars() {
                 match c {
                     'n' => no_fg = true,
                     's' => silent = true,
                     'q' | 'l' => {} // accepted, not distinct - see doc comment
-                    _ => {}
+                    // tf's error (it used to become the world's name)
+                    other => return builtins::invalid_option(engine, "FG", other, "-nlq -s -<> -c<integer>"),
                 }
             }
         } else {
@@ -4111,7 +4194,7 @@ fn cmd_fg(engine: &TfEngine, args: &str) -> TfCommandResult {
 
     let world = rest_tokens.join(" ");
     if world.is_empty() {
-        return cmd_connections(engine, "");
+        return cmd_connections(engine, "FG", "");
     }
 
     if silent {
@@ -4167,27 +4250,35 @@ fn cmd_listvar(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             let (value, tail) = after_m.split_at(token_end);
             style = match TfMatchMode::parse(value) {
                 Some(s) => s,
-                None => return TfCommandResult::Error(format!("Unknown match mode: {}", value)),
+                None => return builtins::invalid_enum_value("LISTVAR", 'm', value, builtins::MATCH_STYLES),
             };
             remaining = tail.trim_start();
             continue;
         }
         let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let (token, tail) = rest.split_at(token_end);
-        if !token.is_empty() && token.chars().all(|c| "gxsv".contains(c)) {
-            for c in token.chars() {
-                match c {
-                    'g' => globals_only = true,
-                    'x' => exported_only = true,
-                    's' => short = true,
-                    'v' => values_only = true,
-                    _ => unreachable!("filtered to gxsv above"),
+        // The letters as tf's getopts reads them (`-gm<style>` too); one it doesn't have is
+        // its error (user request 2026-12-10; `-z` used to become the name pattern).
+        match builtins::scan_options(&format!("-{token}"), "m:gxsv") {
+            Err(opt) => return builtins::invalid_option(engine, "LISTVAR", opt, "-m<string> -gxsv"),
+            Ok((opts, _)) => {
+                for (opt, value) in opts {
+                    match opt {
+                        'm' => {
+                            style = match TfMatchMode::parse(&value) {
+                                Some(s) => s,
+                                None => return builtins::invalid_enum_value("LISTVAR", 'm', &value, builtins::MATCH_STYLES),
+                            }
+                        }
+                        'g' => globals_only = true,
+                        'x' => exported_only = true,
+                        's' => short = true,
+                        _ => values_only = true, // 'v'
+                    }
                 }
             }
-            remaining = tail.trim_start();
-            continue;
         }
-        break;
+        remaining = tail.trim_start();
     }
 
     let mut parts = remaining.splitn(2, char::is_whitespace);
@@ -4269,7 +4360,7 @@ fn cmd_trigger(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         };
         let event = match TfHookEvent::parse(event_str) {
             Some(e) => e,
-            None => return TfCommandResult::Error(format!("Unknown hook event: {}", event_str)),
+            None => return TfCommandResult::Error(format!("TRIGGER -h: invalid hook event \"{}\"", event_str)),
         };
 
         // The echo stands in for the hook's default message, which TF shows before any
@@ -4334,6 +4425,35 @@ fn cmd_trigger(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                 delete = true;
                 rest = r;
                 continue;
+            }
+        }
+        // Bundled letters (`-ln`), `--`, or an option tf doesn't have - its error (user
+        // request 2026-12-10; `-z foo` used to be fired as the trigger text).
+        let token = rest.split_whitespace().next().unwrap_or("");
+        if token == "--" {
+            rest = &rest[2..];
+            break;
+        }
+        if token.len() > 1 && token.starts_with('-') {
+            match builtins::scan_options(token, "gw:h:nld") {
+                Err(opt) => return builtins::invalid_option(engine, "TRIGGER", opt, "-g -w<string> -h<string> -nl"),
+                Ok((opts, _)) => {
+                    for (opt, value) in opts {
+                        match opt {
+                            'l' => {
+                                list_only = true;
+                                list_full = true;
+                            }
+                            'n' => list_only = true,
+                            'g' => want_global = true,
+                            'd' => delete = true,
+                            'w' => world_filter = Some((!value.is_empty()).then_some(value)),
+                            _ => {} // -h inside a bundle: not distinct
+                        }
+                    }
+                    rest = &rest[token.len()..];
+                    continue;
+                }
             }
         }
         break;
@@ -4855,10 +4975,10 @@ mod tests {
 
     #[test]
     fn test_cmd_send() {
-        let engine = TfEngine::new();
+        let mut engine = TfEngine::new();
 
         // Simple send: no leading flag at all - the fast path, no ClayCommand round trip.
-        let result = cmd_send(&engine, "say hello");
+        let result = cmd_send(&mut engine, "say hello");
         match result {
             TfCommandResult::SendToMud(text) => assert_eq!(text, "say hello"),
             _ => panic!("Expected SendToMud"),
@@ -4870,14 +4990,14 @@ mod tests {
         // here. This also means "-w TestWorld say hello" (space after -w) is bare -w
         // (current world) with "TestWorld say hello" as the literal message text, per real
         // tf's own -w[<world>] convention - NOT a Clay-specific "-w <world>" shorthand.
-        let result = cmd_send(&engine, "-w TestWorld say hello");
+        let result = cmd_send(&mut engine, "-w TestWorld say hello");
         match result {
             TfCommandResult::ClayCommand(cmd) => assert_eq!(cmd, "/send -w TestWorld say hello"),
             _ => panic!("Expected ClayCommand"),
         }
 
         // The real TF attached form.
-        let result = cmd_send(&engine, "-wTestWorld say hello");
+        let result = cmd_send(&mut engine, "-wTestWorld say hello");
         match result {
             TfCommandResult::ClayCommand(cmd) => assert_eq!(cmd, "/send -wTestWorld say hello"),
             _ => panic!("Expected ClayCommand"),
@@ -4885,15 +5005,21 @@ mod tests {
 
         // New TF options (-W, -T<type>, -n, -h) all bounce the same way.
         for flagged in ["-W quit", "-Tmud who", "-n look", "-h say hi"] {
-            match cmd_send(&engine, flagged) {
+            match cmd_send(&mut engine, flagged) {
                 TfCommandResult::ClayCommand(cmd) => assert_eq!(cmd, format!("/send {}", flagged)),
                 other => panic!("Expected ClayCommand for {:?}, got {:?}", flagged, other),
             }
         }
 
-        // A leading "-" that isn't one of send's own flags is sent as-is (matches real
-        // tf's own getopts-style ambiguity - there is no escape hatch documented for /send).
-        match cmd_send(&engine, "-1 point penalty") {
+        // A leading "-" that isn't one of send's own options is tf's error, never text for
+        // the MUD (checked against real tf 2026-12-10: "send -1: invalid option"); `--`
+        // ends the options, so the text can start with "-".
+        match cmd_send(&mut engine, "-1 point penalty") {
+            TfCommandResult::Error(e) => assert_eq!(e, "send: options: -hnW -T<string> -w<string>"),
+            other => panic!("Expected the options line, got {:?}", other),
+        }
+        assert!(engine.take_effects().iter().any(|e| matches!(e, crate::tf::effects::TfEffect::Error { msg, .. } if msg == "send -1: invalid option")));
+        match cmd_send(&mut engine, "-- -1 point penalty") {
             TfCommandResult::SendToMud(text) => assert_eq!(text, "-1 point penalty"),
             other => panic!("Expected SendToMud, got {:?}", other),
         }
@@ -6182,11 +6308,11 @@ mod tests {
         engine.current_world = Some("Alpha".to_string());
 
         assert!(matches!(
-            cmd_fg(&engine, "->"),
+            cmd_fg(&mut engine, "->"),
             TfCommandResult::ClayCommand(ref c) if c == "/worlds Beta"
         ));
         assert!(matches!(
-            cmd_fg(&engine, "-<"),
+            cmd_fg(&mut engine, "-<"),
             TfCommandResult::ClayCommand(ref c) if c == "/worlds Gamma"
         ), "cycling back from the first world must wrap to the last");
     }
@@ -6203,11 +6329,11 @@ mod tests {
         engine.current_world = Some("Alpha".to_string());
 
         assert!(matches!(
-            cmd_fg(&engine, "-c2"),
+            cmd_fg(&mut engine, "-c2"),
             TfCommandResult::ClayCommand(ref c) if c == "/worlds Gamma"
         ));
         assert!(matches!(
-            cmd_fg(&engine, "-c-1"),
+            cmd_fg(&mut engine, "-c-1"),
             TfCommandResult::ClayCommand(ref c) if c == "/worlds Delta"
         ), "negative -c<N> must move backward, wrapping");
     }
@@ -6227,11 +6353,11 @@ mod tests {
         engine.current_world = Some("Alpha".to_string());
 
         assert!(matches!(
-            cmd_fg(&engine, "-c2 ->"),
+            cmd_fg(&mut engine, "-c2 ->"),
             TfCommandResult::ClayCommand(ref c) if c == "/worlds Beta"
         ), "-c2 ->  must move only 1 (-> is last)");
         assert!(matches!(
-            cmd_fg(&engine, "-> -c2"),
+            cmd_fg(&mut engine, "-> -c2"),
             TfCommandResult::ClayCommand(ref c) if c == "/worlds Gamma"
         ), "-> -c2  must move 2 (-c2 is last)");
     }
@@ -6244,9 +6370,9 @@ mod tests {
 
         // Without -s: a nonexistent world still bounces (Clay's own convenience lets
         // /worlds decide whether that's an error - cmd_fg only pre-checks under -s).
-        assert!(matches!(cmd_fg(&engine, "Nope"), TfCommandResult::ClayCommand(_)));
+        assert!(matches!(cmd_fg(&mut engine, "Nope"), TfCommandResult::ClayCommand(_)));
         // With -s: cmd_fg itself short-circuits to a silent no-op.
-        assert!(matches!(cmd_fg(&engine, "-s Nope"), TfCommandResult::Success(None)));
+        assert!(matches!(cmd_fg(&mut engine, "-s Nope"), TfCommandResult::Success(None)));
     }
 
     #[test]
@@ -6255,8 +6381,8 @@ mod tests {
         engine.world_info_cache = vec![fake_world("Alpha", true)];
         engine.current_world = Some("Alpha".to_string());
 
-        assert!(matches!(cmd_fg(&engine, "-n"), TfCommandResult::Success(None)));
-        assert!(matches!(cmd_fg(&engine, "-n SomeWorld"), TfCommandResult::Success(None)),
+        assert!(matches!(cmd_fg(&mut engine, "-n"), TfCommandResult::Success(None)));
+        assert!(matches!(cmd_fg(&mut engine, "-n SomeWorld"), TfCommandResult::Success(None)),
             "real tf's -n discards any world argument too - see cmd_fg's doc comment");
     }
 
@@ -6269,7 +6395,7 @@ mod tests {
             fake_world("Gamma", true),
         ];
 
-        match cmd_connections(&engine, "-s") {
+        match cmd_connections(&mut engine, "L", "-s") {
             TfCommandResult::Success(Some(text)) => {
                 assert_eq!(text, "Alpha\nGamma", "short form must list only CONNECTED worlds, one name per line");
             }
@@ -6279,8 +6405,8 @@ mod tests {
 
     #[test]
     fn test_cmd_connections_short_form_empty_is_silent() {
-        let engine = TfEngine::new();
-        assert!(matches!(cmd_connections(&engine, "-s"), TfCommandResult::Success(None)));
+        let mut engine = TfEngine::new();
+        assert!(matches!(cmd_connections(&mut engine, "L", "-s"), TfCommandResult::Success(None)));
     }
 
     #[test]
@@ -6291,7 +6417,7 @@ mod tests {
             fake_world("Alpha", true),
         ];
 
-        match cmd_connections(&engine, "-Sn -s") {
+        match cmd_connections(&mut engine, "L", "-Sn -s") {
             TfCommandResult::Success(Some(text)) => {
                 assert_eq!(text, "Alpha\nZulu", "-Sn must sort by name");
             }
@@ -6308,7 +6434,7 @@ mod tests {
         let mut engine = TfEngine::new();
         engine.world_info_cache = vec![fake_world("Alpha", true)];
 
-        match cmd_connections(&engine, "-Tsomething -s") {
+        match cmd_connections(&mut engine, "L", "-Tsomething -s") {
             TfCommandResult::Success(Some(text)) => assert_eq!(text, "Alpha"),
             other => panic!("expected short-form output, got {:?}", other),
         }

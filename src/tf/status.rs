@@ -352,16 +352,23 @@ pub fn pad_for(view_pad: &str, look: char) -> String {
     if view_pad.is_empty() { look.to_string() } else { view_pad.to_string() }
 }
 
-/// `-r<N>` and the rest of a status command's arguments.
-fn row_option(args: &str) -> (Option<usize>, &str) {
+/// `-r<N>` and the rest of a status command's arguments; another option is tf's error,
+/// named `cmd` (user request 2026-12-10; it used to be read as the field's name).
+fn row_option<'a>(engine: &mut TfEngine, cmd: &str, args: &'a str) -> Result<(Option<usize>, &'a str), Box<TfCommandResult>> {
     let args = args.trim_start();
     if let Some(rest) = args.strip_prefix("-r") {
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         if let Ok(n) = rest[..end].parse::<usize>() {
-            return (Some(n), rest[end..].trim_start());
+            return Ok((Some(n), rest[end..].trim_start()));
         }
     }
-    (None, args)
+    if let Some(rest) = args.strip_prefix("--").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+        return Ok((None, rest.trim_start()));
+    }
+    if let Some(bad) = args.strip_prefix('-').and_then(|r| r.chars().next()).filter(|c| !c.is_whitespace() && *c != 'r') {
+        return Err(Box::new(super::builtins::invalid_option(engine, cmd, bad, "-r<integer>")));
+    }
+    Ok((None, args))
 }
 
 /// `/status_add [-r<N>] [-A[<field>]] [-B[<field>]] [-s<N>] [-x] [-c] <field>...`
@@ -392,9 +399,17 @@ pub fn cmd_status_add(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                 Ok(n) => spacing = n,
                 Err(_) => return TfCommandResult::Error(format!("STATUS_ADD -s: invalid spacing {}", value)),
             },
-            "x" if value.is_empty() => unique = true,
-            "c" if value.is_empty() => clear = true,
-            _ => return TfCommandResult::Error(format!("STATUS_ADD -{}: invalid option", flag)),
+            // `-x`, `-c` and the two bundled (`-xc`).
+            "x" | "c" if value.chars().all(|c| c == 'x' || c == 'c') => {
+                for c in word.chars() {
+                    if c == 'x' { unique = true } else { clear = true }
+                }
+            }
+            // tf's two lines (the options line was missing).
+            _ => {
+                let bad = word.chars().find(|c| !"xc".contains(*c)).unwrap_or('-');
+                return super::builtins::invalid_option(engine, "STATUS_ADD", bad, "-A<string> -B<string> -s<integer> -r<integer> -xc");
+            }
         }
     }
     let fields = match parse_fields(rest) {
@@ -456,7 +471,10 @@ fn strip_quotes(name: &str) -> String {
 /// `/status_rm [-r<N>] <name>`: the first such field goes, with the smaller of the pads
 /// beside it (or the one pad beside a field at either end).
 pub fn cmd_status_rm(engine: &mut TfEngine, args: &str) -> TfCommandResult {
-    let (row, rest) = row_option(args);
+    let (row, rest) = match row_option(engine, "STATUS_RM", args) {
+        Ok(found) => found,
+        Err(error) => return *error,
+    };
     let name = rest.trim();
     let found = engine.status.rows.iter().enumerate()
         .filter(|(r, _)| row.is_none_or(|want| want == *r))
@@ -487,7 +505,10 @@ pub fn cmd_status_rm(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 /// `/status_edit [-r<N>] <name>[:<width>[:<attributes>]]`: replace the first field of
 /// that name; the padding around it stays.
 pub fn cmd_status_edit(engine: &mut TfEngine, args: &str) -> TfCommandResult {
-    let (row, rest) = row_option(args);
+    let (row, rest) = match row_option(engine, "STATUS_EDIT", args) {
+        Ok(found) => found,
+        Err(error) => return *error,
+    };
     let spec = rest.trim();
     let field = match StatusField::parse(spec) {
         Ok(f) => f,

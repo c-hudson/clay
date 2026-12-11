@@ -27,13 +27,21 @@ pub enum MapCmd {
     Here,
     Forget(String),
     Help,
+    /// A word after a form that takes none (`/map show x`): the usage line naming it
+    /// (user request 2026-12-10; the word used to be dropped).
+    Extra(String),
 }
 
 impl MapCmd {
     pub fn parse(args: &str) -> MapCmd {
         let args = args.trim();
         let (verb, rest) = args.split_once(char::is_whitespace).map_or((args, ""), |(v, r)| (v, r.trim()));
-        match verb.to_ascii_lowercase().as_str() {
+        let verb = verb.to_ascii_lowercase();
+        let takes_nothing = matches!(verb.as_str(), "show" | "on" | "open" | "hide" | "off" | "close" | "center" | "centre" | "stop" | "here" | "where");
+        if let Some(extra) = rest.split_whitespace().next().filter(|_| takes_nothing) {
+            return MapCmd::Extra(extra.to_string());
+        }
+        match verb.as_str() {
             "" => MapCmd::Toggle,
             "show" | "on" | "open" => MapCmd::Show,
             "hide" | "off" | "close" => MapCmd::Hide,
@@ -117,6 +125,13 @@ impl MirroredMap {
         }
     }
 }
+
+/// What `/map level` says to a level that isn't a number, `up` or `down`, in every
+/// interface (app.js `MAP_LEVEL_USAGE`, pinned).
+pub const MAP_LEVEL_USAGE: &str = "Usage: /map level <n|up|down>";
+
+/// `/map`'s usage line, said with a word a form doesn't take (`util::bad_argument`).
+pub const MAP_USAGE: &str = "Usage: /map [show|hide|area [<name>]|level <n|up|down>|center|go <room>|path <room>|stop|find <text>|here|forget <world>]";
 
 pub const MAP_HELP: &str = "/map: show or hide the map\n\
 /map go <room or #id>: walk there, one step per room the game reports\n\
@@ -363,6 +378,7 @@ impl App {
                 vec![format!("The map of {name} is deleted.")]
             }
             MapCmd::Help => MAP_HELP.lines().map(str::to_string).collect(),
+            MapCmd::Extra(word) => vec![crate::util::bad_argument(MAP_USAGE, word)],
             MapCmd::Toggle | MapCmd::Show | MapCmd::Hide | MapCmd::Area(_) | MapCmd::Level(_) | MapCmd::Center => {
                 vec!["The map pane belongs to the interface you typed this in, and this one has none.".to_string()]
             }
@@ -612,7 +628,7 @@ impl App {
                     "down" | "d" => shown - 1,
                     n => match n.parse::<i32>() {
                         Ok(n) => n,
-                        Err(_) => return vec!["Usage: /map level <n|up|down>".to_string()],
+                        Err(_) => return vec![MAP_LEVEL_USAGE.to_string()],
                     },
                 };
                 self.map_pane.get_or_insert_with(Default::default).level = Some(level);
@@ -955,6 +971,10 @@ mod tests {
         assert_eq!(MapCmd::parse("LEVEL up"), MapCmd::Level("up".into()));
         assert_eq!(MapCmd::parse("area"), MapCmd::Area(None));
         assert_eq!(MapCmd::parse("frobnicate"), MapCmd::Help);
+        // A word after a form that takes none is named, not dropped (2026-12-10).
+        assert_eq!(MapCmd::parse("show now"), MapCmd::Extra("now".to_string()));
+        assert_eq!(MapCmd::parse("here x y"), MapCmd::Extra("x".to_string()));
+        assert_eq!(MapCmd::parse("area Barren Hills"), MapCmd::Area(Some("Barren Hills".to_string())));
         assert!(MapCmd::parse("hide").is_pane() && !MapCmd::parse("stop").is_pane());
     }
 }

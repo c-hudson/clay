@@ -130,6 +130,13 @@ impl ClayView {
             self.client_line("The map is in the main window.", cx);
             return true;
         }
+        // A word after a form that takes none: the usage line naming it (map/app.rs's
+        // rule, which the console and the server answer by too).
+        let args = words.get(1..).map(|r| r.join(" ")).unwrap_or_default();
+        if let crate::map::app::MapCmd::Extra(word) = crate::map::app::MapCmd::parse(&args) {
+            self.client_line(&crate::util::bad_argument(crate::map::app::MAP_USAGE, &word), cx);
+            return true;
+        }
         let rest = words.get(2..).map(|r| r.join(" ")).unwrap_or_default();
         match verb.as_deref() {
             None => self.map_set_open(!self.map.open, cx),
@@ -153,7 +160,11 @@ impl ClayView {
                     "down" => cur - 1,
                     n => match n.parse() {
                         Ok(n) => n,
-                        Err(_) => return true,
+                        // It did nothing, without a word (user request 2026-12-10).
+                        Err(_) => {
+                            self.client_line(crate::map::app::MAP_LEVEL_USAGE, cx);
+                            return true;
+                        }
                     },
                 };
                 self.map.area = self.map_shown().map(|(a, _)| a);

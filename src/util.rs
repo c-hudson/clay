@@ -1119,6 +1119,56 @@ impl SplitLines {
 /// What `/unsplit`, and `/split +<lines>`/`-<lines>`, say with no split.
 pub const SPLIT_NOT_SPLIT: &str = "The output isn't split.";
 
+/// What a Clay command says when given an argument it doesn't take (user request
+/// 2026-12-10: "/update --newestwerwe" ran a plain /update with no error): its usage line,
+/// then the word - `(no option -x)` for a dash word (`/actions`' form), `(unexpected x)` for
+/// any other. The one wording for every interface (app.js `badArgument` is its port, pinned
+/// by `app_js_reports_a_bad_argument_in_the_servers_words`). TinyFugue's own commands answer
+/// in tf's words instead (`tf::builtins::invalid_option`).
+pub fn bad_argument(usage: &str, word: &str) -> String {
+    if word.len() > 1 && word.starts_with('-') {
+        format!("{usage} (no option {word})")
+    } else {
+        format!("{usage} (unexpected {word})")
+    }
+}
+
+/// `/window --grep`'s usage line.
+pub const GREP_WINDOW_USAGE: &str = "Usage: /window --grep <pattern> [-w <world>] [--regexp]";
+
+/// A word `/window --grep <pattern> [-w <world>] [--regexp]` doesn't take (the text after
+/// `/window`; a pattern may be in quotes): its usage line naming it. The extra words used
+/// to be ignored. app.js `grepWindowProblem` is its port.
+pub fn grep_window_problem(args: &str) -> Option<String> {
+    let mut rest = args.trim_start();
+    while let Some(word) = rest.split_whitespace().next() {
+        rest = rest[word.len()..].trim_start();
+        match word {
+            "--regexp" => {}
+            "-w" | "--grep" => {
+                // Its value: the next word, or a quoted run for the pattern.
+                if word == "--grep" && (rest.starts_with('"') || rest.starts_with('\'')) {
+                    let quote = &rest[..1];
+                    match rest[1..].find(quote) {
+                        Some(end) => rest = rest[end + 2..].trim_start(),
+                        None => rest = "",
+                    }
+                } else if let Some(value) = rest.split_whitespace().next() {
+                    rest = rest[value.len()..].trim_start();
+                }
+            }
+            other => return Some(bad_argument(GREP_WINDOW_USAGE, other)),
+        }
+    }
+    None
+}
+
+/// `bad_argument` for the first of `args` when there are any: a command that takes no
+/// arguments (`/setup x`).
+pub fn no_arguments(usage: &str, args: &[&str]) -> Option<String> {
+    args.first().map(|word| bad_argument(usage, word))
+}
+
 /// What `/split` was given: `-n <lines>` (`-n10` too) or `+<lines>`/`-<lines>`, then a world
 /// name. The one parser for every interface (app.js `parseSplitArgs` is a port of it); `Err`
 /// is the line to say. A `+` word that isn't a number is a world's name, as it always was.

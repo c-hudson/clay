@@ -44,6 +44,9 @@ pub const SERVER_ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
 /// The label of the Clay a client is attached to (and of the console's own Clay).
 pub const SERVER: &str = "Server";
 
+/// `/update`'s usage line (`/help update`'s first line), said with the word it doesn't take.
+pub const UPDATE_USAGE: &str = "Usage: /update [-f] [--newest]";
+
 /// What an update command asks for (user ruling 2026-11-23: `X.Y.0` is the stable version,
 /// any other number an alpha). Every update command installs the newest **stable** release
 /// unless `newest` is set, which takes the highest version there is, stable or alpha;
@@ -58,17 +61,18 @@ pub struct UpdateWant {
 
 impl UpdateWant {
     /// `/update`'s arguments, in any order: `-f`/`--force`, `--newest`. Anything else is
-    /// ignored, as it always was.
-    pub fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> Self {
+    /// the usage line naming it (user report 2026-12-10: `/update --newestwerwe` ran a plain
+    /// `/update`, the word silently dropped), and nothing is updated.
+    pub fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
         let mut want = UpdateWant::default();
         for a in args {
             match a {
                 "-f" | "--force" => want.force = true,
                 "--newest" => want.newest = true,
-                _ => {}
+                other => return Err(crate::util::bad_argument(UPDATE_USAGE, other)),
             }
         }
-        want
+        Ok(want)
     }
 
     /// The command a client sends its server. `-f` goes first: a server before `--newest`
@@ -324,14 +328,19 @@ mod tests {
 
     #[test]
     fn update_flags_are_read_in_any_order_and_sent_force_first() {
-        let want = |v: &[&str]| UpdateWant::parse(v.iter().copied());
+        let want = |v: &[&str]| UpdateWant::parse(v.iter().copied()).unwrap();
         assert_eq!(want(&[]), UpdateWant { force: false, newest: false });
         assert_eq!(want(&["-f"]), UpdateWant { force: true, newest: false });
         assert_eq!(want(&["--force"]), UpdateWant { force: true, newest: false });
         assert_eq!(want(&["--newest"]), UpdateWant { force: false, newest: true });
         assert_eq!(want(&["--newest", "-f"]), UpdateWant { force: true, newest: true });
         assert_eq!(want(&["-f", "--newest"]), UpdateWant { force: true, newest: true });
-        assert_eq!(want(&["now", "please"]), UpdateWant::default(), "anything else is ignored");
+        // Anything else is the usage line naming the first word it doesn't take (user
+        // report 2026-12-10: "/update --newestwerwe" ran a plain /update).
+        let bad = |v: &[&str]| UpdateWant::parse(v.iter().copied()).unwrap_err();
+        assert_eq!(bad(&["--newestwerwe"]), "Usage: /update [-f] [--newest] (no option --newestwerwe)");
+        assert_eq!(bad(&["-f", "-x"]), "Usage: /update [-f] [--newest] (no option -x)");
+        assert_eq!(bad(&["now", "please"]), "Usage: /update [-f] [--newest] (unexpected now)");
         // `-f` first: a server before `--newest` reads only the first argument.
         assert_eq!(want(&[]).command(), "/update");
         assert_eq!(want(&["-f"]).command(), "/update -f");
@@ -339,7 +348,7 @@ mod tests {
         assert_eq!(want(&["--newest", "-f"]).command(), "/update -f --newest");
         // What is sent parses back to what was asked.
         for w in [want(&[]), want(&["-f"]), want(&["--newest"]), want(&["-f", "--newest"])] {
-            assert_eq!(UpdateWant::parse(w.command().split_whitespace().skip(1)), w);
+            assert_eq!(UpdateWant::parse(w.command().split_whitespace().skip(1)), Ok(w));
         }
     }
 

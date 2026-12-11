@@ -2891,6 +2891,50 @@
     // /reload's usage line, and its answer to --console/--gui in a window with neither (a
     // browser, the phone app): main.rs RELOAD_USAGE / RELOAD_SWITCH_ELSEWHERE, word for word.
     const RELOAD_USAGE = "Usage: /reload [--console|--gui]";
+    // What a command this page answers itself says to an argument it doesn't take (user
+    // request 2026-12-10): its usage line with the word - util::bad_argument and the usage
+    // lines below, word for word (pinned by app_js_reports_a_bad_argument_in_the_servers_words).
+    const SERVER_USAGE = "Usage: /server [<host[:port]> | <host> <port> | --close | --cancel]";
+    const IMPORT_USAGE = "Usage: /import [<host[:port]> | <host> <port>]";
+    const MAP_USAGE = "Usage: /map [show|hide|area [<name>]|level <n|up|down>|center|go <room>|path <room>|stop|find <text>|here|forget <world>]";
+    const MAP_LEVEL_USAGE = "Usage: /map level <n|up|down>";
+    const GREP_WINDOW_USAGE = "Usage: /window --grep <pattern> [-w <world>] [--regexp]";
+    function badArgument(usage, word) {
+        if (word.length > 1 && word.startsWith('-')) return usage + ' (no option ' + word + ')';
+        return usage + ' (unexpected ' + word + ')';
+    }
+    // /server's and /import's address (main.rs host_port_args): nothing, host[:port] or
+    // host port, the port a number; anything else is {error}.
+    function hostPortArgs(args, usage) {
+        const dash = args.find(function(a) { return a.length > 1 && a.startsWith('-'); });
+        if (dash !== undefined) return { error: badArgument(usage, dash) };
+        if (args.length === 0) return { addr: '' };
+        if (args.length === 1) return { addr: args[0] };
+        if (args.length === 2 && /^\d+$/.test(args[1]) && parseInt(args[1], 10) <= 65535) return { addr: args[0] + ':' + args[1] };
+        if (args.length === 2) return { error: badArgument(usage, args[1]) };
+        return { error: badArgument(usage, args[2]) };
+    }
+    // A word /window --grep doesn't take (util::grep_window_problem): its usage line, or ''.
+    function grepWindowProblem(args) {
+        let rest = args.trimStart();
+        while (rest !== '') {
+            const word = rest.split(/\s+/)[0];
+            rest = rest.substring(word.length).trimStart();
+            if (word === '--regexp') continue;
+            if (word === '-w' || word === '--grep') {
+                if (word === '--grep' && (rest.startsWith('"') || rest.startsWith("'"))) {
+                    const end = rest.indexOf(rest[0], 1);
+                    rest = end < 0 ? '' : rest.substring(end + 1).trimStart();
+                } else if (rest !== '') {
+                    const value = rest.split(/\s+/)[0];
+                    rest = rest.substring(value.length).trimStart();
+                }
+                continue;
+            }
+            return badArgument(GREP_WINDOW_USAGE, word);
+        }
+        return '';
+    }
     // The Server page's Password and Auth Key placeholder when one is saved (the page is
     // never given the value).
     const DESKTOP_SERVER_SAVED_HINT = 'Saved - leave blank to keep';
@@ -8827,7 +8871,9 @@
         // /links: link mode, on this page's own screen (the link_mode key's command).
         if (/^\/links(\s|$)/i.test(cmdTrimmed)) {
             elements.input.value = '';
-            toggleLinkMode();
+            const linksExtra = cmdTrimmed.split(/\s+/)[1];
+            if (linksExtra) appendClientLine(badArgument('Usage: /links', linksExtra));
+            else toggleLinkMode();
             return;
         }
 
@@ -8846,6 +8892,16 @@
         // the server replies with OpenWindow, which the handler above then opens.
         if (cmdTrimmed === '/window' || cmdTrimmed.startsWith('/window ')) {
             var winArgs = cmdTrimmed.length > 8 ? cmdTrimmed.substring(8).trim() : '';
+            // A word the grep form doesn't take, or no pattern: its usage line (they were
+            // ignored, and a bare --grep went to the server as a world's name).
+            if (/(^|\s)--grep(\s|$)/.test(winArgs)) {
+                var grepProblem = grepWindowProblem(winArgs);
+                if (grepProblem || !/--grep\s+\S/.test(winArgs)) {
+                    elements.input.value = '';
+                    appendClientLine(grepProblem || GREP_WINDOW_USAGE);
+                    return;
+                }
+            }
 
             // Check for --grep flag: /window --grep pattern [-w world] [--regexp]
             // Supports quoted patterns: --grep "*some pattern*" or --grep pattern
@@ -8897,7 +8953,7 @@
             if (window.WEBVIEW_MODE && !window.AUTO_PASSWORD) {
                 elements.input.value = '';
                 if (reloadBad) {
-                    appendClientLine(RELOAD_USAGE);
+                    appendClientLine(badArgument(RELOAD_USAGE, reloadArgs.find(function(a) { return a !== '--console' && a !== '--gui'; })));
                 } else {
                     sendIpc(reloadUi === '--console' ? 'reload:console' : 'reload');
                 }
@@ -8933,8 +8989,13 @@
             (cmdTrimmed === '/server' || cmdTrimmed.startsWith('/server '))) {
             elements.input.value = '';
             var connectArgs = cmdTrimmed.length > 8 ? cmdTrimmed.substring(8).trim().split(/\s+/).filter(Boolean) : [];
+            var connectCheck = (connectArgs[0] === '--close' || connectArgs[0] === '--cancel')
+                ? (connectArgs.length > 1 ? { error: badArgument(SERVER_USAGE, connectArgs[1]) } : {})
+                : hostPortArgs(connectArgs, SERVER_USAGE);
             if (connectArgs.length === 0) {
                 appendClientLine('Usage: /server host:port  (or)  /server host port  (or)  /server --close');
+            } else if (connectCheck.error) {
+                appendClientLine(connectCheck.error);
             } else if (connectArgs[0] === '--close') {
                 pendingRemoteConnect = null;
                 sendIpc('connect-close');
@@ -8968,8 +9029,9 @@
         if (cmdTrimmed === '/import' || cmdTrimmed.startsWith('/import ')) {
             elements.input.value = '';
             var importArgs = cmdTrimmed.length > 7 ? cmdTrimmed.substring(7).trim().split(/\s+/).filter(Boolean) : [];
-            var importAddr = importArgs.length > 1 ? (importArgs[0] + ':' + importArgs[1]) : (importArgs[0] || '');
-            showImportDialog(importAddr);
+            var importCheck = hostPortArgs(importArgs, IMPORT_USAGE);
+            if (importCheck.error) appendClientLine(importCheck.error);
+            else showImportDialog(importCheck.addr);
             return;
         }
 
@@ -9914,6 +9976,11 @@
         const verb = (m[1] || '').toLowerCase();
         const rest = (m[2] || '').trim();
         const shown = mapShown();
+        // A word after a form that takes none: the usage line naming it (map/app.rs MapCmd).
+        if (rest && /^(show|on|open|hide|off|close|center|centre)$/.test(verb)) {
+            appendClientLine(badArgument(MAP_USAGE, rest.split(/\s+/)[0]));
+            return true;
+        }
         switch (verb) {
             case '': mapSetOpen(!mapOpen); return true;
             case 'show': case 'on': case 'open': mapSetOpen(true); return true;
@@ -9923,7 +9990,7 @@
             case 'level': {
                 const cur = shown ? shown.level : 0;
                 const n = rest === 'up' ? cur + 1 : rest === 'down' ? cur - 1 : parseInt(rest, 10);
-                if (isNaN(n)) return true;
+                if (isNaN(n)) { appendClientLine(MAP_LEVEL_USAGE); return true; }
                 mapView = { area: shown ? shown.area : null, level: n };
                 mapSetOpen(true);
                 return true;
@@ -10742,7 +10809,7 @@
         const parts = cmd.trim().split(/\s+/);
         let reply;
         if (parts[0].toLowerCase() === '/unsplit') {
-            reply = splitClose();
+            reply = parts.length > 1 ? badArgument('Usage: /unsplit', parts[1]) : splitClose();
         } else {
             const args = parseSplitArgs(parts.slice(1).join(' '));
             const sized = args.lines !== null || args.by !== null;

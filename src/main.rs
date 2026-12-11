@@ -3315,6 +3315,11 @@ pub enum Command {
     NotACommand { text: String },
     /// Unknown/invalid command
     Unknown { cmd: String },
+    /// A command given an argument it doesn't take (user request 2026-12-10): this text,
+    /// said to whoever typed it, and nothing done. A Clay command's is its usage line with
+    /// the word (`util::bad_argument`); a command TinyFugue also has says tf's lines,
+    /// one per `\n`.
+    Usage { text: String },
 }
 
 /// A client's typed line as the console reads it (both server handlers): only a line that
@@ -3368,6 +3373,14 @@ pub fn parse_command(input: &str) -> Command {
 
     let cmd = parts[0].to_lowercase();
     let args = &parts[1..];
+    // What a command says to an argument it doesn't take (user request 2026-12-10): its
+    // usage line with the word, and nothing done.
+    let usage = |usage_line: &str, word: &str| Command::Usage { text: util::bad_argument(usage_line, word) };
+    // A command that takes no arguments: its usage for any.
+    let bare = |command: Command| match args.first() {
+        Some(word) => usage(&format!("Usage: {cmd}"), word),
+        None => command,
+    };
 
     match cmd.as_str() {
         "/help" => {
@@ -3381,19 +3394,39 @@ pub fn parse_command(input: &str) -> Command {
             }
         }
         "/version" => Command::Version,
-        "/reach" => Command::Reach {
-            refresh: args.iter().any(|a| *a == "--refresh" || *a == "-r"),
-            lookup: args.iter().any(|a| *a == "--lookup" || *a == "-l"),
+        "/reach" => {
+            let (mut refresh, mut lookup) = (false, false);
+            for arg in args {
+                match *arg {
+                    "--refresh" | "-r" => refresh = true,
+                    "--lookup" | "-l" => lookup = true,
+                    other => return usage(REACH_USAGE, other),
+                }
+            }
+            Command::Reach { refresh, lookup }
+        }
+        // TinyFugue's /quit takes `-y` (it never asks here); another option is tf's two
+        // lines, and a word tf doesn't quit for either (judgment call: Clay says so).
+        "/quit" => match tf::builtins::scan_options(trimmed[parts[0].len()..].trim_start(), "y") {
+            Err(opt) => tf_usage("QUIT", opt, "-y"),
+            Ok((_, at)) if at < trimmed[parts[0].len()..].trim_start().len() => {
+                Command::Usage { text: tf_error_text("QUIT: options: -y") }
+            }
+            Ok(_) => Command::Quit,
         },
-        "/quit" => Command::Quit,
         "/reload" => {
             let (ui, bad) = platform::reload_options(args.iter().copied());
             Command::Reload { ui, bad }
         }
-        "/update" => Command::Update { want: selfupdate::UpdateWant::parse(args.iter().copied()) },
-        "/setup" => Command::Setup,
-        "/web" => Command::Web,
+        "/update" => match selfupdate::UpdateWant::parse(args.iter().copied()) {
+            Ok(want) => Command::Update { want },
+            Err(text) => Command::Usage { text },
+        },
+        "/setup" => bare(Command::Setup),
+        "/web" => bare(Command::Web),
         "/actions" => Command::Actions { query: actions::ActionsQuery::parse(args) },
+        // With arguments these are TF's /listsockets (every interface sends them to TF:
+        // `App::client_line_for_tf`), which checks its options itself.
         "/connections" | "/l" => Command::WorldsList,
         "/worlds" | "/world" => parse_world_command(args),
         "/shell" => Command::Shell { args: args.join(" ") },
@@ -3410,62 +3443,62 @@ pub fn parse_command(input: &str) -> Command {
             let mut rest: Vec<&str> = args.to_vec();
             if let Some(first) = rest.first() {
                 if let Some(w) = first.strip_prefix("-w") {
-                    if !w.is_empty() {
-                        world = Some(w.to_string());
+                    if w.is_empty() {
+                        return Command::Usage { text: format!("{} (-w needs a world)", commands::CHAT_USAGE) };
                     }
+                    world = Some(w.to_string());
                     rest.remove(0);
                 }
             }
-            Command::Chat { world, args: rest.join(" ") }
+            match commands::chat_args_problem(&rest) {
+                Some(text) => Command::Usage { text },
+                None => Command::Chat { world, args: rest.join(" ") },
+            }
         }
-        "/flush" => Command::Flush,
-        "/menu" => Command::Menu,
+        "/flush" => bare(Command::Flush),
+        "/menu" => bare(Command::Menu),
         "/split" => Command::Split { args: args.join(" ") },
         // "/@map": TinyFugue's map.tf defines a /map macro, which wins when loaded.
         "/map" | "/@map" => Command::Map { args: args.join(" ") },
-        "/unsplit" => Command::Unsplit,
-        "/links" => Command::Links,
-        "/font" => Command::Font,
+        "/unsplit" => bare(Command::Unsplit),
+        "/links" => bare(Command::Links),
+        "/font" => bare(Command::Font),
         "/send" => parse_send_command(args, trimmed),
         "/log" => parse_log_command(args, trimmed),
-        "/remote" => {
-            if args.len() >= 2 && args[0] == "--kill" {
-                if let Ok(id) = args[1].parse::<u64>() {
-                    Command::RemoteKill { client_id: id }
-                } else {
-                    Command::Unknown { cmd: trimmed.to_string() }
-                }
-            } else if args.len() >= 2 && args[0] == "--pause" {
-                if args[1].eq_ignore_ascii_case("console") {
-                    Command::RemotePauseConsole
-                } else if let Ok(id) = args[1].parse::<u64>() {
-                    Command::RemotePause { client_id: id }
-                } else {
-                    Command::Unknown { cmd: trimmed.to_string() }
-                }
-            } else {
-                Command::Remote
-            }
-        }
-        "/pause" => parse_pause_args(args),
-        "/ban" => Command::BanList,
-        "/unban" => {
-            if args.is_empty() {
-                Command::Unknown { cmd: trimmed.to_string() }
-            } else {
-                Command::Unban { host: args[0].to_string() }
-            }
-        }
-        "/testmusic" => Command::TestMusic,
-        "/dump" => Command::Dump { args: args.iter().map(|a| a.to_string()).collect() },
-        "/mssp" => Command::Mssp,
-        "/info" => Command::Info { world: (!args.is_empty()).then(|| args.join(" ")) },
-        "/stats" => Command::Stats {
-            show: match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
-                Some("show" | "on") => Some(true),
-                Some("hide" | "off") => Some(false),
-                _ => None,
+        "/remote" => match args {
+            [] => Command::Remote,
+            ["--kill", id] => match id.parse::<u64>() {
+                Ok(client_id) => Command::RemoteKill { client_id },
+                Err(_) => usage(REMOTE_USAGE, id),
             },
+            ["--pause", who] if who.eq_ignore_ascii_case("console") => Command::RemotePauseConsole,
+            ["--pause", id] => match id.parse::<u64>() {
+                Ok(client_id) => Command::RemotePause { client_id },
+                Err(_) => usage(REMOTE_USAGE, id),
+            },
+            ["--kill" | "--pause"] => Command::Usage { text: format!("{REMOTE_USAGE} ({} needs a client)", args[0]) },
+            ["--kill" | "--pause", _, extra, ..] => usage(REMOTE_USAGE, extra),
+            [first, ..] => usage(REMOTE_USAGE, first),
+        },
+        "/pause" => parse_pause_args(args),
+        "/ban" => bare(Command::BanList),
+        "/unban" => match args {
+            [] => Command::Usage { text: UNBAN_USAGE.to_string() },
+            [host] => Command::Unban { host: host.to_string() },
+            [_, extra, ..] => usage(UNBAN_USAGE, extra),
+        },
+        "/testmusic" => bare(Command::TestMusic),
+        "/dump" => Command::Dump { args: args.iter().map(|a| a.to_string()).collect() },
+        "/mssp" => bare(Command::Mssp),
+        "/info" => Command::Info { world: (!args.is_empty()).then(|| args.join(" ")) },
+        "/stats" => match args {
+            [] => Command::Stats { show: None },
+            [word] => match word.to_ascii_lowercase().as_str() {
+                "show" | "on" => Command::Stats { show: Some(true) },
+                "hide" | "off" => Command::Stats { show: Some(false) },
+                _ => usage(STATS_USAGE, word),
+            },
+            [_, extra, ..] => usage(STATS_USAGE, extra),
         },
         "/msdp" => parse_msdp_command(args),
         "/notify" => {
@@ -3485,16 +3518,14 @@ pub fn parse_command(input: &str) -> Command {
                 Command::RemoveWorld { names: args.iter().map(|s| s.to_string()).collect() }
             }
         }
-        "/note" => {
-            if args.first() == Some(&"-l") {
-                Command::EditList
-            } else if args.is_empty() {
-                Command::Edit { filename: None }
-            } else {
-                Command::Edit { filename: Some(args.join(" ")) }
-            }
-        }
-        "/tag" | "/tags" => Command::Tag,
+        "/note" => match args {
+            [] => Command::Edit { filename: None },
+            ["-l"] => Command::EditList,
+            ["-l", extra, ..] => usage(NOTE_USAGE, extra),
+            [first, ..] if first.len() > 1 && first.starts_with('-') => usage(NOTE_USAGE, first),
+            _ => Command::Edit { filename: Some(args.join(" ")) },
+        },
+        "/tag" | "/tags" => bare(Command::Tag),
         "/dict" => {
             if !args.is_empty() {
                 Command::Dict { word: args.join(" ") }
@@ -3519,14 +3550,15 @@ pub fn parse_command(input: &str) -> Command {
                 Command::TranslateUsage
             }
         }
-        "/url" => {
-            if !args.is_empty() {
-                Command::TinyUrl { url: args[0].to_string() }
-            } else {
-                Command::TinyUrlUsage
-            }
-        }
-        "/tts" => Command::Tts { args: args.iter().map(|a| a.to_string()).collect() },
+        "/url" => match args {
+            [] => Command::TinyUrlUsage,
+            [url] => Command::TinyUrl { url: url.to_string() },
+            [_, extra, ..] => usage("Usage: /url <url>", extra),
+        },
+        "/tts" => match tts_args_problem(args) {
+            Some(text) => Command::Usage { text },
+            None => Command::Tts { args: args.iter().map(|a| a.to_string()).collect() },
+        },
         "/say" => {
             if !args.is_empty() {
                 // Preserve the original text after /say (not split by whitespace)
@@ -3586,33 +3618,37 @@ fn parse_world_command(args: &[&str]) -> Command {
     }
 
     if args[0] == "-e" {
-        // /worlds -e [name] - edit world (Clay extra, unchanged)
+        // /worlds -e [name] - edit world (Clay extra). An option after it is the usage line:
+        // `-e --bogus` used to create and edit a world named "--bogus".
+        if let Some(dash) = args.get(1).filter(|a| a.len() > 1 && a.starts_with('-')) {
+            return Command::Usage { text: util::bad_argument(WORLD_EDIT_USAGE, dash) };
+        }
         let name = if args.len() > 1 { Some(args[1..].join(" ")) } else { None };
         return Command::WorldEdit { name };
     }
 
+    // TF's options, read as its getopts reads them (TF's own /world checks them the same
+    // way, `tf::parser::cmd_world`): one tf doesn't have is tf's two lines - it used to
+    // become the world's name, and `/world -z foo` connected a world named "-z:foo".
+    let joined = args.join(" ");
+    let (opts, at) = match tf::builtins::scan_options(&joined, tf::builtins::WORLD_OPTIONS) {
+        Ok(found) => found,
+        Err(opt) => return tf_usage("world", opt, tf::builtins::WORLD_USAGE),
+    };
     let mut no_login = false;
     let mut background = false;
     let mut force_ssl = false;
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i];
-        if tok.len() > 1 && tok.starts_with('-') && tok[1..].chars().all(|c| "lqnxfb".contains(c)) {
-            for c in tok[1..].chars() {
-                match c {
-                    'l' => no_login = true,
-                    'b' => background = true,
-                    'x' => force_ssl = true,
-                    _ => {} // q/n/f: accepted, not distinct - see doc comment
-                }
-            }
-            i += 1;
-        } else {
-            break;
+    for (c, _) in opts {
+        match c {
+            'l' => no_login = true,
+            'b' => background = true,
+            'x' => force_ssl = true,
+            _ => {} // q/n/f: accepted, not distinct - see doc comment
         }
     }
 
-    let rest = &args[i..];
+    let rest: Vec<&str> = joined[at..].split_whitespace().collect();
+    let rest = rest.as_slice();
     if rest.is_empty() {
         return Command::WorldSelector;
     }
@@ -3877,21 +3913,35 @@ fn parse_connect_command(args: &[&str]) -> Command {
 ///   /server host port
 ///   /server --close    (detach and become an independent master)
 ///   /server --cancel   (cancel a pending confirmation)
-fn parse_remote_attach_command(args: &[&str]) -> Command {
-    if args.first().map(|a| a.eq_ignore_ascii_case("--close")).unwrap_or(false) {
-        return Command::RemoteAttach { addr: String::new(), close: true, cancel: false };
+pub(crate) fn parse_remote_attach_command(args: &[&str]) -> Command {
+    let close = args.first().is_some_and(|a| a.eq_ignore_ascii_case("--close"));
+    let cancel = args.first().is_some_and(|a| a.eq_ignore_ascii_case("--cancel"));
+    if close || cancel {
+        return match args.get(1) {
+            Some(extra) => Command::Usage { text: util::bad_argument(SERVER_USAGE, extra) },
+            None => Command::RemoteAttach { addr: String::new(), close, cancel },
+        };
     }
-    if args.first().map(|a| a.eq_ignore_ascii_case("--cancel")).unwrap_or(false) {
-        return Command::RemoteAttach { addr: String::new(), close: false, cancel: true };
+    match host_port_args(args, SERVER_USAGE) {
+        Ok(addr) => Command::RemoteAttach { addr, close: false, cancel: false },
+        Err(text) => Command::Usage { text },
     }
+}
 
-    let addr = match args.len() {
-        0 => String::new(),
-        1 => args[0].to_string(),
-        _ => format!("{}:{}", args[0], args[1]),
-    };
-
-    Command::RemoteAttach { addr, close: false, cancel: false }
+/// `/server`'s and `/import`'s address: nothing, `host[:port]` or `host port`, the port a
+/// number when given apart. Anything else - an option, a third word, a port that isn't a
+/// number - is `usage` naming it (it used to be taken as a host, or dropped).
+pub(crate) fn host_port_args(args: &[&str], usage: &str) -> Result<String, String> {
+    if let Some(dash) = args.iter().find(|a| a.len() > 1 && a.starts_with('-')) {
+        return Err(util::bad_argument(usage, dash));
+    }
+    match args {
+        [] => Ok(String::new()),
+        [addr] => Ok(addr.to_string()),
+        [host, port] if port.parse::<u16>().is_ok() => Ok(format!("{host}:{port}")),
+        [_, port] => Err(util::bad_argument(usage, port)),
+        [_, _, extra, ..] => Err(util::bad_argument(usage, extra)),
+    }
 }
 
 /// The key action a `/dokey <name>` is, for a client (`InputOp::Action`): the same action
@@ -3965,116 +4015,76 @@ fn parse_pause_args(args: &[&str]) -> Command {
     }
 }
 
-fn parse_import_command(args: &[&str]) -> Command {
-    let addr = match args.len() {
-        0 => String::new(),
-        1 => args[0].to_string(),
-        _ => format!("{}:{}", args[0], args[1]),
-    };
-
-    Command::Import { addr }
+pub(crate) fn parse_import_command(args: &[&str]) -> Command {
+    match host_port_args(args, IMPORT_USAGE) {
+        Ok(addr) => Command::Import { addr },
+        Err(text) => Command::Usage { text },
+    }
 }
 
 
-/// Parse /send command with flags
-fn parse_send_command(args: &[&str], full_cmd: &str) -> Command {
+/// The text after a command's own word, as typed (its spacing kept): `/send` and `/log`
+/// take free text after their options, which must not be re-split or re-joined.
+fn command_args_text(full_cmd: &str) -> &str {
+    let full_cmd = full_cmd.trim_start();
+    let word = full_cmd.split_whitespace().next().unwrap_or("");
+    full_cmd[word.len()..].trim_start()
+}
+
+/// Parse /send command with flags: TinyFugue's options as its getopts reads them (bundled
+/// letters, `--` ends them; `tf::builtins::scan_options`), the same rule TF's own `/send`
+/// checks them by. An option tf doesn't have is tf's two lines, and nothing is sent - it
+/// used to end the options and go to the MUD as text.
+fn parse_send_command(_args: &[&str], full_cmd: &str) -> Command {
+    use tf::builtins::{scan_options, SEND_OPTIONS, SEND_USAGE};
+    let rest = command_args_text(full_cmd);
+    let (opts, at) = match scan_options(rest, SEND_OPTIONS) {
+        Ok(found) => found,
+        Err(opt) => return tf_usage("send", opt, SEND_USAGE),
+    };
     let mut all_worlds = false;
     let mut target_world: Option<String> = None;
     let mut world_type: Option<String> = None;
     let mut no_newline = false;
     let mut run_hook = false;
-    let mut text_start = 0;
-
-    for (i, arg) in args.iter().enumerate() {
-        if *arg == "-W" {
-            all_worlds = true;
-            text_start = i + 1;
-        } else if let Some(t) = arg.strip_prefix("-T") {
-            world_type = Some(t.to_string());
-            text_start = i + 1;
-        } else if let Some(world) = arg.strip_prefix("-w") {
+    for (opt, value) in opts {
+        match opt {
+            'W' => all_worlds = true,
+            'T' => world_type = Some(value),
             // Bare "-w" (blank world) means the current world - same as omitting
             // -w entirely (/help send).
-            if !world.is_empty() {
-                target_world = Some(world.to_string());
-            }
-            text_start = i + 1;
-        } else if *arg == "-n" {
-            no_newline = true;
-            text_start = i + 1;
-        } else if *arg == "-h" {
-            run_hook = true;
-            text_start = i + 1;
-        } else {
-            break;
+            'w' => target_world = (!value.is_empty()).then_some(value),
+            'n' => no_newline = true,
+            _ => run_hook = true, // 'h'
         }
     }
-
-    let text = remaining_text_after_flags(args, full_cmd, text_start);
-
-    Command::Send { text, all_worlds, target_world, world_type, no_newline, run_hook }
+    Command::Send { text: rest[at..].to_string(), all_worlds, target_world, world_type, no_newline, run_hook }
 }
 
-/// Everything in `full_cmd` after the first `text_start` whitespace-delimited tokens,
-/// preserving the ORIGINAL spacing/casing of whatever follows (unlike `args`, which is
-/// already whitespace-split). Shared by every `/command [-flags] <free-form text>` parser
-/// that needs to recover that trailing text exactly - `/send` and `/log` (both take a
-/// message/filename that must not be re-split or re-joined with single spaces).
-fn remaining_text_after_flags(args: &[&str], full_cmd: &str, text_start: usize) -> String {
-    if text_start >= args.len() {
-        return String::new();
-    }
-    // Find position of first non-flag argument in original string
-    let mut pos = 0;
-    let mut found_flags = 0;
-    for c in full_cmd.chars() {
-        if found_flags > text_start {
-            break;
-        }
-        if c.is_whitespace() && pos > 0 {
-            // Check if we just finished a word
-            let prev_nonws = full_cmd[..pos].chars().rev().find(|c| !c.is_whitespace());
-            if prev_nonws.is_some() {
-                found_flags += 1;
-            }
-        }
-        pos += c.len_utf8();
-    }
-    // Skip whitespace after last flag
-    while pos < full_cmd.len() && full_cmd[pos..].starts_with(char::is_whitespace) {
-        pos += 1;
-    }
-    full_cmd[pos..].to_string()
-}
-
-/// Parse /log command with flags (`/help log`: `/LOG [-ligw[<world>]] [OFF|ON|<file>]`).
-fn parse_log_command(args: &[&str], full_cmd: &str) -> Command {
+/// Parse /log command with flags (`/help log`: `/LOG [-ligw[<world>]] [OFF|ON|<file>]`), its
+/// options read as TF's `/send`'s are. An option tf doesn't have is tf's two lines, and no
+/// log is opened - it used to become the log file's name.
+fn parse_log_command(_args: &[&str], full_cmd: &str) -> Command {
+    use tf::builtins::{scan_options, LOG_OPTIONS, LOG_USAGE};
+    let rest = command_args_text(full_cmd);
+    let (opts, at) = match scan_options(rest, LOG_OPTIONS) {
+        Ok(found) => found,
+        Err(opt) => return tf_usage("LOG", opt, LOG_USAGE),
+    };
     let mut world: Option<String> = None;
     let mut log_input = false;
     let mut log_local = false;
     let mut log_global = false;
-    let mut text_start = 0;
-
-    for (i, arg) in args.iter().enumerate() {
-        if let Some(w) = arg.strip_prefix("-w") {
-            world = Some(w.to_string());
-            text_start = i + 1;
-        } else if *arg == "-i" {
-            log_input = true;
-            text_start = i + 1;
-        } else if *arg == "-l" {
-            log_local = true;
-            text_start = i + 1;
-        } else if *arg == "-g" {
-            log_global = true;
-            text_start = i + 1;
-        } else {
-            break;
+    for (opt, value) in opts {
+        match opt {
+            'w' => world = Some(value),
+            'i' => log_input = true,
+            'l' => log_local = true,
+            _ => log_global = true, // 'g'
         }
     }
 
-    let action_text = remaining_text_after_flags(args, full_cmd, text_start);
-    let action_text = action_text.trim();
+    let action_text = rest[at..].trim();
     let any_selector = world.is_some() || log_input || log_local || log_global;
 
     let action = if action_text.is_empty() {
@@ -4406,6 +4416,43 @@ pub const CONSOLE_DISPLAY_ID: u64 = u64::MAX;
 
 /// `/reload`'s usage line, for an option it doesn't know.
 pub(crate) const RELOAD_USAGE: &str = "Usage: /reload [--console|--gui]";
+
+/// The usage lines Clay's own commands say, with the word, to an argument they don't take
+/// (`util::bad_argument`, user request 2026-12-10); each is its `/help` line.
+pub(crate) const REACH_USAGE: &str = "Usage: /reach [--refresh|-r] [--lookup|-l]";
+pub(crate) const STATS_USAGE: &str = "Usage: /stats [hide|show]";
+pub(crate) const REMOTE_USAGE: &str = "Usage: /remote [--kill <id> | --pause <id|console>]";
+pub(crate) const UNBAN_USAGE: &str = "Usage: /unban <host>";
+pub(crate) const NOTE_USAGE: &str = "Usage: /note [-l | <file>]";
+pub(crate) const TTS_USAGE: &str = "Usage: /tts [status|install|remove|voices|voice <name>|test]";
+pub(crate) const SERVER_USAGE: &str = "Usage: /server [<host[:port]> | <host> <port> | --close | --cancel]";
+pub(crate) const IMPORT_USAGE: &str = "Usage: /import [<host[:port]> | <host> <port>]";
+pub(crate) const WORLD_EDIT_USAGE: &str = "Usage: /worlds -e [<name>]";
+
+/// How a TinyFugue error is shown (`App::emit_tf_error`).
+pub(crate) fn tf_error_text(err: &str) -> String {
+    format!("Error: {err}")
+}
+
+/// A command TinyFugue also has, given an option it doesn't take: tf's two lines
+/// (`tf::builtins::invalid_option_lines`), shown as the console shows a TF error - the same
+/// whether the line reached TF (the console) or `parse_command` (a client).
+fn tf_usage(name: &str, opt: char, options: &str) -> Command {
+    let (first, second) = tf::builtins::invalid_option_lines(name, opt, options);
+    Command::Usage { text: format!("{}\n{}", tf_error_text(&first), tf_error_text(&second)) }
+}
+
+/// `/tts`'s arguments, when they are more than its subcommand takes: the usage line naming
+/// the word. An unknown subcommand is `tts_command`'s to answer.
+pub(crate) fn tts_args_problem(args: &[&str]) -> Option<String> {
+    let sub = args.first()?.to_ascii_lowercase();
+    let takes = match sub.as_str() {
+        "status" | "install" | "remove" | "voices" | "test" => 0,
+        "voice" => 1,
+        _ => return None,
+    };
+    args.get(1 + takes).map(|extra| util::bad_argument(TTS_USAGE, extra))
+}
 
 /// `/reload --console|--gui` from a client that isn't the main Clay's own window (app.js
 /// says the same for a browser or the phone app before sending).
@@ -8343,8 +8390,8 @@ impl App {
     /// clay_multi user: the operator reloads with a signal), then the interface switch
     /// rules (`reload_switch_refusal`, and in handler B `reload_switch_problem`).
     pub(crate) fn client_reload_refusal(&self, client_id: u64, ui: Option<platform::UiKind>, bad: &Option<String>, check_switch_problem: bool) -> Option<String> {
-        if bad.is_some() {
-            return Some(RELOAD_USAGE.to_string());
+        if let Some(bad) = bad {
+            return Some(util::bad_argument(RELOAD_USAGE, bad));
         }
         if !self.policy.server_wide {
             return Some("Only this server's operator reloads it.".to_string());
@@ -8621,6 +8668,13 @@ impl App {
 
     /// `/window <world>` (both server handlers): a world that isn't connected but can be is
     /// connected for the new window to show.
+    /// A client's `/window <world>` naming no world (both handlers): what to say instead of
+    /// opening a window (it used to open one unlocked, with no word).
+    pub(crate) fn window_world_refusal(&self, world: Option<&str>) -> Option<String> {
+        let name = world?;
+        (!self.worlds.iter().any(|w| w.name.eq_ignore_ascii_case(name))).then(|| format!("World '{name}' not found."))
+    }
+
     pub(crate) fn window_world_to_connect(&self, world: Option<&str>) -> Option<usize> {
         let name = world?;
         let idx = self.worlds.iter().position(|w| w.name.eq_ignore_ascii_case(name))?;
@@ -12725,7 +12779,7 @@ impl App {
     /// `TfCommandResult::Error(err)` rendering. Centralizes the "Error: "
     /// wording most error arms already used independently.
     pub(crate) fn emit_tf_error(&mut self, world_idx: usize, err: &str, is_daemon_mode: bool) {
-        self.emit_client_text(world_idx, &format!("Error: {}", err), is_daemon_mode);
+        self.emit_client_text(world_idx, &tf_error_text(err), is_daemon_mode);
     }
 
     /// Fire a TF hook event with `arg` as its argument text and apply what the matching
@@ -19379,7 +19433,7 @@ impl App {
                     && !tts::kokoro_engine(&self.tts_backend).is_some_and(|e| e.loaded());
                 vec![format!("Speaking a test line with the {engine}{}.", if loading { "; loading the model first" } else { "" })]
             }
-            _ => vec!["Usage: /tts [status|install|remove|voices|voice <name>|test]".to_string()],
+            _ => vec![TTS_USAGE.to_string()],
         };
         for line in lines {
             self.reply_update_line(reply_to, &line);
@@ -20538,6 +20592,12 @@ impl App {
                 self.show_tags = !self.show_tags;
                 self.ws_broadcast(WsMessage::ShowTagsChanged { show_tags: self.show_tags });
             }
+            // An argument the command doesn't take: its usage line, to the asker only.
+            Command::Usage { text } => {
+                for line in text.lines() {
+                    self.ws_tell(client_id, world_index, line);
+                }
+            }
             Command::Unknown { cmd } => {
                 // NOMACRO hook, as the console's and the other handler's (daemon.rs).
                 self.fire_tf_hook(Some(world_index), tf::TfHookEvent::Nomacro, &cmd, false);
@@ -20672,6 +20732,10 @@ impl App {
                     "  Example: /msdp LIST REPORTABLE_VARIABLES",
                     "  Example: /msdp REPORT HEALTH",
                 ], false);
+            }
+            Command::Window { ref world } if self.window_world_refusal(world.as_deref()).is_some() => {
+                let why = self.window_world_refusal(world.as_deref()).unwrap_or_default();
+                self.ws_tell(client_id, world_index, &why);
             }
             Command::Window { ref world } => {
                 // The client opens the window; a named world that isn't connected is
@@ -26152,9 +26216,25 @@ async fn main() -> io::Result<()> {
             else if dump_mode { Some("--dump") }
             else if local_server_mode { Some("--local-server") }
             else if ssh_proxy_mode { Some("--ssh-proxy") }
+            // `clay --upgrade -f` read `-f` as TF's "no rc file" and upgraded anyway.
+            else if upgrade_mode { Some("--upgrade") }
+            else if tts_install_mode { Some("--tts-install") }
             else { None };
         if let Some(flag) = clash {
             eprintln!("Error: TinyFugue options and world names can't be used with {}. Use -h for help.", flag);
+            std::process::exit(1);
+        }
+    }
+    // An option that only means something beside another (user request 2026-12-10: nothing
+    // reported an option given without the one it goes with; `clay --newest` started Clay).
+    for (given, flag, needs) in [
+        (upgrade_newest && !upgrade_mode, "--newest", "--upgrade"),
+        (local_server_port.is_some() && !local_server_mode, "--port=", "--local-server"),
+        (ssh_proxy_target.is_some() && !ssh_proxy_mode, "--target=", "--ssh-proxy"),
+        (ssh_proxy_listen_port.is_some() && !ssh_proxy_mode, "--listen-port=", "--ssh-proxy"),
+    ] {
+        if given {
+            eprintln!("Error: {flag} goes with {needs}. Use -h for help.");
             std::process::exit(1);
         }
     }

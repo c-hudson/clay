@@ -2543,6 +2543,31 @@
         assert_eq!(matches.len(), 1, "one typed command must appear in /recall -i exactly once: {:?}", matches);
     }
 
+    /// Handler A (the console master's clients) refuses an argument a command doesn't take
+    /// as handler B does (`a_bad_argument_is_answered_and_nothing_is_done`): nothing goes
+    /// to the MUD, nothing is flushed, no update starts (a start here would need a runtime).
+    #[test]
+    fn handler_a_refuses_a_bad_argument_and_does_nothing() {
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("test"));
+        app.current_world_index = 0;
+        app.worlds[0].connected = true;
+        let (tx, mut rx) = mpsc::channel::<WriteCommand>(4);
+        app.worlds[0].command_tx = Some(tx);
+        app.add_output("kept");
+        let lines = app.worlds[0].output_lines.len();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
+        for line in ["/update --newestwerwe", "/flush otherworld", "/send -z hi", "/send -nz hi", "/log -z"] {
+            let action = app.handle_ws_client_msg(1, WsMessage::SendCommand { world_index: 0, command: line.to_string() }, &event_tx);
+            assert!(matches!(action, WsAsyncAction::Done), "{line}");
+        }
+        assert!(rx.try_recv().is_err(), "nothing went to the MUD");
+        assert_eq!(app.worlds[0].output_lines.len(), lines, "nothing flushed");
+        assert!(event_rx.try_recv().is_err(), "no update started");
+        assert!(app.worlds[0].log_custom_path.is_none() && !app.worlds[0].settings.log_enabled, "no log opened");
+    }
+
     /// What a world's writer puts on the wire for everything queued, in a UTF-8 world.
     fn queued_wire_bytes(rx: &mut mpsc::Receiver<WriteCommand>) -> Vec<u8> {
         let mut out = Vec::new();
@@ -12733,6 +12758,14 @@ third
         assert_eq!(want("/update --newest"), UpdateWant { force: false, newest: true });
         assert_eq!(want("/update --newest -f"), UpdateWant { force: true, newest: true });
         assert_eq!(want("/update -f --newest"), UpdateWant { force: true, newest: true });
+        // A word it doesn't take is the usage line naming it, and no update (user report
+        // 2026-12-10: "/update --newestwerwe" ran a plain /update).
+        for (line, word) in [("/update --newestwerwe", "(no option --newestwerwe)"), ("/update -f -x", "(no option -x)"), ("/update now", "(unexpected now)")] {
+            match parse_command(line) {
+                Command::Usage { text } => assert_eq!(text, format!("Usage: /update [-f] [--newest] {word}")),
+                other => panic!("{line}: expected the usage line, got {other:?}"),
+            }
+        }
     }
 
     /// The map's client messages work the same through both server handlers (their
@@ -22254,7 +22287,10 @@ third
         assert!(matches!(parse_command("/stats OFF"), Command::Stats { show: Some(false) }));
         assert!(matches!(parse_command("/stats show"), Command::Stats { show: Some(true) }));
         assert!(matches!(parse_command("/stats on"), Command::Stats { show: Some(true) }));
-        assert!(matches!(parse_command("/stats hp"), Command::Stats { show: None }), "anything else lists them, as before");
+        // Anything else is the usage line naming it (user request 2026-12-10; it used to
+        // list them).
+        assert!(matches!(parse_command("/stats hp"), Command::Usage { ref text } if text == "Usage: /stats [hide|show] (unexpected hp)"));
+        assert!(matches!(parse_command("/stats show now"), Command::Usage { ref text } if text == "Usage: /stats [hide|show] (unexpected now)"));
     }
 
     #[test]
@@ -27138,6 +27174,167 @@ fn app_js_answers_reload_options_in_the_servers_words() {
     assert!(js.contains(&format!("const RELOAD_SWITCH_ELSEWHERE = \"{RELOAD_SWITCH_ELSEWHERE}\";")), "app.js RELOAD_SWITCH_ELSEWHERE drifted from main.rs");
 }
 
+/// Every Clay command says its usage line to an argument it doesn't take, and does nothing
+/// (user request 2026-12-10: "/update --newestwerwe" ran a plain /update; the search found
+/// two dozen more). A command TinyFugue also has says tf's lines. The guard below reads
+/// `parse_command`'s arms, so a new command has to be put in the table or the list of
+/// those whose arguments are free text or checked by a test of their own.
+#[test]
+fn every_clay_command_reports_an_argument_it_doesnt_take() {
+    let usage = |line: &str| match parse_command(line) {
+        Command::Usage { text } => text,
+        other => panic!("{line}: expected a usage line, got {other:?}"),
+    };
+    let tf_lines = |name: &str, opt: char, options: &str| format!("Error: {name} -{opt}: invalid option\nError: {name}: options: {options}");
+    let cases: Vec<(&str, String)> = vec![
+        ("/update --newestwerwe", "Usage: /update [-f] [--newest] (no option --newestwerwe)".into()),
+        ("/reach --bogus", "Usage: /reach [--refresh|-r] [--lookup|-l] (no option --bogus)".into()),
+        ("/reach now", "Usage: /reach [--refresh|-r] [--lookup|-l] (unexpected now)".into()),
+        ("/stats maybe", "Usage: /stats [hide|show] (unexpected maybe)".into()),
+        ("/setup x", "Usage: /setup (unexpected x)".into()),
+        ("/web --x", "Usage: /web (no option --x)".into()),
+        ("/menu x", "Usage: /menu (unexpected x)".into()),
+        ("/font x", "Usage: /font (unexpected x)".into()),
+        ("/flush otherworld", "Usage: /flush (unexpected otherworld)".into()),
+        ("/unsplit x", "Usage: /unsplit (unexpected x)".into()),
+        ("/links x", "Usage: /links (unexpected x)".into()),
+        ("/tag x", "Usage: /tag (unexpected x)".into()),
+        ("/tags x", "Usage: /tags (unexpected x)".into()),
+        ("/testmusic x", "Usage: /testmusic (unexpected x)".into()),
+        ("/mssp x", "Usage: /mssp (unexpected x)".into()),
+        ("/ban x", "Usage: /ban (unexpected x)".into()),
+        ("/remote --bogus", "Usage: /remote [--kill <id> | --pause <id|console>] (no option --bogus)".into()),
+        ("/remote foo", "Usage: /remote [--kill <id> | --pause <id|console>] (unexpected foo)".into()),
+        ("/remote --kill", "Usage: /remote [--kill <id> | --pause <id|console>] (--kill needs a client)".into()),
+        ("/remote --kill abc", "Usage: /remote [--kill <id> | --pause <id|console>] (unexpected abc)".into()),
+        ("/remote --kill 5 extra", "Usage: /remote [--kill <id> | --pause <id|console>] (unexpected extra)".into()),
+        ("/remote --pause", "Usage: /remote [--kill <id> | --pause <id|console>] (--pause needs a client)".into()),
+        ("/unban", "Usage: /unban <host>".into()),
+        ("/unban a b", "Usage: /unban <host> (unexpected b)".into()),
+        ("/url a b", "Usage: /url <url> (unexpected b)".into()),
+        ("/server --bogus", "Usage: /server [<host[:port]> | <host> <port> | --close | --cancel] (no option --bogus)".into()),
+        ("/server a 9000 c", "Usage: /server [<host[:port]> | <host> <port> | --close | --cancel] (unexpected c)".into()),
+        ("/server a port", "Usage: /server [<host[:port]> | <host> <port> | --close | --cancel] (unexpected port)".into()),
+        ("/server --close x", "Usage: /server [<host[:port]> | <host> <port> | --close | --cancel] (unexpected x)".into()),
+        ("/import --bogus", "Usage: /import [<host[:port]> | <host> <port>] (no option --bogus)".into()),
+        ("/import a 9000 c", "Usage: /import [<host[:port]> | <host> <port>] (unexpected c)".into()),
+        ("/note --bogus", "Usage: /note [-l | <file>] (no option --bogus)".into()),
+        ("/note -l extra", "Usage: /note [-l | <file>] (unexpected extra)".into()),
+        ("/tts status x", "Usage: /tts [status|install|remove|voices|voice <name>|test] (unexpected x)".into()),
+        ("/tts voice a b", "Usage: /tts [status|install|remove|voices|voice <name>|test] (unexpected b)".into()),
+        ("/chat -w", "Usage: /chat [-w<world>] [status | channels | users | to <target> [-d] | msg <target> <text> | help] (-w needs a world)".into()),
+        ("/chat status x", "Usage: /chat [-w<world>] [status | channels | users | to <target> [-d] | msg <target> <text> | help] (unexpected x)".into()),
+        ("/worlds -e --bogus", "Usage: /worlds -e [<name>] (no option --bogus)".into()),
+        // TinyFugue's commands: tf's two lines (checked against real tf 5.0b8).
+        ("/quit -z", tf_lines("QUIT", 'z', "-y")),
+        ("/quit now", "Error: QUIT: options: -y".into()),
+        ("/send -z hi", tf_lines("send", 'z', "-hnW -T<string> -w<string>")),
+        ("/send -nz hi", tf_lines("send", 'z', "-hnW -T<string> -w<string>")),
+        ("/log -z", tf_lines("LOG", 'z', "-lgi -w<string>")),
+        ("/log -zi", tf_lines("LOG", 'z', "-lgi -w<string>")),
+        ("/world -z", tf_lines("world", 'z', "-nlqxfb")),
+        ("/world -z foo", tf_lines("world", 'z', "-nlqxfb")),
+        ("/worlds -lz foo", tf_lines("world", 'z', "-nlqxfb")),
+    ];
+    let mut covered: Vec<String> = Vec::new();
+    for (line, want) in &cases {
+        assert_eq!(&usage(line), want, "{line}");
+        covered.push(line.split_whitespace().next().unwrap().to_lowercase());
+    }
+    // What still works, as before.
+    assert!(matches!(parse_command("/reach -r -l"), Command::Reach { refresh: true, lookup: true }));
+    assert!(matches!(parse_command("/remote --kill 5"), Command::RemoteKill { client_id: 5 }));
+    assert!(matches!(parse_command("/remote --pause console"), Command::RemotePauseConsole));
+    assert!(matches!(parse_command("/server host 9000"), Command::RemoteAttach { ref addr, .. } if addr == "host:9000"));
+    assert!(matches!(parse_command("/server host:9000"), Command::RemoteAttach { ref addr, .. } if addr == "host:9000"));
+    assert!(matches!(parse_command("/server --cancel"), Command::RemoteAttach { cancel: true, .. }));
+    assert!(matches!(parse_command("/import host"), Command::Import { ref addr } if addr == "host"));
+    assert!(matches!(parse_command("/note -l"), Command::EditList));
+    assert!(matches!(parse_command("/note my notes.txt"), Command::Edit { filename: Some(ref f) } if f == "my notes.txt"));
+    assert!(matches!(parse_command("/tts voice af_heart"), Command::Tts { .. }));
+    assert!(matches!(parse_command("/chat -wfoo status"), Command::Chat { world: Some(ref w), .. } if w == "foo"));
+    assert!(matches!(parse_command("/quit -y"), Command::Quit));
+    assert!(matches!(parse_command("/send -nh  hi  there"), Command::Send { ref text, no_newline: true, run_hook: true, .. } if text == "hi  there"));
+    assert!(matches!(parse_command("/send -- -z"), Command::Send { ref text, .. } if text == "-z"));
+    assert!(matches!(parse_command("/send -wfoo -T hi"), Command::Send { ref target_world, ref world_type, ref text, .. }
+        if target_world.as_deref() == Some("foo") && world_type.as_deref() == Some("") && text == "hi"));
+    assert!(matches!(parse_command("/log -li"), Command::Log { log_local: true, log_input: true, .. }));
+    assert!(matches!(parse_command("/log -wfoo my.log"), Command::Log { world: Some(ref w), action: LogAction::File(ref f), .. } if w == "foo" && f == "my.log"));
+    assert!(matches!(parse_command("/world -lb mud"), Command::WorldConnectBackground { ref name, no_login: true } if name == "mud"));
+    assert!(matches!(parse_command("/worlds -e mud"), Command::WorldEdit { name: Some(ref n) } if n == "mud"));
+
+    // The guard: every command parse_command knows is in the table above, or here with why.
+    const ELSEWHERE: &[&str] = &[
+        // free text: a topic, a message, a word, a world, a file, a name
+        "/help", "/say", "/notify", "/dict", "/urban", "/translate", "/tr", "/url", "/info", "/disconnect", "/dc",
+        "/unworld", "/window", "/discord", "/slack",
+        // checked by tests of their own
+        "/reload", "/actions", "/pause", "/split", "/dump", "/shell", "/msdp", "/map", "/@map",
+        // no arguments taken, and none looked at: TF's /version ignores a word, as here
+        "/version",
+        // with arguments, TF's /listsockets (every interface sends them to TF)
+        "/connections", "/l",
+        // internal: the Connect buttons' command
+        "/__connect",
+    ];
+    let src = include_str!("main.rs");
+    let start = src.find("pub fn parse_command(input: &str) -> Command {").unwrap();
+    let body = &src[start..start + src[start..].find("fn parse_world_command").unwrap()];
+    let arm = regex::Regex::new(r#"(?m)^\s*((?:"/[a-zA-Z_@]+"\s*\|\s*)*"/[a-zA-Z_@]+")\s*=>"#).unwrap();
+    let token = regex::Regex::new(r#""(/[a-zA-Z_@]+)""#).unwrap();
+    let mut seen = 0;
+    for caps in arm.captures_iter(body) {
+        for name in token.captures_iter(&caps[1]) {
+            let name = name[1].to_lowercase();
+            seen += 1;
+            assert!(covered.contains(&name) || ELSEWHERE.contains(&name.as_str()),
+                "{name}: add it to every_clay_command_reports_an_argument_it_doesnt_take's table (an argument it doesn't take) or ELSEWHERE");
+        }
+    }
+    assert!(seen > 40, "the arms weren't found: {seen}");
+}
+
+/// app.js answers the commands it runs itself in the server's words: `util::bad_argument`
+/// and the usage lines, word for word.
+#[test]
+fn app_js_reports_a_bad_argument_in_the_servers_words() {
+    let js = include_str!("web/app.js");
+    for (name, value) in [
+        ("SERVER_USAGE", SERVER_USAGE),
+        ("IMPORT_USAGE", IMPORT_USAGE),
+        ("MAP_USAGE", crate::map::app::MAP_USAGE),
+        ("MAP_LEVEL_USAGE", crate::map::app::MAP_LEVEL_USAGE),
+        ("GREP_WINDOW_USAGE", crate::util::GREP_WINDOW_USAGE),
+    ] {
+        assert!(js.contains(&format!("const {name} = \"{value}\";")), "app.js {name} drifted");
+    }
+    for part in [
+        "if (word.length > 1 && word.startsWith('-')) return usage + ' (no option ' + word + ')';",
+        "return usage + ' (unexpected ' + word + ')';",
+        "appendClientLine(badArgument('Usage: /links', linksExtra));",
+        "reply = parts.length > 1 ? badArgument('Usage: /unsplit', parts[1]) : splitClose();",
+        "if (isNaN(n)) { appendClientLine(MAP_LEVEL_USAGE); return true; }",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    assert_eq!(crate::util::bad_argument("Usage: /x", "-z"), "Usage: /x (no option -z)");
+    assert_eq!(crate::util::bad_argument("Usage: /x", "-"), "Usage: /x (unexpected -)");
+    assert_eq!(crate::util::bad_argument("Usage: /x", "y"), "Usage: /x (unexpected y)");
+}
+
+/// `/window --grep`'s words (util::grep_window_problem): a quoted pattern, `-w <world>` and
+/// `--regexp` are its own; anything else is the usage line naming it.
+#[test]
+fn a_grep_window_names_a_word_it_doesnt_take() {
+    use crate::util::{grep_window_problem, GREP_WINDOW_USAGE};
+    assert_eq!(grep_window_problem("--grep foo"), None);
+    assert_eq!(grep_window_problem("--grep \"two words\" -w mud --regexp"), None);
+    assert_eq!(grep_window_problem("--grep 'a b' --regexp"), None);
+    assert_eq!(grep_window_problem("--grep foo --bogus"), Some(format!("{GREP_WINDOW_USAGE} (no option --bogus)")));
+    assert_eq!(grep_window_problem("--grep foo bar"), Some(format!("{GREP_WINDOW_USAGE} (unexpected bar)")));
+    assert_eq!(grep_window_problem("mud --grep foo"), Some(format!("{GREP_WINDOW_USAGE} (unexpected mud)")));
+}
+
 /// A second Clay on another port (user request 2026-11-01): `web_port` is the port bound,
 /// and a change to the setting puts the configured port back in charge.
 #[test]
@@ -27435,7 +27632,7 @@ fn recall_ao_matches_and_shows_the_original() {
     let mut app = app_with_action(r"^(?:AlwaysGreat|The) (\S+ says '.*)$", "/substitute $1");
     feed_running_commands(&mut app, &[b"AlwaysGreat Ztheman says 'hi'\r\nplain line\r\n"]);
     let recall = |app: &mut App, args: &str| -> Vec<String> {
-        let tf::TfCommandResult::Recall(opts) = tf::builtins::cmd_recall(args) else { panic!("{args}") };
+        let tf::TfCommandResult::Recall(opts) = tf::builtins::cmd_recall(&mut tf::TfEngine::new(), args) else { panic!("{args}") };
         app.recall_matches(&opts, 0).unwrap().into_iter().map(|(t, _)| t).collect()
     };
     assert_eq!(recall(&mut app, "*Ztheman*"), vec!["Ztheman says 'hi'".to_string()]);

@@ -1900,6 +1900,7 @@ impl<'a> Evaluator<'a> {
 
                 let mut consumed = 0usize;
                 let mut ok = true;
+                let mut bad_option: Option<char> = None;
                 while consumed < tokens.len() {
                     let tok = tokens[consumed].clone();
                     // "A '-' or '--' by itself may be used to mark the end
@@ -1935,6 +1936,7 @@ impl<'a> Evaluator<'a> {
                         match spec.iter().find(|(letter, _)| *letter == c) {
                             None => {
                                 ok = false;
+                                bad_option = Some(c);
                             }
                             Some((_, OptKind::Flag)) => {
                                 self.engine.set_local(&format!("opt_{}", c), TfValue::Integer(1));
@@ -1982,11 +1984,18 @@ impl<'a> Evaluator<'a> {
                     self.engine.set_local("*", TfValue::String(rest));
                 }
 
-                // Real tf prints an error message and returns 0 on a bad
-                // option; Clay skips the message (no macro-name context is
-                // available here) but preserves the "return 0, don't raise
-                // an expression error" contract callers rely on
-                // (e.g. "/if (!getopts(...)) /return 0%; /endif").
+                // Real tf prints its two lines for an option the spec
+                // doesn't have, named by the running macro (%0: stdlib's
+                // `echo -z: invalid option`), and returns 0 - the "return
+                // 0, don't raise an expression error" contract callers rely
+                // on ("/if (!getopts(...)) /return 0%; /endif"). The lines
+                // went unsaid until 2026-12-10 (user request).
+                if let Some(opt) = bad_option {
+                    let name = self.engine.get_var("0").map(|v| v.to_string_value()).unwrap_or_default();
+                    let (first, second) = super::builtins::invalid_option_lines(&name, opt, &getopts_usage(&optstring));
+                    self.engine.emit(super::effects::TfEffect::error(first));
+                    self.engine.emit(super::effects::TfEffect::error(second));
+                }
                 Ok(TfValue::Integer(if ok { 1 } else { 0 }))
             }
 
@@ -3454,6 +3463,38 @@ pub fn evaluate(engine: &mut TfEngine, expr_str: &str) -> Result<TfValue, String
     let ast = parser.parse()?;
     let mut evaluator = Evaluator::new(engine);
     evaluator.eval(&ast)
+}
+
+
+/// The options a `getopts()` spec takes, as tf lists them in its "options:" line: the
+/// flags run together, each option with a value on its own (`a:poerAw:` is
+/// `-a<string> -poerA -w<string>`; `#` is `<integer>`, `@` is `<time>`).
+fn getopts_usage(spec: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut flags = String::new();
+    let mut chars = spec.chars().peekable();
+    while let Some(c) = chars.next() {
+        let value = match chars.peek() {
+            Some(':') => Some("<string>"),
+            Some('#') => Some("<integer>"),
+            Some('@') => Some("<time>"),
+            _ => None,
+        };
+        match value {
+            Some(kind) => {
+                chars.next();
+                if !flags.is_empty() {
+                    parts.push(format!("-{}", std::mem::take(&mut flags)));
+                }
+                parts.push(format!("-{c}{kind}"));
+            }
+            None => flags.push(c),
+        }
+    }
+    if !flags.is_empty() {
+        parts.push(format!("-{flags}"));
+    }
+    parts.join(" ")
 }
 
 #[cfg(test)]

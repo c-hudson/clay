@@ -266,7 +266,7 @@ fn parse_option_char(input: &str) -> Result<(DefOption, &str), String> {
             // -mMODE
             let (value, rest) = parse_word(&input[1..]);
             let mode = TfMatchMode::parse(&value)
-                .ok_or_else(|| format!("Unknown match mode: {}", value))?;
+                .ok_or_else(|| format!("{}{}", BAD_STYLE, value))?;
             Ok((DefOption::MatchMode(mode), rest))
         }
         'p' => {
@@ -370,7 +370,7 @@ fn parse_option_char(input: &str) -> Result<(DefOption, &str), String> {
             let mut events = Vec::new();
             for name in event_str.split('|') {
                 let event = TfHookEvent::parse(name)
-                    .ok_or_else(|| format!("Unknown hook event: {}", name))?;
+                    .ok_or_else(|| format!("{}{}", BAD_HOOK, name))?;
                 events.push(event);
             }
             Ok((DefOption::Hook(events, pattern), rest))
@@ -406,8 +406,35 @@ fn parse_option_char(input: &str) -> Result<(DefOption, &str), String> {
             let canonical = crate::keynames::KeySeq(vec![token]).canonical();
             Ok((DefOption::KeyBinding(canonical), rest))
         }
-        _ => Err(format!("Unknown option: -{}", first_char)),
+        _ => Err(format!("{}{}", BAD_OPTION, first_char)),
     }
+}
+
+/// Marks on a `/def`-grammar parse error that real tf words itself, with the name of the
+/// command that parsed it (`option_error`): an option it doesn't have, a matching style it
+/// doesn't know. User request 2026-12-10 (they read "Unknown option: -z").
+pub(crate) const BAD_OPTION: &str = "\u{1}option ";
+pub(crate) const BAD_STYLE: &str = "\u{1}style ";
+pub(crate) const BAD_HOOK: &str = "\u{1}hook ";
+
+/// The options of `/def` and `/edit` (and `/purge`, `/save`'s list), as tf lists them.
+pub(crate) const DEF_USAGE: &str = "-p<integer> -c<integer> -b<string> -B<string> -E<string> -t<string> -w<string> -h<string> -a<string> -f<string> -P<string> -T<string> -FiI -n<integer> -1 -m<string> -q";
+/// `/list`'s: `-usS` and the rest.
+pub(crate) const LIST_USAGE: &str = "-usS -p<integer> -c<integer> -b<string> -B<string> -E<string> -t<string> -w<string> -h<string> -a<string> -f<string> -P<string> -T<string> -FiI -n<integer> -1 -m<string> -q";
+
+/// A parse error of the `/def` grammar as the command `cmd` answers it: tf's words for a
+/// marked one (`BAD_OPTION`, `BAD_STYLE`), else the text as it is.
+pub(crate) fn option_error(engine: &mut TfEngine, cmd: &str, usage: &str, err: String) -> TfCommandResult {
+    if let Some(opt) = err.strip_prefix(BAD_OPTION).and_then(|r| r.chars().next()) {
+        return super::builtins::invalid_option(engine, cmd, opt, usage);
+    }
+    if let Some(value) = err.strip_prefix(BAD_STYLE) {
+        return super::builtins::invalid_enum_value(cmd, 'm', value, super::builtins::MATCH_STYLES);
+    }
+    if let Some(event) = err.strip_prefix(BAD_HOOK) {
+        return TfCommandResult::Error(format!("{} -h: invalid hook event \"{}\"", cmd, event));
+    }
+    TfCommandResult::Error(err)
 }
 
 /// Parse a quoted string or a word (non-whitespace sequence)
@@ -1412,7 +1439,7 @@ impl HookFilter {
                     .filter(|p| !p.is_empty());
                 TfHookEvent::parse(event_name)
                     .map(|ev| HookFilter::Event(ev, pattern))
-                    .ok_or_else(|| format!("Unknown hook event: {}", event_name))
+                    .ok_or_else(|| format!("{}{}", BAD_HOOK, event_name))
             }
         }
     }
@@ -1566,13 +1593,13 @@ impl MacroFilter {
                 match c {
                     's' => {
                         if kind == FilterKind::Purge {
-                            return Err("Unknown option: -s".to_string());
+                            return Err(format!("{}s", BAD_OPTION));
                         }
                         filter.short = true;
                     }
                     'S' => {
                         if kind == FilterKind::Purge {
-                            return Err("Unknown option: -S".to_string());
+                            return Err(format!("{}S", BAD_OPTION));
                         }
                         filter.sort = true;
                     }
@@ -1585,7 +1612,7 @@ impl MacroFilter {
                         let (value, rest) = parse_word(after);
                         explicit_style = Some(
                             TfMatchMode::parse(&value)
-                                .ok_or_else(|| format!("Unknown match mode: {}", value))?,
+                                .ok_or_else(|| format!("{}{}", BAD_STYLE, value))?,
                         );
                         body = rest;
                         value_consumed = true;
@@ -1654,7 +1681,7 @@ impl MacroFilter {
                         body = rest;
                         value_consumed = true;
                     }
-                    _ => return Err(format!("Unknown option: -{}", c)),
+                    _ => return Err(format!("{}{}", BAD_OPTION, c)),
                 }
 
                 if value_consumed {

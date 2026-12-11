@@ -1375,8 +1375,8 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             execute_log_command(app, &world, log_input, &action, world_index, false);
         }
         Command::Reload { ui, bad } => {
-            if bad.is_some() {
-                app.add_output(crate::RELOAD_USAGE);
+            if let Some(bad) = bad {
+                app.add_output(&crate::util::bad_argument(crate::RELOAD_USAGE, &bad));
                 return false;
             }
             // Hot reload is not available on Android/Termux
@@ -1779,6 +1779,12 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
         }
         Command::Unknown { cmd } => {
             app.add_output(&format!("Unknown command: {}", cmd));
+        }
+        // An argument the command doesn't take: its usage line, nothing done.
+        Command::Usage { text } => {
+            for line in text.lines() {
+                app.add_output(line);
+            }
         }
     }
     false
@@ -2272,6 +2278,20 @@ pub(crate) fn set_chat_send_to(app: &mut App, idx: usize, kind: crate::chat::Cha
 /// `execute_disconnect_command`. Everything is synchronous: names resolve against the
 /// session's `ChatDirectory` cache, and target changes ride the world's `command_tx`
 /// in-band (`WriteCommand::Chat`). Multiuser calls `run_chat_subcommand` directly.
+/// `/chat`'s usage line, said with a word it doesn't take (`util::bad_argument`).
+pub(crate) const CHAT_USAGE: &str = "Usage: /chat [-w<world>] [status | channels | users | to <target> [-d] | msg <target> <text> | help]";
+
+/// `/chat`'s subcommand and its words (after any `-w<world>`), when `status` or `help` is
+/// given more: the usage line naming the word. An unknown subcommand is
+/// `run_chat_subcommand`'s to answer.
+pub(crate) fn chat_args_problem(args: &[&str]) -> Option<String> {
+    let sub = args.first()?.to_ascii_lowercase();
+    match sub.as_str() {
+        "status" | "help" => args.get(1).map(|extra| crate::util::bad_argument(CHAT_USAGE, extra)),
+        _ => None,
+    }
+}
+
 pub(crate) fn execute_chat_command(app: &mut App, world: &Option<String>, args: &str, message_world_idx: usize, is_daemon_mode: bool) {
     let idx = match world {
         Some(name) => match app.worlds.iter().position(|w| w.name.eq_ignore_ascii_case(name)) {

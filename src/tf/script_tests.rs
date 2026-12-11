@@ -690,3 +690,155 @@ fn tf_script_finding_22_echoed_lines_survive_a_later_error() {
     assert!(transcript.errors[0].contains(", line 3: ") && transcript.errors[0].contains("123bad"),
         "errors: {:?}", transcript.errors);
 }
+
+/// Each TinyFugue command given an option it doesn't have, and what real tf 5.0b8 says to
+/// it, word for word (user request 2026-12-10: a dozen commands said nothing, or sent the
+/// text to the MUD, or wrote a file named "-z"). Real tf's lines, without its
+/// "<file>, line N: " place; `bad_options_table_is_real_tfs` checks them against tf itself.
+/// An `.expected` fixture can't hold these: the script harness fails any case that errs.
+const DEF_OPTIONS: &str = "-p<integer> -c<integer> -b<string> -B<string> -E<string> -t<string> -w<string> -h<string> -a<string> -f<string> -P<string> -T<string> -FiI -n<integer> -1 -m<string> -q";
+const STYLES: &str = "Valid values are: simple (0), glob (1), regexp (2), substr (3)";
+
+fn bad_option_cases() -> Vec<(&'static str, Vec<String>)> {
+    let two = |name: &str, opt: char, options: &str| vec![
+        format!("{name} -{opt}: invalid option"),
+        format!("{name}: options: {options}"),
+    ];
+    let style = |name: &str| vec![format!("{name} -m: Invalid -m value \"foo\".  {STYLES}")];
+    vec![
+        ("/echo -z hi", two("echo", 'z', "-a<string> -poerA -w<string>")),
+        ("/substitute -z hi", two("substitute", 'z', "-a<string> -p")),
+        ("/recall -z 3", two("RECALL", 'z', "-lig -w<string> -a<string> -f<string> -t<string> -m<string> -vq -A<integer> -B<integer> -C<integer>")),
+        ("/recall -mfoo 3", style("RECALL")),
+        ("/trigger -z foo", two("TRIGGER", 'z', "-g -w<string> -h<string> -nl")),
+        ("/trigger -hfoo x", vec!["TRIGGER -h: invalid hook event \"foo\"".into()]),
+        ("/listvar -z", two("LISTVAR", 'z', "-m<string> -gxsv")),
+        ("/listvar -mfoo", style("LISTVAR")),
+        ("/limit -z foo", two("LIMIT", 'z', "-av -m<string>")),
+        ("/limit -mfoo x", style("LIMIT")),
+        ("/listsockets -z", two("LISTSOCKETS", 'z', "-m<string> -s -T<string> -n -S<string>")),
+        ("/listsockets -Sq", vec!["LISTSOCKETS -S: invalid sort criterion".into()]),
+        ("/send -z hi", two("send", 'z', "-hnW -T<string> -w<string>")),
+        ("/send -1 point penalty", two("send", '1', "-hnW -T<string> -w<string>")),
+        ("/log -z", two("LOG", 'z', "-lgi -w<string>")),
+        ("/save -z", two("SAVE", 'z', "-a")),
+        ("/saveworld -z", two("SAVEWORLD", 'z', "-a")),
+        ("/eval -z hi", two("EVAL", 'z', "-s<string>")),
+        ("/eval -s3 hi", vec!["EVAL -s: Invalid -s value \"3\".  Valid values are: off (0), on (1), full (2)".into()]),
+        ("/not -z 1", two("EVAL", 'z', "-s<string>")),
+        ("/repeat -z 1 hi", two("REPEAT", 'z', "-<time> -PS -w<string> -n")),
+        ("/ps -z", two("PS", 'z', "-srq -w<string>")),
+        ("/histsize -z", two("HISTSIZE", 'z', "-lgi -w<string>")),
+        ("/load -z x", two("LOAD", 'z', "-q")),
+        ("/require -z x", two("LOAD", 'z', "-q")),
+        ("/loadworld -z x", two("LOAD", 'z', "-q")),
+        ("/def -z foo = bar", two("DEF", 'z', DEF_OPTIONS)),
+        ("/def -mfoo -t\"x\" a = b", style("DEF")),
+        ("/def -hfoo x = y", vec!["DEF -h: invalid hook event \"foo\"".into()]),
+        ("/list -z", two("LIST", 'z', &format!("-usS {DEF_OPTIONS}"))),
+        ("/list -hfoo", vec!["LIST -h: invalid hook event \"foo\"".into()]),
+        ("/list -mfoo", style("LIST")),
+        ("/purge -z", two("PURGE", 'z', DEF_OPTIONS)),
+        ("/purge -s", two("PURGE", 's', DEF_OPTIONS)),
+        ("/edit -z x", two("EDIT", 'z', DEF_OPTIONS)),
+        ("/edit -mfoo x", style("EDIT")),
+        ("/ismacro -z", two("LIST", 'z', &format!("-usS {DEF_OPTIONS}"))),
+        ("/addworld -z a b c", two("addworld", 'z', "-pxe -T<string> -s<string>")),
+        ("/untrig -z x", two("untrig", 'z', "-a<string>")),
+        ("/listworlds -z", two("LISTWORLDS", 'z', "-T<string> -usc -m<string> -S<string>")),
+        ("/purgeworld -z", two("LISTWORLDS", 'z', "-T<string> -usc -m<string> -S<string>")),
+        ("/connect -z x", two("CONNECT", 'z', "-lqxfb")),
+        ("/fg -z", two("FG", 'z', "-nlq -s -<> -c<integer>")),
+        ("/world -z", two("world", 'z', "-nlqxfb")),
+        ("/quote -z x", two("QUOTE", 'z', "-<time> -PS -w<string> -d<string> -s<string>")),
+        ("/status_rm -z x", two("STATUS_RM", 'z', "-r<integer>")),
+        ("/status_edit -z x", two("STATUS_EDIT", 'z', "-r<integer>")),
+        ("/status_add -z x", two("STATUS_ADD", 'z', "-A<string> -B<string> -s<integer> -r<integer> -xc")),
+        ("/prompt -z", two("prompt", 'z', "-a<string> -p")),
+        ("/recordline -z x", two("RECORDLINE", 'z', "-lgi -w<string> -t<time> -a<string> -p")),
+        ("/sh -z true", two("SH", 'z', "-q")),
+        ("/quit -z", two("QUIT", 'z', "-y")),
+        ("/watchdog -z", vec!["WATCHDOG: invalid or missing numeric argument".into()]),
+        ("/hook -z", vec!["HOOK: invalid hook event \"-z\"".into()]),
+        ("/unhook -z", vec!["PURGE -h: invalid hook event \"-z\"".into()]),
+        // getopts() in a macro: tf's lines, named by the macro.
+        ("/getoptsprobe -z", two("getoptsprobe", 'z', "-a -b<string> -cd -n<integer>")),
+    ]
+}
+
+/// The macro the getopts() case calls (defined first in both Clay and real tf).
+const GETOPTS_PROBE: &str = "/def -i getoptsprobe = /if (!getopts(\"ab:cdn#\", \"\")) /return 0%; /endif%; /echo ok";
+
+#[test]
+fn bad_options_answer_as_real_tf_does() {
+    use super::effects::TfEffect;
+    for (line, want) in bad_option_cases() {
+        let mut engine = TfEngine::new();
+        let _ = super::parser::execute_command(&mut engine, GETOPTS_PROBE);
+        engine.take_effects();
+        let result = super::parser::execute_command(&mut engine, line);
+        let mut got: Vec<String> = engine.take_effects().into_iter()
+            .filter_map(|e| match e { TfEffect::Error { msg, .. } => Some(msg), _ => None })
+            .collect();
+        match result {
+            TfCommandResult::Error(e) => got.push(e),
+            TfCommandResult::Effects(effects) => got.extend(effects.into_iter()
+                .filter_map(|e| match e { TfEffect::Error { msg, .. } => Some(msg), _ => None })),
+            _ => {}
+        }
+        assert_eq!(got, want, "{line}");
+    }
+}
+
+/// `bad_option_cases` is what real tf says: each line run through tf itself, its errors
+/// read back by line. Skipped without `tf` on PATH, as `tf_script_oracle_diff` is.
+#[test]
+fn bad_options_table_is_real_tfs() {
+    if !tf_on_path() {
+        println!("SKIP: tf not on PATH");
+        return;
+    }
+    let cases = bad_option_cases();
+    let dir = std::env::temp_dir().join(format!("clay-bad-options-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("bad_options.tf");
+    let mut text = format!("{GETOPTS_PROBE}\n");
+    for (line, _) in &cases {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str("/quit -y\n");
+    std::fs::write(&script, text).unwrap();
+    let out = std::process::Command::new("timeout")
+        .args(["20", "tf", "-n", "-v", "-q"])
+        .arg(format!("-f{}", script.display()))
+        .env("HOME", &dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let csi = regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[=>]").unwrap();
+    // tf wraps a long line at a word, the rest indented four spaces: join it back.
+    let mut lines: Vec<String> = Vec::new();
+    for l in csi.replace_all(&raw, "").lines() {
+        match (l.strip_prefix("    "), lines.last_mut()) {
+            (Some(rest), Some(prev)) if !prev.is_empty() => prev.push_str(rest),
+            _ => lines.push(l.to_string()),
+        }
+    }
+    let prefix = format!("% {}, line ", script.display());
+    let mut by_line: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
+    for l in &lines {
+        if let Some(rest) = l.strip_prefix(&prefix) {
+            if let Some((n, msg)) = rest.split_once(": ") {
+                by_line.entry(n.parse().unwrap()).or_default().push(msg.to_string());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for (i, (line, want)) in cases.iter().enumerate() {
+        // Line 1 is the probe macro; case i is on line i + 2.
+        let got = by_line.remove(&(i + 2)).unwrap_or_default();
+        assert_eq!(&got, want, "real tf on {line}");
+    }
+}

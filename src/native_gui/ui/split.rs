@@ -132,7 +132,11 @@ impl ClayView {
         let first = words.next().unwrap_or("").to_lowercase();
         let rest: Vec<&str> = words.collect();
         let done = if first == "/unsplit" {
-            self.split_close()
+            // A word it doesn't take: its usage line (it used to be ignored).
+            match crate::util::no_arguments("Usage: /unsplit", &rest) {
+                Some(usage) => Err(usage),
+                None => self.split_close(),
+            }
         } else {
             crate::util::parse_split_args(&rest.join(" ")).and_then(|(lines, world)| {
                 if matches!(lines, Some(crate::util::SplitLines::By(_))) && self.split.is_none() {
