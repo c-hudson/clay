@@ -6,6 +6,12 @@ feature switch for either cut below: both lists are fixed in its manifest. Measu
 Linux GUI release build, the two cuts took about 1.3 MB off it (OpenEXR 356 KB, TIFF 143 KB,
 rustybuzz 216 KB, and the image, usvg, zune-jpeg and ttf-parser code they used).
 
+**The image cut works on Linux only.** `gpui-pre-windows`, `gpui-pre-macos` and
+`gpui-pre-apple` each ask the `image` crate for the same full list, and Cargo merges every
+crate's features. So OpenEXR and TIFF are still in the Windows and macOS builds (v1.8.10:
+Windows 0.78 MB smaller, macOS universal 2.69 MB, from the SVG cut and the fonts). Taking
+them out there too would mean vendoring those three crates as well (not done).
+
 ## What was left out of the copy
 
 `examples/` (5 MB), `tests/` and `.cargo-ok`, with the 44 `[[example]]` targets and the

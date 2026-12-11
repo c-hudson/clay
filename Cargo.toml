@@ -252,7 +252,8 @@ path = "src/bin/clay-test-server.rs"
 # - gpui-pre-wgpu: the Linux text system, so the colour emoji font can be asked for by
 #   name, and combining marks keep their offsets.
 # - gpui-pre: image decoding cut to the formats a browser shows (OpenEXR, TIFF and others
-#   gone), and SVG without text shaping; about 1.3 MB of every GUI binary.
+#   gone; on Linux only, since gpui-pre-windows, -macos and -apple ask image for the same
+#   list), and SVG without text shaping (every desktop). About 1.3 MB of the Linux GUI.
 # - gpui-pre-linux: no keyring client (oo7); Clay never stores credentials there. With the
 #   D-Bus type code it brought in, about 2.1 MB of the Linux GUI (measured 2026-12-10).
 [patch.crates-io]

@@ -111,7 +111,9 @@ job another way; compressing the binary was ruled out.
 - igd-next about 0.4 MB: it alone turns on hyper's HTTP/2 (h2).
 - regex, serde, SQLite, reqwest, rustls and alacritty_terminal are all needed.
 
-**Done** (Linux GUI 76.3 → 69.6 MB; `.claude/rules/native-gui.md`, the vendored crates):
+**Done** (v1.8.10: Linux GUI 76.3 → 69.6 MB, Windows 58.4 → 57.6 MB, macOS universal 98.7 →
+96.0 MB; `.claude/rules/native-gui.md`, the vendored crates). The image-format cut reaches
+Linux only: gpui-pre-windows, -macos and -apple ask `image` for the same formats.
 - gpui-pre and gpui-pre-linux vendored without OpenEXR/TIFF/etc., SVG text and the keyring:
   6.15 MB.
 - The bundled fonts without unreachable glyphs: 0.54 MB.
