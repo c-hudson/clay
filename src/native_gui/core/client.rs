@@ -86,6 +86,18 @@ pub struct CertMismatch {
     pub new_fingerprint: String,
 }
 
+/// The SSH login needs a password (`--ssh`, user request 2026-12-12): none was saved
+/// and no key was accepted, or the one given was refused. The password itself never
+/// reaches the core: the window hands it to the SSH link (`Session::ssh_password`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshPasswordAsk {
+    /// `user@host`, as the question names it.
+    pub login: String,
+    pub refused: bool,
+    /// The host key's `SHA256:` fingerprint when this was the first connection to it.
+    pub new_host_key: Option<String>,
+}
+
 /// Where the connection stands, for the GUI's status line and screens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -97,6 +109,8 @@ pub enum Status {
     NeedLogin { multiuser: bool, error: Option<String> },
     /// The server's certificate changed: nothing more happens until the user decides.
     CertMismatch(CertMismatch),
+    /// The SSH login needs a password: nothing more happens until one is typed.
+    NeedSshPassword(SshPasswordAsk),
     Reconnecting { at: Instant, attempt: u32, reason: String },
     /// Won't reconnect on its own.
     Stopped(String),
@@ -148,6 +162,8 @@ pub enum Input {
     Closed(String),
     /// The attempt failed on a changed certificate.
     CertMismatch(CertMismatch),
+    /// The SSH login needs a password (`--ssh`).
+    SshPassword(SshPasswordAsk),
     Message(Box<WsMessage>),
 }
 
@@ -994,6 +1010,17 @@ impl ClientCore {
         self.take()
     }
 
+    /// The SSH password was typed (after `Status::NeedSshPassword`), and the SSH link has
+    /// it: try again.
+    pub fn ssh_password_entered(&mut self) -> Vec<Effect> {
+        if matches!(self.status, Status::NeedSshPassword(_)) {
+            self.held = false;
+            self.failures = 0;
+            self.connect();
+        }
+        self.take()
+    }
+
     /// The user chose to trust a changed certificate.
     pub fn trust_cert(&mut self) -> Vec<Effect> {
         if let Status::CertMismatch(m) = self.status.clone() {
@@ -1357,6 +1384,12 @@ impl ClientCore {
                 self.phase = Phase::Closed;
                 self.reconnect_at = None;
                 self.set_status(Status::CertMismatch(m));
+            }
+            Input::SshPassword(ask) => {
+                self.held = true;
+                self.phase = Phase::Closed;
+                self.reconnect_at = None;
+                self.set_status(Status::NeedSshPassword(ask));
             }
             Input::Message(msg) => {
                 self.last_rx = now;

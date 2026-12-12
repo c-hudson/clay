@@ -827,6 +827,10 @@ public class MainActivity extends AppCompatActivity {
         public void saveSshPassword(String password) {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .putString(KEY_SSH_PASSWORD, password != null ? password : "").apply();
+            // A password saved in the Clay Server tab replaces one typed when asked.
+            if (password != null && !password.isEmpty()) {
+                ClaySession.setTypedSshPassword(null);
+            }
         }
 
         @JavascriptInterface
@@ -1641,7 +1645,7 @@ public class MainActivity extends AppCompatActivity {
         final int sshPort = prefs.getInt(KEY_SSH_PORT, 22);
         final String privateKeyPem = prefs.getString(KEY_SSH_PRIVATE_KEY, "");
         final String keyPassphrase = prefs.getString(KEY_SSH_KEY_PASSPHRASE, "");
-        final String password = prefs.getString(KEY_SSH_PASSWORD, "");
+        final String password = sshPasswordToUse(prefs);
         runOnUiThread(() -> showConnectingOverlay("Establishing SSH tunnel..."));
         new Thread(() -> {
             SshProxyManager winner = null;
@@ -1654,11 +1658,30 @@ public class MainActivity extends AppCompatActivity {
                     android.util.Log.w("Clay", "SSH connect attempt " + attempt + "/"
                         + SSH_MAX_ATTEMPTS + " failed: " + lastResult.errors);
                 }
+                // A password is wanted: asking again with the same one would only count
+                // against the account.
+                if (winner == null && lastResult.passwordWanted) {
+                    break;
+                }
             }
             if (winner != null) {
+                sshNewHostKeySeen = null;
                 ClaySession.setSshProxy(winner);
                 android.util.Log.i("Clay", "SSH proxy ready on port " + winner.getLocalPort());
                 runOnUiThread(this::loadInterface);
+            } else if (lastResult.passwordWanted) {
+                ClaySession.setSshProxy(null);
+                // The host key a first connection pinned is shown on every question until a
+                // login succeeds (the later connections no longer see the host as new).
+                if (lastResult.newHostKey != null) {
+                    sshNewHostKeySeen = lastResult.newHostKey;
+                }
+                final boolean refused = lastResult.passwordRefused;
+                final String hostKey = sshNewHostKeySeen;
+                runOnUiThread(() -> {
+                    hideConnectingOverlay();
+                    showSshPasswordDialog(sshUser + "@" + sshHost, refused, hostKey);
+                });
             } else {
                 ClaySession.setSshProxy(null);
                 final String message = summarizeSshErrors(lastResult.errors);
@@ -1674,10 +1697,83 @@ public class MainActivity extends AppCompatActivity {
     private static class SshRaceResult {
         final SshProxyManager winner;
         final java.util.List<String> errors;
+        // No winner because the SSH login wants a password (none given, or refused).
+        boolean passwordWanted;
+        boolean passwordRefused;
+        String newHostKey;
         SshRaceResult(SshProxyManager winner, java.util.List<String> errors) {
             this.winner = winner;
             this.errors = errors;
         }
+
+        SshRaceResult noting(SshProxyManager... managers) {
+            for (SshProxyManager m : managers) {
+                if (m.passwordWanted()) {
+                    passwordWanted = true;
+                    passwordRefused |= m.passwordRefused();
+                    if (newHostKey == null) newHostKey = m.newHostKey();
+                }
+            }
+            return this;
+        }
+    }
+
+    /**
+     * The SSH password a tunnel start uses: the one typed when the app asked, for the life of
+     * this process, else the one saved in the Clay Server tab (empty for none).
+     */
+    // The host key's fingerprint a first SSH connection pinned, until a login succeeds.
+    private volatile String sshNewHostKeySeen;
+
+    private String sshPasswordToUse(SharedPreferences prefs) {
+        String typed = ClaySession.typedSshPassword();
+        return typed != null ? typed : prefs.getString(KEY_SSH_PASSWORD, "");
+    }
+
+    /**
+     * The SSH login wants a password (user request 2026-12-12: none saved and no key accepted,
+     * or the one given refused): asked here, as `ssh` asks on a terminal, with the host key's
+     * fingerprint when this was the first connection to it. Kept for this process only
+     * (ClaySession), never saved. Cancel does what the failure dialog's Cancel does.
+     */
+    private void showSshPasswordDialog(String login, boolean refused, String newHostKey) {
+        final android.widget.EditText field = new android.widget.EditText(this);
+        field.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setHint("SSH password");
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(field);
+        StringBuilder message = new StringBuilder();
+        if (newHostKey != null && !newHostKey.isEmpty()) {
+            message.append("First connection to this host. Check its key's fingerprint before sending a password:\n")
+                .append(newHostKey).append("\n\n");
+        }
+        if (refused) {
+            message.append("Permission denied, please try again.");
+        } else {
+            message.append("No key was accepted and no SSH password is saved.");
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle("Password for " + login)
+            .setMessage(message.toString())
+            .setView(box)
+            .setCancelable(false)
+            .setPositiveButton("Connect", (d, which) -> {
+                String typed = field.getText().toString();
+                if (!typed.isEmpty()) {
+                    ClaySession.setTypedSshPassword(typed);
+                }
+                startSshProxyThenLoadInterface();
+            })
+            .setNegativeButton("Cancel", (d, which) -> loadInterface())
+            .create();
+        // The keyboard comes up with the question: typing is the one thing to do here.
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        }
+        dialog.show();
+        field.requestFocus();
     }
 
     /**
@@ -1702,7 +1798,7 @@ public class MainActivity extends AppCompatActivity {
                 return new SshRaceResult(manager, null);
             }
             return new SshRaceResult(null,
-                java.util.Collections.singletonList(hostA + ": " + manager.getLastError()));
+                java.util.Collections.singletonList(hostA + ": " + manager.getLastError())).noting(manager);
         }
 
         SshProxyManager mgrA = new SshProxyManager(this);
@@ -1759,7 +1855,7 @@ public class MainActivity extends AppCompatActivity {
         java.util.List<String> errors = new java.util.ArrayList<>();
         errors.add(hostA + ": " + (errorA[0] != null ? errorA[0] : "unknown"));
         errors.add(hostB + ": " + (errorB[0] != null ? errorB[0] : "unknown"));
-        return new SshRaceResult(null, errors);
+        return new SshRaceResult(null, errors).noting(mgrA, mgrB);
     }
 
     /** Joins a raceSshProxyStart() failure's per-candidate errors into one dialog message. */
@@ -1923,7 +2019,7 @@ public class MainActivity extends AppCompatActivity {
         final int sshPort = prefs.getInt(KEY_SSH_PORT, 22);
         final String privateKeyPem = prefs.getString(KEY_SSH_PRIVATE_KEY, "");
         final String keyPassphrase = prefs.getString(KEY_SSH_KEY_PASSPHRASE, "");
-        final String password = prefs.getString(KEY_SSH_PASSWORD, "");
+        final String password = sshPasswordToUse(prefs);
 
         android.util.Log.i("Clay", "SSH tunnel watchdog: restarting (unconditional=" + unconditional + ")");
         // Tear down whatever's there first - required for the unconditional case (the manager

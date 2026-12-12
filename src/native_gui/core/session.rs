@@ -205,6 +205,28 @@ impl Session {
         self.apply(e)
     }
 
+    /// The SSH password typed at the window's question (`Status::NeedSshPassword`): the
+    /// SSH link logs in with it from now on (kept until Clay quits), and the core tries
+    /// again. The core never sees it.
+    pub fn ssh_password(&mut self, password: &str) -> Vec<Effect> {
+        #[cfg(feature = "ssh-transport")]
+        if let Some(via) = &self.target.ssh {
+            via.0.set_typed_password(password);
+        }
+        #[cfg(not(feature = "ssh-transport"))]
+        let _ = password;
+        let e = self.core.ssh_password_entered();
+        self.apply(e)
+    }
+
+    /// The SSH password question was declined: a host key first seen by it is forgotten.
+    pub fn decline_ssh_password(&self) {
+        #[cfg(feature = "ssh-transport")]
+        if let Some(via) = &self.target.ssh {
+            via.0.decline_password();
+        }
+    }
+
     pub fn send(&mut self, msg: WsMessage) -> Vec<Effect> {
         let e = self.core.send_message(msg);
         self.apply(e)

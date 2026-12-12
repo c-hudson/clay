@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use super::client::{CertMismatch, Input};
+use super::client::{CertMismatch, Input, SshPasswordAsk};
 use crate::websocket::WsMessage;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -226,6 +226,9 @@ pub fn spawn(
                 Err(Failure::Mismatch(m)) => {
                     let _ = events.unbounded_send(Input::CertMismatch(m));
                 }
+                Err(Failure::SshPassword(ask)) => {
+                    let _ = events.unbounded_send(Input::SshPassword(ask));
+                }
                 Err(Failure::Other(e)) => {
                     let _ = events.unbounded_send(Input::Closed(e));
                 }
@@ -243,7 +246,25 @@ type Ws = WebSocketStream<MaybeTlsStream<Box<dyn Duplex>>>;
 
 enum Failure {
     Mismatch(CertMismatch),
+    /// The SSH login needs a password (the window asks for it).
+    #[cfg_attr(not(feature = "ssh-transport"), allow(dead_code))]
+    SshPassword(SshPasswordAsk),
     Other(String),
+}
+
+/// How an SSH link's failure is reported: a password question when asking is the way on,
+/// else its text.
+#[cfg(feature = "ssh-transport")]
+fn ssh_failure(e: &crate::ssh::SshError, target: &crate::ssh::SshTarget) -> Failure {
+    if e.wants_password() {
+        Failure::SshPassword(SshPasswordAsk {
+            login: format!("{}@{}", target.user, target.host),
+            refused: matches!(e, crate::ssh::SshError::PasswordRefused { .. }),
+            new_host_key: e.new_host_key().map(str::to_string),
+        })
+    } else {
+        Failure::Other(crate::ssh::render_ssh_error(e))
+    }
 }
 
 async fn tcp(target: &Target) -> Result<TcpStream, Failure> {
@@ -268,7 +289,7 @@ async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &At
     // A new pipe channel of the SSH login (made again if it has died).
     #[cfg(feature = "ssh-transport")]
     if let Some(via) = &target.ssh {
-        let tunnel = via.0.open(true).await.map_err(|e| Failure::Other(crate::ssh::render_ssh_error(&e)))?;
+        let tunnel = via.0.open(true).await.map_err(|e| ssh_failure(&e, via.0.target()))?;
         return handshake(target, Box::new(tunnel), web_path).await.map(|ws| (ws, true));
     }
     let mut stream = tcp(target).await?;

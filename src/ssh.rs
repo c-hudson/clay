@@ -56,22 +56,33 @@ impl SshTarget {
     }
 }
 
-/// SSH-layer credentials to try, in order: agent (if `use_agent`), then default
-/// key files or an explicit key (if provided), then a password. Desktop/Termux
-/// `--console`/`--gui --ssh` uses [`SshCredentials::desktop_default`] and never
-/// sets `password` (no SSH-layer password auth on that path). Android's
-/// `--ssh-proxy` mode has no `~/.ssh` or agent, so it sets `try_default_key_files
-/// = false` and supplies `key_pem`/`password` explicitly from what the user
-/// entered in Connection Settings.
+/// SSH-layer credentials to try, in order: an explicit key (if provided), the agent (if
+/// `use_agent`), the default key files (if `try_default_key_files`), then a password.
+/// A desktop client's come from [`SshCredentials::for_target`]: what the Remote Server
+/// page saved for that SSH login, or a password typed in this run. Android's
+/// `--ssh-proxy` mode has no `~/.ssh` or agent, so it sets `try_default_key_files =
+/// false` and supplies `key_pem`/`password` from what the user entered in Connection
+/// Settings (or typed when asked).
 #[derive(Clone, Default)]
 pub struct SshCredentials {
     pub use_agent: bool,
     pub try_default_key_files: bool,
-    /// PEM-encoded private key text (Android: pasted key). Tried before the
-    /// default key file search, if both are enabled.
+    /// PEM-encoded private key text (pasted on the Remote Server page or in the app).
     pub key_pem: Option<String>,
     pub key_passphrase: Option<String>,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for SshCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshCredentials")
+            .field("use_agent", &self.use_agent)
+            .field("try_default_key_files", &self.try_default_key_files)
+            .field("key_pem", &self.key_pem.is_some())
+            .field("key_passphrase", &self.key_passphrase.is_some())
+            .field("password", &self.password.is_some())
+            .finish()
+    }
 }
 
 impl SshCredentials {
@@ -85,13 +96,230 @@ impl SshCredentials {
             password: None,
         }
     }
+
+    /// A typed password alone: the keys were tried on that server already and failed.
+    pub fn typed(password: String) -> Self {
+        Self { password: Some(password), ..Self::default() }
+    }
+
+    /// What a desktop client logs in to `target` with (user request 2026-12-12): a
+    /// password typed for it in this run, or handed over by the Clay this one replaced;
+    /// else what the Remote Server page saved for this SSH login - a pasted key (then
+    /// ssh-agent and `~/.ssh` are not used), its passphrase, the account's password - with
+    /// ssh-agent and `~/.ssh/id_*` when no key is saved.
+    pub fn for_target(target: &SshTarget) -> Self {
+        if let Some(password) = typed_password_for(target) {
+            return Self::typed(password);
+        }
+        let saved = crate::clientconf::ClientConf::load().ssh_login(target).unwrap_or_default();
+        let some = |s: String| Some(s).filter(|s| !s.is_empty());
+        let key_pem = some(saved.key).map(|k| format!("{k}\n"));
+        let has_key = key_pem.is_some();
+        Self {
+            use_agent: !has_key,
+            try_default_key_files: !has_key,
+            key_pem,
+            key_passphrase: some(saved.key_passphrase),
+            password: some(saved.password),
+        }
+    }
+}
+
+/// The SSH password typed in this run (or handed over by the Clay this one replaced),
+/// with the SSH login it is for (`clientconf::ssh_key`): kept in memory until Clay quits,
+/// handed to a restarted Clay ([`hand_to_successor`]), never written (user ruling
+/// 2026-12-12).
+static TYPED_PASSWORD: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// Tests that set [`TYPED_PASSWORD`] hold this (one process, many tests).
+#[cfg(test)]
+pub(crate) static TYPED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Keep `password`, typed for `target`, for this run.
+pub fn remember_typed_password(target: &SshTarget, password: &str) {
+    if let Ok(mut kept) = TYPED_PASSWORD.lock() {
+        *kept = Some((crate::clientconf::ssh_key(target), password.to_string()));
+    }
+}
+
+/// The password typed (or handed over) for `target` in this run.
+fn typed_password_for(target: &SshTarget) -> Option<String> {
+    let kept = TYPED_PASSWORD.lock().ok()?;
+    kept.as_ref().filter(|(login, _)| *login == crate::clientconf::ssh_key(target)).map(|(_, p)| p.clone())
+}
+
+/// Where a restarted Clay finds the typed SSH password: `<fd>:<login>` on Unix (the
+/// password is in an inherited pipe: a variable removed at start stays readable in
+/// `/proc/<pid>/environ`), `<login>\n<password>` on Windows.
+pub const HANDED_ENV: &str = "CLAY_SSH_HANDED";
+
+/// Hands the typed SSH password to a successor started with `cmd`, if `args` keep
+/// `--ssh` (the same SSH login comes back). Drop the returned value once the successor is
+/// started or the start failed: it closes this process's copy of the pipe. Call it at
+/// every restart of a client (`/reload`, `/update`, an interface switch, a crash
+/// restart), beside `keptwindow::pass_to_successor`.
+pub fn hand_to_successor(cmd: &mut std::process::Command, args: &[String]) -> HandedPassword {
+    let none = HandedPassword { #[cfg(unix)] fd: None };
+    if !args.iter().any(|a| a == "--ssh") {
+        return none;
+    }
+    // try_lock: a crash restart calls this from the panic hook.
+    let Some((login, password)) = TYPED_PASSWORD.try_lock().ok().and_then(|k| k.clone()) else { return none };
+    if password.len() > 4096 {
+        return none;
+    }
+    #[cfg(unix)]
+    {
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe() fills the two descriptors; neither is close-on-exec, so the
+        // read end reaches the successor.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return none;
+        }
+        let bytes = password.as_bytes();
+        // SAFETY: the write end is ours; the password fits the pipe's buffer (4 KiB cap).
+        let written = unsafe { libc::write(fds[1], bytes.as_ptr().cast(), bytes.len()) };
+        unsafe { libc::close(fds[1]) };
+        if written != bytes.len() as isize {
+            unsafe { libc::close(fds[0]) };
+            return none;
+        }
+        cmd.env(HANDED_ENV, format!("{}:{login}", fds[0]));
+        HandedPassword { fd: Some(fds[0]) }
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.env(HANDED_ENV, format!("{login}\n{password}"));
+        none
+    }
+}
+
+/// This process's copy of a handed password's pipe, closed when dropped.
+pub struct HandedPassword {
+    #[cfg(unix)]
+    fd: Option<i32>,
+}
+
+impl Drop for HandedPassword {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(fd) = self.fd.take() {
+            // SAFETY: the read end hand_to_successor opened and nothing else owns.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+/// At start: take a password the Clay this one replaced handed over, and remove the
+/// variable so nothing this Clay starts inherits it.
+pub fn take_handed_password() {
+    let Ok(value) = std::env::var(HANDED_ENV) else { return };
+    std::env::remove_var(HANDED_ENV);
+    take_handed_from(&value);
+}
+
+/// [`take_handed_password`]'s half that reads the variable's value.
+fn take_handed_from(value: &str) {
+    #[cfg(unix)]
+    {
+        let Some((fd, login)) = value.split_once(':') else { return };
+        let Ok(fd) = fd.parse::<i32>() else { return };
+        if fd <= 2 {
+            return;
+        }
+        // SAFETY: fstat/fcntl/read on a descriptor number; only a pipe is read, without
+        // blocking (the password was written before this process started), then closed.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+                return;
+            }
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            let mut buf = vec![0u8; 4097];
+            let mut got = 0usize;
+            while got < buf.len() {
+                let n = libc::read(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got);
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
+            libc::close(fd);
+            buf.truncate(got);
+            if let Ok(password) = String::from_utf8(buf) {
+                if !password.is_empty() && password.len() <= 4096 {
+                    if let Ok(mut kept) = TYPED_PASSWORD.lock() {
+                        *kept = Some((login.to_string(), password));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some((login, password)) = value.split_once('\n') {
+            if !password.is_empty() {
+                if let Ok(mut kept) = TYPED_PASSWORD.lock() {
+                    *kept = Some((login.to_string(), password.to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// Read a secret on the terminal without showing it (a password, a key's passphrase):
+/// Enter takes it; Esc, Ctrl+C and Ctrl+D cancel (`None`), as does a stdin that isn't a
+/// terminal. Only before a console's screen is up or where a GUI has no window yet
+/// (CLAUDE.md's no-stderr rule).
+pub fn read_secret(prompt: &str) -> Option<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::io::{IsTerminal, Write};
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    crossterm::terminal::enable_raw_mode().ok()?;
+    let raw = Raw;
+    let mut secret = String::new();
+    let answer = loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => {
+                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                match k.code {
+                    KeyCode::Enter => break Some(std::mem::take(&mut secret)),
+                    KeyCode::Esc => break None,
+                    KeyCode::Char('c' | 'd') if ctrl => break None,
+                    KeyCode::Char('u') if ctrl => secret.clear(),
+                    KeyCode::Backspace => {
+                        secret.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl => secret.push(c),
+                    _ => {}
+                }
+            }
+            Ok(Event::Paste(text)) => secret.push_str(text.trim_end_matches(['\r', '\n'])),
+            Ok(_) => {}
+            Err(_) => break None,
+        }
+    };
+    drop(raw);
+    eprint!("\r\n");
+    answer
 }
 
 /// Whether the caller can prompt on stdio for a key passphrase. The console
 /// client runs this before its TUI is initialized, so a plain-terminal prompt is
-/// safe there (see CLAUDE.md's no-`println!`-after-TUI-init rule). GUI mode and
-/// the headless Android `--ssh-proxy` subprocess have no terminal to prompt on
-/// and must fail closed instead.
+/// safe there (see CLAUDE.md's no-`println!`-after-TUI-init rule). The headless
+/// Android `--ssh-proxy` subprocess, a re-login while running and a GUI without a
+/// terminal have none and must fail closed instead.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AuthContext {
     InteractiveTerminal,
@@ -106,13 +334,39 @@ pub enum SshError {
     Handshake(String),
     /// The remote host's SSH host key doesn't match the pinned fingerprint.
     HostKeyMismatch { host_port: String, old: String, new: String },
-    /// No usable credential authenticated (agent, key, and/or password all
-    /// failed or were unavailable).
+    /// No usable credential authenticated, and asking for a password won't help: the
+    /// server takes only keys, or asks for more than a password.
     Auth(String),
+    /// No key was accepted, no password was given, and the server takes one: ask for it.
+    /// `new_host_key` is the host's `SHA256:` fingerprint when this connection pinned it
+    /// first (shown with the question: a password is worth stealing on a first connect).
+    PasswordNeeded { new_host_key: Option<String> },
+    /// The password given was refused: ask again.
+    PasswordRefused { new_host_key: Option<String> },
     /// SSH itself is fine, but the server's SSH Pipe can't be opened: it is switched off,
     /// Clay isn't running there, or the SSH user isn't the account running it.
     NoPipe(String),
     Other(String),
+}
+
+impl SshError {
+    /// Whether asking for the SSH password is the way on.
+    pub fn wants_password(&self) -> bool {
+        matches!(self, SshError::PasswordNeeded { .. } | SshError::PasswordRefused { .. })
+    }
+
+    /// The host's fingerprint when this connection was the first to see it.
+    pub fn new_host_key(&self) -> Option<&str> {
+        match self {
+            SshError::PasswordNeeded { new_host_key } | SshError::PasswordRefused { new_host_key } => new_host_key.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// The line shown with a password question for a host seen the first time.
+pub fn new_host_line(fingerprint: &str) -> String {
+    format!("First connection to this host. Its key's fingerprint is {fingerprint}; check it before sending a password.")
 }
 
 impl std::fmt::Display for SshError {
@@ -149,11 +403,15 @@ pub fn render_ssh_error(e: &SshError) -> String {
         }
         SshError::Auth(msg) => {
             format!(
-                "SSH authentication failed: {msg}. Tried ssh-agent and the default key files \
-                 (~/.ssh/id_ed25519, id_ecdsa, id_rsa). Start an ssh-agent or add a usable key. \
-                 A passphrase-protected key with no agent needs `--console --ssh` (GUI mode cannot prompt)."
+                "SSH authentication failed: {msg}. Clay tries the Remote Server page's SSH Private \
+                 Key, or ssh-agent and ~/.ssh/id_ed25519, id_ecdsa, id_rsa when none is saved, then \
+                 its SSH Password."
             )
         }
+        SshError::PasswordNeeded { .. } => {
+            "SSH needs a password: no key was accepted and no SSH Password is saved (Settings > Remote).".to_string()
+        }
+        SshError::PasswordRefused { .. } => "SSH refused the password.".to_string(),
         SshError::NoPipe(msg) => {
             format!(
                 "SSH connected, but there is no SSH Pipe there ({msg}). Turn on Settings > Web > \
@@ -239,51 +497,205 @@ pub fn proxy_preamble_ok(got: &[u8; 33], token: &[u8; 32]) -> bool {
     got[0] == PROXY_PREAMBLE_MARK && crate::util::constant_time_eq(&got[1..], token)
 }
 
+/// `--ssh-proxy`'s exit code when the SSH login needs a password nobody gave
+/// (SshProxyManager.java asks the user then).
+pub const PROXY_EXIT_PASSWORD_NEEDED: i32 = 77;
+/// `--ssh-proxy`'s exit code when the SSH password given was refused.
+pub const PROXY_EXIT_PASSWORD_REFUSED: i32 = 78;
+/// The start of the line `--ssh-proxy` prints with the host's fingerprint when its
+/// connection was the first to this host.
+pub const PROXY_NEW_HOST_MARK: &str = "clay: new SSH host key ";
+
 /// How long a pipe launcher has to say hello: start `clay --ssh-bridge` and open the pipe.
 #[cfg(feature = "ssh-transport")]
 const PIPE_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A client's way to its Clay over SSH: the SSH login - made again when it has died, with
-/// what it was first made with but never a typed prompt (keys and the agent; no terminal
-/// by then) - and a new pipe channel for each connection. The one place every SSH client
-/// opens a channel: the console, the native GUI, the WebView GUI and the Android app's
-/// `--ssh-proxy`.
+/// what it was first made with (keys, the saved password, or the password typed in this
+/// run; never a new question: there is no terminal by then) - and a new pipe channel for
+/// each connection. The one place every SSH client opens a channel: the console, the
+/// native GUI, the WebView GUI and the Android app's `--ssh-proxy`.
+///
+/// A link can wait for a password ([`SshLink::waiting_for_password`]): the native GUI
+/// opens its window that way and asks there. While it waits, `open` answers at once,
+/// without connecting, until [`SshLink::set_typed_password`].
 #[cfg(feature = "ssh-transport")]
 #[derive(Clone)]
 pub struct SshLink {
     target: SshTarget,
-    creds: SshCredentials,
-    session: Arc<tokio::sync::Mutex<SshSession>>,
+    creds: Arc<std::sync::Mutex<SshCredentials>>,
+    session: Arc<tokio::sync::Mutex<Option<SshSession>>>,
+    waiting: Arc<std::sync::Mutex<Option<Waiting>>>,
+    /// The host key's fingerprint when this link's first connection pinned the host, kept
+    /// until a login succeeds: every password question shows it, not only the first.
+    first_sight: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Why a link waits for a password.
+#[cfg(feature = "ssh-transport")]
+#[derive(Clone)]
+struct Waiting {
+    refused: bool,
+}
+
+#[cfg(feature = "ssh-transport")]
+fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(feature = "ssh-transport")]
 impl SshLink {
     pub fn new(target: SshTarget, creds: SshCredentials, session: SshSession) -> SshLink {
-        SshLink { target, creds, session: Arc::new(tokio::sync::Mutex::new(session)) }
+        SshLink {
+            target,
+            creds: Arc::new(std::sync::Mutex::new(creds)),
+            session: Arc::new(tokio::sync::Mutex::new(Some(session))),
+            waiting: Arc::new(std::sync::Mutex::new(None)),
+            first_sight: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// A link with no login yet, made when the first one needs a password
+    /// (`why.wants_password()`).
+    pub fn waiting_for_password(target: SshTarget, creds: SshCredentials, why: &SshError) -> SshLink {
+        SshLink {
+            target,
+            creds: Arc::new(std::sync::Mutex::new(creds)),
+            session: Arc::new(tokio::sync::Mutex::new(None)),
+            waiting: Arc::new(std::sync::Mutex::new(Some(Waiting { refused: matches!(why, SshError::PasswordRefused { .. }) }))),
+            first_sight: Arc::new(std::sync::Mutex::new(why.new_host_key().map(str::to_string))),
+        }
+    }
+
+    /// `e` with the first-sight fingerprint this link keeps, when it wants a password.
+    fn with_first_sight(&self, e: SshError) -> SshError {
+        let mut kept = locked(&self.first_sight);
+        if let Some(seen) = e.new_host_key() {
+            *kept = Some(seen.to_string());
+        }
+        let new_host_key = kept.clone();
+        match e {
+            SshError::PasswordNeeded { .. } => SshError::PasswordNeeded { new_host_key },
+            SshError::PasswordRefused { .. } => SshError::PasswordRefused { new_host_key },
+            other => other,
+        }
     }
 
     pub fn target(&self) -> &SshTarget {
         &self.target
     }
 
-    /// Whether the SSH login itself is gone.
-    pub async fn session_closed(&self) -> bool {
-        self.session.lock().await.is_closed()
+    /// What the link waits for, as the error its `open` gives, if it waits.
+    pub fn waiting(&self) -> Option<SshError> {
+        let refused = locked(&self.waiting).as_ref()?.refused;
+        let new_host_key = locked(&self.first_sight).clone();
+        Some(if refused { SshError::PasswordRefused { new_host_key } } else { SshError::PasswordNeeded { new_host_key } })
     }
 
-    /// A new pipe channel to the Clay. When it can't be opened and `may_log_in_again`,
-    /// the SSH login is made again first and the channel tried once more.
-    pub async fn open(&self, may_log_in_again: bool) -> Result<SshTunnel, SshError> {
-        let mut session = self.session.lock().await;
-        match session.open_pipe().await {
-            Ok(tunnel) => Ok(tunnel),
-            Err(_) if may_log_in_again => {
-                *session = establish_session(&self.target, &self.creds, AuthContext::NonInteractive).await?;
-                session.open_pipe().await
-            }
-            Err(e) => Err(e),
+    /// Log in with `password` from now on, alone (the keys already failed there); kept
+    /// for this run ([`remember_typed_password`]).
+    pub fn set_typed_password(&self, password: &str) {
+        *locked(&self.creds) = SshCredentials::typed(password.to_string());
+        remember_typed_password(&self.target, password);
+        // The host key stays pinned: the login with the password is checked against the
+        // key whose fingerprint the question showed.
+        *locked(&self.waiting) = None;
+    }
+
+    /// The password question was declined: a host key this attempt pinned first, never
+    /// used for a login, is forgotten.
+    pub fn decline_password(&self) {
+        if locked(&self.waiting).is_some() && locked(&self.first_sight).is_some() {
+            crate::persistence::remove_pin(&host_key_pin_key(&self.target.host, self.target.ssh_port));
         }
     }
+
+    /// Whether the SSH login itself is gone.
+    pub async fn session_closed(&self) -> bool {
+        self.session.lock().await.as_ref().is_none_or(|s| s.is_closed())
+    }
+
+    /// A new pipe channel to the Clay. When it can't be opened and `may_log_in_again`
+    /// (or there is no login yet), the SSH login is made first.
+    pub async fn open(&self, may_log_in_again: bool) -> Result<SshTunnel, SshError> {
+        if let Some(e) = self.waiting() {
+            return Err(e);
+        }
+        let mut session = self.session.lock().await;
+        if let Some(s) = session.as_ref() {
+            match s.open_pipe().await {
+                Ok(tunnel) => return Ok(tunnel),
+                Err(e) if !may_log_in_again => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let creds = locked(&self.creds).clone();
+        match establish_session(&self.target, &creds, AuthContext::NonInteractive).await {
+            Ok(s) => {
+                *locked(&self.first_sight) = None;
+                session.insert(s).open_pipe().await
+            }
+            Err(e) => {
+                let e = self.with_first_sight(e);
+                if e.wants_password() {
+                    *locked(&self.waiting) = Some(Waiting { refused: matches!(e, SshError::PasswordRefused { .. }) });
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The SSH login for a client that can still use the terminal - the console before its
+/// screen is up, the WebView GUI before its window opens (user request 2026-12-12):
+/// keys and the saved password first (`SshCredentials::for_target`); when the server
+/// takes a password and none worked, it is asked for on the terminal, unshown, three
+/// times at most. `None` when the login failed or was given up (the reason printed).
+#[cfg(feature = "ssh-transport")]
+pub async fn log_in_asking_on_terminal(target: &SshTarget) -> Option<SshLink> {
+    let creds = SshCredentials::for_target(target);
+    let mut why = match establish_session(target, &creds, AuthContext::InteractiveTerminal).await {
+        Ok(session) => return Some(SshLink::new(target.clone(), creds, session)),
+        Err(e) if e.wants_password() => e,
+        Err(e) => {
+            eprintln!("{}", render_ssh_error(&e));
+            return None;
+        }
+    };
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("{} (No terminal to ask on.)", render_ssh_error(&why));
+        return None;
+    }
+    let new_host_key = why.new_host_key().map(str::to_string);
+    if let Some(fingerprint) = &new_host_key {
+        eprintln!("{}", new_host_line(fingerprint));
+    }
+    for _ in 0..3 {
+        if matches!(why, SshError::PasswordRefused { .. }) {
+            eprintln!("Permission denied, please try again.");
+        }
+        let prompt = format!("{}@{}'s password: ", target.user, target.host);
+        let Some(password) = read_secret(&prompt) else {
+            let link = SshLink::waiting_for_password(target.clone(), creds.clone(), &why);
+            link.decline_password();
+            eprintln!("Not logging in.");
+            return None;
+        };
+        let typed = SshCredentials::typed(password.clone());
+        match establish_session(target, &typed, AuthContext::InteractiveTerminal).await {
+            Ok(session) => {
+                remember_typed_password(target, &password);
+                return Some(SshLink::new(target.clone(), typed, session));
+            }
+            Err(e) if e.wants_password() => why = SshError::PasswordRefused { new_host_key: new_host_key.clone() },
+            Err(e) => {
+                eprintln!("{}", render_ssh_error(&e));
+                return None;
+            }
+        }
+    }
+    eprintln!("{}", render_ssh_error(&why));
+    None
 }
 
 /// A pipe channel to the server's Clay, ready to hand to
@@ -410,6 +822,9 @@ fn host_key_pin_key(host: &str, ssh_port: u16) -> String {
 #[cfg(feature = "ssh-transport")]
 struct TofuHandler {
     pin_key: String,
+    /// Set when this connection pinned the host first: its `SHA256:` fingerprint, shown
+    /// with a password question.
+    first_sight: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[cfg(feature = "ssh-transport")]
@@ -425,8 +840,14 @@ impl client::Handler for TofuHandler {
             .to_bytes()
             .map_err(|e| SshError::Handshake(format!("could not encode host key: {e}")))?;
         let fingerprint = platform::danger::sha256_hex(&blob);
+        let first = crate::persistence::get_pin(&self.pin_key).is_none();
         match platform::danger::check_pin(&self.pin_key, &fingerprint) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if first {
+                    *locked(&self.first_sight) = Some(server_public_key.public_key().fingerprint(keys::HashAlg::Sha256).to_string());
+                }
+                Ok(true)
+            }
             Err(_) => {
                 // check_pin already stashed the mismatch details via
                 // record_cert_mismatch; surface them structured so the caller can
@@ -456,21 +877,45 @@ fn default_key_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Prompt for a key passphrase on plain stdio. Only ever called under
-/// `AuthContext::InteractiveTerminal`, i.e. before the console client's TUI is
-/// initialized - see the module doc comment.
+/// How one key went: accepted, refused, or the server closed the connection (too many
+/// keys for its MaxAuthTries).
 #[cfg(feature = "ssh-transport")]
-fn prompt_passphrase(prompt: &str) -> Option<String> {
-    use std::io::Write;
-    eprint!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut answer = String::new();
-    if io::stdin().read_line(&mut answer).is_ok() {
-        let trimmed = answer.trim_end_matches(['\n', '\r']);
-        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
-    } else {
-        None
+enum KeyTry {
+    Accepted,
+    Refused,
+    Gone,
+}
+
+/// Why a login on one connection failed.
+#[cfg(feature = "ssh-transport")]
+enum AuthFail {
+    Error(SshError),
+    /// The server closed the connection while keys were tried.
+    KeysUsedUp { takes_password: bool },
+}
+
+#[cfg(feature = "ssh-transport")]
+impl From<SshError> for AuthFail {
+    fn from(e: SshError) -> Self {
+        AuthFail::Error(e)
     }
+}
+
+/// Whether a server's method list takes a password, one way or the other.
+#[cfg(feature = "ssh-transport")]
+fn takes_password(methods: &[russh::MethodKind]) -> bool {
+    methods.contains(&russh::MethodKind::Password) || methods.contains(&russh::MethodKind::KeyboardInteractive)
+}
+
+/// A refused attempt's answer: a connection gone (an empty method list is what russh
+/// gives when the server closed it), or the server's methods for what comes next.
+#[cfg(feature = "ssh-transport")]
+fn after_refusal(handle: &Handle<TofuHandler>, remaining: &russh::MethodSet, offered: &mut Vec<russh::MethodKind>) -> KeyTry {
+    if remaining.is_empty() || handle.is_closed() {
+        return KeyTry::Gone;
+    }
+    *offered = remaining.to_vec();
+    KeyTry::Refused
 }
 
 /// Try public-key auth via a loaded `PrivateKey`, picking a sensible RSA hash
@@ -481,32 +926,65 @@ async fn try_key_auth(
     handle: &mut Handle<TofuHandler>,
     user: &str,
     key: PrivateKey,
-) -> Result<bool, SshError> {
+    offered: &mut Vec<russh::MethodKind>,
+) -> KeyTry {
     let hash_alg = if key.algorithm().is_rsa() {
-        handle
-            .best_supported_rsa_hash()
-            .await
-            .map_err(|e| SshError::Handshake(format!("{e}")))?
-            .flatten()
+        match handle.best_supported_rsa_hash().await {
+            Ok(h) => h.flatten(),
+            Err(_) => return if handle.is_closed() { KeyTry::Gone } else { KeyTry::Refused },
+        }
     } else {
         None
     };
     let with_hash = keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
     match handle.authenticate_publickey(user, with_hash).await {
-        Ok(result) => Ok(result.success()),
-        Err(e) => Err(SshError::Handshake(format!("{e}"))),
+        Ok(russh::client::AuthResult::Success) => KeyTry::Accepted,
+        Ok(russh::client::AuthResult::Failure { remaining_methods, .. }) => after_refusal(handle, &remaining_methods, offered),
+        Err(_) => if handle.is_closed() { KeyTry::Gone } else { KeyTry::Refused },
     }
 }
 
 /// Connect to `target.host:target.ssh_port` and authenticate with `creds`, without
 /// opening a channel yet. Any number of pipe channels can then be opened over the
-/// session ([`SshSession::open_pipe`], through an [`SshLink`]).
+/// session ([`SshSession::open_pipe`], through an [`SshLink`]). A login that needs a
+/// password nobody gave, or whose password was refused, says so
+/// ([`SshError::wants_password`]), with the host's fingerprint when this was the first
+/// connection to it.
 #[cfg(feature = "ssh-transport")]
 pub async fn establish_session(
     target: &SshTarget,
     creds: &SshCredentials,
     ctx: AuthContext,
 ) -> Result<SshSession, SshError> {
+    let first_sight = Arc::new(std::sync::Mutex::new(None));
+    let result = match connect_and_log_in(target, creds, ctx, &first_sight).await {
+        Err(AuthFail::KeysUsedUp { takes_password }) => match &creds.password {
+            // The server closed the connection while keys were tried (more of them than
+            // its MaxAuthTries): with a password, connect once more and try it alone.
+            Some(password) => connect_and_log_in(target, &SshCredentials::typed(password.clone()), ctx, &first_sight).await,
+            None if takes_password => Err(AuthFail::Error(SshError::PasswordNeeded { new_host_key: None })),
+            None => Err(AuthFail::Error(SshError::Auth("the server closed the connection while keys were tried".to_string()))),
+        },
+        other => other,
+    };
+    let seen = locked(&first_sight).clone();
+    match result {
+        Ok(handle) => Ok(SshSession { handle: Arc::new(handle) }),
+        Err(AuthFail::Error(SshError::PasswordNeeded { new_host_key: None })) => Err(SshError::PasswordNeeded { new_host_key: seen }),
+        Err(AuthFail::Error(SshError::PasswordRefused { new_host_key: None })) => Err(SshError::PasswordRefused { new_host_key: seen }),
+        Err(AuthFail::Error(e)) => Err(e),
+        Err(AuthFail::KeysUsedUp { .. }) => Err(SshError::Auth("the server closed the connection while keys were tried".to_string())),
+    }
+}
+
+/// One connection and its login.
+#[cfg(feature = "ssh-transport")]
+async fn connect_and_log_in(
+    target: &SshTarget,
+    creds: &SshCredentials,
+    ctx: AuthContext,
+    first_sight: &Arc<std::sync::Mutex<Option<String>>>,
+) -> Result<Handle<TofuHandler>, AuthFail> {
     let addr = format!("{}:{}", target.host, target.ssh_port);
     let tcp = tokio::net::TcpStream::connect(&addr).await.map_err(SshError::Connect)?;
 
@@ -522,7 +1000,7 @@ pub async fn establish_session(
         ..Default::default()
     });
     let pin_key = host_key_pin_key(&target.host, target.ssh_port);
-    let handler = TofuHandler { pin_key };
+    let handler = TofuHandler { pin_key, first_sight: first_sight.clone() };
 
     let mut handle = client::connect_stream(config, tcp, handler)
         .await
@@ -532,30 +1010,97 @@ pub async fn establish_session(
         })?;
 
     authenticate(&mut handle, target, creds, ctx).await?;
-
-    Ok(SshSession { handle: Arc::new(handle) })
+    Ok(handle)
 }
 
+/// The login: first `none`, which brings the server's list of methods (and counts
+/// against nothing, as OpenSSH's client does too), so a server that takes only keys is
+/// never asked a password; then the keys; then the password - `password`, then
+/// `keyboard-interactive` answering its one hidden question.
 #[cfg(feature = "ssh-transport")]
 async fn authenticate(
     handle: &mut Handle<TofuHandler>,
     target: &SshTarget,
     creds: &SshCredentials,
     ctx: AuthContext,
-) -> Result<(), SshError> {
-    // 1. SSH agent, if requested and reachable. connect_env() (the SSH_AUTH_SOCK-based
+) -> Result<(), AuthFail> {
+    use russh::client::AuthResult;
+    use russh::MethodKind;
+    let user = target.user.as_str();
+    let mut offered: Vec<MethodKind> = match handle.authenticate_none(user).await {
+        Ok(AuthResult::Success) => return Ok(()),
+        Ok(AuthResult::Failure { remaining_methods, .. }) => remaining_methods.to_vec(),
+        Err(e) => return Err(SshError::Handshake(e.to_string()).into()),
+    };
+    if offered.is_empty() || handle.is_closed() {
+        return Err(SshError::Handshake("the server closed the connection before any login".to_string()).into());
+    }
+
+    if offered.contains(&MethodKind::PublicKey) {
+        match try_keys(handle, user, creds, ctx, &mut offered).await {
+            KeyTry::Accepted => return Ok(()),
+            KeyTry::Gone => return Err(AuthFail::KeysUsedUp { takes_password: takes_password(&offered) }),
+            KeyTry::Refused => {}
+        }
+    }
+
+    if !takes_password(&offered) {
+        return Err(SshError::Auth("no key was accepted, and the server takes only keys".to_string()).into());
+    }
+    let Some(password) = &creds.password else {
+        return Err(SshError::PasswordNeeded { new_host_key: None }.into());
+    };
+    let refused = || AuthFail::Error(SshError::PasswordRefused { new_host_key: None });
+    if offered.contains(&MethodKind::Password) {
+        match handle.authenticate_password(user, password).await {
+            Ok(AuthResult::Success) => return Ok(()),
+            Ok(AuthResult::Failure { remaining_methods, .. }) if !remaining_methods.is_empty() && !handle.is_closed() => {
+                offered = remaining_methods.to_vec();
+            }
+            _ => return Err(refused()),
+        }
+    }
+    if offered.contains(&MethodKind::KeyboardInteractive) && !handle.is_closed() {
+        return keyboard_interactive(handle, user, password).await.map_err(AuthFail::Error);
+    }
+    Err(refused())
+}
+
+/// The keys, in order: the given key, the agent's, the default files.
+#[cfg(feature = "ssh-transport")]
+async fn try_keys(
+    handle: &mut Handle<TofuHandler>,
+    user: &str,
+    creds: &SshCredentials,
+    ctx: AuthContext,
+    offered: &mut Vec<russh::MethodKind>,
+) -> KeyTry {
+    // 1. An explicit key (pasted on the Remote Server page or in the Android app).
+    if let Some(pem) = &creds.key_pem {
+        let key = match keys::decode_secret_key(pem, creds.key_passphrase.as_deref()) {
+            Ok(key) => Some(key),
+            Err(keys::Error::KeyIsEncrypted) if ctx == AuthContext::InteractiveTerminal => {
+                read_secret("Passphrase for the saved SSH key: ").and_then(|p| keys::decode_secret_key(pem, Some(&p)).ok())
+            }
+            Err(_) => None,
+        };
+        if let Some(key) = key {
+            match try_key_auth(handle, user, key, offered).await {
+                KeyTry::Refused => {}
+                other => return other,
+            }
+        }
+    }
+
+    // 2. SSH agent, if requested and reachable. connect_env() (the SSH_AUTH_SOCK-based
     // Unix agent protocol) is #[cfg(unix)] in russh - there's no equivalent on Windows
     // (that would be Pageant or the OpenSSH-for-Windows named-pipe agent, neither wired
-    // up here yet), so this step is a no-op there and falls through to key files/password.
+    // up here yet), so this step is a no-op there and falls through to key files.
     #[cfg(unix)]
     if creds.use_agent {
         if let Ok(mut agent) = keys::agent::client::AgentClient::connect_env().await {
             if let Ok(identities) = agent.request_identities().await {
                 // Each identity (plain key or certificate) is tried independently.
-                // On 0.54, request_identities() returned Vec<PublicKey> and an
-                // agent holding any certificate identity made the whole call
-                // fail, skipping agent auth entirely; 0.63's Vec<AgentIdentity>
-                // fixes that.
                 for identity in identities {
                     let public_key = identity.public_key().into_owned();
                     let hash_alg = if public_key.algorithm().is_rsa() {
@@ -563,76 +1108,78 @@ async fn authenticate(
                     } else {
                         None
                     };
-                    if let Ok(result) = handle
-                        .authenticate_publickey_with(&target.user, public_key, hash_alg, &mut agent)
-                        .await
-                    {
-                        if result.success() {
-                            return Ok(());
+                    match handle.authenticate_publickey_with(user, public_key, hash_alg, &mut agent).await {
+                        Ok(russh::client::AuthResult::Success) => return KeyTry::Accepted,
+                        Ok(russh::client::AuthResult::Failure { remaining_methods, .. }) => {
+                            if let KeyTry::Gone = after_refusal(handle, &remaining_methods, offered) {
+                                return KeyTry::Gone;
+                            }
                         }
+                        Err(_) if handle.is_closed() => return KeyTry::Gone,
+                        Err(_) => {}
                     }
                 }
             }
         }
     }
 
-    // 2. An explicit key (Android: pasted PEM), or the default ~/.ssh/id_* files.
-    if let Some(pem) = &creds.key_pem {
-        match keys::decode_secret_key(pem, creds.key_passphrase.as_deref()) {
-            Ok(key) => {
-                if try_key_auth(handle, &target.user, key).await? {
-                    return Ok(());
-                }
-            }
-            Err(keys::Error::KeyIsEncrypted) if ctx == AuthContext::InteractiveTerminal => {
-                if let Some(passphrase) = prompt_passphrase("Enter passphrase for provided SSH key: ") {
-                    if let Ok(key) = keys::decode_secret_key(pem, Some(&passphrase)) {
-                        if try_key_auth(handle, &target.user, key).await? {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            Err(_) => {}
-        }
-    }
-
+    // 3. The default ~/.ssh/id_* files.
     if creds.try_default_key_files {
         for path in default_key_paths() {
             if !path.is_file() {
                 continue;
             }
-            match keys::load_secret_key(&path, None) {
-                Ok(key) => {
-                    if try_key_auth(handle, &target.user, key).await? {
-                        return Ok(());
-                    }
-                }
+            let key = match keys::load_secret_key(&path, None) {
+                Ok(key) => key,
                 Err(keys::Error::KeyIsEncrypted) if ctx == AuthContext::InteractiveTerminal => {
-                    let prompt = format!("Enter passphrase for {}: ", path.display());
-                    if let Some(passphrase) = prompt_passphrase(&prompt) {
-                        if let Ok(key) = keys::load_secret_key(&path, Some(&passphrase)) {
-                            if try_key_auth(handle, &target.user, key).await? {
-                                return Ok(());
-                            }
-                        }
+                    let prompt = format!("Passphrase for {}: ", path.display());
+                    match read_secret(&prompt).and_then(|p| keys::load_secret_key(&path, Some(&p)).ok()) {
+                        Some(key) => key,
+                        None => continue,
                     }
                 }
                 Err(_) => continue,
+            };
+            match try_key_auth(handle, user, key, offered).await {
+                KeyTry::Refused => {}
+                other => return other,
             }
         }
     }
+    KeyTry::Refused
+}
 
-    // 3. Password (Android's --ssh-proxy only; desktop/Termux --console/--gui
-    // --ssh never sets this - see SshCredentials::desktop_default).
-    if let Some(password) = &creds.password {
-        match handle.authenticate_password(&target.user, password).await {
-            Ok(result) if result.success() => return Ok(()),
-            _ => {}
-        }
+/// keyboard-interactive with a password: an empty round is answered empty, one hidden
+/// question once with the password. Anything more - a second question (a one-time code),
+/// several, a visible one - is more than a password, and the server's words say what.
+#[cfg(feature = "ssh-transport")]
+async fn keyboard_interactive(handle: &mut Handle<TofuHandler>, user: &str, password: &str) -> Result<(), SshError> {
+    use russh::client::KeyboardInteractiveAuthResponse as Kbd;
+    let refused = || SshError::PasswordRefused { new_host_key: None };
+    let mut reply = handle.authenticate_keyboard_interactive_start(user, None::<String>).await.map_err(|_| refused())?;
+    let mut answered = false;
+    for _ in 0..10 {
+        reply = match reply {
+            Kbd::Success => return Ok(()),
+            Kbd::Failure { .. } => return Err(refused()),
+            Kbd::InfoRequest { prompts, .. } => {
+                let responses = if prompts.is_empty() {
+                    Vec::new()
+                } else if prompts.len() == 1 && !prompts[0].echo && !answered {
+                    answered = true;
+                    vec![password.to_string()]
+                } else if answered && prompts.len() == 1 && prompts[0].prompt.to_lowercase().contains("password") {
+                    // The same question again: the password was wrong.
+                    return Err(refused());
+                } else {
+                    let asked: Vec<&str> = prompts.iter().map(|p| p.prompt.trim()).filter(|p| !p.is_empty()).collect();
+                    return Err(SshError::Auth(format!("the server asks for more than a password (\"{}\")", asked.join(" / "))));
+                };
+                handle.authenticate_keyboard_interactive_respond(responses).await.map_err(|_| refused())?
+            }
+        };
     }
-
-    Err(SshError::Auth("no usable key, agent identity, or password".to_string()))
+    Err(SshError::Auth("the server's keyboard-interactive login never finished".to_string()))
 }
 
 /// Headless mode: `clay --ssh-proxy --target=<[user@]host[:sshport]> --listen-port=<N>`.
@@ -673,11 +1220,8 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
     let key_passphrase = std::env::var("CLAY_SSH_KEY_PASSPHRASE").ok().filter(|s| !s.is_empty());
     let password = std::env::var("CLAY_SSH_PASSWORD").ok().filter(|s| !s.is_empty());
 
-    if key_pem.is_none() && password.is_none() {
-        eprintln!("clay: --ssh-proxy requires CLAY_SSH_KEY and/or CLAY_SSH_PASSWORD to be set.");
-        std::process::exit(1);
-    }
-
+    // With neither a key nor a password the login is still tried: it tells the app
+    // whether the server takes a password (exit 77, the app asks) or only keys.
     let creds = SshCredentials {
         use_agent: false,
         try_default_key_files: false,
@@ -690,12 +1234,21 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
     // NonInteractive: this is a headless subprocess with no terminal to prompt on
     // (see AuthContext's doc comment) - an encrypted key with no passphrase, or a
     // host-key mismatch, both fail closed here rather than hanging on a prompt
-    // nobody can answer.
+    // nobody can answer. A password it needs or that was refused is the app's to ask
+    // for: exit codes PROXY_EXIT_PASSWORD_NEEDED / _REFUSED, and the first-sight
+    // fingerprint on a `PROXY_NEW_HOST_MARK` line.
     let session = match establish_session(&target, &creds, AuthContext::NonInteractive).await {
         Ok(s) => s,
         Err(e) => {
+            if let Some(fingerprint) = e.new_host_key() {
+                println!("{PROXY_NEW_HOST_MARK}{fingerprint}");
+            }
             eprintln!("clay: {}", render_ssh_error(&e));
-            std::process::exit(1);
+            std::process::exit(match e {
+                SshError::PasswordNeeded { .. } => PROXY_EXIT_PASSWORD_NEEDED,
+                SshError::PasswordRefused { .. } => PROXY_EXIT_PASSWORD_REFUSED,
+                _ => 1,
+            });
         }
     };
     let link = SshLink::new(target.clone(), creds, session);
@@ -749,6 +1302,194 @@ pub async fn run_ssh_proxy_mode(target_spec: &str, listen_port: u16) -> io::Resu
                 Err(e) => eprintln!("clay: couldn't reach Clay through SSH: {}", render_ssh_error(&e)),
             }
         });
+    }
+}
+
+/// The SSH login against a real SSH server in the test process (russh's own server side):
+/// password, keyboard-interactive, a pasted key, a keys-only server, the first-sight
+/// fingerprint and a link waiting for its password (user request 2026-12-12).
+#[cfg(all(test, feature = "ssh-transport"))]
+mod login_tests {
+    use super::*;
+    use russh::server::{self, Auth};
+    use russh::{MethodKind, MethodSet};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    /// A key made here and now (nothing secret is committed).
+    fn fresh_key() -> PrivateKey {
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).unwrap();
+        PrivateKey::from(keys::ssh_key::private::Ed25519Keypair::from_seed(&seed))
+    }
+
+    /// One host key for every server in this process: a port used again under another key
+    /// would be a changed host key to the pin store.
+    fn host_key() -> PrivateKey {
+        static KEY: OnceLock<PrivateKey> = OnceLock::new();
+        KEY.get_or_init(fresh_key).clone()
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        password: Option<&'static str>,
+        /// keyboard-interactive's questions (hidden), the first being the password's.
+        questions: Vec<&'static str>,
+        client_key: Option<keys::PublicKey>,
+    }
+
+    impl server::Handler for Fake {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+            Ok(if Some(password) == self.password { Auth::Accept } else { Auth::reject() })
+        }
+
+        async fn auth_publickey(&mut self, _user: &str, key: &keys::PublicKey) -> Result<Auth, Self::Error> {
+            Ok(if self.client_key.as_ref() == Some(key) { Auth::Accept } else { Auth::reject() })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<server::Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            let Some(response) = response else {
+                let prompts: Vec<(std::borrow::Cow<'static, str>, bool)> = self.questions.iter().map(|q| ((*q).into(), false)).collect();
+                return Ok(Auth::Partial { name: "".into(), instructions: "".into(), prompts: prompts.into() });
+            };
+            let answers: Vec<String> = response.map(|b| String::from_utf8_lossy(&b).to_string()).collect();
+            Ok(if answers.first().map(String::as_str) == self.password { Auth::Accept } else { Auth::reject() })
+        }
+    }
+
+    /// An SSH server on a port of its own, taking `methods`.
+    async fn serve(methods: &[MethodKind], handler: Fake) -> SshTarget {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Arc::new(server::Config {
+            methods: MethodSet::from(methods),
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key()],
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (config, handler) = (config.clone(), handler.clone());
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(config, socket, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        let target = SshTarget { user: "tester".into(), host: "127.0.0.1".into(), ssh_port: port };
+        crate::persistence::remove_pin(&host_key_pin_key(&target.host, port));
+        target
+    }
+
+    fn password(p: &str) -> SshCredentials {
+        SshCredentials::typed(p.to_string())
+    }
+
+    async fn log_in(target: &SshTarget, creds: &SshCredentials) -> Result<SshSession, SshError> {
+        tokio::time::timeout(Duration::from_secs(20), establish_session(target, creds, AuthContext::NonInteractive))
+            .await
+            .expect("the login finished")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_logs_in_and_a_wrong_one_is_refused() {
+        let target = serve(&[MethodKind::Password], Fake { password: Some("right"), ..Default::default() }).await;
+        assert!(log_in(&target, &password("right")).await.is_ok());
+        assert!(matches!(log_in(&target, &password("wrong")).await, Err(SshError::PasswordRefused { .. })));
+    }
+
+    /// Nothing given and the server takes a password: Clay asks, showing the fingerprint
+    /// of a host seen for the first time - once; the pin is kept for the login that
+    /// follows, and forgotten when the question is declined.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_password_given_asks_for_one_with_a_new_hosts_fingerprint() {
+        let target = serve(&[MethodKind::PublicKey, MethodKind::Password], Fake { password: Some("right"), ..Default::default() }).await;
+        let nothing = SshCredentials::default();
+        let first = log_in(&target, &nothing).await.err().expect("no login without a password");
+        assert!(first.wants_password() && matches!(first, SshError::PasswordNeeded { .. }), "{first:?}");
+        let fingerprint = first.new_host_key().expect("a first connection shows the host key").to_string();
+        assert!(fingerprint.starts_with("SHA256:"), "{fingerprint}");
+        let again = log_in(&target, &nothing).await.err().unwrap();
+        assert_eq!(again.new_host_key(), None, "the host is pinned now");
+
+        let link = SshLink::waiting_for_password(target.clone(), nothing.clone(), &first);
+        link.decline_password();
+        let after_decline = log_in(&target, &nothing).await.err().unwrap();
+        assert!(after_decline.new_host_key().is_some(), "a declined question forgets the pin it made");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_taking_only_keys_is_never_asked_a_password() {
+        let target = serve(&[MethodKind::PublicKey], Fake::default()).await;
+        match log_in(&target, &password("anything")).await {
+            Err(SshError::Auth(why)) => assert!(why.contains("only keys"), "{why}"),
+            other => panic!("expected Auth, got {:?}", other.err()),
+        }
+    }
+
+    /// A pasted key is used, and ssh-agent with it is not (the ruling: the agent and
+    /// ~/.ssh only when no key is given).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pasted_key_logs_in() {
+        let client = fresh_key();
+        let target = serve(&[MethodKind::PublicKey], Fake { client_key: Some(client.public_key().clone()), ..Default::default() }).await;
+        let pem = client.to_openssh(keys::ssh_key::LineEnding::LF).unwrap().to_string();
+        let creds = SshCredentials { key_pem: Some(pem), ..SshCredentials::default() };
+        assert!(log_in(&target, &creds).await.is_ok());
+        let other = fresh_key().to_openssh(keys::ssh_key::LineEnding::LF).unwrap().to_string();
+        let wrong = SshCredentials { key_pem: Some(other), ..SshCredentials::default() };
+        assert!(matches!(log_in(&target, &wrong).await, Err(SshError::Auth(_))), "a keys-only server, the key refused");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keyboard_interactive_answers_one_hidden_question_only() {
+        let one = serve(&[MethodKind::KeyboardInteractive], Fake { password: Some("right"), questions: vec!["Password: "], ..Default::default() }).await;
+        assert!(log_in(&one, &password("right")).await.is_ok());
+        assert!(matches!(log_in(&one, &password("wrong")).await, Err(SshError::PasswordRefused { .. })));
+        assert!(matches!(log_in(&one, &SshCredentials::default()).await, Err(SshError::PasswordNeeded { .. })));
+
+        let two = serve(&[MethodKind::KeyboardInteractive], Fake { password: Some("right"), questions: vec!["Password: ", "Verification code: "], ..Default::default() }).await;
+        match log_in(&two, &password("right")).await {
+            Err(SshError::Auth(why)) => assert!(why.contains("Verification code:"), "{why}"),
+            other => panic!("expected Auth, got {:?}", other.err()),
+        }
+    }
+
+    /// A link waiting for its password answers at once without connecting; once one is
+    /// typed it logs in (and then finds no SSH Pipe on this fake server).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_link_logs_in_once_a_password_is_typed() {
+        let _typed = TYPED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = SshTarget { user: "tester".into(), host: "127.0.0.1".into(), ssh_port: crate::testserver::free_port() };
+        let waiting = SshLink::waiting_for_password(closed, SshCredentials::default(), &SshError::PasswordNeeded { new_host_key: None });
+        assert!(matches!(waiting.open(true).await, Err(SshError::PasswordNeeded { .. })), "no connection is tried");
+
+        let target = serve(&[MethodKind::Password], Fake { password: Some("right"), ..Default::default() }).await;
+        let link = SshLink::waiting_for_password(target.clone(), SshCredentials::default(), &SshError::PasswordRefused { new_host_key: None });
+        assert!(matches!(link.open(true).await, Err(SshError::PasswordRefused { .. })));
+        link.set_typed_password("wrong");
+        assert!(matches!(link.open(true).await, Err(SshError::PasswordRefused { .. })));
+        assert!(link.waiting().is_some(), "a refused password waits again");
+
+        // A link made from a first connection keeps showing that host key until a login.
+        let seen = SshLink::waiting_for_password(target.clone(), SshCredentials::default(), &SshError::PasswordNeeded { new_host_key: Some("SHA256:seen".into()) });
+        seen.set_typed_password("wrong");
+        match seen.open(true).await {
+            Err(e @ SshError::PasswordRefused { .. }) => assert_eq!(e.new_host_key(), Some("SHA256:seen")),
+            other => panic!("expected PasswordRefused, got {:?}", other.err()),
+        }
+        link.set_typed_password("right");
+        assert!(matches!(link.open(true).await, Err(SshError::NoPipe(_))), "logged in; this server has no pipe");
+        assert_eq!(typed_password_for(&target).as_deref(), Some("right"), "kept for this run");
     }
 }
 
@@ -866,6 +1607,8 @@ mod tests {
             SshError::Handshake("boom".to_string()),
             SshError::HostKeyMismatch { host_port: "ssh:h:22".to_string(), old: "aaaa".to_string(), new: "bbbb".to_string() },
             SshError::Auth("boom".to_string()),
+            SshError::PasswordNeeded { new_host_key: None },
+            SshError::PasswordRefused { new_host_key: None },
             SshError::NoPipe("boom".to_string()),
             SshError::Other("boom".to_string()),
         ];
@@ -873,6 +1616,37 @@ mod tests {
         messages.sort();
         messages.dedup();
         assert_eq!(messages.len(), variants.len(), "each SshError variant must render a distinguishable message");
+    }
+
+    /// A password typed in this run goes to the restarted Clay with its login, through a
+    /// pipe on Unix (only the pipe's number and the login in the environment), and only to
+    /// a restart that keeps `--ssh`; a desktop login takes it for that target alone.
+    #[test]
+    fn a_typed_password_is_handed_to_a_restarted_clay() {
+        let _typed = TYPED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let target = SshTarget { user: "u".into(), host: "Handoff.example".into(), ssh_port: 2222 };
+        remember_typed_password(&target, "s3cret pass");
+        let mut cmd = std::process::Command::new("true");
+        let handed = hand_to_successor(&mut cmd, &["--gui=u@handoff.example:2222".to_string(), "--ssh".to_string()]);
+        let value = cmd.get_envs().find(|(k, _)| *k == HANDED_ENV).and_then(|(_, v)| v).expect("handed").to_str().unwrap().to_string();
+        #[cfg(unix)]
+        assert!(!value.contains("s3cret"), "only the pipe and the login are in the environment: {value}");
+        *TYPED_PASSWORD.lock().unwrap() = None;
+        take_handed_from(&value);
+        // The successor closed its copy of the pipe; in this one process that is the same
+        // descriptor, which must not be closed twice.
+        std::mem::forget(handed);
+        assert_eq!(typed_password_for(&target).as_deref(), Some("s3cret pass"));
+        let typed = SshCredentials::for_target(&target);
+        assert_eq!(typed.password.as_deref(), Some("s3cret pass"));
+        assert!(!typed.use_agent && !typed.try_default_key_files && typed.key_pem.is_none(), "a typed password is tried alone");
+        let other = SshTarget { user: "u".into(), host: "elsewhere.example".into(), ssh_port: 2222 };
+        assert_eq!(typed_password_for(&other), None, "never sent to another login");
+
+        let mut plain = std::process::Command::new("true");
+        let _none = hand_to_successor(&mut plain, &["--gui=host".to_string()]);
+        assert!(plain.get_envs().all(|(k, _)| k != HANDED_ENV), "a restart without --ssh gets nothing");
+        *TYPED_PASSWORD.lock().unwrap() = None;
     }
 
     #[test]

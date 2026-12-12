@@ -114,21 +114,25 @@ put right there).
 | Password | Direct: its login password |
 | Auth Key | Direct: its auth key (Settings > Web on that Clay). Tried first, then the password; when neither works Clay asks as it would without them |
 | SSH User | SSH: the login name; your own when blank |
-| SSH Port | SSH: 22 when blank. Keys come from ssh-agent, then `~/.ssh/id_*`; the server's SSH Pipe must be on and the SSH user the account that runs it |
+| SSH Port | SSH: 22 when blank. The server's SSH Pipe must be on and the SSH user the account that runs it |
+| SSH Private Key | SSH: a private key to paste (PEM). Blank: ssh-agent's keys, then `~/.ssh/id_*` |
+| Key Passphrase | SSH: the pasted key's passphrase, if it has one |
+| SSH Password | SSH: the SSH account's password, tried when no key is accepted. Blank: Clay asks for it when it connects (kept until Clay quits, never saved) |
 
 The login is kept per server (`host:port`), so any attach to that server uses it: the
 default server, `clay --gui=host`, `clay --console=host`, `/server host` and a `/reload`
-of an attached GUI. `CLAY_PASSWORD` and `CLAY_AUTH_KEY` still win for the native GUI. The
-page is this machine's: kept in `~/.clay/client.dat` (written owner-only, the password and
-key encrypted with this machine's `secure.key` as world passwords are), never in
+of an attached GUI. The SSH rows are kept per SSH login (`user@host:sshport`), so a
+`--gui=user@host --ssh` typed by hand uses them too. `CLAY_PASSWORD` and `CLAY_AUTH_KEY` still win for the native GUI. The
+page is this machine's: kept in `~/.clay/client.dat` (written owner-only, the passwords and
+keys encrypted with this machine's `secure.key` as world passwords are), never in
 settings.dat and never sent to the Clay you are attached to. `clay --standalone` always
 runs this machine's own Clay. Not in a browser, which starts no Clay; the Android app
 keeps its own Remote Server tab.
 
-In the WebView GUI the page is never shown a saved password or key: both fields open
+In the WebView GUI the page is never shown a saved password or key: the fields open
 blank, reading "Saved - leave blank to keep" when one is saved. Type a new one to
-replace it, or press Forget to drop both at the next Save. The native GUI and the
-console show them masked.
+replace it, or press Forget to drop them all at the next Save. The native GUI and the
+console show the passwords masked and a pasted SSH key as pasted.
 
 ## Per-World Settings (/worlds -e)
 
@@ -164,17 +168,43 @@ chapter.
 |---------|-------------|
 | User | Username for auto-login |
 | Password | Password for auto-login (plaintext) |
-| Auto login | Login method (see below) |
+| Auto Login | Login method (see below) |
+| Character String | Custom only: the line that asks for the username |
+| Password String | Custom only: the line that asks for the password |
 
-**Auto-login types:**
+**Auto Login types:**
 
 | Type | Behavior |
 |------|----------|
-| Connect | Sends `connect <user> <password>` after 500ms |
-| Prompt | Sends username on first telnet prompt, password on second |
-| MOO_prompt | Like Prompt, but sends username again on third prompt |
+| Connect | Sends `connect <user> <password>` as soon as the connection is up |
+| Lines | Sends the username and the password as two lines as soon as the connection is up (LP/Diku) |
+| Prompt | Sends the username at the first prompt, the password at the second |
+| MOO Prompt | Like Prompt, then the username again at the third prompt |
+| String Match | Sends the username on a line holding `Character` ... `name` or `User` ... `name`, then the password on a line holding `Password` (any case) |
+| Custom | Like String Match, with the world's own Character String and Password String |
+| None | Doesn't log in |
 
-Auto-login only triggers if BOTH username AND password are configured.
+Auto-login happens only when BOTH the username and the password are set, and not after
+`/worlds -l` or with TF's `%login` off.
+
+**Prompt, MOO Prompt, String Match and Custom answer what the game sends**, so they are
+guarded against answering at the wrong time:
+
+- The username goes only in the first 5 seconds after the connection opens.
+- Each later answer (the password, MOO Prompt's second username) goes only within 3
+  lines of the one before it, the line asking included. Blank lines don't count.
+- A line that matches both the username's and the password's pattern sends nothing.
+- Once a step is too late, that login is over: nothing more is sent on that connection.
+
+String Match and Custom look at every line, at a prompt, and at a line still waiting for
+its end (a `Password: ` with no newline). The colours are ignored and so are the spaces
+around the text.
+
+**Character String and Password String** (shown for Custom only) are patterns matched
+against the whole line: `*` is any text, `?` one character, and case doesn't matter. So
+`*name:*` matches `Your name: `, and `Login:*` only a line that starts with `Login:`. A
+blank one uses String Match's: `*Character*name*` or `*User*name*` for the username,
+`*Password*` for the password. `/info` shows the ones in use.
 
 ### Login Command
 

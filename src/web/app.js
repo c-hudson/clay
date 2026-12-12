@@ -635,6 +635,10 @@
         worldEditSslToggle: document.getElementById('world-edit-ssl-toggle'),
         worldEditAutoLoginField: document.getElementById('world-edit-auto-login-field'),
         worldEditAutoLoginSelect: document.getElementById('world-edit-auto-login-select'),
+        worldEditLoginUserMatchField: document.getElementById('world-edit-login-user-match-field'),
+        worldEditLoginUserMatch: document.getElementById('world-edit-login-user-match'),
+        worldEditLoginPasswordMatchField: document.getElementById('world-edit-login-password-match-field'),
+        worldEditLoginPasswordMatch: document.getElementById('world-edit-login-password-match'),
         worldEditTfTypeField: document.getElementById('world-edit-tf-type-field'),
         worldEditTfType: document.getElementById('world-edit-tf-type'),
         worldEditPromptWaitField: document.getElementById('world-edit-prompt-wait-field'),
@@ -11773,17 +11777,24 @@
         ],
         worldEditor: [
             'World Settings - Configure a Connection', '',
-            'Name: A unique name for this connection.', '',
-            'Hostname: The server address (e.g. mud.example.com).', '',
+            'Name: A unique name for this connection, one word.', '',
+            'Type: MUD (a telnet game), MUD - Timed Prompt (a game',
+            '  that ends its prompts without a marker: Clay takes',
+            '  a line that stops growing as the prompt), Slack,',
+            '  Discord, or Shell.', '',
+            'Hostname: The server address (e.g. mud.example.com).',
+            '  A Shell world\'s Command: what it runs (blank: your',
+            '  login shell).', '',
             'Port: The server port number (e.g. 4000, 23).', '',
-            'User: Your character/login name. Used for auto-login.', '',
-            'Password: Your password. Used for auto-login.', '',
             'Use SSL: Enable TLS/SSL encryption for the connection.', '',
             'Pueblo: Answer a MUSH that offers Pueblo. Its text',
             '  then carries links that send a command - click',
             '  one, or choose one by key with /links (Esc-k) -',
             '  and pictures. Off (the default): its text stays',
             '  plain. Takes effect at the next connect.', '',
+            'ANSI Music: Play the music a game sends as ANSI music',
+            '  sequences (/help music). Off (the default): the',
+            '  sequences stay in the text, unplayed.', '',
             'Type Shell: a terminal on the machine Clay runs on; its',
             '  only settings are Command, Hide and Hide Input.', '',
             'Hide (a Shell world\'s): leaves the world out of world',
@@ -11794,10 +11805,46 @@
             '  input area and no status bar - the terminal fills the',
             '  window. The world-switch keys still switch; when the',
             '  shell exits the input comes back.', '',
-            'Auto Login: How to send credentials on connect.',
-            '  Connect: Send "connect user password".',
-            '  Prompt: Wait for prompts, send user then password.',
-            '  None: Don\'t auto-login.', '',
+            '--- Login ---', '',
+            'User: Your character/login name. Used for auto-login.', '',
+            'Password: Your password. Used for auto-login.', '',
+            'Auto Login: How Clay logs in when the world connects',
+            '  (with both User and Password set).',
+            '  Connect: Sends "connect user password".',
+            '  Lines: Sends user and password as two lines',
+            '    (LP/Diku).',
+            '  Prompt: Sends user at the 1st prompt, password at',
+            '    the 2nd.',
+            '  MOO Prompt: Like Prompt, then user again at the 3rd.',
+            '  String Match: Sends user on a line holding',
+            '    Character...name or User...name, then password',
+            '    on a line holding Password (any case).',
+            '  Custom: The same with Character String and',
+            '    Password String.',
+            '  None: Doesn\'t log in.',
+            '  Prompt, MOO Prompt, String Match and Custom send',
+            '  the user only in the first 5 seconds, and each',
+            '  later answer only within 3 lines (blank ones not',
+            '  counted) of the one before; a line asking for both',
+            '  gets nothing.', '',
+            'Character String: Custom only. The line asking for',
+            '  your name, as a pattern: * any text, ? one',
+            '  character, any case (*name:* matches "Your name: ").',
+            '  Blank: String Match\'s *Character*name* or',
+            '  *User*name*.', '',
+            'Password String: Custom only. The line asking for',
+            '  your password, the same way. Blank: *Password*.', '',
+            'TF Type: The TinyFugue world type (/addworld -T), such',
+            '  as tiny, lp, diku or telnet. /def -T and hooks match',
+            '  it. Blank = untyped.', '',
+            'Prompt Wait (ms): MUD - Timed Prompt worlds only. How',
+            '  long a line with no newline must stop growing before',
+            '  it becomes the prompt. Default 1000.', '',
+            'Reconnect: When/how to reconnect after a disconnect.',
+            '  0 = never, 30 = after 30 seconds, web = when a web',
+            '  or Android client connects, web,30 = both. Only a',
+            '  world that has been connected once reconnects.', '',
+            '--- Options ---', '',
             'Keep Alive: Prevents idle disconnects.',
             '  NOP: Sends a telnet NOP (invisible to server).',
             '  Custom: Sends Keep Alive Cmd, the command you specify.',
@@ -11817,19 +11864,33 @@
             '  the exit put at %exit%: go %exit% for a game that',
             '  moves only with go (an exit with a space is quoted:',
             '  go "climb rope"). Blank sends the exit alone.', '',
+            'Logging: Save all output to a dated log file.', '',
+            'MSP Sound: Play the !!SOUND(...)/!!MUSIC(...) triggers',
+            '  the MUD sends (MUD Sound Protocol). Off: no sound,',
+            '  and the trigger text stays in the output.', '',
+            'MCP Edit: Support MCP (MUD Client Protocol), mainly',
+            '  MOOs: @edit opens a real editor. Off: #$# lines show',
+            '  as plain text.', '',
             'MCCP2: Accept the MUD\'s offer to compress output.',
             '  Turn off to decline compression - the connection',
             '  still works, just uncompressed. Toggling this on',
             '  a live connection asks the server to start/stop',
             '  compressing immediately.', '',
+            'Status Panel: Show the stats this game sends (HP,',
+            '  mana... over GMCP or MSDP) for this world. /stats',
+            '  lists them either way; Settings\' Status Panel hides',
+            '  it everywhere.', '',
             'Login Command: Commands run once Clay has logged in',
             '  (sent the connect line, or answered the login',
             '  prompts): one per line, and ; between commands on',
-            '  one line (\\; sends a ;). "say hello;say bye" then',
+            '  one line (\; sends a ;). "say hello;say bye" then',
             '  "look" is three commands. A /command runs as typed;',
             '  anything else goes to the MUD. Not run when Clay',
             '  doesn\'t log in (no User or Password, Auto Login',
-            '  None, /worlds -l).', '',
+            '  None, /worlds -l, TF\'s %login off).', '',
+            'First Command: Sent first, before the login, as typed',
+            '  (one line or several). %host% becomes the address',
+            '  of the client whose command connected the world.', '',
             '--- Slack / Discord ---',
             '',
             'A Discord world is one server; a Slack world is one',
@@ -11840,6 +11901,7 @@
             '  your application, Bot, Reset Token.',
             'Bot Token / App Token (Slack): xoxb-... and xapp-...',
             '  tokens from your Slack app (Socket Mode on).',
+            'Workspace (Slack): filled in by Fetch.',
             '',
             'Fetch: asks Discord/Slack which servers and channels',
             '  the bot can see and fills pick lists - no ids needed.',
@@ -11933,12 +11995,17 @@
             '    Password / Clay Auth Key: its login. The key is',
             '      tried first, then the password; without either',
             '      Clay asks.',
-            '  SSH: an SSH login to the host (ssh-agent or',
-            '    ~/.ssh keys), then that Clay\'s SSH Pipe: no Clay',
-            '    password. Its SSH Pipe must be on, and the SSH',
-            '    user must be the account that runs it.',
+            '  SSH: an SSH login to the host, then that Clay\'s SSH',
+            '    Pipe: no Clay password. Its SSH Pipe must be on,',
+            '    and the SSH user must be the account that runs it.',
             '    SSH User: blank is your user name here.',
-            '    SSH Port: blank is 22.'
+            '    SSH Port: blank is 22.',
+            '    SSH Private Key: a key to paste (PEM). Blank:',
+            '      ssh-agent\'s keys, then ~/.ssh/id_*.',
+            '    Key Passphrase: the pasted key\'s, if it has one.',
+            '    SSH Password: the SSH account\'s password, tried',
+            '      when no key is accepted. Without one Clay asks',
+            '      when it connects.'
         ],
         'clay-server': [
             'Remote Server - Connection Settings', '',
@@ -11946,7 +12013,8 @@
             '  (e.g. 192.168.1.100).', '',
             'Connection Type:',
             '  SSH: an SSH login to the host (SSH User, SSH Port,',
-            '    a pasted private key and/or SSH Password), then',
+            '    a pasted private key and/or SSH Password - Clay',
+            '    asks for the password when neither works), then',
             '    its Clay\'s SSH Pipe - no Clay password. Its SSH',
             '    Pipe must be on (Settings > Web), and the SSH',
             '    user must be the account that runs it.',
@@ -17108,9 +17176,8 @@
         if (ssh) {
             var err = document.getElementById('cs-auth-key-error');
             if (err) err.style.display = 'none';
-        } else if (!window.Android) {
-            showDesktopServerSaved();
         }
+        if (!window.Android && CLIENT_CONF) showDesktopServerSaved();
     }
 
     // The Clay Server tab's remote-only groups: hidden while the app runs Clay itself.
@@ -18521,6 +18588,9 @@
             set('cs-auth-key', '');
             set('cs-ssh-user', sv.sshUser);
             set('cs-ssh-port', sv.sshPort || '22');
+            set('cs-ssh-key', '');
+            set('cs-ssh-key-passphrase', '');
+            set('cs-ssh-password', '');
             desktopServerLoaded = true;
             desktopServerForget = false;
             var err = document.getElementById('cs-auth-key-error');
@@ -18531,20 +18601,27 @@
         setClayServerConnectionRows(((document.getElementById('cs-connection-type') || {}).value) || 'direct');
     }
 
-    // What the two secret fields and the Forget row say about what is saved.
+    // What the secret fields and the Forget row say about what is saved: the Direct
+    // login's password and key, or the SSH login's key, passphrase and password.
     function showDesktopServerSaved() {
         var sv = (CLIENT_CONF && CLIENT_CONF.server) || {};
-        var hasPassword = !!sv.hasPassword && !desktopServerForget;
-        var hasKey = !!sv.hasAuthKey && !desktopServerForget;
-        var hint = function(id, saved) {
+        var saved = function(flag) { return !!flag && !desktopServerForget; };
+        var hasPassword = saved(sv.hasPassword);
+        var hasKey = saved(sv.hasAuthKey);
+        var hasSsh = { key: saved(sv.hasSshKey), passphrase: saved(sv.hasSshKeyPassphrase), password: saved(sv.hasSshPassword) };
+        var hint = function(id, isSaved, otherwise) {
             var el = document.getElementById(id);
-            if (el) el.placeholder = saved ? DESKTOP_SERVER_SAVED_HINT : '';
+            if (el) el.placeholder = isSaved ? DESKTOP_SERVER_SAVED_HINT : (otherwise || '');
         };
         hint('cs-password', hasPassword);
         hint('cs-auth-key', hasKey);
+        hint('cs-ssh-key', hasSsh.key, 'Optional: ssh-agent and ~/.ssh keys are used when blank');
+        hint('cs-ssh-key-passphrase', hasSsh.passphrase, 'Optional');
+        hint('cs-ssh-password', hasSsh.password, 'Optional; asked when blank');
         var row = document.getElementById('cs-forget-row');
         var direct = ((document.getElementById('cs-connection-type') || {}).value || 'direct') !== 'ssh';
-        if (row) row.style.display = (direct && (hasPassword || hasKey)) ? '' : 'none';
+        var any = direct ? (hasPassword || hasKey) : (hasSsh.key || hasSsh.passphrase || hasSsh.password);
+        if (row) row.style.display = any ? '' : 'none';
     }
 
     // The Remote Server page as the native one takes it (clientconf::ServerPage::address
@@ -18576,6 +18653,7 @@
         if (desktopServerLoaded) {
             var typedPassword = val('cs-password');
             var typedKey = val('cs-auth-key').trim();
+            var typed = function(v) { return v === '' ? null : v; };
             server = {
                 host: val('cs-host').trim(),
                 connection: val('cs-connection-type') === 'ssh' ? 'ssh' : 'direct',
@@ -18585,6 +18663,9 @@
                 authKey: typedKey === '' ? null : typedKey,
                 sshUser: val('cs-ssh-user').trim(),
                 sshPort: val('cs-ssh-port').trim(),
+                sshKey: typed(val('cs-ssh-key').trim()),
+                sshKeyPassphrase: typed(val('cs-ssh-key-passphrase')),
+                sshPassword: typed(val('cs-ssh-password')),
                 forget: desktopServerForget
             };
             var problem = desktopServerProblem(server);
@@ -18602,14 +18683,24 @@
             var was = CLIENT_CONF.server || {};
             var same = (was.host || '') === server.host && String(was.port || '') === server.port;
             var kept = same && !server.forget;
+            // The SSH login's secrets are kept per user@host:port (clientconf::ssh_key).
+            var sameSsh = (was.host || '').toLowerCase() === server.host.toLowerCase() && (was.sshUser || '') === server.sshUser
+                && String(was.sshPort || '22') === (server.sshPort || '22');
+            var keptSsh = server.connection === 'ssh' && sameSsh && !server.forget;
+            var ssh = server.connection === 'ssh';
             CLIENT_CONF.server = {
                 host: server.host, connection: server.connection, port: server.port, username: server.username,
                 sshUser: server.sshUser, sshPort: server.sshPort || '22',
                 hasPassword: server.password !== null || (kept && !!was.hasPassword),
-                hasAuthKey: server.authKey !== null || (kept && !!was.hasAuthKey)
+                hasAuthKey: server.authKey !== null || (kept && !!was.hasAuthKey),
+                hasSshKey: ssh && (server.sshKey !== null || (keptSsh && !!was.hasSshKey)),
+                hasSshKeyPassphrase: ssh && (server.sshKeyPassphrase !== null || (keptSsh && !!was.hasSshKeyPassphrase)),
+                hasSshPassword: ssh && (server.sshPassword !== null || (keptSsh && !!was.hasSshPassword))
             };
             // The typed secrets don't stay in the page once sent.
-            ['cs-password', 'cs-auth-key'].forEach(function(id) { var el = document.getElementById(id); if (el) el.value = ''; });
+            ['cs-password', 'cs-auth-key', 'cs-ssh-key', 'cs-ssh-key-passphrase', 'cs-ssh-password'].forEach(function(id) {
+                var el = document.getElementById(id); if (el) el.value = '';
+            });
         }
         desktopServerLoaded = false;
         desktopServerForget = false;
@@ -20254,6 +20345,8 @@
         const autoLogin = world.settings?.auto_connect_type || world.settings?.auto_login || 'Connect';
         elements.worldEditAutoLoginSelect.value = autoLogin;
         updateCustomDropdown(elements.worldEditAutoLoginSelect);
+        elements.worldEditLoginUserMatch.value = world.settings?.login_user_match || '';
+        elements.worldEditLoginPasswordMatch.value = world.settings?.login_password_match || '';
 
         const keepAlive = world.settings?.keep_alive_type || 'NOP';
         elements.worldEditKeepAliveSelect.value = keepAlive;
@@ -20408,6 +20501,12 @@
         // Keep Alive Cmd keeps its existing "Custom keep-alive only" gate, now also
         // requiring a MUD-family type (same shape as the console's
         // `world_type.is_mud() && show_keep_alive_cmd`).
+        // Auto Login Custom's two patterns, for Custom only (the console's rule in
+        // world_editor.rs `update_field_visibility`).
+        const customLogin = elements.worldEditAutoLoginSelect.value === 'Custom';
+        elements.worldEditLoginUserMatchField?.classList.toggle('visible', isMud && customLogin);
+        elements.worldEditLoginPasswordMatchField?.classList.toggle('visible', isMud && customLogin);
+
         const keepAliveCustom = elements.worldEditKeepAliveSelect.value === 'Custom';
         elements.worldEditKeepAliveCmdField.classList.toggle('visible', isMud && keepAliveCustom);
         elements.worldEditKeepAliveGagField.classList.toggle('visible', isMud && keepAliveCustom);
@@ -20473,6 +20572,8 @@
             keep_alive_gag: elements.worldEditKeepAliveGag.value,
             login_command: elements.worldEditLoginCommand.value,
             first_command: elements.worldEditFirstCommand.value,
+            login_user_match: elements.worldEditLoginUserMatch.value.trim(),
+            login_password_match: elements.worldEditLoginPasswordMatch.value.trim(),
             gmcp_packages: elements.worldEditGmcpPackages ? elements.worldEditGmcpPackages.value : '',
             auto_reconnect_secs: elements.worldEditAutoReconnect ? elements.worldEditAutoReconnect.value.trim() : '0',
             msp_enabled: elements.worldEditMspEnabledToggle.classList.contains('active'),
@@ -20526,6 +20627,8 @@
         world.settings.keep_alive_gag = elements.worldEditKeepAliveGag.value;
         world.settings.login_command = elements.worldEditLoginCommand.value;
         world.settings.first_command = elements.worldEditFirstCommand.value;
+        world.settings.login_user_match = elements.worldEditLoginUserMatch.value.trim();
+        world.settings.login_password_match = elements.worldEditLoginPasswordMatch.value.trim();
         if (elements.worldEditGmcpPackages) {
             world.settings.gmcp_packages = elements.worldEditGmcpPackages.value;
         }
@@ -24622,6 +24725,9 @@
             this.classList.toggle('active');
         };
         elements.worldEditKeepAliveSelect.onchange = function() {
+            updateWorldEditorTypeVisibility();
+        };
+        elements.worldEditAutoLoginSelect.onchange = function() {
             updateWorldEditorTypeVisibility();
         };
         elements.worldEditKeepAliveCmd.addEventListener('input', updateKeepAliveWarning);

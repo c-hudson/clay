@@ -539,6 +539,12 @@ impl App {
             format!("{} (character name and password set)", settings.auto_connect_type.name())
         };
         s.row("Auto login", login);
+        // What Custom looks for (typed by the user; made safe to show as MUD text is).
+        if settings.auto_connect_type == crate::telnet::AutoConnectType::Custom {
+            let user = crate::login_watch::user_patterns(&settings.login_user_match).join(" or ");
+            let password = crate::login_watch::password_pattern(&settings.login_password_match);
+            s.row("Login strings", shown(&format!("{user} / {password}")));
+        }
         if !settings.login_command.trim().is_empty() {
             s.row("Login command", format!("{} line(s)", settings.login_commands().len()));
         }

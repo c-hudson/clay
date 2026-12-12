@@ -4,8 +4,9 @@
 //! this machine's client.dat (src/clientconf.rs) - never to settings.dat or a server, so
 //! an attached console edits its own machine's, not the one it is attached to.
 //!
-//! The password and the key are masked, as `/import`'s are: they are the far Clay's
-//! login, not something shown again for editing.
+//! The passwords and the auth key are masked, as `/import`'s are: they are the far
+//! Clay's login, not something shown again for editing. A pasted SSH key is many lines
+//! and can't be masked; it is shown as pasted, as the Android app shows it.
 
 use crate::clientconf::{Connection, ServerPage};
 use crate::popup::{Button, ButtonId, Field, FieldId, FieldKind, PopupDefinition, PopupId, PopupLayout, PopupState, SelectOption};
@@ -18,6 +19,9 @@ pub const SERVER_FIELD_AUTH_KEY: FieldId = FieldId(5);
 pub const SERVER_FIELD_CONNECTION: FieldId = FieldId(6);
 pub const SERVER_FIELD_SSH_USER: FieldId = FieldId(7);
 pub const SERVER_FIELD_SSH_PORT: FieldId = FieldId(8);
+pub const SERVER_FIELD_SSH_KEY: FieldId = FieldId(9);
+pub const SERVER_FIELD_SSH_KEY_PASSPHRASE: FieldId = FieldId(10);
+pub const SERVER_FIELD_SSH_PASSWORD: FieldId = FieldId(11);
 
 pub const SERVER_BTN_SAVE: ButtonId = ButtonId(1);
 pub const SERVER_BTN_CANCEL: ButtonId = ButtonId(2);
@@ -29,7 +33,7 @@ pub const TITLE: &str = "Remote Server";
 
 /// The fields only a Direct connection uses, and only an SSH one.
 const DIRECT_FIELDS: [FieldId; 4] = [SERVER_FIELD_PORT, SERVER_FIELD_USERNAME, SERVER_FIELD_PASSWORD, SERVER_FIELD_AUTH_KEY];
-const SSH_FIELDS: [FieldId; 2] = [SERVER_FIELD_SSH_USER, SERVER_FIELD_SSH_PORT];
+const SSH_FIELDS: [FieldId; 5] = [SERVER_FIELD_SSH_USER, SERVER_FIELD_SSH_PORT, SERVER_FIELD_SSH_KEY, SERVER_FIELD_SSH_KEY_PASSPHRASE, SERVER_FIELD_SSH_PASSWORD];
 
 fn masked_with_placeholder(value: &str, placeholder: &str) -> FieldKind {
     FieldKind::Text { value: value.to_string(), masked: true, placeholder: Some(placeholder.to_string()) }
@@ -48,6 +52,9 @@ pub fn create_server_popup(page: &ServerPage) -> PopupDefinition {
         .with_field(Field::new(SERVER_FIELD_AUTH_KEY, "Auth Key", masked_with_placeholder(&page.auth_key, "Clay Auth Key")))
         .with_field(Field::new(SERVER_FIELD_SSH_USER, "SSH User", FieldKind::text_with_placeholder(&page.ssh_user, "Optional username")))
         .with_field(Field::new(SERVER_FIELD_SSH_PORT, "SSH Port", FieldKind::text_with_placeholder(&page.ssh_port, "22")))
+        .with_field(Field::new(SERVER_FIELD_SSH_KEY, "SSH Private Key", FieldKind::multiline(page.ssh_key.as_str(), 3)))
+        .with_field(Field::new(SERVER_FIELD_SSH_KEY_PASSPHRASE, "Key Passphrase", masked_with_placeholder(&page.ssh_key_passphrase, "Optional")))
+        .with_field(Field::new(SERVER_FIELD_SSH_PASSWORD, "SSH Password", masked_with_placeholder(&page.ssh_password, "Optional; asked when blank")))
         .with_button(Button::new(SERVER_BTN_CANCEL, "Cancel").with_shortcut('C'))
         .with_button(Button::new(SERVER_BTN_SAVE, "Save").primary().with_shortcut('S'))
         .with_layout(PopupLayout {
@@ -104,6 +111,9 @@ pub fn page_of(state: &PopupState) -> ServerPage {
         auth_key: text(SERVER_FIELD_AUTH_KEY).trim().to_string(),
         ssh_user: text(SERVER_FIELD_SSH_USER).trim().to_string(),
         ssh_port: text(SERVER_FIELD_SSH_PORT).trim().to_string(),
+        ssh_key: crate::clientconf::normalize_key_text(&text(SERVER_FIELD_SSH_KEY)),
+        ssh_key_passphrase: text(SERVER_FIELD_SSH_KEY_PASSPHRASE),
+        ssh_password: text(SERVER_FIELD_SSH_PASSWORD),
     }
 }
 
@@ -126,6 +136,9 @@ mod tests {
             auth_key: "key".into(),
             ssh_user: "bob".into(),
             ssh_port: "2222".into(),
+            ssh_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----".into(),
+            ssh_key_passphrase: "phrase".into(),
+            ssh_password: "sshpw".into(),
         };
         let state = PopupState::new(create_server_popup(&page));
         assert_eq!(state.definition.id, SERVER_POPUP_ID);
@@ -146,7 +159,9 @@ mod tests {
             *selected_index = at;
         }
         update_server_visibility(&mut state);
-        assert!(visible(&state, SERVER_FIELD_SSH_USER) && visible(&state, SERVER_FIELD_SSH_PORT));
+        for id in SSH_FIELDS {
+            assert!(visible(&state, id), "{id:?} shows for SSH");
+        }
         for id in DIRECT_FIELDS {
             assert!(!visible(&state, id));
         }
@@ -158,5 +173,9 @@ mod tests {
         assert_eq!(hint(SERVER_FIELD_HOST), "Hostname");
         assert_eq!(hint(SERVER_FIELD_USERNAME), "Optional username");
         assert_eq!(hint(SERVER_FIELD_AUTH_KEY), "Clay Auth Key");
+        assert_eq!(hint(SERVER_FIELD_SSH_PASSWORD), "Optional; asked when blank");
+        let masked = |id| matches!(&state.definition.get_field(id).unwrap().kind, FieldKind::Text { masked: true, .. });
+        assert!(masked(SERVER_FIELD_SSH_PASSWORD) && masked(SERVER_FIELD_SSH_KEY_PASSPHRASE));
+        assert!(matches!(&state.definition.get_field(SERVER_FIELD_SSH_KEY).unwrap().kind, FieldKind::MultilineText { .. }));
     }
 }

@@ -46,9 +46,11 @@ A world's name is one word, as TF's `/addworld` already requires: Clay refuses a
 with any whitespace in it everywhere (its editors, `/worlds -e`, `/addworld` and
 `addworld()`, which TF lets a tab through).
 
-A world's TF type (`-T`) is kept and shown in the world editor. `lp`, `lpp`
-and `diku` worlds log in by sending the character and password as two lines;
-`tiny` worlds send `connect <character> <password>`. `%login`, `/login off`,
+A world's TF type (`-T`) is kept and shown in the world editor. `lp`, `lpp`,
+`diku` and `aber` worlds log in by sending the character and password as two lines
+(Auto Login Lines); `tiny` and untyped worlds send `connect <character> <password>`
+(Connect); `telnet` worlds answer the login prompts (Prompt); any other type doesn't
+log in (None), as TF's library has no login for it. `%login`, `/login off`,
 `/connect -l` and the LOGIN hook work as in TF. `/saveworld`, `/loadworld`,
 `/purgeworld`, `/unworld` and TF's `/listworlds` are there too.
 

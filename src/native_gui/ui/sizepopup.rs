@@ -85,7 +85,7 @@ impl ClayView {
     /// the one pane it would be (until that is first measured, the focused pane's). None
     /// on the login and certificate screens, which have no output to measure.
     pub(super) fn size_popup_label(&self) -> Option<String> {
-        if !self.size_popup.up || matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_)) {
+        if !self.size_popup.up || matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_) | Status::NeedSshPassword(_)) {
             return None;
         }
         let whole = self.split_other().and_then(|_| self.size_popup.whole.get());

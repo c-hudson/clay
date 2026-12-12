@@ -177,9 +177,12 @@ the optional command to run instead of the login shell (see
 ### Auto-Login Types
 
 - `Connect` - Send "connect user password"
-- `Prompt` - Answer the game's login prompts
-- `MOO_prompt` - MOO-style prompts
 - `Lines` - Send the user and password as two lines
+- `Prompt` - Answer the game's login prompts
+- `MOO_prompt` - Prompt, then the user again at the third prompt
+- `String_match` - Answer the lines asking for a character/user name and a password
+- `Custom` - The same with the world's `login_user_match` and `login_password_match`
+  patterns (`*` any text, `?` one character, any case)
 - `None` - No login
 
 ### Keepalive Types

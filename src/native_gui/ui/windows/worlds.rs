@@ -258,6 +258,9 @@ impl WorldsView {
         field("keep_alive_cmd", &s.keep_alive_cmd, "help ##rand##", cx);
         field("keep_alive_gag", &s.keep_alive_gag, "text in the MUD's reply", cx);
         field("first_command", &s.first_command, "REMOTE_HOST %host%", cx);
+        // Auto Login Custom's patterns; the placeholders are String Match's own.
+        field("login_user_match", &s.login_user_match, crate::login_watch::USER_PATTERNS[0], cx);
+        field("login_password_match", &s.login_password_match, crate::login_watch::PASSWORD_PATTERN, cx);
         field("gmcp", &s.gmcp_packages, "", cx);
         field("walk", s.walk_command.as_deref().unwrap_or(""), "e.g. go %exit% (blank: the exit alone)", cx);
         let editor = Editor {
@@ -265,7 +268,10 @@ impl WorldsView {
             from_selector,
             section: Section::Server,
             world_type: Pick::new(&world_types(offer_shell, &s.world_type), &s.world_type, window, cx),
-            auto_login: Pick::new(&[("Connect", "Connect"), ("Prompt", "Prompt"), ("MOO_prompt", "MOO_prompt"), ("Lines", "Lines"), ("None", "None")], &s.auto_connect_type, window, cx),
+            auto_login: {
+                let choices: Vec<(&str, &str)> = crate::telnet::AutoConnectType::ALL.iter().map(|t| (t.name(), t.label())).collect();
+                Pick::new(&choices, &s.auto_connect_type, window, cx)
+            },
             keep_alive: Pick::new(&[("NOP", "NOP"), ("Custom", "Custom"), ("Generic", "Generic"), ("None", "None")], &s.keep_alive_type, window, cx),
             encoding: Pick::new(&[("utf8", "UTF-8"), ("latin1", "Latin1"), ("fansi", "Fansi")], &s.encoding, window, cx),
             ssl: s.use_ssl,
@@ -379,6 +385,8 @@ impl WorldsView {
             keep_alive_gag: Some(t("keep_alive_gag")),
             login_command: Some(ed.login_command.read(cx).value().to_string()),
             first_command: Some(t("first_command")),
+            login_user_match: Some(t("login_user_match").trim().to_string()),
+            login_password_match: Some(t("login_password_match").trim().to_string()),
             status_panel: ed.status_panel,
             pueblo_enabled: ed.pueblo,
             ansi_music: ed.ansi_music,
@@ -841,7 +849,12 @@ impl WorldsView {
         }
         let mut login = div().flex().flex_col().gap(px(6.0));
         if is_mud {
-            login = login.child(row("User", input("user"))).child(row("Password", input("password"))).child(row("Auto Login", select(&ed.auto_login))).child(row("TF Type", input("tf_type")));
+            login = login.child(row("User", input("user"))).child(row("Password", input("password"))).child(row("Auto Login", select(&ed.auto_login)));
+            // Auto Login Custom's two patterns, shown for Custom only.
+            if ed.auto_login.value(cx) == crate::telnet::AutoConnectType::Custom.name() {
+                login = login.child(row("Character String", input("login_user_match"))).child(row("Password String", input("login_password_match")));
+            }
+            login = login.child(row("TF Type", input("tf_type")));
         }
         if ty == "mud_timed_prompt" {
             login = login.child(row("Prompt Wait (ms)", input("prompt_wait_ms")));

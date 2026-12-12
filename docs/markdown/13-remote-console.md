@@ -256,9 +256,24 @@ and give the target in `[user@]host[:sshport]` form:
 ./clay --gui=alice@your-server.com:2222 --ssh
 ```
 
-`sshport` defaults to 22 and the user to the local OS username. Clay tries an SSH agent
-first, then the default `~/.ssh/id_*` key files - console mode may prompt for a
-passphrase, GUI mode fails closed instead of prompting.
+`sshport` defaults to 22 and the user to the local OS username. The SSH login, in order:
+
+1. **A key**: the SSH Private Key saved on the Remote Server page for this login (with its
+   Key Passphrase), or, when none is saved, an SSH agent's keys and then the default
+   `~/.ssh/id_*` files. The console asks for a key file's passphrase; the GUIs ask only
+   when started from a terminal.
+2. **The SSH Password** saved on the Remote Server page for this login.
+3. **Otherwise Clay asks for the password**, as `ssh` does, when the server takes one:
+   the console and the WebView GUI on the terminal before they start (nothing typed is
+   shown), the desktop GUI in its window, the Android app in a dialog. Three tries. The
+   first time Clay meets a host it shows the host key's `SHA256:` fingerprint with the
+   question: check it before sending a password. A server that takes only keys is never
+   asked a password; Clay says so.
+
+A typed password is kept until Clay quits: reconnects use it, and so does the Clay a
+`/reload` or `/update` restarts. It is never written to disk. While the console is
+running, a password the server refuses on a reconnect stops the reconnecting (start it
+again to log in).
 
 Over SSH Clay is reached only through its **SSH Pipe**, and asks for no Clay password.
 On the server, turn on **SSH Pipe** in `/web` (Web Settings, under Port; off by default);
@@ -274,8 +289,10 @@ and integrity). See [Security](28-security.md#the-ssh-pipe) and `src/ssh.rs`; th
 Remote Server page (Connection Type: SSH) is the mobile equivalent.
 
 The Remote Server page (`/server`, Settings > Remote Server) can make an SSH server the
-default: Connection Type **SSH**, then the host, SSH User and SSH Port. `clay`, `clay
---gui` and `clay --console` with no host then reach it over SSH.
+default: Connection Type **SSH**, then the host, SSH User and SSH Port, and if you like an
+SSH Private Key (pasted), its Key Passphrase and the SSH Password. `clay`, `clay --gui` and
+`clay --console` with no host then reach it over SSH, and a hand-typed `--gui=user@host
+--ssh` to the same login uses the same saved key and password.
 
 ## On the same machine: --local
 

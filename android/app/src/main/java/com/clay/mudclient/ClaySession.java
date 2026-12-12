@@ -44,6 +44,13 @@ final class ClaySession {
     private static String lastAppliedRunMode;
     private static String lastAppliedSshConfigSnapshot;
 
+    /**
+     * The SSH password typed when the app asked for it (no key or password saved, or the saved
+     * one refused): kept in memory for the life of this process, reused by every tunnel
+     * (re)start, never written to the preferences (user request 2026-12-12).
+     */
+    private static String typedSshPassword;
+
     private ClaySession() {}
 
     static synchronized LocalServerManager localServer() {
@@ -52,6 +59,14 @@ final class ClaySession {
 
     static synchronized void setLocalServer(LocalServerManager m) {
         localServer = m;
+    }
+
+    static synchronized String typedSshPassword() {
+        return typedSshPassword;
+    }
+
+    static synchronized void setTypedSshPassword(String password) {
+        typedSshPassword = password;
     }
 
     static synchronized SshProxyManager sshProxy() {

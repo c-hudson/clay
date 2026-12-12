@@ -11,6 +11,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -60,6 +61,18 @@ public class SshProxyManager {
     // Human-readable reason the last start() call failed, for MainActivity to surface in its
     // SSH-failed dialog. Empty until a failure occurs; not meaningful after a successful start().
     private String lastError = "";
+    // How the last start() ended when the proxy said the SSH login wants a password: the
+    // proxy's exit code (PROXY_EXIT_PASSWORD_NEEDED / _REFUSED in ssh.rs) and, on a first
+    // connection to the host, its key's fingerprint (the PROXY_NEW_HOST_MARK line).
+    private int lastExitCode = 0;
+    private String lastNewHostKey = null;
+
+    /** ssh.rs PROXY_EXIT_PASSWORD_NEEDED: no key accepted, no password given. */
+    static final int EXIT_PASSWORD_NEEDED = 77;
+    /** ssh.rs PROXY_EXIT_PASSWORD_REFUSED: the password given was refused. */
+    static final int EXIT_PASSWORD_REFUSED = 78;
+    /** ssh.rs PROXY_NEW_HOST_MARK. */
+    private static final String NEW_HOST_MARK = "clay: new SSH host key ";
 
     public SshProxyManager(Context context) {
         this.appContext = context.getApplicationContext();
@@ -68,6 +81,21 @@ public class SshProxyManager {
     /** Reason the last start() attempt failed, or "" if it hasn't failed (yet). */
     public synchronized String getLastError() {
         return lastError;
+    }
+
+    /** Whether the last start() failed because the SSH login wants a password. */
+    public synchronized boolean passwordWanted() {
+        return lastExitCode == EXIT_PASSWORD_NEEDED || lastExitCode == EXIT_PASSWORD_REFUSED;
+    }
+
+    /** Whether the last start() failed because the password given was refused. */
+    public synchronized boolean passwordRefused() {
+        return lastExitCode == EXIT_PASSWORD_REFUSED;
+    }
+
+    /** The host key's fingerprint when the last start() was the first connection to the host. */
+    public synchronized String newHostKey() {
+        return lastNewHostKey;
     }
 
     public synchronized boolean isRunning() {
@@ -108,11 +136,10 @@ public class SshProxyManager {
         }
         boolean hasKey = privateKeyPem != null && !privateKeyPem.isEmpty();
         boolean hasPassword = password != null && !password.isEmpty();
-        if (!hasKey && !hasPassword) {
-            lastError = "At least one of private key or password is required";
-            Log.e(TAG, lastError);
-            return false;
-        }
+        // With neither, the proxy still tries: it exits EXIT_PASSWORD_NEEDED when the server
+        // takes a password, and MainActivity asks for one.
+        lastExitCode = 0;
+        lastNewHostKey = null;
 
         String binPath = appContext.getApplicationInfo().nativeLibraryDir + "/libclay.so";
         File bin = new File(binPath);
@@ -172,6 +199,7 @@ public class SshProxyManager {
                     + "another candidate host) — killing it");
             } else {
                 lastError = readLastErrorFromLog(logFile);
+                readPasswordWant(logFile);
                 Log.e(TAG, "SSH proxy on port " + localPort + " did not become ready within "
                     + READY_TIMEOUT_MS + "ms (see " + logFile + ") — killing it so a retry doesn't see a stale process");
             }
@@ -203,6 +231,30 @@ public class SshProxyManager {
             return sb.toString();
         } catch (IOException e) {
             return "SSH connection timed out (no log available)";
+        }
+    }
+
+    // After a failed start: the proxy's exit code, when it has exited, and the fingerprint
+    // line it prints on a first connection (passwordWanted(), newHostKey()).
+    private void readPasswordWant(File logFile) {
+        Process p = process;
+        if (p != null) {
+            try {
+                if (p.waitFor(500, TimeUnit.MILLISECONDS)) {
+                    lastExitCode = p.exitValue();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        try {
+            for (String line : new String(Files.readAllBytes(logFile.toPath()), StandardCharsets.UTF_8).split("\n")) {
+                if (line.startsWith(NEW_HOST_MARK)) {
+                    lastNewHostKey = line.substring(NEW_HOST_MARK.length()).trim();
+                }
+            }
+        } catch (IOException e) {
+            // no log: no fingerprint to show
         }
     }
 

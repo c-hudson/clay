@@ -764,10 +764,25 @@
                                     <select id="world-edit-auto-login-select" class="form-select">
                                         <option value="Connect">Connect</option>
                                         <option value="Prompt">Prompt</option>
-                                        <option value="MOO_prompt">MOO_prompt</option>
+                                        <option value="MOO_prompt">MOO Prompt</option>
                                         <option value="Lines">Lines</option>
+                                        <option value="String_match">String Match</option>
+                                        <option value="Custom">Custom</option>
                                         <option value="None">None</option>
                                     </select>
+                                </div>
+                            </div>
+                            <!-- Auto Login Custom's patterns (app.js shows them for Custom only). -->
+                            <div class="setting-row type-gated" id="world-edit-login-user-match-field">
+                                <span class="setting-label">Character String</span>
+                                <div class="setting-value">
+                                    <input type="text" id="world-edit-login-user-match" class="editor-input" autocomplete="off" placeholder="*Character*name*">
+                                </div>
+                            </div>
+                            <div class="setting-row type-gated" id="world-edit-login-password-match-field">
+                                <span class="setting-label">Password String</span>
+                                <div class="setting-value">
+                                    <input type="text" id="world-edit-login-password-match" class="editor-input" autocomplete="off" placeholder="*Password*">
                                 </div>
                             </div>
                             <div class="setting-row type-gated" id="world-edit-tf-type-field">
@@ -1439,8 +1454,8 @@
                             </div>
                         </div>
                         <!-- Clay Server section: the Android app's, and the WebView GUI's Server page
-                             (window.CLIENT_CONF, src/clientconf.rs), which shows only Host, Port,
-                             Username, Password and Auth Key (.cs-desktop hides .cs-android-only). -->
+                             (window.CLIENT_CONF, src/clientconf.rs), which shows Host, Connection
+                             Type and each type's login rows (.cs-desktop hides .cs-android-only). -->
                         <div class="settings-section" id="settings-clay-server">
                             <div class="popup-body card-stack">
                                 <div class="card">
@@ -1535,7 +1550,7 @@
                                 <div id="cs-auth-key-error" style="display:none;padding:2px 0 4px;font-size:0.78em;color:var(--error-color);"></div>
                                 <!-- The WebView GUI's Server page is never given the saved password or key
                                      (app.js populateDesktopServerTab): Forget drops them at the next Save. -->
-                                <div class="setting-row cs-desktop-only" id="cs-forget-row" style="display:none" title="Drop the password and auth key saved for this server when you Save.">
+                                <div class="setting-row cs-desktop-only" id="cs-forget-row" style="display:none" title="Drop the password and auth key saved for this server (over SSH: the key, passphrase and password saved for this SSH login) when you Save.">
                                     <span class="setting-label">Saved Login</span>
                                     <div class="setting-value">
                                         <button id="cs-forget-btn" class="btn btn-sm">Forget</button>
@@ -1553,22 +1568,22 @@
                                         <input type="text" id="cs-ssh-port" autocomplete="off" class="web-input" placeholder="22">
                                     </div>
                                 </div>
-                                <div class="setting-row cs-ssh-only cs-android-only" style="display:none;">
+                                <div class="setting-row cs-ssh-only" style="display:none;">
                                     <span class="setting-label">SSH Private Key</span>
                                     <div class="setting-value">
                                         <textarea id="cs-ssh-key" autocomplete="off" class="web-input" rows="4" placeholder="Paste PEM private key (optional if using a password)" style="font-family:monospace;font-size:0.78em;resize:vertical"></textarea>
                                     </div>
                                 </div>
-                                <div class="setting-row cs-ssh-only cs-android-only" style="display:none;">
+                                <div class="setting-row cs-ssh-only" style="display:none;">
                                     <span class="setting-label">Key Passphrase</span>
                                     <div class="setting-value">
-                                        <input type="password" id="cs-ssh-key-passphrase" autocomplete="off" class="web-input">
+                                        <input type="password" id="cs-ssh-key-passphrase" autocomplete="off" class="web-input" placeholder="Optional">
                                     </div>
                                 </div>
-                                <div class="setting-row cs-ssh-only cs-android-only" style="display:none;">
+                                <div class="setting-row cs-ssh-only" style="display:none;">
                                     <span class="setting-label">SSH Password</span>
                                     <div class="setting-value">
-                                        <input type="password" id="cs-ssh-password" autocomplete="off" class="web-input">
+                                        <input type="password" id="cs-ssh-password" autocomplete="off" class="web-input" placeholder="Optional; asked when blank">
                                     </div>
                                 </div>
                                 <div class="setting-row cs-android-only">

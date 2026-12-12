@@ -299,10 +299,15 @@ on its own, after the line it marks has already arrived, still marks that line. 
 
 ### Auto-Login Prompt Detection
 
-When Auto Login is set to "Prompt" or "MOO_prompt":
+When Auto Login is set to "Prompt" or "MOO Prompt":
 - First telnet prompt: Username sent automatically
 - Second telnet prompt: Password sent automatically
-- MOO_prompt third prompt: Username sent again
+- MOO Prompt third prompt: Username sent again
+
+The first answer goes only in the first 5 seconds after the connection opens, and each
+later one only within 3 lines of the one before (blank lines not counted); a step too
+late ends the login. "String Match" and "Custom" answer lines by what they say instead
+of counting prompts, under the same rules - see Settings, Authentication Settings.
 
 Prompts that are auto-answered are cleared from the input area. A timed prompt answered
 this way goes into the output as a line once the server replies (see Timed Prompts below).

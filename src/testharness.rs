@@ -692,7 +692,8 @@ pub async fn run_test_scenario(
                                             _ => None,
                                         }
                                     }
-                                    AutoConnectType::Connect | AutoConnectType::NoLogin | AutoConnectType::Lines => None,
+                                    AutoConnectType::Connect | AutoConnectType::NoLogin | AutoConnectType::Lines
+                                    | AutoConnectType::StringMatch | AutoConnectType::Custom => None,
                                 };
 
                                 if let Some(cmd) = cmd_to_send {

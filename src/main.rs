@@ -16,6 +16,7 @@ pub mod ansi_music;
 pub mod tf;
 pub mod popup;
 pub mod actions;
+pub mod login_watch;
 pub mod http;
 pub mod persistence;
 pub mod chat;
@@ -2691,6 +2692,12 @@ pub struct WorldSettings {
     /// behind a shared Clay. One line usually; several are sent in order. Empty sends
     /// nothing.
     pub first_command: String,
+    /// Auto Login Custom's Character String and Password String: whole-line patterns
+    /// (`*` any text, `?` one character, case ignored) for the line that asks for the
+    /// username and the one that asks for the password. Blank: String Match's own
+    /// (`login_watch::USER_PATTERNS`, `PASSWORD_PATTERN`).
+    pub login_user_match: String,
+    pub login_password_match: String,
     // Slack settings (see src/chat/). `slack_token` is the bot token (xoxb-),
     // `slack_app_token` the app-level Socket Mode token (xapp-). `slack_channel` is the
     // Send To spec, `slack_channels` the comma-separated "Show Only" filter (empty =
@@ -2807,6 +2814,8 @@ impl Default for WorldSettings {
             keep_alive_gag: String::new(),
             login_command: String::new(),
             first_command: String::new(),
+            login_user_match: String::new(),
+            login_password_match: String::new(),
             slack_token: String::new(),
             slack_app_token: String::new(),
             slack_channel: String::new(),
@@ -4827,6 +4836,10 @@ pub struct World {
     pub is_initial_world: bool,      // True for the auto-created world before first connection
     pub was_connected: bool,         // True if world has ever been connected (for world cycling)
     pub skip_auto_login: bool,       // True to skip auto-login on next connect (for /worlds -l)
+    /// A login that answers the MUD (Auto Login Prompt, MOO_prompt, String Match, Custom)
+    /// while it may still send something (src/login_watch.rs): made at connect, dropped
+    /// when the login is done or its time or lines run out, and by `clear_connection_state`.
+    pub(crate) login_watch: Option<login_watch::LoginWatch>,
     /// TF's `/connect <host> <port>` world, "(unnamed<N>)": never saved to settings.dat,
     /// and removed once disconnected and not in the foreground (`App::reap_temporary_world`).
     pub(crate) is_temporary: bool,
@@ -5171,6 +5184,7 @@ impl World {
             is_initial_world: false,
             was_connected: false,
             skip_auto_login: false,
+            login_watch: None,
             is_temporary: false,
             is_activity: false,
             activity_paused: false,
@@ -5374,6 +5388,7 @@ impl World {
         self.mccp2_resume_after_reload = false;
         // Reset skip_auto_login so next fresh connection triggers auto-login
         self.skip_auto_login = false;
+        self.login_watch = None;
         self.fansi_detect_until = None;
         self.pueblo_login_hold = None;
         self.fansi_login_pending = None;
@@ -8969,14 +8984,8 @@ impl App {
 
         let world = &self.worlds[world_index];
 
-        // Map auto_connect type to lowercase value for popup
-        let auto_connect = match world.settings.auto_connect_type {
-            AutoConnectType::Connect => "connect",
-            AutoConnectType::Prompt => "prompt",
-            AutoConnectType::MooPrompt => "moo_prompt",
-            AutoConnectType::Lines => "lines",
-            AutoConnectType::NoLogin => "none",
-        };
+        // The popup's value is the type's name lower-cased (`auto_connect_options`).
+        let auto_connect = world.settings.auto_connect_type.name().to_lowercase();
 
         // Map keep_alive type to lowercase value for popup
         let keep_alive = match world.settings.keep_alive_type {
@@ -9003,6 +9012,8 @@ impl App {
             keep_alive_gag: world.settings.keep_alive_gag.clone(),
             login_command: world.settings.login_command.clone(),
             first_command: world.settings.first_command.clone(),
+            login_user_match: world.settings.login_user_match.clone(),
+            login_password_match: world.settings.login_password_match.clone(),
             gmcp_packages: world.settings.gmcp_packages.clone(),
             auto_reconnect_secs: world.settings.auto_reconnect_display(),
             msp_enabled: world.settings.msp_enabled,
@@ -10114,6 +10125,8 @@ impl App {
                     w.settings.keep_alive_gag = settings.keep_alive_gag;
                     w.settings.login_command = settings.login_command;
                     w.settings.first_command = settings.first_command;
+                    w.settings.login_user_match = settings.login_user_match;
+                    w.settings.login_password_match = settings.login_password_match;
                     w.settings.msp_enabled = settings.msp_enabled;
                     w.settings.mcp_enabled = settings.mcp_enabled;
                     w.settings.mccp2_enabled = settings.mccp2_enabled;
@@ -10489,6 +10502,8 @@ impl App {
             keep_alive_gag: w.settings.keep_alive_gag,
             login_command: w.settings.login_command,
             first_command: w.settings.first_command,
+            login_user_match: w.settings.login_user_match,
+            login_password_match: w.settings.login_password_match,
             msp_enabled: w.settings.msp_enabled,
             mcp_enabled: w.settings.mcp_enabled,
             mccp2_enabled: w.settings.mccp2_enabled,
@@ -12883,6 +12898,8 @@ impl App {
             keep_alive_gag: world.settings.keep_alive_gag.clone(),
             login_command: world.settings.login_command.clone(),
             first_command: world.settings.first_command.clone(),
+            login_user_match: world.settings.login_user_match.clone(),
+            login_password_match: world.settings.login_password_match.clone(),
             gmcp_packages: world.settings.gmcp_packages.clone(),
             auto_reconnect_secs: world.settings.auto_reconnect_display(),
             has_notes: !world.settings.notes.is_empty(),
@@ -13329,6 +13346,20 @@ impl App {
         let _ = persistence::save_settings(self);
     }
 
+    /// Auto Login Custom's Character String and Password String from an editor's Save
+    /// (`UpdateWorldSettings.login_user_match` / `login_password_match`; `None` from an older
+    /// client leaves them). Both server handlers call it just before
+    /// `update_world_settings`, which saves and broadcasts them with the rest.
+    pub(crate) fn apply_login_matches(&mut self, world_index: usize, user: Option<String>, password: Option<String>) {
+        let Some(world) = self.worlds.get_mut(world_index).filter(|w| !w.is_activity) else { return };
+        if let Some(user) = user {
+            world.settings.login_user_match = user.trim().to_string();
+        }
+        if let Some(password) = password {
+            world.settings.login_password_match = password.trim().to_string();
+        }
+    }
+
     /// `WsMessage::UpdateWorldSettings` handling — shared by master-WS and daemon (T36).
     ///
     /// The password guard below is load-bearing, not defensive boilerplate: daemon's inline
@@ -13418,7 +13449,12 @@ impl App {
             "fansi" => Encoding::Fansi,
             _ => Encoding::Utf8,
         };
-        self.worlds[world_index].settings.auto_connect_type = AutoConnectType::from_name(&auto_login);
+        // An empty Auto Login is an editor whose list has no entry for the world's type (an
+        // older browser or Android app shown String Match or Custom): it keeps the type
+        // rather than turning it into Connect.
+        if !auto_login.trim().is_empty() {
+            self.worlds[world_index].settings.auto_connect_type = AutoConnectType::from_name(&auto_login);
+        }
         self.worlds[world_index].settings.keep_alive_type = KeepAliveType::from_name(&keep_alive_type);
         self.worlds[world_index].settings.keep_alive_cmd = keep_alive_cmd.clone();
         // None: a client that predates the Gag fields - leave them.
@@ -13526,12 +13562,16 @@ impl App {
             has_password,
             password: String::new(),
             use_ssl, log_enabled, encoding,
-            auto_connect_type: auto_login,
+            // What was stored, by its name: the console sends its own lower-case value
+            // (`moo_prompt`), which a browser's list doesn't have.
+            auto_connect_type: self.worlds[world_index].settings.auto_connect_type.name().to_string(),
             keep_alive_type, keep_alive_cmd, gmcp_packages,
             keep_alive_gag_enabled: self.worlds[world_index].settings.keep_alive_gag_enabled,
             keep_alive_gag: self.worlds[world_index].settings.keep_alive_gag.clone(),
             login_command: self.worlds[world_index].settings.login_command.clone(),
             first_command: self.worlds[world_index].settings.first_command.clone(),
+            login_user_match: self.worlds[world_index].settings.login_user_match.clone(),
+            login_password_match: self.worlds[world_index].settings.login_password_match.clone(),
             auto_reconnect_secs,
             has_notes,
             msp_enabled,
@@ -17033,10 +17073,15 @@ impl App {
                 // Store partial line for next chunk - don't process yet
                 self.worlds[world_idx].trigger_partial_line = line.to_string();
                 has_partial = true;
+                // A login prompt often ends with no newline and no GA ("Password: "): a
+                // login watching the MUD sees it now (src/login_watch.rs).
+                self.watch_login_line(world_idx, line, login_watch::Seen::Unfinished);
             } else {
                 // Every complete line from the MUD, before anything gags or rewrites it, to
                 // the /quote -i commands reading this world (nothing while none runs).
                 self.feed_quotes(&world_name_for_triggers, line);
+                // ...and to a login watching the MUD (nothing while none runs).
+                self.watch_login_line(world_idx, line, login_watch::Seen::Line);
                 // The game's Pueblo banner, answered once per connection.
                 if is_mud && self.worlds[world_idx].pueblo.wants_lines(self.worlds[world_idx].settings.pueblo_enabled) {
                     self.pueblo_note_line(world_idx, line);
@@ -18583,13 +18628,13 @@ impl App {
         // hook's macro shows it with prompt() or /echo), unless it is a -q one.
         // The auto-login still counts it.
         if self.fire_tf_hook(Some(world_idx), tf::TfHookEvent::Prompt, prompt_normalized.trim_end(), false) {
-            self.advance_auto_login(world_idx);
+            self.advance_auto_login(world_idx, prompt_text);
             return;
         }
 
         self.set_world_prompt(world_idx, prompt_normalized);
 
-        self.advance_auto_login(world_idx);
+        self.advance_auto_login(world_idx, prompt_text);
     }
 
     /// `prompt` is now this world's prompt (a server's, or TF's /prompt): shown in the
@@ -18618,7 +18663,11 @@ impl App {
     ///
     /// `prompt_count` is the sequence position, so both callers must funnel through here
     /// or the name/password ordering drifts apart between the two paths.
-    fn advance_auto_login(&mut self, world_idx: usize) {
+    fn advance_auto_login(&mut self, world_idx: usize, prompt_text: &str) {
+        let seen = if self.worlds[world_idx].prompt_timed { login_watch::Seen::Guess } else { login_watch::Seen::Prompt };
+        // Every login that answers the MUD sees the prompt as a line (String Match and
+        // Custom answer it there).
+        self.watch_login_line(world_idx, prompt_text, seen);
         let world = &mut self.worlds[world_idx];
         world.prompt_count += 1;
 
@@ -18651,10 +18700,21 @@ impl App {
                         _ => None,
                     }
                 }
-                AutoConnectType::Connect | AutoConnectType::NoLogin | AutoConnectType::Lines => None,
+                AutoConnectType::Connect | AutoConnectType::NoLogin | AutoConnectType::Lines
+                | AutoConnectType::StringMatch | AutoConnectType::Custom => None,
             };
 
             if let Some(cmd) = cmd_to_send {
+                // The guard (src/login_watch.rs): the username only in the first seconds,
+                // each later answer only within a few lines of the last. A step too late
+                // ends the login.
+                match world.login_watch.as_ref() {
+                    Some(watch) if watch.open(seen, std::time::Instant::now()) => {}
+                    _ => {
+                        world.login_watch = None;
+                        return;
+                    }
+                }
                 let sent = if let Some(tx) = &world.command_tx {
                     let _ = tx.try_send(WriteCommand::Text(cmd));
                     true
@@ -18663,6 +18723,11 @@ impl App {
                 };
                 if sent {
                     world.last_send_time = Some(std::time::Instant::now());
+                    if last_step {
+                        world.login_watch = None;
+                    } else if let Some(watch) = world.login_watch.as_mut() {
+                        watch.sent(seen);
+                    }
                     // Clear the prompt since we auto-answered it (a guessed one goes into
                     // the output, see `World::answer_timed_prompt`), here and in every
                     // client that was just sent it.
@@ -18673,6 +18738,73 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// A line from `world_idx` for its login watch (src/login_watch.rs; user request
+    /// 2026-12-12): a whole line, the unfinished line at the end of a read, or a prompt.
+    /// Counted for every login that answers the MUD, and answered here for String Match
+    /// and Custom - the username on a line asking for it, the password on one asking for
+    /// that. The answer goes out raw, as every auto-login line does; the password's runs
+    /// the Login Command after it. Nothing happens unless a watch is running.
+    pub(crate) fn watch_login_line(&mut self, world_idx: usize, text: &str, seen: login_watch::Seen) {
+        use login_watch::{Answer, Seen};
+        if self.worlds.get(world_idx).is_none_or(|w| w.login_watch.is_none()) {
+            return;
+        }
+        let plain = strip_ansi_codes(text);
+        let now = std::time::Instant::now();
+        let (user, password) = login_credentials(&self.worlds[world_idx].settings,
+            self.tf_engine.default_world_character.as_deref(), self.tf_engine.default_world_password.as_deref());
+        let world = &mut self.worlds[world_idx];
+        let Some(watch) = world.login_watch.as_mut() else { return };
+        match watch.note(seen, &plain, now) {
+            None => {
+                // The unfinished line was answered already and is now a prompt: it leaves
+                // the input area as an answered prompt does (a guess becomes a line of its
+                // own, never matched again).
+                if seen.is_prompt() {
+                    if seen == Seen::Guess {
+                        watch.forget_unfinished();
+                    }
+                    world.clear_prompt_after_send();
+                    self.set_world_prompt(world_idx, String::new());
+                }
+                return;
+            }
+            Some(false) => {
+                world.login_watch = None;
+                return;
+            }
+            Some(true) => {}
+        }
+        let answer = match world.settings.auto_connect_type {
+            AutoConnectType::StringMatch => watch.answer(&plain, &login_watch::USER_PATTERNS, login_watch::PASSWORD_PATTERN),
+            AutoConnectType::Custom => {
+                let users = login_watch::user_patterns(&world.settings.login_user_match);
+                watch.answer(&plain, &users, login_watch::password_pattern(&world.settings.login_password_match))
+            }
+            _ => None,
+        };
+        let Some(answer) = answer else { return };
+        let line = match answer {
+            Answer::User => user,
+            Answer::Password => password,
+        };
+        let Some(tx) = world.command_tx.clone() else { return };
+        let _ = tx.try_send(WriteCommand::Text(line));
+        world.last_send_time = Some(now);
+        watch.sent(seen);
+        let done = answer == Answer::Password;
+        if done {
+            world.login_watch = None;
+        }
+        if seen.is_prompt() {
+            world.clear_prompt_after_send();
+            self.set_world_prompt(world_idx, String::new());
+        }
+        if done {
+            self.run_login_commands(world_idx);
         }
     }
 
@@ -20309,6 +20441,11 @@ impl App {
             if matches!(auto_connect_type, AutoConnectType::Connect | AutoConnectType::Lines) {
                 self.worlds[world_idx].skip_auto_login = false;
             }
+            // A login that answers the MUD (its prompts, or lines matching a pattern) is
+            // watched from now: its username only in the first seconds, each later answer
+            // only within a few lines of the last (src/login_watch.rs).
+            self.worlds[world_idx].login_watch = (auto_connect_type.watches_the_mud() && !skip_login && !user.is_empty() && !password.is_empty())
+                .then(|| login_watch::LoginWatch::new(std::time::Instant::now()));
             // A connect-time style (Connect, Lines) logged in just now; a prompt style
             // logs in at its last answer (advance_auto_login), FANSI after its detection
             // window (finish_fansi_login), and each runs the Login Command there.
@@ -21295,7 +21432,8 @@ impl App {
             WsMessage::SelectiveFlush { world_index } => {
                 self.selective_flush(world_index);
             }
-            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, hidden, pueblo_enabled, hide_input, ansi_music, walk_command } => {
+            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, login_user_match, login_password_match, hidden, pueblo_enabled, hide_input, ansi_music, walk_command } => {
+                self.apply_login_matches(world_index, login_user_match, login_password_match);
                 // A refused rename (not one word, or Activity) keeps the old name: say why.
                 if let Some(refusal) = self.update_world_settings(
                     world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -22028,6 +22166,8 @@ impl App {
                     keep_alive_gag: world.settings.keep_alive_gag.clone(),
                     login_command: world.settings.login_command.clone(),
                     first_command: world.settings.first_command.clone(),
+                    login_user_match: world.settings.login_user_match.clone(),
+                    login_password_match: world.settings.login_password_match.clone(),
                     gmcp_packages: world.settings.gmcp_packages.clone(),
                     auto_reconnect_secs: world.settings.auto_reconnect_display(),
                     has_notes: !world.settings.notes.is_empty(),
@@ -23524,6 +23664,8 @@ pub(crate) struct WorldEditorSettings {
     pub(crate) keep_alive_gag: String,
     pub(crate) login_command: String,
     pub(crate) first_command: String,
+    pub(crate) login_user_match: String,
+    pub(crate) login_password_match: String,
     pub(crate) gmcp_packages: String,
     pub(crate) auto_reconnect_secs: String,
     pub(crate) msp_enabled: bool,
@@ -23637,6 +23779,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         WORLD_FIELD_USER, WORLD_FIELD_PASSWORD, WORLD_FIELD_USE_SSL, WORLD_FIELD_LOG_ENABLED,
         WORLD_FIELD_ENCODING, WORLD_FIELD_AUTO_CONNECT, WORLD_FIELD_KEEP_ALIVE, WORLD_FIELD_KEEP_ALIVE_CMD,
         WORLD_FIELD_KEEP_ALIVE_GAG, WORLD_FIELD_LOGIN_COMMAND, WORLD_FIELD_FIRST_COMMAND,
+        WORLD_FIELD_LOGIN_USER_MATCH, WORLD_FIELD_LOGIN_PASSWORD_MATCH,
         WORLD_FIELD_GMCP_PACKAGES, WORLD_FIELD_AUTO_RECONNECT, WORLD_FIELD_PROMPT_WAIT_MS,
         WORLD_FIELD_MSP_ENABLED, WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_TF_TYPE,
         WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_WALK_COMMAND, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT,
@@ -25672,6 +25815,8 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     keep_alive_gag: state.get_text(WORLD_FIELD_KEEP_ALIVE_GAG).unwrap_or("").to_string(),
                     login_command: state.get_text(WORLD_FIELD_LOGIN_COMMAND).unwrap_or("").to_string(),
                     first_command: state.get_text(WORLD_FIELD_FIRST_COMMAND).unwrap_or("").to_string(),
+                    login_user_match: state.get_text(WORLD_FIELD_LOGIN_USER_MATCH).unwrap_or("").trim().to_string(),
+                    login_password_match: state.get_text(WORLD_FIELD_LOGIN_PASSWORD_MATCH).unwrap_or("").trim().to_string(),
                     gmcp_packages: state.get_text(WORLD_FIELD_GMCP_PACKAGES).unwrap_or(DEFAULT_GMCP_PACKAGES).to_string(),
                     auto_reconnect_secs: state.get_text(WORLD_FIELD_AUTO_RECONNECT).unwrap_or("0").to_string(),
                     msp_enabled: state.get_bool(WORLD_FIELD_MSP_ENABLED).unwrap_or(true),
@@ -26095,6 +26240,8 @@ async fn main() -> io::Result<()> {
     // A GUI's window handed over by the process this one replaces (src/keptwindow.rs),
     // out of the environment before anything is started that would inherit it.
     keptwindow::take_from_env();
+    // An SSH password typed before a restart (src/ssh.rs: kept until Clay quits).
+    ssh::take_handed_password();
 
     // On Windows, ensure Winsock is initialized before any socket operations.
     // This is needed because inherited socket handles from a parent process
@@ -26900,7 +27047,8 @@ async fn main() -> io::Result<()> {
             #[cfg(feature = "webview-gui")]
             {
                 crashlog::session("web-gui attached to the Clay running here");
-                return webview_gui::run_remote_webgui("localhost", None, true);
+                // Out of the runtime's context: it runs a runtime of its own.
+                return tokio::task::block_in_place(|| webview_gui::run_remote_webgui("localhost", None, true));
             }
         } else {
             crashlog::session("console attached to the Clay running here");
@@ -26914,7 +27062,9 @@ async fn main() -> io::Result<()> {
             {
                 crashlog::session(&format!("web-gui attached to {addr}"));
                 crashlog::record_ending_signals();
-                return webview_gui::run_remote_webgui(addr, ssh_target, false);
+                // Out of the runtime's context: over SSH it runs a runtime of its own
+                // (block_on there panicked inside main's).
+                return tokio::task::block_in_place(|| webview_gui::run_remote_webgui(addr, ssh_target, false));
             }
             #[cfg(not(feature = "webview-gui"))]
             {

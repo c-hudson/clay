@@ -15,6 +15,10 @@
 //! username=...                   a clay_multi server's account
 //! password=ENC:...               encrypted as world passwords are (secure.key)
 //! auth_key=ENC:...
+//! [ssh:user@host:sshport]        an SSH login's own secrets (user request 2026-12-12)
+//! key=ENC:...                    a pasted private key (PEM); ssh-agent and ~/.ssh when none
+//! key_passphrase=ENC:...
+//! password=ENC:...               the SSH account's password
 //! ```
 //!
 //! **When it applies** (user rulings 2026-11-21 and 2026-12-03): to a start whose command
@@ -32,6 +36,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const FILE: &str = "client.dat";
+/// Every key client.dat keeps encrypted.
+const SECRET_KEYS: &[&str] = &["password", "auth_key", "key", "key_passphrase"];
 /// The port a server address without one means (as `--console=host` and `--gui=host`).
 pub const DEFAULT_PORT: u16 = 9000;
 /// The SSH port a default server reached over SSH has when none is given.
@@ -172,6 +178,44 @@ impl ServerLogin {
     }
 }
 
+/// What is saved for one SSH login (`[ssh:user@host:port]`): a pasted private key, its
+/// passphrase and the account's password, tried in that order before Clay asks
+/// (`ssh::SshCredentials::for_target`). Empty strings are "none".
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SshLogin {
+    pub key: String,
+    pub key_passphrase: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SshLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshLogin")
+            .field("key", &redacted(&self.key))
+            .field("key_passphrase", &redacted(&self.key_passphrase))
+            .field("password", &redacted(&self.password))
+            .finish()
+    }
+}
+
+impl SshLogin {
+    pub fn is_empty(&self) -> bool {
+        self.key.is_empty() && self.key_passphrase.is_empty() && self.password.is_empty()
+    }
+}
+
+/// A pasted key as it is kept: Windows line ends made Unix ones, the ends trimmed.
+pub fn normalize_key_text(key: &str) -> String {
+    key.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+}
+
+/// The name an SSH login's secrets are kept under: `user@host:port`, the host
+/// lower-cased. The SSH port is part of it and the Clay port is not: over SSH the Clay is
+/// reached through its pipe, so a hand-typed `--gui=user@host --ssh` finds them too.
+pub fn ssh_key(target: &crate::ssh::SshTarget) -> String {
+    format!("{}@{}:{}", target.user, target.host.to_lowercase(), target.ssh_port)
+}
+
 /// The name a server's login is kept under: `host:port`, lower-cased, the port 9000 when
 /// none is given, any scheme and web path left off - what `--console=host`'s pin and the
 /// native GUI's `Target::key` are kept under too. Empty for an empty address.
@@ -222,6 +266,11 @@ pub struct ServerPage {
     /// SSH: the login name (blank: this machine's user name) and port (blank: 22).
     pub ssh_user: String,
     pub ssh_port: String,
+    /// SSH: a pasted private key, its passphrase and the account's password, kept for
+    /// this SSH login (`[ssh:user@host:port]`).
+    pub ssh_key: String,
+    pub ssh_key_passphrase: String,
+    pub ssh_password: String,
 }
 
 impl std::fmt::Debug for ServerPage {
@@ -235,6 +284,9 @@ impl std::fmt::Debug for ServerPage {
             .field("auth_key", &redacted(&self.auth_key))
             .field("ssh_user", &self.ssh_user)
             .field("ssh_port", &self.ssh_port)
+            .field("ssh_key", &redacted(&self.ssh_key))
+            .field("ssh_key_passphrase", &redacted(&self.ssh_key_passphrase))
+            .field("ssh_password", &redacted(&self.ssh_password))
             .finish()
     }
 }
@@ -252,7 +304,11 @@ pub struct ServerPageEdit {
     /// `None`: keep what is saved for this server. `Some`: this one ("" removes it).
     pub password: Option<String>,
     pub auth_key: Option<String>,
-    /// Drop what is saved for this server first (the page's Forget).
+    /// The SSH login's secrets, the same way: `None` keeps what is saved for that login.
+    pub ssh_key: Option<String>,
+    pub ssh_key_passphrase: Option<String>,
+    pub ssh_password: Option<String>,
+    /// Drop what is saved for this server and its SSH login first (the page's Forget).
     pub forget: bool,
 }
 
@@ -355,12 +411,17 @@ pub const SERVER_PAGE_HELP: &[&str] = &[
     "    Password / Clay Auth Key: its login. The key is",
     "      tried first, then the password; without either",
     "      Clay asks.",
-    "  SSH: an SSH login to the host (ssh-agent or",
-    "    ~/.ssh keys), then that Clay's SSH Pipe: no Clay",
-    "    password. Its SSH Pipe must be on, and the SSH",
-    "    user must be the account that runs it.",
+    "  SSH: an SSH login to the host, then that Clay's SSH",
+    "    Pipe: no Clay password. Its SSH Pipe must be on,",
+    "    and the SSH user must be the account that runs it.",
     "    SSH User: blank is your user name here.",
     "    SSH Port: blank is 22.",
+    "    SSH Private Key: a key to paste (PEM). Blank:",
+    "      ssh-agent's keys, then ~/.ssh/id_*.",
+    "    Key Passphrase: the pasted key's, if it has one.",
+    "    SSH Password: the SSH account's password, tried",
+    "      when no key is accepted. Without one Clay asks",
+    "      when it connects.",
 ];
 
 /// A bare `/server` where nothing starts Clay on this machine (a browser; app.js's copy is
@@ -389,6 +450,8 @@ pub struct ClientConf {
     pub ssh_port: String,
     /// Logins by `server_key`.
     pub servers: BTreeMap<String, ServerLogin>,
+    /// SSH logins' secrets by `ssh_key`.
+    pub ssh_logins: BTreeMap<String, SshLogin>,
 }
 
 fn path() -> PathBuf {
@@ -441,9 +504,20 @@ impl ClientConf {
                     "auth_key" => login.auth_key = secret(v),
                     _ => {}
                 }
+            } else if let Some(target) = section.strip_prefix("ssh:").and_then(|t| crate::ssh::parse_ssh_target(t.trim()).ok())
+                .filter(|t| t.host.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)))
+            {
+                let login = conf.ssh_logins.entry(ssh_key(&target)).or_default();
+                match k {
+                    "key" => login.key = normalize_key_text(&secret(v)),
+                    "key_passphrase" => login.key_passphrase = secret(v),
+                    "password" => login.password = secret(v),
+                    _ => {}
+                }
             }
         }
         conf.servers.retain(|k, l| !k.is_empty() && !l.is_empty());
+        conf.ssh_logins.retain(|_, l| !l.is_empty());
         conf
     }
 
@@ -480,7 +554,25 @@ impl ClientConf {
                 text.push_str(&format!("auth_key={}\n", crate::persistence::encrypt_password(&login.auth_key)));
             }
         }
+        for (name, login) in &self.ssh_logins {
+            if login.is_empty() {
+                continue;
+            }
+            text.push_str(&format!("\n[ssh:{name}]\n"));
+            for (k, v) in [("key", &login.key), ("key_passphrase", &login.key_passphrase), ("password", &login.password)] {
+                if !v.is_empty() {
+                    text.push_str(&format!("{k}={}\n", crate::persistence::encrypt_password(v)));
+                }
+            }
+        }
         text
+    }
+
+    /// Whether every secret line of client.dat's `text` is encrypted.
+    fn secrets_encrypted(text: &str) -> bool {
+        text.lines().filter_map(|l| l.trim().split_once('='))
+            .filter(|(k, _)| SECRET_KEYS.contains(&k.trim()))
+            .all(|(_, v)| v.trim().starts_with("ENC:"))
     }
 
     pub fn load() -> ClientConf {
@@ -491,12 +583,15 @@ impl ClientConf {
     /// with every secret encrypted (a file written by hand is rewritten encrypted).
     pub fn save(&self) -> Result<(), String> {
         if let Ok(text) = std::fs::read_to_string(path()) {
-            let encrypted = text.lines().filter_map(|l| l.trim().split_once('='))
-                .filter(|(k, _)| matches!(k.trim(), "password" | "auth_key"))
-                .all(|(_, v)| v.trim().starts_with("ENC:"));
-            if encrypted && ClientConf::parse(&text) == *self {
+            if ClientConf::secrets_encrypted(&text) && ClientConf::parse(&text) == *self {
                 return Ok(());
             }
+        }
+        // A secret that couldn't be encrypted is never written in the clear (a pasted key
+        // would also break the file into lines).
+        let text = self.to_text();
+        if !ClientConf::secrets_encrypted(&text) {
+            return Err(format!("Couldn't save {}: a password or key could not be encrypted.", path().display()));
         }
         let p = path();
         if let Some(dir) = p.parent() {
@@ -510,8 +605,13 @@ impl ClientConf {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("Couldn't save {}: {e}", p.display()))?;
         }
-        crate::util::write_secret_file(&p, self.to_text().as_bytes())
+        crate::util::write_secret_file(&p, text.as_bytes())
             .map_err(|e| format!("Couldn't save {}: {e}", p.display()))
+    }
+
+    /// What is saved for the SSH login `target`, if anything.
+    pub fn ssh_login(&self, target: &crate::ssh::SshTarget) -> Option<SshLogin> {
+        self.ssh_logins.get(&ssh_key(target)).filter(|l| !l.is_empty()).cloned()
     }
 
     /// The login saved for the server at `addr`, if any.
@@ -557,13 +657,20 @@ impl ClientConf {
             },
         };
         let login = self.login_for(addr).unwrap_or_default();
-        ServerPage {
+        let page = ServerPage {
             host: format!("{host}{path}"),
             port: if port.is_empty() { DEFAULT_PORT.to_string() } else { port },
             username: login.username,
             password: login.password,
             auth_key: login.auth_key,
             ..ssh
+        };
+        let ssh_login = page.ssh_target().ok().flatten().and_then(|t| self.ssh_login(&t)).unwrap_or_default();
+        ServerPage {
+            ssh_key: ssh_login.key,
+            ssh_key_passphrase: ssh_login.key_passphrase,
+            ssh_password: ssh_login.password,
+            ..page
         }
     }
 
@@ -574,8 +681,9 @@ impl ClientConf {
             self.default_server.clear();
             return Ok(());
         };
-        if page.connection == Connection::Ssh {
-            page.ssh_target()?;
+        let ssh_target = if page.connection == Connection::Ssh { page.ssh_target()? } else { None };
+        if [&page.ssh_key, &page.ssh_key_passphrase, &page.ssh_password].iter().any(|s| s.contains('\0')) {
+            return Err("An SSH key or password has no NUL characters.".to_string());
         }
         self.connection = page.connection;
         self.ssh_user = page.ssh_user.trim().to_string();
@@ -596,6 +704,20 @@ impl ClientConf {
             self.servers.remove(&key);
         } else {
             self.servers.insert(key, login);
+        }
+        // The SSH login's secrets go with an SSH connection only: a Direct page has no
+        // such rows, and leaves what is saved for SSH logins alone.
+        if let Some(target) = ssh_target {
+            let ssh_login = SshLogin {
+                key: normalize_key_text(&page.ssh_key),
+                key_passphrase: page.ssh_key_passphrase.clone(),
+                password: page.ssh_password.clone(),
+            };
+            if ssh_login.is_empty() {
+                self.ssh_logins.remove(&ssh_key(&target));
+            } else {
+                self.ssh_logins.insert(ssh_key(&target), ssh_login);
+            }
         }
         self.default_server = addr;
         Ok(())
@@ -620,9 +742,16 @@ impl ClientConf {
             return Ok(());
         };
         let saved = if edit.forget { ServerLogin::default() } else { self.login_for(&addr).unwrap_or_default() };
+        let saved_ssh = match base.ssh_target() {
+            Ok(Some(t)) if !edit.forget => self.ssh_login(&t).unwrap_or_default(),
+            _ => SshLogin::default(),
+        };
         self.set_server_page(&ServerPage {
             password: edit.password.clone().unwrap_or(saved.password),
             auth_key: edit.auth_key.clone().unwrap_or(saved.auth_key),
+            ssh_key: edit.ssh_key.clone().unwrap_or(saved_ssh.key),
+            ssh_key_passphrase: edit.ssh_key_passphrase.clone().unwrap_or(saved_ssh.key_passphrase),
+            ssh_password: edit.ssh_password.clone().unwrap_or(saved_ssh.password),
             ..base
         })
     }
@@ -1107,5 +1236,83 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_file(path());
+    }
+
+    /// An SSH login's key, passphrase and password (user request 2026-12-12) are kept
+    /// encrypted under `[ssh:user@host:port]`, read back for that login alone, hidden from
+    /// `{:?}`, and a hand-written plain one is rewritten encrypted.
+    #[test]
+    fn an_ssh_logins_secrets_are_kept_encrypted_for_that_login() {
+        let _lock = FILE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA\n-----END OPENSSH PRIVATE KEY-----";
+        let mut conf = ClientConf::default();
+        let page = ServerPage {
+            host: "Shell.Example".into(),
+            connection: Connection::Ssh,
+            ssh_user: "alice".into(),
+            ssh_port: "2222".into(),
+            ssh_key: format!("{key}\r\n").replace('\n', "\r\n"),
+            ssh_key_passphrase: "unlock-it".into(),
+            ssh_password: "sshpw".into(),
+            ..ServerPage::default()
+        };
+        conf.set_server_page(&page).unwrap();
+        let text = conf.to_text();
+        assert!(text.contains("[ssh:alice@shell.example:2222]"), "{text}");
+        for secret in ["unlock-it", "sshpw", "OPENSSH"] {
+            assert!(!text.contains(secret), "{secret} in the clear: {text}");
+        }
+        assert!(ClientConf::secrets_encrypted(&text));
+        let back = ClientConf::parse(&text);
+        let target = crate::ssh::SshTarget { user: "alice".into(), host: "shell.example".into(), ssh_port: 2222 };
+        let login = back.ssh_login(&target).expect("kept for alice@shell.example:2222");
+        assert_eq!(login.key, key, "line ends made Unix ones");
+        assert_eq!((login.key_passphrase.as_str(), login.password.as_str()), ("unlock-it", "sshpw"));
+        assert!(back.ssh_login(&crate::ssh::SshTarget { ssh_port: 22, ..target.clone() }).is_none(), "another port is another login");
+        assert!(back.ssh_login(&crate::ssh::SshTarget { user: "bob".into(), ..target.clone() }).is_none());
+        let shown = back.server_page();
+        assert_eq!((shown.ssh_key.as_str(), shown.ssh_password.as_str()), (key, "sshpw"), "the page shows them");
+        let debug = format!("{login:?} {shown:?}");
+        assert!(!debug.contains("sshpw") && !debug.contains("unlock-it") && !debug.contains("OPENSSH"), "{debug}");
+
+        // Written by hand in the clear: read, and saved again encrypted.
+        let plain = "[client]\n[ssh:alice@shell.example:2222]\npassword=handwritten\n";
+        std::fs::create_dir_all(path().parent().unwrap()).unwrap();
+        std::fs::write(path(), plain).unwrap();
+        let loaded = ClientConf::load();
+        assert_eq!(loaded.ssh_login(&target).unwrap().password, "handwritten");
+        loaded.save().unwrap();
+        let saved = std::fs::read_to_string(path()).unwrap();
+        assert!(!saved.contains("handwritten") && ClientConf::secrets_encrypted(&saved), "{saved}");
+
+        // The SSH password, a desktop login's: with no key saved, ssh-agent and ~/.ssh too.
+        let creds = crate::ssh::SshCredentials::for_target(&target);
+        assert_eq!(creds.password.as_deref(), Some("handwritten"));
+        assert!(creds.use_agent && creds.try_default_key_files && creds.key_pem.is_none());
+        let _ = std::fs::remove_file(path());
+    }
+
+    /// The WebView page's edit: a secret it didn't type stays as saved for that SSH login,
+    /// Forget drops them, and a Direct page leaves SSH logins alone.
+    #[test]
+    fn the_webview_page_keeps_or_forgets_an_ssh_logins_secrets() {
+        let mut conf = ClientConf::default();
+        let edit = |ssh_password: Option<&str>, forget: bool| ServerPageEdit {
+            host: "shell.example".into(),
+            connection: Connection::Ssh,
+            ssh_user: "alice".into(),
+            ssh_password: ssh_password.map(str::to_string),
+            forget,
+            ..ServerPageEdit::default()
+        };
+        conf.set_server_page_edit(&ServerPageEdit { ssh_key: Some("KEYTEXT".into()), ..edit(Some("one"), false) }).unwrap();
+        let target = crate::ssh::SshTarget { user: "alice".into(), host: "shell.example".into(), ssh_port: 22 };
+        conf.set_server_page_edit(&edit(None, false)).unwrap();
+        let kept = conf.ssh_login(&target).unwrap();
+        assert_eq!((kept.key.as_str(), kept.password.as_str()), ("KEYTEXT", "one"), "untyped means kept");
+        conf.set_server_page(&ServerPage { host: "shell.example".into(), connection: Connection::Direct, ..ServerPage::default() }).unwrap();
+        assert!(conf.ssh_login(&target).is_some(), "a Direct page leaves the SSH login alone");
+        conf.set_server_page_edit(&edit(None, true)).unwrap();
+        assert!(conf.ssh_login(&target).is_none(), "Forget drops them");
     }
 }

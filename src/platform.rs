@@ -305,14 +305,15 @@ pub(crate) const NEW_CONSOLE_ENV: &str = "CLAY_NEW_CONSOLE";
 pub(crate) fn spawn_console_from_gui(exe: &std::path::Path, args: &[String]) -> io::Result<u32> {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    let child = std::process::Command::new(exe)
-        .args(args)
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
         .env(NEW_CONSOLE_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()?;
+        .creation_flags(CREATE_NEW_CONSOLE);
+    let _handed = crate::ssh::hand_to_successor(&mut cmd, args);
+    let child = cmd.spawn()?;
     debug_log(true, &format!("RELAUNCH: started pid {} in a console of its own", child.id()));
     Ok(child.id())
 }
@@ -955,7 +956,11 @@ pub(crate) fn crash_restart() {
         // This replaces the current process if successful
         crate::crashlog::replacing("crash restart");
         give_back_stderr();
-        let _ = std::process::Command::new(&exe).args(&args).exec();
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args);
+        // An SSH password typed in this run goes with it (src/ssh.rs).
+        let _handed = crate::ssh::hand_to_successor(&mut cmd, &args);
+        let _ = cmd.exec();
     }
 }
 
@@ -1057,7 +1062,10 @@ pub(crate) fn crash_restart() {
             .collect()), None);
         args.push("--crash".to_string());
 
-        if std::process::Command::new(&exe).args(&args).spawn().is_ok() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args);
+        let _handed = crate::ssh::hand_to_successor(&mut cmd, &args);
+        if cmd.spawn().is_ok() {
             crate::crashlog::exit_process(1, "crash restart");
         }
     }
@@ -2809,7 +2817,12 @@ fn exec_relaunch_with_args(args: Vec<String>, use_gui: bool) -> io::Result<()> {
     // The GUI's window, to open where it was (src/keptwindow.rs).
     crate::keptwindow::pass_to_successor();
     give_back_stderr();
-    let err = std::process::Command::new(&exe).args(&args).exec();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args);
+    // A typed SSH password goes with an attached client that keeps --ssh (src/ssh.rs).
+    let handed = crate::ssh::hand_to_successor(&mut cmd, &args);
+    let err = cmd.exec();
+    drop(handed);
     crate::keptwindow::forget_passed();
 
     // If we get here, exec failed — restore the terminal so the caller isn't left broken.
@@ -2832,7 +2845,10 @@ fn exec_relaunch_with_args(args: Vec<String>, _use_gui: bool) -> io::Result<()> 
         return Err(io::Error::other(format!("Executable not found. Debug: {}", debug_info)));
     }
     crate::keptwindow::pass_to_successor();
-    match std::process::Command::new(&exe).args(&args).spawn() {
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args);
+    let _handed = crate::ssh::hand_to_successor(&mut cmd, &args);
+    match cmd.spawn() {
         Ok(_) => std::process::exit(0),
         Err(e) => {
             crate::keptwindow::forget_passed();

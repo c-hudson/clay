@@ -189,6 +189,10 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                 match session.core.status() {
                     Status::NeedLogin { .. } => fail("the server wants a login: set CLAY_PASSWORD"),
                     Status::CertMismatch(m) => fail(&format!("the certificate of {} has changed", m.host)),
+                    // CLAY_SNAPSHOT_SSH_ASK=1: open the window at the question, for steps
+                    // that type the password (`text:`, `key:enter`, `pump:`).
+                    Status::NeedSshPassword(_) if std::env::var_os("CLAY_SNAPSHOT_SSH_ASK").is_some() => break,
+                    Status::NeedSshPassword(ask) => fail(&format!("the SSH login {} needs a password", ask.login)),
                     Status::Stopped(why) => fail(why),
                     _ => {}
                 }

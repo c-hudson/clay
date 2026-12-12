@@ -20,6 +20,9 @@ pub const WORLD_FIELD_USE_SSL: FieldId = FieldId(14);
 pub const WORLD_FIELD_LOG_ENABLED: FieldId = FieldId(15);
 pub const WORLD_FIELD_ENCODING: FieldId = FieldId(16);
 pub const WORLD_FIELD_AUTO_CONNECT: FieldId = FieldId(17);
+/// Auto Login Custom's Character String and Password String (shown for Custom only).
+pub const WORLD_FIELD_LOGIN_USER_MATCH: FieldId = FieldId(54);
+pub const WORLD_FIELD_LOGIN_PASSWORD_MATCH: FieldId = FieldId(55);
 pub const WORLD_FIELD_KEEP_ALIVE: FieldId = FieldId(18);
 pub const WORLD_FIELD_KEEP_ALIVE_CMD: FieldId = FieldId(19);
 pub const WORLD_FIELD_GMCP_PACKAGES: FieldId = FieldId(20);
@@ -153,15 +156,9 @@ pub fn encoding_options() -> Vec<SelectOption> {
     ]
 }
 
-/// Auto-connect options
+/// Auto-connect options: every type, its value the settings name lower-cased.
 pub fn auto_connect_options() -> Vec<SelectOption> {
-    vec![
-        SelectOption::new("connect", "Connect"),
-        SelectOption::new("prompt", "Prompt"),
-        SelectOption::new("moo_prompt", "MOO Prompt"),
-        SelectOption::new("lines", "Lines"),
-        SelectOption::new("none", "None"),
-    ]
+    crate::telnet::AutoConnectType::ALL.iter().map(|t| SelectOption::new(t.name().to_lowercase(), t.label())).collect()
 }
 
 /// Keep-alive options
@@ -197,6 +194,9 @@ pub struct WorldSettings {
     /// The First Command (`WorldSettings::first_command` in main.rs): sent before the
     /// login, `%host%` = the connecting client's address.
     pub first_command: String,
+    /// Auto Login Custom's Character String and Password String.
+    pub login_user_match: String,
+    pub login_password_match: String,
     pub gmcp_packages: String,
     pub auto_reconnect_secs: String,
     pub msp_enabled: bool,
@@ -251,13 +251,7 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
         _ => 0,
     };
 
-    let auto_connect_idx = match settings.auto_connect.as_str() {
-        "prompt" => 1,
-        "moo_prompt" => 2,
-        "lines" => 3,
-        "none" => 4,
-        _ => 0,
-    };
+    let auto_connect_idx = auto_connect_options().iter().position(|o| o.value == settings.auto_connect).unwrap_or(0);
 
     let keep_alive_idx = match settings.keep_alive.as_str() {
         "custom" => 1,
@@ -342,6 +336,16 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             WORLD_FIELD_AUTO_CONNECT,
             "Auto Login",
             FieldKind::select(auto_connect_options(), auto_connect_idx),
+        ))
+        .with_field(Field::new(
+            WORLD_FIELD_LOGIN_USER_MATCH,
+            "Char String",
+            FieldKind::text_with_placeholder(&settings.login_user_match, crate::login_watch::USER_PATTERNS[0]),
+        ))
+        .with_field(Field::new(
+            WORLD_FIELD_LOGIN_PASSWORD_MATCH,
+            "Pass String",
+            FieldKind::text_with_placeholder(&settings.login_password_match, crate::login_watch::PASSWORD_PATTERN),
         ))
         .with_field(Field::new(
             WORLD_FIELD_TF_TYPE,
@@ -562,6 +566,7 @@ fn world_editor_help_text() -> Vec<String> {
         "  your application, Bot, Reset Token.",
         "Bot Token / App Token (Slack): xoxb-... and xapp-...",
         "  tokens from your Slack app (Socket Mode on).",
+        "Workspace (Slack): filled in by Fetch.",
         "",
         "Fetch: asks Discord/Slack which servers and channels",
         "  the bot can see and fills pick lists - no ids needed.",
@@ -606,12 +611,31 @@ fn world_editor_help_text() -> Vec<String> {
         "  Latin-1: Western European (older MUDs).",
         "  FANSI: Extended ANSI art encoding.",
         "",
-        "Auto Login: How to send your credentials on connect.",
-        "  Connect: Send 'connect user password'.",
-        "  Prompt: Wait for prompts, send user then password.",
-        "  MOO Prompt: Like Prompt but for MOO-style servers.",
-        "  Lines: Send user and password as two lines (LP/Diku).",
-        "  None: Don't auto-login.",
+        "Auto Login: How Clay logs in when the world connects",
+        "  (with both User and Password set).",
+        "  Connect: Sends 'connect user password'.",
+        "  Lines: Sends user and password as two lines (LP/Diku).",
+        "  Prompt: Sends user at the 1st prompt, password at",
+        "    the 2nd.",
+        "  MOO Prompt: Like Prompt, then user again at the 3rd.",
+        "  String Match: Sends user on a line holding",
+        "    Character...name or User...name, then password on",
+        "    a line holding Password (any case).",
+        "  Custom: The same with Char String and Pass String.",
+        "  None: Doesn't log in.",
+        "  Prompt, MOO Prompt, String Match and Custom send the",
+        "  user only in the first 5 seconds, and each later",
+        "  answer only within 3 lines (blank ones not counted)",
+        "  of the one before; a line asking for both gets",
+        "  nothing.",
+        "",
+        "Char String: Custom only. The line asking for your",
+        "  name, as a pattern: * any text, ? one character, any",
+        "  case (*name:* matches 'Your name: '). Blank: String",
+        "  Match's *Character*name* or *User*name*.",
+        "",
+        "Pass String: Custom only. The line asking for your",
+        "  password, the same way. Blank: *Password*.",
         "",
         "TF Type: The TinyFugue world type (/addworld -T), such",
         "  as tiny, lp, diku or telnet. /def -T and hooks match",
@@ -686,7 +710,12 @@ fn world_editor_help_text() -> Vec<String> {
         "  (\\; sends a ;). say hello;say bye then look is three",
         "  commands. A /command runs as typed; anything else",
         "  goes to the MUD. Not run when Clay doesn't log in",
-        "  (no User or Password, Auto Login None, /worlds -l).",
+        "  (no User or Password, Auto Login None, /worlds -l,",
+        "  TF's %login off).",
+        "",
+        "First Cmd: Sent first, before the login, as typed (one",
+        "  line or several). %host% becomes the address of the",
+        "  client whose command connected the world.",
     ].into_iter().map(|s| s.to_string()).collect()
 }
 
@@ -735,6 +764,15 @@ pub fn update_field_visibility(def: &mut PopupDefinition, world_type: WorldType,
     for id in [WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT] {
         if let Some(field) = def.get_field_mut(id) {
             field.visible = world_type.is_shell();
+        }
+    }
+
+    // Auto Login Custom's two strings, only for Custom (read from the select, so every
+    // select change that re-runs this shows or hides them).
+    let custom_login = def.get_field(WORLD_FIELD_AUTO_CONNECT).and_then(|f| f.kind.get_selected()) == Some("custom");
+    for id in [WORLD_FIELD_LOGIN_USER_MATCH, WORLD_FIELD_LOGIN_PASSWORD_MATCH] {
+        if let Some(field) = def.get_field_mut(id) {
+            field.visible = world_type.is_mud() && custom_login;
         }
     }
 

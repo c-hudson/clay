@@ -1156,13 +1156,7 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     app.worlds[idx].settings.encoding = Encoding::from_name(&settings.encoding);
 
                     // Update auto connect type
-                    app.worlds[idx].settings.auto_connect_type = match settings.auto_connect.as_str() {
-                        "prompt" => AutoConnectType::Prompt,
-                        "moo_prompt" => AutoConnectType::MooPrompt,
-                        "lines" => AutoConnectType::Lines,
-                        "none" => AutoConnectType::NoLogin,
-                        _ => AutoConnectType::Connect,
-                    };
+                    app.worlds[idx].settings.auto_connect_type = AutoConnectType::from_name(&settings.auto_connect);
 
                     // Update keep alive type
                     app.worlds[idx].settings.keep_alive_type = match settings.keep_alive.as_str() {
@@ -1176,6 +1170,8 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     app.worlds[idx].settings.keep_alive_gag = settings.keep_alive_gag;
                     app.worlds[idx].settings.login_command = settings.login_command;
                     app.worlds[idx].settings.first_command = settings.first_command;
+                    app.worlds[idx].settings.login_user_match = settings.login_user_match;
+                    app.worlds[idx].settings.login_password_match = settings.login_password_match;
                     app.worlds[idx].settings.status_panel = settings.status_panel;
                     app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
                     app.worlds[idx].settings.ansi_music = settings.ansi_music;

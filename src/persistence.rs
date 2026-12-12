@@ -245,8 +245,9 @@ pub fn replace_pin(host_port: &str, fingerprint: &str) {
     })
 }
 
-/// Remove a pin (e.g. so the next connect re-pins silently). Mostly useful for tests.
-#[cfg(test)]
+/// Remove a pin (so the next connect re-pins silently): tests, and an SSH host pinned
+/// by a connection whose password question was declined (`ssh::SshLink::decline_password`).
+#[cfg_attr(not(any(test, feature = "ssh-transport")), allow(dead_code))]
 pub fn remove_pin(host_port: &str) {
     with_known_hosts(|map| {
         map.remove(&normalize_pin_host(host_port));
@@ -622,6 +623,13 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
         }
         if !world.settings.first_command.is_empty() {
             writeln!(file, "first_command={}", escape_multiline(&world.settings.first_command))?;
+        }
+        // Auto Login Custom's two patterns (one line each, escaped as notes are).
+        if !world.settings.login_user_match.is_empty() {
+            writeln!(file, "login_user_match={}", escape_multiline(&world.settings.login_user_match))?;
+        }
+        if !world.settings.login_password_match.is_empty() {
+            writeln!(file, "login_password_match={}", escape_multiline(&world.settings.login_password_match))?;
         }
         if world.settings.gmcp_packages != crate::DEFAULT_GMCP_PACKAGES {
             writeln!(file, "gmcp_packages={}", world.settings.gmcp_packages)?;
@@ -1447,6 +1455,12 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         "first_command" => {
                             world.settings.first_command = unescape_string(value);
                         }
+                        "login_user_match" => {
+                            world.settings.login_user_match = unescape_string(value);
+                        }
+                        "login_password_match" => {
+                            world.settings.login_password_match = unescape_string(value);
+                        }
                         "gmcp_packages" => {
                             world.settings.gmcp_packages = value.to_string();
                         }
@@ -2084,6 +2098,13 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
         }
         if !world.settings.first_command.is_empty() {
             writeln!(file, "first_command={}", escape_multiline(&world.settings.first_command))?;
+        }
+        // Auto Login Custom's two patterns (one line each, escaped as notes are).
+        if !world.settings.login_user_match.is_empty() {
+            writeln!(file, "login_user_match={}", escape_multiline(&world.settings.login_user_match))?;
+        }
+        if !world.settings.login_password_match.is_empty() {
+            writeln!(file, "login_password_match={}", escape_multiline(&world.settings.login_password_match))?;
         }
         if world.settings.gmcp_packages != crate::DEFAULT_GMCP_PACKAGES {
             writeln!(file, "gmcp_packages={}", world.settings.gmcp_packages.replace('=', "\\e"))?;
@@ -3188,6 +3209,8 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             }
                             "login_command" => tw.settings.login_command = unescape_string(value),
                             "first_command" => tw.settings.first_command = unescape_string(value),
+                            "login_user_match" => tw.settings.login_user_match = unescape_string(value),
+                            "login_password_match" => tw.settings.login_password_match = unescape_string(value),
                             "gmcp_packages" => {
                                 tw.settings.gmcp_packages = unescape_string(value);
                             }
@@ -3725,7 +3748,9 @@ mod tests {
             keep_alive_gag_enabled: true,              // default: false
             keep_alive_gag: "keepalive gag".to_string(), // default: ""
             login_command: "say a=b;say c\\;d\nlook\\there".to_string(), // default: ""
-            first_command: "REMOTE_HOST %host%".to_string(), // default: ""
+            first_command: "REMOTE_HOST %host%".to_string(),
+            login_user_match: "*Who are you?*".to_string(),
+            login_password_match: "*secret=word*".to_string(), // default: ""
             slack_token: "slack_tok".to_string(),
             slack_channel: "slack_chan".to_string(),
             slack_workspace: "slack_ws".to_string(),
@@ -3856,6 +3881,8 @@ mod tests {
         assert_eq!(a.keep_alive_gag, b.keep_alive_gag, "{context}: keep_alive_gag");
         assert_eq!(a.login_command, b.login_command, "{context}: login_command");
         assert_eq!(a.first_command, b.first_command, "{context}: first_command");
+        assert_eq!(a.login_user_match, b.login_user_match, "{context}: login_user_match");
+        assert_eq!(a.login_password_match, b.login_password_match, "{context}: login_password_match");
         assert_eq!(a.slack_token, b.slack_token, "{context}: slack_token");
         assert_eq!(a.slack_channel, b.slack_channel, "{context}: slack_channel");
         assert_eq!(a.slack_workspace, b.slack_workspace, "{context}: slack_workspace");

@@ -2965,7 +2965,7 @@ impl TelnetSession {
 }
 
 /// AutoConnectType for auto-login behavior
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum AutoConnectType {
     #[default]
     Connect,   // Send "connect <user> <password>" after connection
@@ -2973,6 +2973,12 @@ pub enum AutoConnectType {
     MooPrompt, // Like Prompt but also send username on 3rd prompt
     NoLogin,   // No auto-login even if credentials are set
     Lines,     // Send username and password as two lines after connection (TF's lp/diku)
+    /// Send the username on a line matching `*Character*name*` or `*User*name*`, the
+    /// password on a line matching `*Password*` (case ignored; user request 2026-12-12).
+    StringMatch,
+    /// The same with the world's own Character String and Password String
+    /// (`WorldSettings::login_user_match` / `login_password_match`).
+    Custom,
 }
 
 impl AutoConnectType {
@@ -2983,27 +2989,36 @@ impl AutoConnectType {
             AutoConnectType::MooPrompt => "MOO_prompt",
             AutoConnectType::NoLogin => "None",
             AutoConnectType::Lines => "Lines",
+            AutoConnectType::StringMatch => "String_match",
+            AutoConnectType::Custom => "Custom",
         }
     }
 
-    pub fn next(&self) -> Self {
+    /// What an editor's choice shows.
+    pub fn label(&self) -> &'static str {
         match self {
-            AutoConnectType::Connect => AutoConnectType::Prompt,
-            AutoConnectType::Prompt => AutoConnectType::MooPrompt,
-            AutoConnectType::MooPrompt => AutoConnectType::Lines,
-            AutoConnectType::Lines => AutoConnectType::NoLogin,
-            AutoConnectType::NoLogin => AutoConnectType::Connect,
+            AutoConnectType::StringMatch => "String Match",
+            AutoConnectType::MooPrompt => "MOO Prompt",
+            other => other.name(),
         }
     }
 
-    pub fn prev(&self) -> Self {
-        match self {
-            AutoConnectType::Connect => AutoConnectType::NoLogin,
-            AutoConnectType::Prompt => AutoConnectType::Connect,
-            AutoConnectType::MooPrompt => AutoConnectType::Prompt,
-            AutoConnectType::Lines => AutoConnectType::MooPrompt,
-            AutoConnectType::NoLogin => AutoConnectType::Lines,
-        }
+    /// Every type, in the order the editors list them.
+    pub const ALL: [AutoConnectType; 7] = [
+        AutoConnectType::Connect,
+        AutoConnectType::Prompt,
+        AutoConnectType::MooPrompt,
+        AutoConnectType::Lines,
+        AutoConnectType::StringMatch,
+        AutoConnectType::Custom,
+        AutoConnectType::NoLogin,
+    ];
+
+    /// The styles that answer what the MUD sends (its prompts, or lines matching a
+    /// pattern), each guarded by `LoginWatch`: the username only in the first
+    /// `LOGIN_USER_WINDOW`, each later answer only within `LOGIN_STEP_LINES` lines.
+    pub fn watches_the_mud(&self) -> bool {
+        matches!(self, AutoConnectType::Prompt | AutoConnectType::MooPrompt | AutoConnectType::StringMatch | AutoConnectType::Custom)
     }
 
     pub fn from_name(name: &str) -> Self {
@@ -3012,6 +3027,8 @@ impl AutoConnectType {
             "moo_prompt" | "mooprompt" => AutoConnectType::MooPrompt,
             "lines" => AutoConnectType::Lines,
             "none" | "nologin" | "no_login" => AutoConnectType::NoLogin,
+            "string_match" | "stringmatch" | "string match" => AutoConnectType::StringMatch,
+            "custom" => AutoConnectType::Custom,
             _ => AutoConnectType::Connect,
         }
     }
@@ -3022,7 +3039,8 @@ impl AutoConnectType {
         match self {
             AutoConnectType::Connect => vec![format!("connect {} {}", user, password)],
             AutoConnectType::Lines => vec![user.to_string(), password.to_string()],
-            AutoConnectType::Prompt | AutoConnectType::MooPrompt | AutoConnectType::NoLogin => Vec::new(),
+            AutoConnectType::Prompt | AutoConnectType::MooPrompt | AutoConnectType::NoLogin
+            | AutoConnectType::StringMatch | AutoConnectType::Custom => Vec::new(),
         }
     }
 

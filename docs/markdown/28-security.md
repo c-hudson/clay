@@ -173,6 +173,16 @@ without the Clay password:
 - **On the same machine:** `clay`, `clay --gui` and `clay --console` attach to the
   running Clay through it (`--local` insists on it).
 
+**An SSH password** (the Remote Server page's SSH Password, or one Clay asked for) is
+sent only to the SSH login it was saved or typed for. Clay first asks the server which
+logins it takes, so a server that takes only keys is never sent a password. Clay pins an
+SSH host's key the first time it sees it, silently, so the first password question for a
+host shows the key's `SHA256:` fingerprint: compare it with the server's own
+(`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there) before typing. Declining the
+question forgets that key again. A typed password is never written to disk; a restart
+(`/reload`, `/update`) hands it to the new Clay through a pipe on Unix (the environment on
+Windows).
+
 `/remote` lists an SSH login under the address it came from, as your SSH server reports
 it, and a Clay attached on the same machine as 127.0.0.1. The address is only shown: it
 is never used to decide who gets in.
@@ -183,8 +193,9 @@ is never used to decide who gets in.
   (`~/.clay/sock/clay.sock`; on Windows a named pipe with a random name). The folder is
   closed to everyone else, and the operating system tells Clay which account connected;
   any other is refused (`PEER-REJECT` in `remote.log`).
-- **Your SSH key is the login.** An SSH client reaches the socket by running
-  `~/.clay/sock/bridge` as you, through your SSH login.
+- **Your SSH login is the login.** An SSH client reaches the socket by running
+  `~/.clay/sock/bridge` as you, through your SSH login (a key, or the account's
+  password).
 - **It gives nobody anything new.** Your account can already read `~/.clay`, including
   the key that decrypts the stored Clay password.
 - **The tunnels' local ends are locked to their program.** The ends the WebView GUI and

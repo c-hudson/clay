@@ -815,6 +815,28 @@ fn backoff_grows_and_never_stops() {
     assert_eq!(waits, vec![2, 2, 5, 10, 20, 30, 30, 30]);
 }
 
+/// `--ssh`: a login that needs a password waits for it (no reconnect timer), and the
+/// password typed (handed to the SSH link, never to the core) connects again (user request
+/// 2026-12-12).
+#[test]
+fn an_ssh_login_wanting_a_password_waits_for_it() {
+    let mut h = H::new(Credentials::default());
+    assert!(h.core.ssh_password_entered().is_empty(), "nothing to answer yet");
+    h.core.start(h.now);
+    let ask = SshPasswordAsk { login: "me@shell.example".into(), refused: false, new_host_key: Some("SHA256:abc".into()) };
+    h.input(Input::SshPassword(ask.clone()));
+    assert_eq!(h.core.status(), &Status::NeedSshPassword(ask));
+    h.drain();
+    h.advance(Duration::from_secs(60));
+    assert!(!h.drain().iter().any(|e| matches!(e, Effect::Connect)), "no reconnect while it waits");
+    let e = h.core.ssh_password_entered();
+    assert!(e.iter().any(|e| matches!(e, Effect::Connect)), "{e:?}");
+    assert!(matches!(h.core.status(), Status::Connecting { attempt: 1 }));
+    let refused = SshPasswordAsk { login: "me@shell.example".into(), refused: true, new_host_key: None };
+    h.input(Input::SshPassword(refused.clone()));
+    assert_eq!(h.core.status(), &Status::NeedSshPassword(refused), "a refused password asks again");
+}
+
 #[test]
 fn a_changed_certificate_stops_everything_until_the_user_trusts_it() {
     let mut h = H::password();

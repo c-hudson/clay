@@ -183,6 +183,9 @@ fn client_conf_js() -> String {
             "hasAuthKey": !page.auth_key.is_empty(),
             "sshUser": page.ssh_user,
             "sshPort": page.ssh_port,
+            "hasSshKey": !page.ssh_key.is_empty(),
+            "hasSshKeyPassphrase": !page.ssh_key_passphrase.is_empty(),
+            "hasSshPassword": !page.ssh_password.is_empty(),
         },
     })))
 }
@@ -192,9 +195,9 @@ fn client_conf_js() -> String {
 /// preference only when the page changed it. `server` is `null` when the Server tab was
 /// never opened (nothing of it changes - a Save from General must not clear the default
 /// server), else `{host, connection, port, username, password, authKey, sshUser, sshPort,
-/// forget}`: a `null` password
-/// or key is one the page didn't type and stays as saved for that same server
-/// (`ClientConf::set_server_page_edit`); `forget` drops what is saved for it.
+/// sshKey, sshKeyPassphrase, sshPassword, forget}`: a `null` password or key is one the
+/// page didn't type and stays as saved for that same server or SSH login
+/// (`ClientConf::set_server_page_edit`); `forget` drops what is saved for them.
 fn save_client_conf_from_page(json: &str) -> Result<(), String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let text = |o: &serde_json::Value, k: &str| o[k].as_str().unwrap_or("").to_string();
@@ -210,6 +213,9 @@ fn save_client_conf_from_page(json: &str) -> Result<(), String> {
             ssh_port: text(s, "sshPort").trim().to_string(),
             password: s["password"].as_str().map(str::to_string),
             auth_key: s["authKey"].as_str().map(|k| k.trim().to_string()),
+            ssh_key: s["sshKey"].as_str().map(crate::clientconf::normalize_key_text),
+            ssh_key_passphrase: s["sshKeyPassphrase"].as_str().map(str::to_string),
+            ssh_password: s["sshPassword"].as_str().map(str::to_string),
             forget: s["forget"].as_bool().unwrap_or(false),
         })?;
     }
@@ -722,11 +728,15 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: 
         let (source, shown_host) = match ssh {
             #[cfg(feature = "ssh-transport")]
             Some(target) => {
-                let creds = crate::ssh::SshCredentials::desktop_default();
-                let session = runtime.block_on(crate::ssh::establish_session(&target, &creds, crate::ssh::AuthContext::NonInteractive))
-                    .map_err(|e| io::Error::other(crate::ssh::render_ssh_error(&e)))?;
+                // The window opens only once SSH is up, so a password (or a key's
+                // passphrase) is asked for on the terminal it was started from (the
+                // reason is printed when there is none, or the login fails).
+                let Some(link) = runtime.block_on(crate::ssh::log_in_asking_on_terminal(&target)) else {
+                    runtime.shutdown_background();
+                    return Err(io::Error::other("no SSH login"));
+                };
                 let host = target.host.clone();
-                (PipeSource::Ssh(crate::ssh::SshLink::new(target, creds, session)), host)
+                (PipeSource::Ssh(link), host)
             }
             #[cfg(not(feature = "ssh-transport"))]
             Some(_) => return Err(io::Error::other("--ssh requires the 'ssh-transport' feature")),

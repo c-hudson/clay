@@ -1041,7 +1041,7 @@ impl ClayView {
             Status::Connecting { attempt } => Seen::Connecting(*attempt),
             Status::LoggingIn => Seen::LoggingIn,
             Status::Online => Seen::Online,
-            Status::NeedLogin { .. } => Seen::Login,
+            Status::NeedLogin { .. } | Status::NeedSshPassword(_) => Seen::Login,
             Status::CertMismatch(_) => Seen::Cert,
             Status::Reconnecting { attempt, .. } => Seen::Failed(*attempt),
             Status::Stopped(_) => Seen::Stopped,

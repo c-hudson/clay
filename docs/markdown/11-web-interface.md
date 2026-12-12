@@ -373,9 +373,9 @@ internet then. Use option 4 or 5 instead.
 
 ### 4. SSH tunnel
 
-If you can log in over SSH to the Clay machine as the account that runs Clay, and
-its SSH Pipe is on (Settings > Web), other Clays need no open port at all and no
-Clay password:
+If you can log in over SSH to the Clay machine as the account that runs Clay (with a
+key or the account's password), and its SSH Pipe is on (Settings > Web), other Clays
+need no open port at all and no Clay password:
 
 ```bash
 clay --gui=user@host --ssh

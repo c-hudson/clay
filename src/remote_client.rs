@@ -932,9 +932,17 @@ impl ConnectTarget {
             #[cfg(feature = "ssh-transport")]
             ConnectTarget::Ssh { link } => {
                 // A new pipe channel on the same SSH login. If the SSH connection itself is
-                // gone (a reconnect after a network drop), log in again without prompting:
-                // the agent or a key file, never a typed password.
-                let tunnel = link.open(!first).await.map_err(|e| ConnectError::Failed(crate::ssh::render_ssh_error(&e)))?;
+                // gone (a reconnect after a network drop), log in again without a question:
+                // what the first login was made with (keys, the saved or typed password).
+                // A password refused by then stops the reconnecting: the screen is up, so
+                // nothing can ask, and retrying would only count against the account.
+                let tunnel = link.open(!first).await.map_err(|e| {
+                    if e.wants_password() {
+                        ConnectError::Refused(format!("{} Start this console again (or /reload) to log in.", crate::ssh::render_ssh_error(&e)))
+                    } else {
+                        ConnectError::Failed(crate::ssh::render_ssh_error(&e))
+                    }
+                })?;
                 if first {
                     println!("Connecting to Clay through its SSH Pipe...");
                 }
@@ -1215,13 +1223,9 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
         #[cfg(feature = "ssh-transport")]
         {
             println!("Connecting over SSH to {}@{}:{}...", target.user, target.host, target.ssh_port);
-            let creds = crate::ssh::SshCredentials::desktop_default();
-            match crate::ssh::establish_session(&target, &creds, crate::ssh::AuthContext::InteractiveTerminal).await {
-                Ok(session) => ConnectTarget::Ssh { link: crate::ssh::SshLink::new(target, creds, session) },
-                Err(e) => {
-                    eprintln!("{}", crate::ssh::render_ssh_error(&e));
-                    return Ok(());
-                }
+            match crate::ssh::log_in_asking_on_terminal(&target).await {
+                Some(link) => ConnectTarget::Ssh { link },
+                None => return Ok(()),
             }
         }
         #[cfg(not(feature = "ssh-transport"))]
@@ -1385,6 +1389,11 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                         username = Some(user_input);
                         break;
                     }
+                    KeyCode::Char('c' | 'd') if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                        disable_raw_mode()?;
+                        println!();
+                        return Ok(());
+                    }
                     KeyCode::Char(c) => {
                         user_input.push(c);
                         print!("{}", c);
@@ -1438,6 +1447,13 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                                 // (docs/design/PROTOCOL-ROADMAP.md Step 6).
                                 let _ = ws_tx.send(WsMessage::AuthRequest { password_hash: challenge_hash, username: username.clone(), current_world: None, auth_key: None, request_key: false, challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: crate::REMOTE_CONSOLE_REVEAL_KEY.to_string() });
                                 break;
+                            }
+                            // Ctrl+C and Ctrl+D give up, as Esc does: raw mode swallows the
+                            // signal, and typed into the password they were invisible.
+                            KeyCode::Char('c' | 'd') if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                                disable_raw_mode()?;
+                                println!();
+                                return Ok(());
                             }
                             KeyCode::Char(c) => {
                                 password.push(c);
@@ -2278,7 +2294,11 @@ fn relaunch_console(app: &mut App) {
             // The new process may start while the server is still coming back from
             // its own reload: let it wait for the port (run_console_client).
             std::env::set_var(CONNECT_RETRY_ENV, "1");
-            let err = std::process::Command::new(&exe).args(&args).exec();
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(&args);
+            // A typed SSH password goes with it (src/ssh.rs).
+            let _handed = crate::ssh::hand_to_successor(&mut cmd, &args);
+            let err = cmd.exec();
             std::env::remove_var(CONNECT_RETRY_ENV);
             format!("Reload failed: {}", err)
         } else {
@@ -2350,13 +2370,14 @@ fn relaunch_and_wait() {
     if args.iter().any(|a| a.starts_with("--gui=")) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        match std::process::Command::new(&exe).args(&args)
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
+            .creation_flags(CREATE_NO_WINDOW);
+        let _handed = crate::ssh::hand_to_successor(&mut cmd, &args);
+        match cmd.spawn() {
             Ok(_) => std::process::exit(0),
             Err(e) => eprintln!("Clay could not start again ({e}, {}); start it again by hand.", exe.display()),
         }
@@ -2364,7 +2385,10 @@ fn relaunch_and_wait() {
     }
     // The new console may start while the server is still coming back from its own
     // reload: let it wait for the port (run_console_client).
-    match std::process::Command::new(&exe).args(&args).env(CONNECT_RETRY_ENV, "1").spawn() {
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args).env(CONNECT_RETRY_ENV, "1");
+    let _handed = crate::ssh::hand_to_successor(&mut cmd, &args);
+    match cmd.spawn() {
         Ok(mut child) => {
             let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
             std::process::exit(code);
@@ -3008,6 +3032,8 @@ pub(crate) fn handle_remote_client_key(
                     app.worlds[idx].settings.keep_alive_gag = settings.keep_alive_gag.clone();
                     app.worlds[idx].settings.login_command = settings.login_command.clone();
                     app.worlds[idx].settings.first_command = settings.first_command.clone();
+                    app.worlds[idx].settings.login_user_match = settings.login_user_match.clone();
+                    app.worlds[idx].settings.login_password_match = settings.login_password_match.clone();
                     app.worlds[idx].settings.status_panel = settings.status_panel;
                     app.worlds[idx].settings.pueblo_enabled = settings.pueblo_enabled;
                     app.worlds[idx].settings.ansi_music = settings.ansi_music;
@@ -3070,6 +3096,8 @@ pub(crate) fn handle_remote_client_key(
                         hide_input: Some(settings.hide_input),
                         login_command: Some(settings.login_command),
                         first_command: Some(settings.first_command),
+                        login_user_match: Some(settings.login_user_match),
+                        login_password_match: Some(settings.login_password_match),
                     });
                     // The editor's Connect: behind the save, show the world and connect
                     // it, as the selector's Connect does.

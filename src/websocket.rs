@@ -1009,6 +1009,13 @@ pub enum WsMessage {
         /// client - leaves it; empty clears it.
         #[serde(default)]
         first_command: Option<String>,
+        /// Auto Login Custom's Character String and Password String
+        /// (`WorldSettings::login_user_match` / `login_password_match`). None - an older
+        /// client - leaves them; empty clears them.
+        #[serde(default)]
+        login_user_match: Option<String>,
+        #[serde(default)]
+        login_password_match: Option<String>,
         /// Edit World's Status Panel (`WorldSettings::status_panel`). None - an older
         /// client, or an editor with no such switch - leaves it.
         #[serde(default)]
@@ -2305,6 +2312,11 @@ pub struct WorldSettingsMsg {
     /// Mirrors `WorldSettings::first_command`.
     #[serde(default)]
     pub first_command: String,
+    /// Mirror `WorldSettings::login_user_match` / `login_password_match`.
+    #[serde(default)]
+    pub login_user_match: String,
+    #[serde(default)]
+    pub login_password_match: String,
     /// Mirror of `WorldSettings::slack_token`/`slack_channel`/`slack_workspace` and
     /// `discord_token`/`discord_guild`/`discord_channel`/`discord_dm_user`. Tokens
     /// follow the password precedent above: sent plaintext to authenticated clients,

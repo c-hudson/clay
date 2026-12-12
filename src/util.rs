@@ -287,6 +287,33 @@ fn push_ansi_stripped(s: &str, out: &mut String) {
     out.push_str(rest);
 }
 
+/// Whether `text` is matched whole by the glob `pattern` (`*` any run of characters,
+/// `?` exactly one), case ignored. No regex: Auto Login's String Match and Custom
+/// (src/login_watch.rs) match a few lines per login with it, never compiling anything.
+pub fn glob_matches_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let (mut pi, mut ti) = (0, 0);
+    // Where the last `*` was, and how much of the text it has taken so far.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || (p[pi] != '*' && p[pi] == t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
 /// `hay.to_lowercase().contains(needle_lower)`, for a needle already lower-cased once per
 /// search, without allocating when both are ASCII (where lower-casing is byte for byte, so
 /// the answer is the same).
@@ -2555,5 +2582,27 @@ pub(crate) mod bench_text {
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         (times[1], last.expect("three runs"))
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::glob_matches_ci;
+
+    #[test]
+    fn a_glob_matches_the_whole_text_ignoring_case() {
+        assert!(glob_matches_ci("*Character*name*", "Enter your character NAME:"));
+        assert!(glob_matches_ci("*User*name*", "Username: "));
+        assert!(glob_matches_ci("*Password*", "PASSWORD"));
+        assert!(!glob_matches_ci("*Password*", "Pass word:"));
+        assert!(glob_matches_ci("User*name*", "User name?"));
+        assert!(!glob_matches_ci("User*name*", "Your user name?"), "no leading star: the start is fixed");
+        assert!(glob_matches_ci("a?c", "ABC"));
+        assert!(!glob_matches_ci("a?c", "ac"));
+        assert!(glob_matches_ci("*", ""));
+        assert!(glob_matches_ci("", ""));
+        assert!(!glob_matches_ci("", "x"));
+        assert!(glob_matches_ci("**a**b*", "xxaYYbZZ"));
+        assert!(glob_matches_ci("*aab", "aaaab"), "a star backtracks");
     }
 }

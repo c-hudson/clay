@@ -13,7 +13,7 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, Styled, WeakEntity, Window, div, prelude::*, px, relative,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, Textarea, TextareaState};
 
 use crate::clientconf::{ClientConf, Connection, ServerPage};
 use crate::native_gui::ui::ClayView;
@@ -30,6 +30,11 @@ pub struct ServerForm {
     auth_key: Entity<InputState>,
     ssh_user: Entity<InputState>,
     ssh_port: Entity<InputState>,
+    /// A pasted private key (many lines, so a textarea; shown as pasted, as the Android
+    /// app shows it), its passphrase and the SSH account's password.
+    ssh_key: Entity<TextareaState>,
+    ssh_key_passphrase: Entity<InputState>,
+    ssh_password: Entity<InputState>,
 }
 
 impl ServerForm {
@@ -46,9 +51,12 @@ impl ServerForm {
         let auth_key = field(page.auth_key, "Clay Auth Key", true, window);
         let ssh_user = field(page.ssh_user, "Optional username", false, window);
         let ssh_port = field(page.ssh_port, "22", false, window);
+        let ssh_key_passphrase = field(page.ssh_key_passphrase, "Optional", true, window);
+        let ssh_password = field(page.ssh_password, "Optional; asked when blank", true, window);
+        let ssh_key = cx.new(|cx| TextareaState::new(window, cx).rows(4).default_value(page.ssh_key).placeholder("Optional: paste a private key (PEM)"));
         let options: Vec<(&str, &str)> = Connection::ALL.iter().map(|c| (c.name(), c.label())).collect();
         let connection = Pick::new(&options, page.connection.name(), window, cx);
-        ServerForm { host, connection, port, username, password, auth_key, ssh_user, ssh_port }
+        ServerForm { host, connection, port, username, password, auth_key, ssh_user, ssh_port, ssh_key, ssh_key_passphrase, ssh_password }
     }
 
     fn connection(&self, cx: &App) -> Connection {
@@ -67,6 +75,9 @@ impl ServerForm {
             auth_key: text(&self.auth_key).trim().to_string(),
             ssh_user: text(&self.ssh_user).trim().to_string(),
             ssh_port: text(&self.ssh_port).trim().to_string(),
+            ssh_key: crate::clientconf::normalize_key_text(&self.ssh_key.read(cx).value()),
+            ssh_key_passphrase: text(&self.ssh_key_passphrase),
+            ssh_password: text(&self.ssh_password),
         }
     }
 
@@ -97,7 +108,14 @@ impl ServerForm {
                 .child(row(k, "Auth Key", input(&self.auth_key))),
             Connection::Ssh => card
                 .child(row(k, "SSH User", input(&self.ssh_user)))
-                .child(row(k, "SSH Port", narrow(&self.ssh_port))),
+                .child(row(k, "SSH Port", narrow(&self.ssh_port)))
+                .child(row(
+                    k,
+                    "SSH Private Key",
+                    Textarea::new(&self.ssh_key).w_full().bg(k.field_bg).text_color(k.t.fg).font_family(k.fonts.primary.clone()).text_size(px(11.0)).into_any_element(),
+                ))
+                .child(row(k, "Key Passphrase", input(&self.ssh_key_passphrase)))
+                .child(row(k, "SSH Password", input(&self.ssh_password))),
         };
         if let Some(e) = error {
             card = card.child(div().pl(px(118.0)).text_size(px(12.0)).text_color(k.t.error).child(e.to_string()));

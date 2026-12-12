@@ -90,6 +90,8 @@ struct CacheSaver {
 struct LoginForm {
     username: Entity<InputState>,
     password: Entity<InputState>,
+    /// The SSH account's password (`Status::NeedSshPassword`).
+    ssh_password: Entity<InputState>,
 }
 
 /// Lines as the output draws them, decorated once and kept by `Line::id` in
@@ -274,6 +276,13 @@ impl ClayView {
             })
             .detach();
         }
+        let ssh_password = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("SSH password"));
+        cx.subscribe_in(&ssh_password, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.submit_ssh_password(window, cx);
+            }
+        })
+        .detach();
         // Minimised, fully covered (macOS) or on a sleeping display: not visible, so text
         // arriving meanwhile is unviewed and gets its ▶ when the window comes back (app.js
         // does the same on `visibilitychange`).
@@ -335,7 +344,7 @@ impl ClayView {
             kbnum_sign: 1,
             action_highlight: false,
             shown_world: None,
-            login: LoginForm { username, password },
+            login: LoginForm { username, password, ssh_password },
             login_focused: false,
             chrome: Chrome::new(tokens),
             select: select::SelectState::default(),
@@ -1058,6 +1067,18 @@ impl ClayView {
         self.after(fx, cx);
     }
 
+    /// The SSH password typed at `ssh_password_screen`: to the SSH link, never kept in
+    /// the field.
+    fn submit_ssh_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.login.ssh_password.read(cx).value().to_string();
+        if password.is_empty() {
+            return;
+        }
+        self.login.ssh_password.update(cx, |f, cx| f.set_value("", window, cx));
+        let fx = self.session.ssh_password(&password);
+        self.after(fx, cx);
+    }
+
     /// The server's display settings, whenever they change.
     /// Attached to another Clay with Kokoro as the engine and its files on this machine:
     /// load the model now, once per voice, so the first line spoken does not wait for
@@ -1460,6 +1481,7 @@ impl ClayView {
             Status::LoggingIn => "Logging in…".into(),
             Status::NeedLogin { .. } => "Log in".into(),
             Status::CertMismatch(_) => "The server's certificate has changed".into(),
+            Status::NeedSshPassword(ask) => format!("SSH password for {}", ask.login),
             Status::Reconnecting { at, reason, .. } => {
                 let secs = at.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64;
                 format!("Reconnecting in {secs} s ({reason})")
@@ -1587,6 +1609,34 @@ impl ClayView {
         div().size_full().flex().items_center().justify_center().child(form)
     }
 
+    /// The SSH login needs a password (user request 2026-12-12): asked here, as `ssh`
+    /// asks on a terminal, with the host key's fingerprint when this is the first
+    /// connection to it.
+    fn ssh_password_screen(&self, ask: &crate::native_gui::core::client::SshPasswordAsk, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = |s: &str| div().font_family(self.fonts.primary.clone()).text_size(px(12.0)).child(s.to_string());
+        let mut form = self.panel().w(px(420.0)).child(div().text_size(px(18.0)).child(format!("Password for {}", ask.login)));
+        if let Some(fingerprint) = &ask.new_host_key {
+            form = form
+                .child(div().text_size(px(13.0)).child("First connection to this host. Check its key's fingerprint before sending a password:"))
+                .child(mono(fingerprint));
+        }
+        form = form.child(Input::new(&self.login.ssh_password));
+        if ask.refused {
+            form = form.child(div().text_size(px(13.0)).text_color(hsla([0xf0, 0xa0, 0x7a])).child("Permission denied, please try again."));
+        }
+        form = form.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(Button::new("ssh-login").primary().label("Connect").on_click(cx.listener(|this, _, window, cx| this.submit_ssh_password(window, cx))))
+                .child(Button::new("ssh-quit").label("Don't connect").on_click(cx.listener(|this, _, _w, cx| {
+                    this.session.decline_ssh_password();
+                    cx.quit();
+                }))),
+        );
+        div().size_full().flex().items_center().justify_center().child(form)
+    }
+
     /// A follower's, in place of the login or certificate screen (the main window's to answer).
     fn leader_screen(&self) -> impl IntoElement {
         div().size_full().flex().items_center().justify_center().child(self.panel().child("Waiting for the main window to connect."))
@@ -1673,11 +1723,18 @@ impl Render for ClayView {
         if owns_connection {
             self.badge.apply(window, self.session.core.activity);
         }
-        let need_login = matches!(self.session.core.status(), Status::NeedLogin { .. });
+        let need_login = matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::NeedSshPassword(_)) && !self.is_follower();
         if need_login && !self.login_focused {
             // The cursor goes where typing starts: the name in multiuser mode, else the password.
             let multiuser = matches!(self.session.core.status(), Status::NeedLogin { multiuser: true, .. });
-            let field = if multiuser && self.login.username.read(cx).value().is_empty() { &self.login.username } else { &self.login.password };
+            let ssh = matches!(self.session.core.status(), Status::NeedSshPassword(_));
+            let field = if ssh {
+                &self.login.ssh_password
+            } else if multiuser && self.login.username.read(cx).value().is_empty() {
+                &self.login.username
+            } else {
+                &self.login.password
+            };
             field.update(cx, |f, cx| f.focus(window, cx));
             self.login_focused = true;
         } else if !need_login && self.login_focused {
@@ -1686,8 +1743,9 @@ impl Render for ClayView {
         }
         let body = match self.session.core.status().clone() {
             // The main window logs in and answers a changed certificate for every window.
-            Status::NeedLogin { .. } | Status::CertMismatch(_) if self.is_follower() => self.leader_screen().into_any_element(),
+            Status::NeedLogin { .. } | Status::CertMismatch(_) | Status::NeedSshPassword(_) if self.is_follower() => self.leader_screen().into_any_element(),
             Status::NeedLogin { multiuser, error } => self.login_screen(multiuser, error, cx).into_any_element(),
+            Status::NeedSshPassword(ask) => self.ssh_password_screen(&ask, cx).into_any_element(),
             Status::CertMismatch(m) => self.mismatch_screen(&m.host, &m.old_fingerprint, &m.new_fingerprint, cx).into_any_element(),
             _ => self.panes_body(window, cx),
         };
@@ -1725,7 +1783,7 @@ impl Render for ClayView {
             Some(false) => self.in_other_pane(|this| this.status_bar(false, window, cx)).unwrap_or_else(|| self.status_bar(true, window, cx)),
             _ => self.status_bar(true, window, cx),
         });
-        let show_input = !grep && !hides_chrome && !matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_));
+        let show_input = !grep && !hides_chrome && !matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_) | Status::NeedSshPassword(_));
         let input_bar = show_input.then(|| self.input_bar(window, cx));
         // With no input field painted there would be no input handler at all this frame
         // (GPUI keeps the ones registered while painting), so no IME: one more, here.

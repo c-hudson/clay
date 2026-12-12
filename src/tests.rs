@@ -10932,6 +10932,8 @@ third
             keep_alive_gag: "Huh?".to_string(),
             login_command: "say hi\nlook".to_string(),
             first_command: "REMOTE_HOST %host%".to_string(),
+            login_user_match: String::new(),
+            login_password_match: String::new(),
             gmcp_packages: String::new(),
             auto_reconnect_secs: "0".to_string(),
             has_notes: true,
@@ -14506,6 +14508,10 @@ third
         w.settings.auto_connect_type = auto;
         w.settings.user = "myname".to_string();
         w.settings.password = "secret".to_string();
+        // As a connect starts it for a login that answers the MUD (src/login_watch.rs).
+        if auto.watches_the_mud() {
+            w.login_watch = Some(crate::login_watch::LoginWatch::new(std::time::Instant::now()));
+        }
         app.worlds.push(w);
         app.current_world_index = 0;
         app
@@ -28522,6 +28528,37 @@ fn the_console_setup_has_this_machines_preferred_interface() {
     let _ = std::fs::remove_file(&file);
 }
 
+/// The desktop page's SSH rows (user request 2026-12-12): the Android app's three rows -
+/// SSH Private Key, Key Passphrase, SSH Password - on every page now, never filled from a
+/// saved value (only "saved" hints), each sent only when typed, cleared once sent.
+#[test]
+fn the_web_page_shows_and_sends_an_ssh_logins_secrets_only_when_typed() {
+    let html = include_str!("web/index.html");
+    for label in ["SSH Private Key", "Key Passphrase", "SSH Password"] {
+        let row = format!("<div class=\"setting-row cs-ssh-only\" style=\"display:none;\">\n                                    <span class=\"setting-label\">{label}</span>");
+        assert!(html.contains(&row), "{label} shows on the desktop page too");
+    }
+    let js = include_str!("web/app.js");
+    for part in [
+        "set('cs-ssh-key', '');",
+        "set('cs-ssh-key-passphrase', '');",
+        "set('cs-ssh-password', '');",
+        "sshKey: typed(val('cs-ssh-key').trim()),",
+        "sshKeyPassphrase: typed(val('cs-ssh-key-passphrase')),",
+        "sshPassword: typed(val('cs-ssh-password')),",
+        "hint('cs-ssh-password', hasSsh.password, 'Optional; asked when blank');",
+        "['cs-password', 'cs-auth-key', 'cs-ssh-key', 'cs-ssh-key-passphrase', 'cs-ssh-password'].forEach(function(id) {",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    for gone in ["sv.sshPassword", "sv.sshKey ", "CLIENT_CONF.server.sshPassword"] {
+        assert!(!js.contains(gone), "app.js reads a saved SSH secret: {gone}");
+    }
+    let rust = include_str!("webview_gui.rs");
+    assert!(rust.contains("\"hasSshPassword\": !page.ssh_password.is_empty(),"));
+    assert!(rust.contains("ssh_password: s[\"sshPassword\"].as_str().map(str::to_string),"));
+}
+
 /// app.js's WebView GUI side of this machine's choices (src/clientconf.rs): the Server tile
 /// and Preferred Interface only with CLIENT_CONF, the app's own rows hidden, Save through
 /// the `client-conf:` IPC, the saved auth key tried first.
@@ -29382,5 +29419,298 @@ mod first_use {
         let at = html.find("id=\"cs-remote-host\"").expect("the Remote Host box");
         let tag = &html[at..at + html[at..].find('>').unwrap()];
         assert!(!tag.contains("dynu") && !tag.contains("192.168."), "{tag}");
+    }
+}
+
+/// Auto Login String Match and Custom, and the guard on every login that answers the MUD
+/// (user request 2026-12-12; src/login_watch.rs), through the real App: a connect, the
+/// game's text as lines, unfinished lines and prompts, and what goes out.
+mod login_types {
+    use super::*;
+    use crate::login_watch::LoginWatch;
+    use crate::telnet::AutoConnectType;
+
+    /// A world of type `auto` with User `bob`, Password `pw` and Login Command `look`,
+    /// connected through the connect path, and what it sends.
+    fn connected(auto: AutoConnectType) -> (App, mpsc::Receiver<WriteCommand>) {
+        let mut app = App::new();
+        app.worlds.clear();
+        let mut w = World::new("Game");
+        w.settings.hostname = "127.0.0.1".to_string();
+        w.settings.port = "4000".to_string();
+        w.settings.user = "bob".to_string();
+        w.settings.password = "pw".to_string();
+        w.settings.login_command = "look".to_string();
+        w.settings.auto_connect_type = auto;
+        w.connection_id = 3;
+        app.worlds.push(w);
+        app.current_world_index = 0;
+        let (tx, rx) = mpsc::channel::<WriteCommand>(64);
+        app.handle_world_connect_result("Game", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+            Ok((tx, None, false, None, None)));
+        (app, rx)
+    }
+
+    fn sent(rx: &mut mpsc::Receiver<WriteCommand>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WriteCommand::Text(t) = cmd {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    fn says(app: &mut App, text: &str) {
+        app.process_server_data(0, text.as_bytes(), 24, 80, false);
+    }
+
+    /// The watch as if the connection opened `secs` ago.
+    fn opened_ago(app: &mut App, secs: u64) {
+        app.worlds[0].login_watch = Some(LoginWatch::new(std::time::Instant::now() - Duration::from_secs(secs)));
+    }
+
+    #[test]
+    fn string_match_sends_the_name_then_the_password_then_the_login_command() {
+        let (mut app, mut rx) = connected(AutoConnectType::StringMatch);
+        assert!(sent(&mut rx).is_empty(), "nothing at connect");
+        says(&mut app, "Welcome to the Game!\r\n\r\nEnter your \x1b[1mCHARACTER\x1b[0m name: ");
+        assert_eq!(sent(&mut rx), vec!["bob"], "asked with no newline and no GA, any case, colours ignored");
+        says(&mut app, "\r\n");
+        assert!(sent(&mut rx).is_empty(), "the asking line, now whole, is not taken again");
+        says(&mut app, "Password: ");
+        assert_eq!(sent(&mut rx), vec!["pw", "look"]);
+        says(&mut app, "\r\nWhat is your user name?\r\nPassword:\r\n");
+        assert!(sent(&mut rx).is_empty(), "the login is done");
+        assert!(app.worlds[0].login_watch.is_none());
+    }
+
+    #[test]
+    fn a_marked_prompt_is_answered_and_cleared() {
+        let (mut app, mut rx) = connected(AutoConnectType::StringMatch);
+        app.handle_prompt(0, b"Username: ", crate::PromptSource::Marker);
+        assert_eq!(sent(&mut rx), vec!["bob"]);
+        assert!(app.worlds[0].prompt.is_empty(), "an answered prompt leaves the input area");
+        app.handle_prompt(0, b"password: ", crate::PromptSource::Marker);
+        assert_eq!(sent(&mut rx), vec!["pw", "look"]);
+    }
+
+    #[test]
+    fn the_name_goes_only_in_the_first_five_seconds() {
+        let (mut app, mut rx) = connected(AutoConnectType::StringMatch);
+        opened_ago(&mut app, 6);
+        says(&mut app, "Character name: ");
+        says(&mut app, "\r\nPassword: ");
+        assert!(sent(&mut rx).is_empty(), "too late: nothing is sent");
+        assert!(app.worlds[0].login_watch.is_none(), "and the login ends");
+    }
+
+    #[test]
+    fn the_password_goes_only_within_three_lines_blank_ones_not_counted() {
+        let (mut app, mut rx) = connected(AutoConnectType::StringMatch);
+        says(&mut app, "Username:\r\n");
+        assert_eq!(sent(&mut rx), vec!["bob"]);
+        says(&mut app, "\r\n\r\n\r\nChecking...\r\nOne moment.\r\nPassword:\r\n");
+        assert_eq!(sent(&mut rx), vec!["pw", "look"], "two lines between, three blank ones not counted");
+
+        let (mut app, mut rx) = connected(AutoConnectType::StringMatch);
+        says(&mut app, "Username:\r\n");
+        assert_eq!(sent(&mut rx), vec!["bob"]);
+        says(&mut app, "Checking...\r\nOne moment.\r\nNearly there.\r\nPassword:\r\n");
+        assert!(sent(&mut rx).is_empty(), "the fourth line is too late for the password");
+    }
+
+    #[test]
+    fn a_line_asking_for_both_sends_nothing() {
+        let (mut app, mut rx) = connected(AutoConnectType::StringMatch);
+        says(&mut app, "Give your username and password:\r\n");
+        assert!(sent(&mut rx).is_empty());
+        says(&mut app, "Username:\r\n");
+        assert_eq!(sent(&mut rx), vec!["bob"]);
+    }
+
+    #[test]
+    fn custom_uses_its_own_strings_and_falls_back_to_string_matchs() {
+        let (mut app, mut rx) = connected(AutoConnectType::Custom);
+        app.worlds[0].settings.login_user_match = "Who goes there?*".to_string();
+        app.worlds[0].settings.login_password_match = "*secret word*".to_string();
+        says(&mut app, "Character name:\r\n");
+        assert!(sent(&mut rx).is_empty(), "Custom matches its own string only");
+        says(&mut app, "WHO GOES THERE? ");
+        assert_eq!(sent(&mut rx), vec!["bob"]);
+        says(&mut app, "\r\nSpeak the secret word: ");
+        assert_eq!(sent(&mut rx), vec!["pw", "look"]);
+
+        let (mut app, mut rx) = connected(AutoConnectType::Custom);
+        says(&mut app, "Enter your user name: ");
+        assert_eq!(sent(&mut rx), vec!["bob"], "a blank Character String is String Match's");
+        says(&mut app, "\r\nPassword: ");
+        assert_eq!(sent(&mut rx), vec!["pw", "look"]);
+    }
+
+    /// The prompt styles get the same guard: the name only in the first seconds, the
+    /// password only within three lines of it.
+    #[test]
+    fn prompt_logins_are_guarded_too() {
+        let (mut app, mut rx) = connected(AutoConnectType::Prompt);
+        opened_ago(&mut app, 6);
+        app.handle_prompt(0, b"Name: ", crate::PromptSource::Marker);
+        app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
+        assert!(sent(&mut rx).is_empty(), "a first prompt after five seconds logs nobody in");
+
+        let (mut app, mut rx) = connected(AutoConnectType::Prompt);
+        app.handle_prompt(0, b"Name: ", crate::PromptSource::Marker);
+        assert_eq!(sent(&mut rx), vec!["bob"]);
+        says(&mut app, "One.\r\nTwo.\r\nThree.\r\n");
+        app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
+        assert!(sent(&mut rx).is_empty(), "the password prompt came too many lines later");
+
+        let (mut app, mut rx) = connected(AutoConnectType::MooPrompt);
+        app.handle_prompt(0, b"Name: ", crate::PromptSource::Marker);
+        app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
+        app.handle_prompt(0, b"Character: ", crate::PromptSource::Marker);
+        assert_eq!(sent(&mut rx), vec!["bob", "pw", "bob", "look"], "an ordinary prompt login is unchanged");
+    }
+
+    #[test]
+    fn no_login_watch_without_credentials_or_with_world_l() {
+        let mut app = App::new();
+        app.worlds.clear();
+        let mut w = World::new("Game");
+        w.settings.auto_connect_type = AutoConnectType::StringMatch;
+        w.settings.user = "bob".to_string();
+        w.connection_id = 3;
+        app.worlds.push(w);
+        let (tx, mut rx) = mpsc::channel::<WriteCommand>(16);
+        app.handle_world_connect_result("Game", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+            Ok((tx, None, false, None, None)));
+        assert!(app.worlds[0].login_watch.is_none(), "no password: Clay doesn't log in");
+        app.process_server_data(0, b"Username: ", 24, 80, false);
+        assert!(sent(&mut rx).is_empty());
+    }
+
+    /// The type and the two strings travel as the others do: an editor's Save, the
+    /// broadcast (by the type's name, whatever spelling came in), and an older editor's
+    /// empty Auto Login keeps the type.
+    #[test]
+    fn the_settings_travel_and_an_empty_choice_keeps_the_type() {
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("alpha"));
+        let save = |app: &mut App, auto: &str| {
+            app.update_world_settings(
+                0, "alpha".to_string(), String::new(), String::new(), String::new(),
+                String::new(), false, false,
+                "utf8".to_string(), auto.to_string(), "none".to_string(), String::new(),
+                String::new(), "0".to_string(), true, true, true,
+                String::new(), 1000, None, String::new(), String::new(), String::new(),
+                String::new(), String::new(), String::new(), String::new(),
+                None, None, None, None, None, None, None,
+                None, None, None, None,
+            )
+        };
+        app.apply_login_matches(0, Some("  *Who?* ".to_string()), Some("*Secret*".to_string()));
+        save(&mut app, "string_match");
+        assert_eq!(app.worlds[0].settings.auto_connect_type, AutoConnectType::StringMatch);
+        assert_eq!(app.worlds[0].settings.login_user_match, "*Who?*", "trimmed");
+        let msg = app.world_settings_msg(0, false);
+        assert_eq!(msg.auto_connect_type, "String_match", "sent by name");
+        assert_eq!((msg.login_user_match.as_str(), msg.login_password_match.as_str()), ("*Who?*", "*Secret*"));
+        save(&mut app, "");
+        assert_eq!(app.worlds[0].settings.auto_connect_type, AutoConnectType::StringMatch, "an empty choice keeps it");
+        app.apply_login_matches(0, None, None);
+        assert_eq!(app.worlds[0].settings.login_password_match, "*Secret*", "None (an older client) keeps them");
+        save(&mut app, "Custom");
+        assert_eq!(app.worlds[0].settings.auto_connect_type, AutoConnectType::Custom);
+        for t in AutoConnectType::ALL {
+            assert_eq!(AutoConnectType::from_name(t.name()), t);
+            assert_eq!(AutoConnectType::from_name(&t.name().to_lowercase()), t, "the console's value");
+        }
+    }
+
+    /// Every field of the console's World Editor has a help line, and so does every row of
+    /// the web page's (whose help the native GUI shows too): a new field can't ship
+    /// without one. A label counts as explained when the help names it followed by `:`,
+    /// ` (` or ` /`.
+    #[test]
+    fn every_world_editor_field_has_help() {
+        let explained = |help: &str, label: &str| [":", " (", " /"].iter().any(|after| help.contains(&format!("{label}{after}")));
+        let def = crate::popup::definitions::world_editor::create_world_editor_popup(&Default::default());
+        let console_help = def.help_lines.join("\n");
+        let mut missing = Vec::new();
+        for field in &def.fields {
+            // A checkbox row's label carries its box ("[ ] KA Gag").
+            let label = field.label.trim().trim_start_matches("[ ] ").trim_start_matches("[✓] ");
+            // The chat pick lists are filled by Fetch (its help line), DM User is never shown.
+            if label.is_empty() || label == "pick" || label == "DM User"
+                || matches!(field.kind, crate::popup::FieldKind::ErrorText { .. } | crate::popup::FieldKind::Label { .. } | crate::popup::FieldKind::Separator)
+            {
+                continue;
+            }
+            if !explained(&console_help, label) {
+                missing.push(format!("console: {label}"));
+            }
+        }
+        let html = include_str!("web/index.html");
+        let start = html.find("id=\"world-editor-modal\"").expect("the web World Editor");
+        let end = start + 10 + html[start + 10..].find("class=\"modal\"").expect("the next modal");
+        let js = include_str!("web/app.js");
+        let help_start = js.find("        worldEditor: [").unwrap();
+        let web_help = &js[help_start..help_start + js[help_start..].find("        ],").unwrap()];
+        for label in html[start..end].split("<span class=\"setting-label\">").skip(1).filter_map(|s| s.split('<').next()) {
+            let label = label.trim();
+            // DM User is a legacy row, never shown.
+            if label.is_empty() || label == "DM User" {
+                continue;
+            }
+            if !explained(web_help, label) {
+                missing.push(format!("web: {label}"));
+            }
+        }
+        for card in ["Login Command", "First Command", "Gag Text"] {
+            if !explained(web_help, card) {
+                missing.push(format!("web: {card}"));
+            }
+        }
+        assert!(missing.is_empty(), "World Editor fields with no help: {missing:?}");
+    }
+
+    /// The console editor shows Char String and Pass String for Custom only.
+    #[test]
+    fn the_console_editor_shows_the_strings_for_custom_only() {
+        use crate::popup::definitions::world_editor::*;
+        let visible = |auto: &str| {
+            let def = create_world_editor_popup(&WorldSettings { auto_connect: auto.to_string(), world_type: "mud".to_string(), ..Default::default() });
+            let mut def = def;
+            update_field_visibility(&mut def, crate::popup::definitions::world_editor::WorldType::Mud, false);
+            [WORLD_FIELD_LOGIN_USER_MATCH, WORLD_FIELD_LOGIN_PASSWORD_MATCH].map(|id| def.get_field(id).unwrap().visible)
+        };
+        assert_eq!(visible("custom"), [true, true]);
+        assert_eq!(visible("string_match"), [false, false]);
+        assert_eq!(visible("connect"), [false, false]);
+        let labels: Vec<String> = auto_connect_options().into_iter().map(|o| o.label).collect();
+        assert_eq!(labels, ["Connect", "Prompt", "MOO Prompt", "Lines", "String Match", "Custom", "None"]);
+    }
+
+    /// The web page and the native GUI list the same seven choices by the same names, and
+    /// show the two rows for Custom only.
+    #[test]
+    fn the_gui_editors_offer_every_type_and_custom_rows() {
+        let html = include_str!("web/index.html");
+        for t in AutoConnectType::ALL {
+            assert!(html.contains(&format!("<option value=\"{}\">{}</option>", t.name(), t.label())), "web: {}", t.name());
+        }
+        let js = include_str!("web/app.js");
+        for part in [
+            "const customLogin = elements.worldEditAutoLoginSelect.value === 'Custom';",
+            "login_user_match: elements.worldEditLoginUserMatch.value.trim(),",
+            "login_password_match: elements.worldEditLoginPasswordMatch.value.trim(),",
+            "elements.worldEditAutoLoginSelect.onchange = function() {",
+        ] {
+            assert!(js.contains(part), "app.js no longer has {part:?}");
+        }
+        let native = include_str!("native_gui/ui/windows/worlds.rs");
+        assert!(native.contains("crate::telnet::AutoConnectType::ALL.iter().map(|t| (t.name(), t.label()))"));
+        assert!(native.contains("if ed.auto_login.value(cx) == crate::telnet::AutoConnectType::Custom.name() {"));
     }
 }
