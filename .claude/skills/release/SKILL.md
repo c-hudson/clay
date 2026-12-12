@@ -17,7 +17,31 @@ Follow these steps in order. You are the orchestrator — read build output, dia
 
 Parse `$ARGUMENTS` for the version and any platform flags:
 
-- **Version**: The first non-flag token. Prepend `v` if it doesn't start with `v`. Normalize (e.g., "1.0 beta" → "v1.0.0-beta"). If no version token, read from `Cargo.toml` line 3.
+- **Version**: The first non-flag token. Prepend `v` if it doesn't start with `v`. Normalize (e.g., "1.0 beta" → "v1.0.0-beta").
+- **No version token** (user request 2026-12-12: "pick the next version number when no
+  version number is provided. I.e. 1.8.13 and not 1.9.0"):
+  - **A full release takes the next patch number** after the last one published: `Cargo.toml`
+    says 1.8.12 and v1.8.12 is on GitHub, so this is 1.8.13 - never 1.9.0. Only the last
+    number moves, so the result is always an alpha; a stable `X.Y.0` or a new series is
+    released only by naming it.
+  - **A version that was never published is taken as it is**: a run that bumped `Cargo.toml`
+    and then failed before Step 8 is finished, not skipped over.
+  - Decide it **after Step 2's `gh auth status` check**: without a working `gh`, every
+    `gh release view` fails, the loop below never runs, and the published version would be
+    built again under its own number.
+    ```bash
+    CUR=$(sed -n '3s/^version = "\([^"]*\)"/\1/p' Cargo.toml)   # e.g. 1.8.12
+    VERSION=$CUR
+    while gh release view "v$VERSION" >/dev/null 2>&1; do        # published: the next patch
+      BASE=${VERSION%%-*}                                         # a -suffix dropped
+      VERSION="${BASE%.*}.$(( ${BASE##*.} + 1 ))"
+    done
+    echo "Releasing v$VERSION"
+    ```
+  - **A platform-limited release** (`--android`, `--mac`, `--linux`, `--windows`) with no
+    version keeps `Cargo.toml`'s version as it is: it re-uploads one platform's assets of the
+    release that exists (Step 8 creates a release only in a full run).
+  - The summary (Step 11) says the version was chosen this way.
 - **Stable or alpha** (user ruling 2026-11-23): a version whose last number is 0
   (`1.8.0`, `1.9.0`) is a **stable** release; any other (`1.8.1`, `1.8.2`) is an **alpha**.
   The builds are the same. What differs is how the GitHub release is published in Step 8:
@@ -51,9 +75,9 @@ Platform → assets built and uploaded:
 
 Examples:
 - `/release 1.2.0` — Full release of v1.2.0
-- `/release` — Full release using current Cargo.toml version
+- `/release` — Full release of the next patch version (1.8.12 published → v1.8.13)
 - `/release 1.2.0 --android` — Build and upload only the Android APK for v1.2.0
-- `/release --mac` — Build and upload only macOS binary for current version
+- `/release --mac` — Build and upload only the macOS binary for the current `Cargo.toml` version
 - `/release --windows` — Build and upload only the Windows binary via the Windows VM
 
 ### Step 2: Read Machine Details and Verify GitHub Auth
