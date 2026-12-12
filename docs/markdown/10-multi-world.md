@@ -18,9 +18,16 @@ shell where the output would be, and all your other worlds stay one switch-key a
 
 ## World Switching
 
-### Active World Cycling (Up/Down)
+### Connected Worlds (Alt+Left/Right)
 
-The `Up` and `Down` arrow keys cycle through **active** worlds:
+`Alt+Left` and `Alt+Right` (or `Esc` then the arrow) go to the previous and the next
+connected world, in list order. In the GUIs and the web page, clicking the world's name on
+the separator bar opens a list of worlds to switch to.
+
+### Active World Cycling (Esc-{ and Esc-})
+
+`Esc-{` and `Esc-}` cycle through **active** worlds, in the order the World Switching
+Mode below sets:
 - Connected worlds
 - Disconnected worlds with unseen output
 
@@ -60,13 +67,15 @@ Worlds chapter).
 The separator bar shows activity at a glance:
 
 ```
-More: 1234 🟢 CurrentWorld___(Activity: 2)_____________14:30
+More: 1234 ● CurrentWorld___(Activity: 2)_____________14:30
 ```
 
 - **More: XXXX**: Pending lines when current world is paused
 - **Hist: XXXX**: Lines scrolled back in history
-- **🟢 WorldName**: Currently viewing this connected world
+- **● WorldName**: The world on screen; the dot is green while it is connected, amber while
+  Clay is reconnecting it and red when it is disconnected
 - **(Activity: 2)**: Two OTHER worlds have unseen output
+- The clock at the right shows only when **Show Clock** is on in Settings
 
 ### Unseen Line Tracking
 
@@ -132,18 +141,18 @@ Use `/connections` or `/l` to see all connected worlds:
 
 Output:
 ```
-World      Unseen  LastSend  LastRecv  LastNOP  NextNOP
-*MyMUD            1m 30s    5s        4m 30s   30s
- OtherMUD  15     10m       30s       5m       idle
+  SSH  World     Unseen    Last     KA  Buffer
+* SSH  MyMUD          —   5s/1m  4m/30s    1520
+       OtherMUD      15  30s/10m  5m/—     310
 ```
 
 Columns:
 - `*` marks the current world
-- Unseen: Count of unseen lines (empty if 0)
-- LastSend: Time since last command you sent
-- LastRecv: Time since last data received
-- LastNOP: Time since last keepalive sent
-- NextNOP: Time until next keepalive
+- SSH: `SSH` when the connection uses TLS, `PRX` when it goes through the reload proxy
+- Unseen: Count of unseen lines (`—` if none)
+- Last: Time since the last data received / the last command you sent
+- KA: Time since the last keepalive / until the next
+- Buffer: Lines held for the world
 
 ### Connecting to Worlds
 

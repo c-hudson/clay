@@ -1528,9 +1528,17 @@ impl ClayView {
     }
 
     /// The GUI's splash (app.js `renderOutput` in WEBVIEW_MODE): the logo and two lines,
-    /// centred, in the output's font.
+    /// centred, in the output's font - and under them what Clay has said in this world
+    /// since (`World::splash_notices`: a connection that failed, a reload's notice), which
+    /// the console draws under its art. The picture alone hid them.
     fn splash(&self) -> gpui::Div {
-        div()
+        let notices: Vec<String> = self
+            .session
+            .core
+            .current_world()
+            .map(|w| w.splash_notices().into_iter().map(crate::util::strip_ansi_codes).collect())
+            .unwrap_or_default();
+        let mut splash = div()
             .size_full()
             .flex()
             .flex_col()
@@ -1542,7 +1550,15 @@ impl ClayView {
             .line_height(gpui::relative(1.0))
             .child(gpui::img(assets::LOGO).size(px(200.0)))
             .child(div().italic().text_color(hsla([0xff, 0x87, 0xff])).child("A 90dies mud client written today"))
-            .child(div().text_color(hsla([0x88, 0x88, 0x88])).child("/help for how to use clay"))
+            .child(div().text_color(hsla([0x88, 0x88, 0x88])).child("/help for how to use clay"));
+        if !notices.is_empty() {
+            // A blank row, then the lines, each centred and free to wrap.
+            splash = splash.child(div().h(px(self.text_size())));
+            for text in notices {
+                splash = splash.child(div().max_w(gpui::relative(0.9)).text_center().text_color(hsla(self.palette.fg)).child(text));
+            }
+        }
+        splash
     }
 
     fn panel(&self) -> gpui::Div {

@@ -50,16 +50,28 @@ Press `A` to add a new action:
 | Match Type | Regexp or Wildcard |
 | Pattern | Trigger patterns, any of which fires the action (none = manual-only). The list scrolls when there are more than fit |
 | Command | Commands to execute (multiline, semicolon-separated) |
-| Enabled | Whether the action is active |
+| Enabled | Whether the action is active (a new action is) |
 | Startup | Run the command when Clay starts or reloads |
 | GUI Menu Shortcut | Show the action as a tile in the GUI and web icon bar |
 | Suppress Blanks | Also hide up to 3 blank lines just before and after a matched line (see below) |
 
 ## Match Types
 
+**A new action starts as Regexp.** A pattern written with `*` and `?` wildcards needs its
+Match Type set to **Wildcard**: read as a regular expression, `* tells you: *` is not a
+pattern at all and the action would never run. Clay says so when you save such an action:
+
+```
+Action 'tell_thanks' will never match "* tells you: *": not a valid regular expression
+(repetition operator missing expression). For * and ? wildcards, set its Match Type to Wildcard.
+```
+
+Both types ignore upper and lower case. Every example in this chapter names its Match Type.
+
 ### Regexp (Regular Expression)
 
-Full regex syntax for precise pattern matching:
+Full regex syntax for precise pattern matching. A regular expression matches anywhere in
+the line unless it is anchored with `^` or `$`:
 
 | Pattern | Matches |
 |---------|---------|
@@ -74,6 +86,9 @@ Simple pattern matching where:
 - `*` matches any sequence of characters
 - `?` matches any single character
 - `\*` and `\?` match literal asterisk/question mark
+
+A wildcard pattern describes the whole line, so put a `*` wherever more text may come
+before or after:
 
 | Pattern | Matches |
 |---------|---------|
@@ -118,6 +133,7 @@ $2 = "Hello!"
 
 ```
 Name: tell_thanks
+Match Type: Wildcard
 Pattern: * tells you: *
 Command: tell $1 Thanks for the message!
 ```
@@ -128,6 +144,7 @@ Separate commands with semicolons:
 
 ```
 Name: heal_self
+Match Type: Wildcard
 Pattern: Your health drops to *
 Command: cast heal;drink potion;say Ouch!
 ```
@@ -136,6 +153,7 @@ Command: cast heal;drink potion;say Ouch!
 
 ```
 Name: page_alert
+Match Type: Wildcard
 Pattern: *pages you*
 Command: /notify Page received: $0
 ```
@@ -146,6 +164,7 @@ Use `/gag` in the command to hide matched lines:
 
 ```
 Name: hide_spam
+Match Type: Wildcard
 Pattern: You hear a loud noise*
 Command: /gag
 ```
@@ -183,9 +202,12 @@ Suppress Blanks: on
 
 ```
 Name: quiet_combat
+Match Type: Wildcard
 Pattern: *misses you*
-Command: /gag;#set misses %{misses}+1
+Command: /gag;/echo (a miss)
 ```
+
+The line is hidden and `(a miss)` is printed.
 
 ## Rewriting Lines (/substitute)
 
@@ -257,6 +279,7 @@ Set the World field to restrict an action to one world:
 ```
 Name: mymud_heal
 World: MyMUD
+Match Type: Regexp
 Pattern: You are bleeding
 Command: bandage
 ```
@@ -267,7 +290,8 @@ This action only triggers for output from the "MyMUD" world.
 
 1. **Test patterns first**: Use F8 highlighting to verify matches
 2. **Use specific patterns**: Avoid overly broad patterns like `*`
-3. **Order by specificity**: More specific patterns should have higher priority
+3. **One action per line**: when several actions match a line, only the first in the
+   Actions list runs
 4. **Gag carefully**: You can always see gagged lines with F2
 5. **Name descriptively**: Action names become manual commands
 
@@ -275,17 +299,20 @@ This action only triggers for output from the "MyMUD" world.
 
 ### Auto-Heal When Low
 
+The pattern does the deciding: it matches only when the number after `HP: ` is below 50.
+
 ```
 Name: auto_heal
-Pattern: HP: (\d+)/
-Match: Regexp
-Command: #if ($1 < 50) cast heal
+Match Type: Regexp
+Pattern: HP: ([0-4]?\d)/
+Command: cast heal
 ```
 
 ### Reply to Tells
 
 ```
 Name: afk_reply
+Match Type: Wildcard
 Pattern: * tells you: *
 Command: tell $1 I'm AFK, back soon!
 ```
@@ -294,15 +321,16 @@ Command: tell $1 I'm AFK, back soon!
 
 ```
 Name: log_ooc
-Pattern: \[OOC\] *
-Match: Regexp
-Command: #echo [Logged] $0
+Match Type: Regexp
+Pattern: ^\[OOC\] .*
+Command: /echo [Logged] $0
 ```
 
 ### Combat Spam Filter
 
 ```
 Name: filter_misses
+Match Type: Wildcard
 Pattern: * misses *
 Command: /gag
 ```

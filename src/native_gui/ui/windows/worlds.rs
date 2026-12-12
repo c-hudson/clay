@@ -399,10 +399,21 @@ impl WorldsView {
         let _ = self.main.update(cx, |v, cx| {
             v.send_message(msg, cx);
             if connect {
+                // The window goes to the world it connects, as the selector's Connect and
+                // the console's editor do: left on another world, a new world's text was
+                // only a count on the bar.
+                v.switch_to(index, cx);
                 v.send_message(WsMessage::ConnectWorld { world_index: index }, cx);
             }
         });
-        self.close_editor(window, cx);
+        if connect {
+            // And this window goes, as it does for the selector's Connect: back at the
+            // list, it would sit over the world just brought up.
+            self.editor = None;
+            cx.emit(DialogEvent::Close);
+        } else {
+            self.close_editor(window, cx);
+        }
     }
 
     fn ask_delete(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

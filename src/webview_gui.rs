@@ -672,7 +672,7 @@ pub fn run_master_webgui() -> io::Result<()> {
 /// If the remote server only accepts wss://, falls back to a local WS proxy
 /// that handles TLS with self-signed cert support (WebKit rejects self-signed certs).
 pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: bool) -> io::Result<()> {
-    // The login this machine saved for the server (src/clientconf.rs, Settings > Server);
+    // The login this machine saved for the server (src/clientconf.rs, Settings > Remote);
     // none through a pipe, which needs none.
     let saved_login = if ssh.is_none() && !local { crate::clientconf::ClientConf::load().login_for(addr) } else { None };
     // Check for display server availability (Linux only)

@@ -125,9 +125,11 @@ Common issues and their solutions.
 **Symptoms:** Connected then immediately disconnects
 
 **Solutions:**
-1. Check WebSocket password is correct
-2. Verify WebSocket port matches
-3. Check for HTTPS/HTTP mismatch (ws:// vs wss://)
+1. Check the password (Settings > Web > Password on the main Clay). Five wrong tries
+   ban the address: `/ban` on the main Clay lists the bans, `/unban <address>` lifts one
+2. Check the port: `/reach` on the main Clay shows the one in use
+3. From another machine the address is `https://`; `http://` is for the main Clay's own
+   machine only
 4. Look for browser console errors
 
 ### Authentication Fails
@@ -232,7 +234,7 @@ RELOAD-TIME: ready 568 ms after the reload began
 **Symptoms:** Changes lost on restart
 
 **Solutions:**
-1. Check ~/.clay.dat is writable
+1. Check `~/.clay/settings.dat` is writable
 2. Verify disk space
 3. Make sure to press Save in popups
 4. Check file permissions
@@ -242,7 +244,7 @@ RELOAD-TIME: ready 568 ms after the reload began
 **Symptoms:** Error loading settings
 
 **Solutions:**
-1. Backup ~/.clay.dat
+1. Back up `~/.clay/settings.dat`
 2. Delete file and restart (recreates with defaults)
 3. Manually edit file to fix syntax
 
@@ -290,14 +292,14 @@ If Clay becomes unresponsive:
 
 Restore from backup:
 ```bash
-cp ~/.clay.dat.backup ~/.clay.dat
+cp ~/.clay/settings.dat.backup ~/.clay/settings.dat
 ```
 
 Or start fresh - Clay creates defaults on startup.
 
 ### Crash on Startup
 
-1. Rename settings file: `mv ~/.clay.dat ~/.clay.dat.broken`
+1. Rename the settings file: `mv ~/.clay/settings.dat ~/.clay/settings.dat.broken`
 2. Start Clay (creates fresh settings)
 3. Manually migrate important settings
 

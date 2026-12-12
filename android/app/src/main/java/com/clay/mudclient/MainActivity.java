@@ -1094,8 +1094,10 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public String getConnectionInfo() {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-            String localHost = prefs.getString(KEY_SERVER_HOST, "192.168.2.6");
-            String remoteHost = prefs.getString(KEY_REMOTE_HOSTNAME, "teenymush.dynu.net");
+            // No host until the user gives one: a fresh install used to offer the
+            // developer's own addresses here, filled into both Host boxes.
+            String localHost = prefs.getString(KEY_SERVER_HOST, "");
+            String remoteHost = prefs.getString(KEY_REMOTE_HOSTNAME, "");
             int port = prefs.getInt(KEY_SERVER_PORT, 9000);
             return "{\"localHost\":\"" + localHost.replace("\"", "") +
                    "\",\"remoteHost\":\"" + remoteHost.replace("\"", "") +

@@ -12170,7 +12170,18 @@ impl App {
     /// button sends. Saving action changes was silently broken for every daemon-mode
     /// deployment (standalone `-D` daemon, Android local-server mode, multiuser): the message
     /// fell into the catch-all with no reply, no save, no broadcast.
-    pub(crate) fn handle_update_actions(&mut self, actions: Vec<Action>) {
+    ///
+    /// The client that saved is told of a pattern that can never match
+    /// (`actions::new_pattern_problems`): such an action was dropped at the compile below
+    /// without a word, and a `*` pattern left at Match Type Regexp is one.
+    pub(crate) fn handle_update_actions(&mut self, client_id: u64, actions: Vec<Action>) {
+        let problems = crate::actions::new_pattern_problems(&self.settings.actions, &actions);
+        if !problems.is_empty() {
+            let at = self.ws_client_worlds.get(&client_id).map(|v| v.world_index).unwrap_or(self.current_world_index);
+            for line in &problems {
+                self.ws_tell(client_id, at, line);
+            }
+        }
         self.settings.actions = actions.clone();
         compile_all_action_regexes(&mut self.settings.actions);
         // Save settings to persist changes
@@ -21313,7 +21324,7 @@ impl App {
                 );
             }
             WsMessage::UpdateActions { actions } => {
-                self.handle_update_actions(actions);
+                self.handle_update_actions(client_id, actions);
             }
             WsMessage::CalculateNextWorld { current_index, exclude } => {
                 let next_idx = self.calculate_next_world_from(current_index, &exclude);
@@ -23043,6 +23054,20 @@ pub(crate) const CONSOLE_INPUT_ORIGIN: &str = "console";
 /// `App::handle_connection_success` and nowhere else.
 pub(crate) const CONNECTED_LINE: &str = "Connected!";
 
+/// How many lines the splash is (`World::generate_splash_lines`,
+/// `daemon::generate_splash_strings`): they head the lines of a world that is
+/// `showing_splash`, and whatever follows them is something Clay said since - a failed
+/// connect, a reload's notice. The console draws those under its art
+/// (`rendering::render_splash_centered`); the GUIs, whose picture stands in for the art,
+/// draw them under the picture (native `World::splash_notices`, app.js `splashNotices`,
+/// pinned by `a_splash_world_shows_what_clay_said_since`).
+#[cfg_attr(not(feature = "native-gui"), allow(dead_code))]
+pub(crate) const SPLASH_LINES: usize = 12;
+
+/// The most lines a GUI draws under its splash picture: the newest ones.
+#[cfg_attr(not(feature = "native-gui"), allow(dead_code))]
+pub(crate) const SPLASH_NOTICES_MAX: usize = 6;
+
 /// Who started a background world connect (`App::spawn_world_connect`) - decides what
 /// `App::handle_world_connect_result` does with the outcome.
 #[derive(Debug, Clone, Copy)]
@@ -23319,12 +23344,12 @@ pub(crate) enum NewPopupAction {
     ActionEditorSave { action: Action, editing_index: Option<usize> },
     /// Action editor delete requested
     ActionEditorDelete { editing_index: usize },
-    /// World editor saved
+    /// World editor saved: by Save, or by Connect (`WorldEditorSettings::connect`), which
+    /// saves first. Connect used to be an action of its own carrying only the world, and
+    /// what the form held was dropped.
     WorldEditorSaved(Box<WorldEditorSettings>),
     /// World editor delete requested
     WorldEditorDelete(usize),
-    /// World editor connect requested
-    WorldEditorConnect(usize),
     /// World editor Fetch (chat worlds): look up servers/channels with the editor's
     /// current (unsaved) values. The popup stays open; the result comes back as
     /// `ChatLookupResult` and is applied with `world_editor::apply_chat_directory`.
@@ -23530,6 +23555,9 @@ pub(crate) struct WorldEditorSettings {
     pub(crate) discord_channels: String,
     pub(crate) slack_app_token: String,
     pub(crate) slack_channels: String,
+    /// The Connect button saved it: once saved, the console goes to the world and
+    /// connects it.
+    pub(crate) connect: bool,
 }
 
 /// Actions from the world selector popup
@@ -25671,6 +25699,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     discord_channels: state.get_text(WORLD_FIELD_DISCORD_CHANNELS).unwrap_or("").to_string(),
                     slack_app_token: state.get_text(WORLD_FIELD_SLACK_APP_TOKEN).unwrap_or("").to_string(),
                     slack_channels: state.get_text(WORLD_FIELD_SLACK_CHANNELS).unwrap_or("").to_string(),
+                    connect: false,
                 }
             };
 
@@ -25770,10 +25799,19 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         } else if state.is_button_focused(WORLD_BTN_FETCH) {
                             return fetch(state);
                         } else if state.is_button_focused(WORLD_BTN_CONNECT) {
-                            let _settings = extract_settings();
+                            // Save, then connect: the same checks as Save's.
+                            if let Some(refusal) = name_refusal(state, &world_current_name) {
+                                state.error = Some(refusal);
+                                state.error_at = Some(std::time::Instant::now());
+                                state.select_field(WORLD_FIELD_NAME);
+                                state.start_edit();
+                                return NewPopupAction::None;
+                            }
+                            let mut settings = extract_settings();
+                            settings.name = settings.name.trim().to_string();
+                            settings.connect = true;
                             app.popup_manager.close();
-                            // First save, then connect
-                            return NewPopupAction::WorldEditorConnect(world_index);
+                            return NewPopupAction::WorldEditorSaved(Box::new(settings));
                         }
                     } else if is_toggle {
                         state.toggle_current();
@@ -25893,9 +25931,18 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         } else if btn_id == WORLD_BTN_FETCH {
                             return fetch(state);
                         } else if btn_id == WORLD_BTN_CONNECT {
-                            let _settings = extract_settings();
+                            if let Some(refusal) = name_refusal(state, &world_current_name) {
+                                state.error = Some(refusal);
+                                state.error_at = Some(std::time::Instant::now());
+                                state.select_field(WORLD_FIELD_NAME);
+                                state.start_edit();
+                                return NewPopupAction::None;
+                            }
+                            let mut settings = extract_settings();
+                            settings.name = settings.name.trim().to_string();
+                            settings.connect = true;
                             app.popup_manager.close();
-                            return NewPopupAction::WorldEditorConnect(world_index);
+                            return NewPopupAction::WorldEditorSaved(Box::new(settings));
                         }
                     }
                 }

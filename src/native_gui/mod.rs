@@ -81,7 +81,7 @@ pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>
     // An auth key to use instead of the one remembered for this server (scripts, tests).
     let mut auth_key = std::env::var("CLAY_AUTH_KEY").ok().filter(|k| !k.is_empty());
     // Neither variable given: the login this machine saved for the server, if any
-    // (src/clientconf.rs, Settings > Server) - the default server's, or any other's.
+    // (src/clientconf.rs, Settings > Remote) - the default server's, or any other's.
     let mut username = None;
     if !local && !ssh && !local_attach && password.is_none() && auth_key.is_none() {
         if let Some(login) = crate::clientconf::ClientConf::load().login_for(&target.key()) {

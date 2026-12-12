@@ -3950,6 +3950,28 @@ async fn attach_to(attacher: &Arc<dyn crate::http::Attacher>, who: crate::http::
     }
 }
 
+/// One WebSocket client, shown by the address it connected from
+/// (`handle_ws_client_shown` with nothing else to show).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_ws_client<S>(
+    stream: S,
+    client_id: u64,
+    backend: crate::http::Backend,
+    password_hash: String,
+    password_enabled: bool,
+    allow_list: Arc<std::sync::RwLock<Vec<String>>>,
+    whitelisted_host: Arc<std::sync::RwLock<Option<String>>>,
+    client_addr: std::net::SocketAddr,
+    ban_list: BanList,
+    knocked: bool,
+    peer_verified: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    handle_ws_client_shown(stream, client_id, backend, password_hash, password_enabled, allow_list, whitelisted_host, client_addr, ban_list, knocked, peer_verified, None).await
+}
+
 /// Handle a single WebSocket client connection.
 ///
 /// Two phases. Before the login the connection belongs to nobody: with a
@@ -3959,7 +3981,7 @@ async fn attach_to(attacher: &Arc<dyn crate::http::Attacher>, who: crate::http::
 /// and `attach` hands over that Clay's table and event channel; from then on the
 /// connection is an ordinary client of an ordinary Clay.
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_ws_client<S>(
+pub async fn handle_ws_client_shown<S>(
     stream: S,
     client_id: u64,
     backend: crate::http::Backend,
@@ -3978,6 +4000,10 @@ pub async fn handle_ws_client<S>(
     // system said the peer is the account running this Clay. Its login needs no credential
     // (on a single Clay only: the many Clays of clay_multi/clay_web share one account).
     peer_verified: bool,
+    // The address to show for this client in place of `client_addr`'s (`/remote`, the
+    // logs, `%host%`): where an SSH Pipe connection's SSH login came from, as its bridge
+    // said (`sshpipe::read_origin`). Shown only - every rule below goes by `client_addr`.
+    shown_as: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -3993,6 +4019,10 @@ where
     // Check if client IP is whitelisted (previously authenticated from an allow-list host).
     // A single Clay's rule only: a server of many has no one user to let in by address.
     let client_ip = client_addr.ip().to_string();
+    // What the client table and `/remote` show: the address an SSH Pipe connection's
+    // login came from when its bridge said one, else the address it connected from. Only
+    // a connection the operating system vouched for is believed even that far.
+    let shown_ip = shown_as.filter(|_| peer_verified).unwrap_or_else(|| client_ip.clone());
     let is_whitelisted = is_single && whitelist_admits(&client_ip, whitelisted_host.read().unwrap().as_deref());
 
     // Localhost always allowed for password auth (embedded GUI connects via 127.0.0.1)
@@ -4078,7 +4108,7 @@ where
     // Add client to clients map (auto-authenticated if whitelisted)
     {
         let mut clients_guard = clients.write().unwrap();
-        clients_guard.insert(client_id, new_client_info(tx.clone(), &client_ip, is_whitelisted, None));
+        clients_guard.insert(client_id, new_client_info(tx.clone(), &shown_ip, is_whitelisted, None));
     }
 
     // Log connection
@@ -4251,7 +4281,7 @@ where
                             // key in ~/.clay anyway - no credential asked for, no address
                             // trusted for later, nothing for the ban list.
                             if peer_login {
-                                crate::http::log_remote_event("PEER-LOGIN", &client_ip,
+                                crate::http::log_remote_event("PEER-LOGIN", &shown_ip,
                                     if client_version.is_empty() { "-" } else { client_version.as_str() });
                                 if let Some(client) = clients.write().unwrap().get_mut(&client_id) {
                                     client.authenticated = true;
@@ -4323,7 +4353,7 @@ where
                                                 clients = attached.clients;
                                                 event_tx = Some(attached.event_tx);
                                                 ticket = Some(attached.ticket);
-                                                clients.write().unwrap().insert(client_id, new_client_info(tx.clone(), &client_ip, false, Some(user.clone())));
+                                                clients.write().unwrap().insert(client_id, new_client_info(tx.clone(), &shown_ip, false, Some(user.clone())));
                                                 crate::http::log_remote_event("INSTANCE-ATTACH", &client_ip, &format!("user={user} (key)"));
                                                 if let Some(etx) = &event_tx {
                                                     let _ = etx.send(AppEvent::WsClientConnected(client_id)).await;
@@ -4441,7 +4471,7 @@ where
                                             clients = attached.clients;
                                             event_tx = Some(attached.event_tx);
                                             ticket = Some(attached.ticket);
-                                            clients.write().unwrap().insert(client_id, new_client_info(tx.clone(), &client_ip, true, auth_username.clone()));
+                                            clients.write().unwrap().insert(client_id, new_client_info(tx.clone(), &shown_ip, true, auth_username.clone()));
                                             crate::http::log_remote_event("INSTANCE-ATTACH", &client_ip,
                                                 &auth_username.as_deref().map(|u| format!("user={u}")).unwrap_or_else(|| "visitor".to_string()));
                                             if let Some(etx) = &event_tx {

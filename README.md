@@ -84,9 +84,8 @@ On Linux and macOS, make the file executable (`chmod +x`) before running it.
 **Stable and alpha versions.** A version ending in `.0` (1.8.0, 1.9.0) is a stable
 release, and it is what the links above and `/update` install. Any other number (1.8.1,
 1.8.2) is an alpha: newer work, less tried, listed as a pre-release on the
-[releases page](https://github.com/c-hudson/clay/releases). `/update --newest`, or the
-**/update to newest** setting, installs the newest version of either kind;
-`/update -f` goes back to the stable one.
+[releases page](https://github.com/c-hudson/clay/releases). `/update --newest` installs
+the newest version of either kind; `/update -f` goes back to the stable one.
 
 ## How To Use
 
@@ -107,7 +106,9 @@ Clay is written in Rust. To build it yourself, see
 
 ## Documentation
 
-Clay has built-in help (F1, or `/help <topic>`) and a manual:
+Clay has built-in help (F1, or `/help <topic>`), a short printable guide to the basics
+([clay-documentation.pdf](clay-documentation.pdf): installing, worlds, actions and remote
+access) and a manual:
 [Quick start](docs/markdown/03-quickstart.md) ·
 [Commands](docs/markdown/05-commands.md) ·
 [Triggers](docs/markdown/09-actions.md) ·

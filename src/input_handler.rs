@@ -1092,6 +1092,10 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                             app.settings.actions.last_mut().unwrap().compile_regex();
                             app.add_output(&format!("Action '{}' created.", action.name));
                         }
+                        // A pattern that can never match: said, not dropped in silence.
+                        for line in action.pattern_problems() {
+                            app.add_output(&line);
+                        }
                         // Save settings to disk
                         let _ = persistence::save_settings(app);
                         // Back to the actions list, to show it updated
@@ -1107,6 +1111,7 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
             }
             NewPopupAction::WorldEditorSaved(settings) => {
                 let idx = settings.world_index;
+                let connect = settings.connect;
                 if idx < app.worlds.len() {
                     // Update world name, carrying the actions that name it (saved below)
                     let old_name = std::mem::replace(&mut app.worlds[idx].name, settings.name.clone());
@@ -1204,6 +1209,13 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     let _ = persistence::save_settings(app);
                     // The GUIs' copies too (their status panel follows the world's switch).
                     app.broadcast_world_settings(idx);
+                    // The editor's Connect: now that it is saved, show it and connect it.
+                    if connect {
+                        app.switch_world(idx);
+                        if !app.current_world().connected {
+                            return KeyAction::Connect;
+                        }
+                    }
                 }
             }
             NewPopupAction::WorldEditorDelete(idx) => {
@@ -1216,16 +1228,6 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
             }
             NewPopupAction::WorldEditorChatLookup { world_index, world_type, token, app_token, server, request_id } => {
                 return KeyAction::ChatLookup { world_index, world_type, token, app_token, server, request_id };
-            }
-            NewPopupAction::WorldEditorConnect(idx) => {
-                if idx < app.worlds.len() {
-                    // First save the settings that were extracted
-                    // Note: The settings were already saved via WorldEditorSaved before this
-                    app.switch_world(idx);
-                    if !app.current_world().connected {
-                        return KeyAction::Connect;
-                    }
-                }
             }
             NewPopupAction::NotesList(action) => {
                 match action {

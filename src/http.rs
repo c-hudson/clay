@@ -2970,8 +2970,12 @@ mod bind_tests {
         let held = std::net::TcpListener::bind(("0.0.0.0", wanted)).expect("a free port binds");
         let taken = free_web_port(wanted).expect("a free port within the span");
         assert!(taken > wanted, "{taken} is not above the held {wanted}");
-        assert!(port_is_free(taken));
+        // A listener lives on for a moment in any child a test alongside has just forked
+        // (until its exec), so "free" is asked for up to a second (`testserver::free_port`).
+        let free_soon = |port: u16| (0..100).any(|_| port_is_free(port) || { std::thread::sleep(Duration::from_millis(10)); false });
+        assert!(free_soon(taken));
         drop(held);
+        assert!(free_soon(wanted));
         assert_eq!(free_web_port(wanted), Some(wanted));
     }
 

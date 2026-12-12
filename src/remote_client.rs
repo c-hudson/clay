@@ -1301,7 +1301,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
         }
     };
 
-    // The login this machine saved for the server (src/clientconf.rs, Settings > Server):
+    // The login this machine saved for the server (src/clientconf.rs, Settings > Remote):
     // tried first; a refused one falls back to the prompts below.
     let mut username: Option<String> = None;
     let mut saved_login: Option<SavedLogin> = None;
@@ -2953,6 +2953,7 @@ pub(crate) fn handle_remote_client_key(
             NewPopupAction::WorldEditorSaved(settings) => {
                 // Update local world settings
                 let idx = settings.world_index;
+                let connect = settings.connect;
                 if idx < app.worlds.len() {
                     app.worlds[idx].name = settings.name.clone();
                     // Update world type. A change away from MudTimedPrompt invalidates
@@ -3070,6 +3071,17 @@ pub(crate) fn handle_remote_client_key(
                         login_command: Some(settings.login_command),
                         first_command: Some(settings.first_command),
                     });
+                    // The editor's Connect: behind the save, show the world and connect
+                    // it, as the selector's Connect does.
+                    if connect {
+                        let previous_idx = app.current_world_index;
+                        app.current_world_index = idx;
+                        app.send_remote_switch(ws_tx, idx, previous_idx, None);
+                        if !app.worlds[idx].connected {
+                            let _ = ws_tx.send(WsMessage::ConnectWorld { world_index: idx });
+                        }
+                        app.needs_output_redraw = true;
+                    }
                 }
             }
             NewPopupAction::WorldEditorDelete(idx) => {
@@ -3086,10 +3098,6 @@ pub(crate) fn handle_remote_client_key(
                 // Fetch runs on the server (it holds the stored tokens when the editor
                 // was sent blank ones); the reply is applied in the receive loop.
                 let _ = ws_tx.send(WsMessage::ChatLookup { request_id, world_index, world_type, token, app_token, server });
-            }
-            NewPopupAction::WorldEditorConnect(idx) => {
-                // Send connect request to daemon
-                let _ = ws_tx.send(WsMessage::ConnectWorld { world_index: idx });
             }
             // The notes list's Open (/note -l): that world's notes, fresh from the server.
             NewPopupAction::NotesList(crate::NotesListAction::Open(name)) => {

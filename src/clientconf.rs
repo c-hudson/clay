@@ -449,7 +449,7 @@ impl ClientConf {
 
     /// client.dat's text, secrets encrypted.
     pub fn to_text(&self) -> String {
-        let mut text = String::from("# This machine's Clay start-up choices (Settings > General's Preferred Interface,\n# Settings > Server). Written by Clay; the passwords and keys are encrypted.\n[client]\n");
+        let mut text = String::from("# This machine's Clay start-up choices (Settings > General's Preferred Interface,\n# Settings > Remote). Written by Clay; the passwords and keys are encrypted.\n[client]\n");
         if let Some(i) = self.preferred {
             text.push_str(&format!("preferred_interface={}\n", i.name()));
         }

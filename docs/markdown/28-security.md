@@ -173,6 +173,10 @@ without the Clay password:
 - **On the same machine:** `clay`, `clay --gui` and `clay --console` attach to the
   running Clay through it (`--local` insists on it).
 
+`/remote` lists an SSH login under the address it came from, as your SSH server reports
+it, and a Clay attached on the same machine as 127.0.0.1. The address is only shown: it
+is never used to decide who gets in.
+
 **Why it's safe:**
 
 - **Only your own account can open it.** Clay listens on a private socket

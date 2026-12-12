@@ -50,14 +50,14 @@ The interface has three main areas stacked vertically:
 : Displays MUD text with ANSI colors. Unlimited scrollback.
 
 **Separator Bar** (one line)
-: Shows status, world name, activity count, and time.
+: Shows status, world name, activity count, and (with Show Clock on) the time.
 
 **Input Area** (bottom, 1-15 lines)
 : Where you type commands. Shows server prompt if detected.
 
 Example separator bar:
 
-    More: 1234 * HeartOfGold     (Activity: 2)              14:30
+    More: 1234 ● HeartOfGold     (Activity: 2)              14:30
 
 ### Separator Bar Components
 
@@ -65,9 +65,9 @@ Example separator bar:
 |----------|---------|-------------|
 | Left | `More: XXXX` | Pending lines when paused |
 | Left | `Hist: XXXX` | Lines scrolled back in history |
-| Center-left | `* WorldName` | Connected world indicator |
+| Center-left | `● WorldName` | The world on screen; the ball is green while it is connected |
 | Center | `(Activity: N)` | Worlds with unseen output |
-| Right | `HH:MM` | Current time |
+| Right | `HH:MM` | Current time, with Settings > Show Clock on |
 
 ## Sending Commands
 

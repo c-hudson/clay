@@ -78,22 +78,24 @@ const hashHex = Array.from(new Uint8Array(hash))
 
 ## C. Configuration File Format
 
-Settings are stored in `~/.clay.dat` using INI-like format.
+Settings are stored in `~/.clay/settings.dat` (`~/clay/settings.dat` on Windows), an
+INI-like file Clay rewrites whenever a setting is saved. The listings below show the
+common keys as Clay writes them; it writes more than these, and a key it doesn't know is
+ignored.
 
 ### Global Section
 
 ```ini
 [global]
-more_mode_enabled=true
-spell_check_enabled=true
-temp_convert_enabled=false
-world_switch_mode=unseen_first
-show_tags=false
+more_mode=true
+spell_check=true
+temp_convert=false
+world_switch_mode=Unseen First
 input_height=3
 input_height_phone=3
 input_height_tablet=3
 input_height_desktop=3
-console_theme=dark
+theme=dark                          # the console's: dark or light
 gui_theme=dark                      # dark, light, dark-new or light-new: a [theme:name] in theme.dat
 tts_mode=off                        # the console's own: off, local, kokoro or edge
 tts_speak_mode=all                  # all or limit
@@ -102,18 +104,15 @@ tts.app-android.mode=local          # another interface's own (program-os, or co
 tts.app-android.speak_mode=all
 tts.app-android.voice=af_heart
 picture_host=catbox                 # catbox, sxcu, x0 or tmpfiles, each also +short; or off
-websocket_enabled=false
-websocket_password_hash=<sha256>
-websocket_use_tls=false
+http_enabled=false                  # the web server (Port in /web: false is Disabled)
+http_port=9000
+web_path=clay
+websocket_password=ENC:...          # the web password, encrypted
+websocket_allow_list=192.168.1.100,192.168.1.101
 websocket_cert_file=/path/to/cert.pem
 websocket_key_file=/path/to/key.pem
-websocket_allow_list=192.168.1.100,192.168.1.101
-websocket_nonsecure_enabled=false
-websocket_nonsecure_port=9003
-http_enabled=false
-http_port=9000
-https_enabled=false
-https_port=9001
+remote_initial_lines=100            # Remote Lines
+ssh_pipe=false
 ```
 
 ### World Sections
@@ -124,14 +123,19 @@ world_type=mud
 hostname=mud.example.com
 port=4000
 user=username
-password=secret
+password=ENC:...
 use_ssl=true
-log_file=/home/user/logs/mymud.log
+log_enabled=false
 encoding=utf8
-auto_connect_type=connect
-keep_alive_type=nop
+auto_connect_type=Connect
+keep_alive_type=NOP
 keep_alive_cmd=
 ```
+
+Passwords, tokens and the web password are stored encrypted (`ENC:` and base64) with the
+key in `secure.key` beside the file, so a settings.dat copied to another machine brings
+no passwords with it; a value typed in by hand as plain text is read as it is and
+encrypted at the next save.
 
 A Custom keepalive's Gag is `keep_alive_gag_enabled=true` (written only when ticked) and
 `keep_alive_gag=<text>`. A world with ANSI Music on has `ansi_music=true` (written only when
@@ -159,10 +163,10 @@ the optional command to run instead of the login shell (see
 
 | Type | Format | Example |
 |------|--------|---------|
-| Boolean | `true`/`false` | `more_mode_enabled=true` |
+| Boolean | `true`/`false` | `more_mode=true` |
 | Integer | Decimal number | `port=4000` |
 | String | Plain text | `hostname=mud.example.com` |
-| Enum | Lowercase identifier | `encoding=utf8` |
+| Name | One of a fixed set, case ignored | `encoding=utf8` |
 
 ### Encoding Values
 
@@ -172,20 +176,23 @@ the optional command to run instead of the login shell (see
 
 ### Auto-Login Types
 
-- `connect` - Send "connect user password"
-- `prompt` - Send on telnet prompts
-- `moo_prompt` - MOO-style prompts
+- `Connect` - Send "connect user password"
+- `Prompt` - Answer the game's login prompts
+- `MOO_prompt` - MOO-style prompts
+- `Lines` - Send the user and password as two lines
+- `None` - No login
 
 ### Keepalive Types
 
-- `nop` - Telnet NOP
-- `custom` - Custom command
-- `generic` - Generic help command
+- `NOP` - Telnet NOP
+- `Custom` - Custom command
+- `Generic` - Generic help command
+- `None` - No keepalive
 
 ### World Switch Modes
 
-- `unseen_first` - Priority to worlds with unseen output
-- `alphabetical` - Alphabetical order
+- `Unseen First` - Priority to worlds with unseen output
+- `Alphabetical` - Alphabetical order
 
 ## D. Command Reference
 
@@ -212,26 +219,29 @@ the optional command to run instead of the login shell (see
 | `/notify <msg>` | Send notification (Android, desktop GUIs) |
 | `/gag` | In actions: hide matched line |
 
-### TF Commands (#)
+### TF Commands
+
+TinyFugue's commands start with `/`, like Clay's own (there is no `#` prefix). The
+**TinyFugue Commands** chapter describes each.
 
 | Command | Description |
 |---------|-------------|
-| `#set var val` | Set variable |
-| `#unset var` | Remove variable |
-| `#let var val` | Local variable |
-| `#echo msg` | Display message |
-| `#send text` | Send to MUD |
-| `#expr expr` | Evaluate expression |
-| `#test expr` | Boolean test |
-| `#if ... #endif` | Conditional |
-| `#while ... #done` | While loop |
-| `#for ... #done` | For loop |
-| `#def name = body` | Define macro |
-| `#undef name` | Remove macro |
-| `#list [pat]` | List macros |
-| `#bind key = cmd` | Key binding |
-| `#load file` | Load script |
-| `#save file` | Save macros |
+| `/set var val` | Set variable |
+| `/unset var` | Remove variable |
+| `/let var val` | Local variable |
+| `/echo msg` | Display message |
+| `/send text` | Send to MUD |
+| `/expr expr` | Evaluate expression |
+| `/test expr` | Boolean test |
+| `/if ... /endif` | Conditional |
+| `/while ... /done` | While loop |
+| `/for ... /done` | For loop |
+| `/def name = body` | Define macro |
+| `/undef name` | Remove macro |
+| `/list [pat]` | List macros |
+| `/bind key = cmd` | Key binding |
+| `/load file` | Load script |
+| `/save file` | Save macros |
 
 ## E. ANSI Color Codes
 

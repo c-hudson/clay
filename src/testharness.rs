@@ -269,7 +269,19 @@ pub async fn run_test_scenario(
     // Connect all worlds
     for (idx, wc) in config.worlds.iter().enumerate() {
         let addr = format!("{}:{}", wc.host, wc.port);
-        match TcpStream::connect(&addr).await {
+        // A test server that had to wait for its port (`testserver::run_server_port`)
+        // may not be listening yet: a refusal is tried again for a second.
+        let mut tries = 0;
+        let connected = loop {
+            match TcpStream::connect(&addr).await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && tries < 50 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                result => break result,
+            }
+        };
+        match connected {
             Ok(tcp_stream) => {
                 let (read_half, write_half) = tcp_stream.into_split();
                 let world_name = wc.name.clone();

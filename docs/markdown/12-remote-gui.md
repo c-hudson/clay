@@ -42,7 +42,7 @@ console everywhere else:
   none at all (a text console, a server), gets the console.
 
 This machine's **Preferred Interface** and **default server** (Settings > General and Settings
-> Server; see "First Run" in the Installation chapter) come first: a bare `clay` opens the
+> Remote; see "First Run" in the Installation chapter) come first: a bare `clay` opens the
 preferred interface where it can run, attached to the default server when one is set.
 
 Naming an interface always wins: `--gui` and `--web-gui` open the window and `--console` the

@@ -174,7 +174,7 @@ fn actions_list_help_text() -> Vec<String> {
 /// Action settings for the editor.
 /// `patterns` holds the list of pattern strings (all sharing the same `match_type`).
 /// Displayed in a scrollable EditableList with max 4 visible rows.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ActionSettings {
     pub name: String,
     pub world: String,
@@ -187,6 +187,25 @@ pub struct ActionSettings {
     pub startup: bool,
     pub gui_shortcut: bool,
     pub suppress_blanks: bool,
+}
+
+/// A new action's form, as `Action::default()` is: enabled. Derived, it started with
+/// Enabled unticked, so an action made in the console never ran until it was ticked.
+impl Default for ActionSettings {
+    fn default() -> Self {
+        let new = crate::actions::Action::default();
+        Self {
+            name: new.name,
+            world: new.world,
+            match_type: new.match_type.as_str().to_lowercase(),
+            patterns: Vec::new(),
+            command: new.command,
+            enabled: new.enabled,
+            startup: new.startup,
+            gui_shortcut: new.gui_shortcut,
+            suppress_blanks: new.suppress_blanks,
+        }
+    }
 }
 
 /// Create the action editor popup definition (TUI — editable pattern list, max 4 visible)

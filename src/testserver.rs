@@ -178,6 +178,15 @@ fn scenario_timed_output() -> PortScenario {
 /// random, depending on what ran alongside. Below that range, ports come from a counter
 /// (no two tests in this process get the same one), offset by the process id so two test
 /// runs side by side keep apart, and each is checked free before it is handed out.
+///
+/// **Checked by binding without listening** (2026-12-11). The check used to be a listener
+/// bound for a moment. Any child another test forked in that instant got a copy of it,
+/// still listening until the child's exec, and the caller's own bind of the port a few
+/// microseconds later failed with "Address already in use": one full run in three or
+/// four lost a test to it (`testserver.rs` "Failed to bind", `http::bind_tests`). A socket
+/// that is only bound (with SO_REUSEADDR, as every listener here has) is refused where
+/// something listens, yet a copy of it stands in no listener's way. It makes no
+/// connection either, so a test server that takes one client is left alone.
 #[cfg(test)]
 pub fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -186,19 +195,42 @@ pub fn free_port() -> u16 {
     let base = 20000 + (std::process::id() % 30) as u16 * SPAN;
     for _ in 0..SPAN {
         let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % SPAN;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if nothing_listens_on(port) {
             return port;
         }
     }
     panic!("no free test port in {}..{}", base, base + SPAN);
 }
 
+/// `free_port`'s check: a socket bound to 127.0.0.1:`port` and closed, never listening.
+/// With SO_REUSEADDR on Unix, where every listener has it too (on Windows that option
+/// would let the bind succeed beside a listener, and there is no fork to guard against).
+#[cfg(test)]
+fn nothing_listens_on(port: u16) -> bool {
+    let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None) else { return false };
+    #[cfg(unix)]
+    let _ = socket.set_reuse_address(true);
+    socket.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into()).is_ok()
+}
+
 /// Run a test server on the given port with the given scenario.
 /// Returns when all connections have been handled.
 pub async fn run_server_port(port: u16, scenario: PortScenario) {
     let addr = format!("127.0.0.1:{}", port);
-    let listener = TcpListener::bind(&addr).await
-        .unwrap_or_else(|e| panic!("Failed to bind to {}: {}", addr, e));
+    // "Address in use" is tried again for a second, as a second line of defence behind
+    // `free_port`'s own rule: anything that held the port for a moment (a probe, a copy of
+    // a listener in a child a sibling test just forked) is gone well within that.
+    let mut tries = 0;
+    let listener = loop {
+        match TcpListener::bind(&addr).await {
+            Ok(listener) => break listener,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 50 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("Failed to bind to {}: {}", addr, e),
+        }
+    };
 
     // Accept one connection and run the scenario
     if let Ok((mut stream, _)) = listener.accept().await {

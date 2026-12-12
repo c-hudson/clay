@@ -14,13 +14,13 @@ below):
 
 Example separator bar format (with Settings > Show Clock on; it is off by default):
 
-    __________ * HeartOfGold     (Activity: 2)              14:30
+    __________ ● HeartOfGold     (Activity: 2)              14:30
     [status]   [world name]      [activity]                 [time]
 
 When paused or scrolled back:
 
-    More: 1234 * HeartOfGold     (Activity: 2)              14:30
-    Hist:  500 * HeartOfGold     (Activity: 2)              14:30
+    More: 1234 ● HeartOfGold     (Activity: 2)              14:30
+    Hist:  500 ● HeartOfGold     (Activity: 2)              14:30
 
 ### Output Area
 
@@ -50,7 +50,7 @@ colour, or underscores with Settings > Separator Style set to TinyFugue (see **S
 | Position | Component | Description |
 |----------|-----------|-------------|
 | Left (10 chars) | Status | `More: XXXX` when paused, `Hist: XXXX` when scrolled, underscores otherwise |
-| After status | Connection | Green ball (🟢) + world name when connected |
+| After status | Connection | A ball (●) and the world's name: green when connected, amber while Clay is reconnecting, red when disconnected |
 | Center | Activity | `(Activity: X)` count of worlds with unseen output |
 | Right, before the time | Notes | 📝 when the current world has notes (`/note`), once it has connected (like its name) |
 | Right | Time | The clock, when Settings > Show Clock asks for one: On is Clay's 12-hour H:MM (or TF's `%clock_format`, once a script sets one), Custom your own `date` format (see **Settings**). Off, the default, shows none |

@@ -271,6 +271,24 @@ impl World {
         self.settings.as_ref().is_some_and(|s| s.world_type == "shell" && s.hidden == Some(true))
     }
 
+    /// What a world still on its splash has been told since (a failed connect, a reload's
+    /// notice): its lines after the splash's own `SPLASH_LINES`, the newest
+    /// `SPLASH_NOTICES_MAX` of those that are drawn at all. The window draws them under
+    /// the picture; before, the picture hid them and a refused connection looked like a
+    /// button that did nothing.
+    pub fn splash_notices(&self) -> Vec<&str> {
+        let mut shown: Vec<&str> = self
+            .lines
+            .iter()
+            .skip(crate::SPLASH_LINES)
+            .filter(|l| !l.is_hidden(false) && !crate::util::strip_ansi_codes(&l.text).trim().is_empty())
+            .map(|l| l.text.as_str())
+            .collect();
+        let extra = shown.len().saturating_sub(crate::SPLASH_NOTICES_MAX);
+        shown.drain(..extra);
+        shown
+    }
+
     /// `/pause -w <world>` (main.rs `World::activity_paused`, from the server's settings;
     /// an older server sends none): More never holds this world here, and its text asks
     /// for no Taskbar Alert.

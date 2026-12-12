@@ -60,6 +60,8 @@ Clay is a terminal-based MUD client built with ratatui/crossterm for TUI and tok
 
 **Web Interface:** `src/web/index.html` (template), `style.css` (`var(--theme-*)`), `app.js` (the client for the web page, the WebView GUI and the Android app), `theme-editor.html`, `keybind-editor.html`.
 
+**Docs:** `docs/markdown/` (the online manual), `docs/guide/` (source of `clay-documentation.pdf`, the 20-page basics guide: `build.py` prints it and enforces its limits, `shots.sh` retakes its pictures, `tests::guide` ties its text to the code).
+
 **Data Files** (`~/.clay/` on Unix, `~/clay/` on Windows): `settings.dat` (INI: `[global]`, `[world:name]`), `secure.key` (per-machine AES-256 key, 0600), `theme.dat`, `keybindings.dat`, `client.dat` (this machine's Preferred Interface and default server), `known_hosts.dat` (TLS and SSH pins; → security.md), `scrollback.db` (the archive, schema v2; → archive.md), `maps.db`, `cert.pem`/`key.pem`, `media/`, `logs/<World>.<YYYY-MM-DD>.log`, `sock/` (the SSH Pipe); `password.dat` and `users/<name>/` for `clay_multi`. Logs: `debug.log`, `output.debug.log`, `remote.log` (connection events), `dump.log` (`/dump`), `settings-audit.log`.
 
 ### Rules That Bite Everywhere
@@ -89,6 +91,7 @@ One bullet per rule; the arrow names the `.claude/rules/` file holding its histo
 - **Only the user un-pins the output view** (app.js `followBottom`): a new user-driven way to scroll must call `noteUserScrollIntent()`. → `.claude/rules/output-sync.md`
 - **Split output is each interface's own**, and the focused pane's world is that interface's current world; ask `console_shows`/`console_watching`; a focus swap is ONE `MarkWorldSeen { other_views }`. → `.claude/rules/worlds.md`
 - **Worlds**: one leaves `App::worlds` only with `fixup_indices_after_remove` and a `WorldRemoved` broadcast; its name is one word (`App::world_name_refusal`); its First Command goes out first and raw (`App::send_first_command`), its Login Command only where Clay's login finishes (`App::run_login_commands`). → `.claude/rules/worlds.md`
+- **A world editor's Connect saves, shows the world and connects it, everywhere**; a world still on its splash shows what Clay has said since under the art or the picture (`SPLASH_LINES`); a pattern that can never match is said to whoever saved the action (`actions::pattern_problem`). → `.claude/rules/first-use.md`
 - **A connection ends through one path** (`commands::disconnect_world`; `CloseNotice` then `Disconnected`), the echo mask dies with it on both sides, and connect failures go through `App::report_connect_failure`. A keepalive's reply is gagged by `World::is_keepalive_reply` and never dropped. → `.claude/rules/worlds.md`
 - **Only a guess comes from timing, and a guess never takes text out of the output**: prompts come from GA/EOR or `promote_due_timed_prompts` (`World::prompt_timed`). → `.claude/rules/worlds.md`
 - **What the user typed is never shown, F2 included** (`App::capture_sent_line`, `OutputLine::is_hidden`): **send stored lines to a client with `OutputLine::wire_text`, never `line.text`**. A `/substitute` keeps the MUD's text as `OutputLine::original`; draw from `shown_text(show_tags)`. → `.claude/rules/worlds.md`
@@ -122,7 +125,7 @@ Specced against real TF 5.0 in `docs/design/TINYFUGUE-COMPAT.md` (design record)
 - **Script tests**: `tests/tf/cases/*.tf` + `.expected` (`cargo test tf_script`); make an `.expected` with `tools/tf-oracle.sh --write <name>.tf` from real `tf`, never by hand. `tests/tf/xfail.txt` lists known failures only with a real, understood gap.
 - **Keys**: every key name goes through `keynames::parse_key_name`/`KeySeq::canonical`; a key resolves `/bind`, then a `key_<name>` macro, then the action table, then literal input, the same everywhere. **A new action id goes in five places**: `ACTIONS`, `dispatch_action`, app.js `dispatchActionImpl`, `dispatch_remote_action` and the keybind editor's list (and its `order` array for a new category).
 - **The engine records, the App applies**: a command's doings are ordered `TfEffect`s applied through `src/tfrun.rs`; never act on a `tf_engine.execute` result itself.
-- **TF's command line and `.tfrc` run once at a cold start** (`src/tfstartup.rs`), never on a reload. **Tests never touch the real `~/.clay`** (a per-process temp home); a test needing a port takes `testserver::free_port()`.
+- **TF's command line and `.tfrc` run once at a cold start** (`src/tfstartup.rs`), never on a reload. **Tests never touch the real `~/.clay`** (a per-process temp home); a test needing a port takes `testserver::free_port()`, and none checks a port by listening on it for a moment (a sibling test's forked child holds the copy until its exec: `testserver::free_port`'s note).
 - **TF's status line** replaces Clay's bar only once a script changes it; keep the Rust and JS layouts identical; Separator Style is its look too.
 - **Two traps**: `%;` is **not** quote-aware, and TF does **not** expand `%var`/`$[...]`/`$(...)` on a bare top-level file line - only in a macro body or via `/eval`.
 

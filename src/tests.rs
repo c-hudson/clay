@@ -13215,7 +13215,7 @@ third
         app.settings.actions.clear();
         let action = Action { name: "greet".to_string(), command: "say hi".to_string(), ..Action::default() };
 
-        app.handle_update_actions(vec![action]);
+        app.handle_update_actions(0, vec![action]);
 
         assert_eq!(app.settings.actions.len(), 1);
         assert_eq!(app.settings.actions[0].name, "greet");
@@ -13230,7 +13230,7 @@ third
             Action { name: "old2".to_string(), ..Action::default() },
         ];
 
-        app.handle_update_actions(vec![Action { name: "new".to_string(), ..Action::default() }]);
+        app.handle_update_actions(0, vec![Action { name: "new".to_string(), ..Action::default() }]);
 
         assert_eq!(app.settings.actions.len(), 1);
         assert_eq!(app.settings.actions[0].name, "new");
@@ -28896,4 +28896,491 @@ fn app_js_shares_its_input_area_through_the_server() {
     assert!(js.contains("case 'InputEntered':\n                // A line entered in another interface"));
     assert!(js.contains("adoptInputArea(msg);"));
     assert_eq!(js.matches("commandHistory.push(").count(), 1, "every history push goes through pushHistory");
+}
+
+/// The short guide (docs/guide, printed as clay-documentation.pdf) says only what Clay does.
+/// The old PDF went eleven months without a rebuild (user report 2026-12-11); these read the
+/// guide's source from disk, as `test_docs_key_table_matches_defaults` reads its chapter.
+mod guide {
+    use super::*;
+
+    fn guide_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/guide")
+    }
+
+    /// The chapters' names (NN-*.md), in order.
+    fn chapter_names() -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(guide_dir())
+            .expect("docs/guide is tracked in git")
+            .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+            .filter(|n| n.ends_with(".md") && n.len() > 3 && n.as_bytes()[0].is_ascii_digit() && n.as_bytes()[1].is_ascii_digit() && n.as_bytes()[2] == b'-')
+            .collect();
+        names.sort();
+        assert!(!names.is_empty(), "docs/guide has its chapters");
+        names
+    }
+
+    fn chapters() -> String {
+        chapter_names().iter().map(|n| std::fs::read_to_string(guide_dir().join(n)).expect("a chapter") + "\n").collect()
+    }
+
+    /// The blocks between `<!-- <name>: begin ... -->` and `<!-- <name>: end -->`.
+    fn marked_blocks(text: &str, name: &str) -> Vec<String> {
+        let (begin, end) = (format!("<!-- {name}: begin"), format!("<!-- {name}: end -->"));
+        let mut blocks = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(&begin) {
+            let after = &rest[at..];
+            let body_at = after.find("-->").expect("the begin marker closes") + 3;
+            let len = after[body_at..].find(&end).expect("a begin marker has its end");
+            blocks.push(after[body_at..body_at + len].to_string());
+            rest = &after[body_at + len..];
+        }
+        blocks
+    }
+
+    #[test]
+    fn the_guide_names_only_commands_clay_has() {
+        // What an action's Command field takes, which no input line does.
+        const ACTION_ONLY: [&str; 1] = ["/gag"];
+        let text = chapters();
+        let mut seen = 0;
+        for span in text.split('`').skip(1).step_by(2) {
+            let Some(word) = span.split_whitespace().next() else { continue };
+            // A command: a slash and a name. Not the path "/clay/", the bare "/" or a URL.
+            let name = &word[word.len().min(1)..];
+            if !word.starts_with('/') || name.is_empty() || !name.chars().all(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            seen += 1;
+            if ACTION_ONLY.contains(&word) {
+                continue;
+            }
+            assert!(
+                !matches!(parse_command(span), Command::ActionCommand { .. } | Command::Unknown { .. } | Command::Usage { .. }),
+                "docs/guide writes `{span}`, which Clay doesn't take as written"
+            );
+        }
+        assert!(seen > 20, "the guide's commands were found ({seen})");
+    }
+
+    #[test]
+    fn the_guides_two_actions_do_what_it_says() {
+        let text = chapters();
+        let mut actions: Vec<Action> = marked_blocks(&text, "recipe")
+            .iter()
+            .map(|block| {
+                let field = |label: &str| {
+                    block
+                        .lines()
+                        .find_map(|l| l.strip_prefix(&format!("| {label} | ")))
+                        .unwrap_or_else(|| panic!("the recipe has a {label} row: {block}"))
+                        .trim_end_matches('|')
+                        .trim()
+                        .trim_matches('`')
+                        .to_string()
+                };
+                let mut action = Action::new();
+                action.name = field("Name");
+                action.match_type = MatchType::parse(&field("Match Type"));
+                action.patterns = vec![crate::actions::MatchPattern { pattern: field("Patterns"), compiled_regex: None }];
+                action.command = field("Command");
+                action.compile_regex();
+                action
+            })
+            .collect();
+        assert_eq!(actions.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["quiet_crier", "wave_back"]);
+        assert!(actions.iter().all(|a| a.match_type == MatchType::Wildcard), "both are Wildcard, as the chapter says");
+
+        // Action 1 hides the crier's line and sends nothing.
+        let hit = check_action_triggers("The town crier shouts, \"Hear ye! The market closes at dusk!\"", "Stonebridge", &actions).expect("the gag fires");
+        assert!(hit.should_gag && hit.commands.is_empty());
+        // Action 2 answers, with the first `*` as $1, and hides nothing.
+        let hit = check_action_triggers("\x1b[33mTobias\x1b[0m waves at you.", "Stonebridge", &actions).expect("the reply fires");
+        assert!(!hit.should_gag);
+        assert_eq!(hit.commands, ["wave Tobias"]);
+        // A line neither describes is left alone: a Wildcard pattern is the whole line.
+        assert!(check_action_triggers("Maren says, \"Tobias waves at you.\"", "Stonebridge", &actions).is_none());
+
+        // The chapter's warning: left at Regexp, the form's default, a pattern that begins
+        // with `*` is no pattern at all, and the action never fires.
+        assert_eq!(Action::new().match_type, MatchType::Regexp, "a new action starts as Regexp");
+        actions[1].match_type = MatchType::Regexp;
+        actions[1].compile_regex();
+        assert!(actions[1].patterns[0].compiled_regex.is_none());
+        assert!(check_action_triggers("Tobias waves at you.", "Stonebridge", &actions[1..]).is_none());
+    }
+
+    #[test]
+    fn the_guides_reach_report_is_what_reach_prints() {
+        use crate::reach::{build_client_hints, firewall_text, format_reach_lines, port_map_text, FirewallStatus, ReachabilityInfo};
+        let mut info = ReachabilityInfo {
+            http_enabled: true,
+            port: 9000,
+            web_path: "clay".into(),
+            lan_ips: vec!["192.168.1.20".into()],
+            lan_urls: vec!["https://192.168.1.20:9000/clay/".into()],
+            firewall: FirewallStatus::NotApplicable,
+            ..Default::default()
+        };
+        info.firewall_text = firewall_text(&info.firewall);
+        info.port_map_text = port_map_text(&info.port_map, false);
+        info.client_hints = build_client_hints(&info);
+        let printed = format_reach_lines(&info);
+
+        let text = chapters();
+        let blocks = marked_blocks(&text, "reach");
+        assert_eq!(blocks.len(), 1, "the guide shows one /reach report");
+        let shown: Vec<&str> = blocks[0].lines().filter(|l| !l.trim().is_empty() && !l.starts_with("```")).collect();
+        assert!(shown.len() >= 8, "the report was found: {shown:?}");
+        // Each line the guide shows is a line Clay prints, in Clay's order (it may leave some out).
+        let mut from = 0;
+        for line in shown {
+            let at = printed[from..].iter().position(|p| p == line);
+            assert!(at.is_some(), "docs/guide shows this /reach line, which Clay doesn't print (or prints earlier): {line:?}\nClay prints:\n{}", printed.join("\n"));
+            from += at.unwrap() + 1;
+        }
+    }
+
+    /// clay-documentation.pdf was built from docs/guide as it is now: docs/guide/build.py
+    /// writes guide.stamp, the SHA-256 of every source file's path, a NUL and its bytes.
+    #[test]
+    fn the_guides_pdf_was_built_from_its_present_source() {
+        use sha2::{Digest, Sha256};
+        let dir = guide_dir();
+        let mut files = chapter_names();
+        files.push("guide.css".into());
+        files.push("build.py".into());
+        for entry in std::fs::read_dir(dir.join("images")).expect("docs/guide/images") {
+            files.push(format!("images/{}", entry.expect("an image").file_name().to_string_lossy()));
+        }
+        files.sort();
+        let mut hash = Sha256::new();
+        for rel in &files {
+            hash.update(rel.as_bytes());
+            hash.update([0u8]);
+            hash.update(std::fs::read(dir.join(rel)).expect("a source file of the guide"));
+        }
+        let now = hex::encode(hash.finalize());
+        let stamp = std::fs::read_to_string(dir.join("guide.stamp")).unwrap_or_default();
+        assert_eq!(
+            stamp.trim(),
+            now,
+            "docs/guide has changed since clay-documentation.pdf was built: run docs/guide/build.py"
+        );
+        assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("clay-documentation.pdf").exists());
+    }
+}
+
+/// A first-time user's path (2026-12-11, found while writing docs/guide): the bugs a new
+/// user met between starting Clay and seeing a game's text.
+mod first_use {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn a_world_in_its_editor() -> App {
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("first"));
+        app.worlds.push(World::new("NewWorld"));
+        app.current_world_index = 0;
+        app.open_world_editor_popup_new(1, false);
+        app
+    }
+
+    fn fill_in(app: &mut App, name: &str) {
+        use popup::definitions::world_editor::{WORLD_FIELD_HOSTNAME, WORLD_FIELD_NAME, WORLD_FIELD_PORT};
+        let state = app.popup_manager.current_mut().expect("the editor");
+        if state.editing {
+            state.commit_edit();
+        }
+        state.set_text(WORLD_FIELD_NAME, name.to_string());
+        state.set_text(WORLD_FIELD_HOSTNAME, "stonebridge.example".to_string());
+        state.set_text(WORLD_FIELD_PORT, "4000".to_string());
+    }
+
+    /// The console world editor's Connect (the SSH console's too: one key handler) saves
+    /// what the form holds, then connects. It was an action of its own that carried only
+    /// the world: a new world filled in and connected kept none of it.
+    #[test]
+    fn the_console_world_editors_connect_saves_what_the_form_holds() {
+        use popup::definitions::world_editor::{WORLD_BTN_CONNECT, WORLD_FIELD_NAME};
+        // The button with Enter on it, and its letter.
+        for by_letter in [false, true] {
+            let mut app = a_world_in_its_editor();
+            fill_in(&mut app, "Stonebridge");
+            let key = if by_letter {
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)
+            } else {
+                app.popup_manager.current_mut().unwrap().select_button(WORLD_BTN_CONNECT);
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            };
+            match handle_new_popup_key(&mut app, key) {
+                NewPopupAction::WorldEditorSaved(settings) => {
+                    assert!(settings.connect, "Connect's save connects");
+                    assert_eq!((settings.world_index, settings.name.as_str()), (1, "Stonebridge"));
+                    assert_eq!((settings.hostname.as_str(), settings.port.as_str()), ("stonebridge.example", "4000"));
+                }
+                _ => panic!("Connect did not save (by letter: {by_letter})"),
+            }
+            assert!(app.popup_manager.current().is_none(), "the editor closed");
+        }
+
+        // Save's own check: a name that is not one word keeps the editor up and connects nothing.
+        let mut app = a_world_in_its_editor();
+        fill_in(&mut app, "Stone bridge");
+        app.popup_manager.current_mut().unwrap().select_button(WORLD_BTN_CONNECT);
+        assert!(matches!(handle_new_popup_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), NewPopupAction::None));
+        let state = app.popup_manager.current().expect("still open");
+        assert!(state.error.is_some() && state.is_field_selected(WORLD_FIELD_NAME));
+        assert_eq!(app.worlds[1].settings.hostname, "");
+
+        // Save alone connects nothing.
+        let mut app = a_world_in_its_editor();
+        fill_in(&mut app, "Stonebridge");
+        app.popup_manager.current_mut().unwrap().select_button(popup::definitions::world_editor::WORLD_BTN_SAVE);
+        match handle_new_popup_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            NewPopupAction::WorldEditorSaved(settings) => assert!(!settings.connect),
+            _ => panic!("not saved"),
+        }
+    }
+
+    /// The whole key path on the console: Connect in the editor stores the world, brings
+    /// it on screen and asks for its connection.
+    #[test]
+    fn the_consoles_editor_connect_stores_shows_and_connects_the_world() {
+        use popup::definitions::world_editor::WORLD_BTN_CONNECT;
+        let mut app = a_world_in_its_editor();
+        fill_in(&mut app, "Stonebridge");
+        app.popup_manager.current_mut().unwrap().select_button(WORLD_BTN_CONNECT);
+        let action = crate::input_handler::handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        assert!(matches!(action, KeyAction::Connect), "the connect is asked for");
+        assert_eq!(app.current_world_index, 1, "the console went to the world");
+        assert_eq!(app.worlds[1].name, "Stonebridge");
+        assert_eq!(app.worlds[1].settings.hostname, "stonebridge.example");
+        assert_eq!(app.worlds[1].settings.port, "4000");
+    }
+
+    /// Every editor's Connect shows the world it connects: the web page's (the Android
+    /// app's) and the desktop app's sent only the connect and stayed where they were, so
+    /// a new user saw a count on the bar and no game.
+    #[test]
+    fn every_world_editors_connect_shows_the_world() {
+        let js = include_str!("web/app.js");
+        let start = js.find("function saveAndConnectWorldEditor()").expect("saveAndConnectWorldEditor");
+        let body = &js[start..start + js[start..].find("\n    }\n").expect("its end")];
+        let switch = body.find("switchWorldLocal(indexToConnect)").expect("the page goes to the world");
+        assert!(body[switch..].contains("type: 'ConnectWorld'"), "and then connects it");
+        assert!(body.contains("switchWorld: worlds[indexToConnect].name, index: indexToConnect"), "a Worlds window asks the main window to show it");
+
+        let native = include_str!("native_gui/ui/windows/worlds.rs");
+        let start = native.find("fn save(&mut self, connect: bool").expect("the editor's save");
+        let body = &native[start..start + native[start..].find("\n    }\n").expect("its end")];
+        let switch = body.find("v.switch_to(index, cx);").expect("the window goes to the world");
+        assert!(body[switch..].contains("WsMessage::ConnectWorld { world_index: index }"));
+
+        let ssh = include_str!("remote_client.rs");
+        assert!(!ssh.contains("WorldEditorConnect") && !include_str!("input_handler.rs").contains("WorldEditorConnect"));
+    }
+
+    /// A new action's form in the console starts as a new action does everywhere else:
+    /// enabled. It started unticked, so the action never ran until Enabled was ticked.
+    #[test]
+    fn a_new_action_in_the_console_starts_enabled() {
+        use popup::definitions::actions::{create_action_editor_popup, ActionSettings, EDITOR_FIELD_ENABLED, EDITOR_FIELD_MATCH_TYPE};
+        let new = ActionSettings::default();
+        assert!(new.enabled);
+        assert_eq!(new.match_type, "regexp");
+        let state = popup::PopupState::new(create_action_editor_popup(&new, true));
+        assert_eq!(state.get_bool(EDITOR_FIELD_ENABLED), Some(true));
+        assert_eq!(state.get_selected(EDITOR_FIELD_MATCH_TYPE), Some("regexp"));
+
+        let mut app = App::new();
+        app.open_action_editor_popup(None);
+        assert_eq!(app.popup_manager.current().expect("the editor").get_bool(EDITOR_FIELD_ENABLED), Some(true));
+    }
+
+    /// A pattern that can never match is said to whoever saved it. `compile_regex` drops
+    /// it without a word, and the commonest is a `*` pattern left at Match Type Regexp, a
+    /// new action's default.
+    #[test]
+    fn a_pattern_that_can_never_match_is_said_to_whoever_saved_it() {
+        use crate::actions::{new_pattern_problems, pattern_problem, MatchPattern, MatchType};
+        let action = |name: &str, match_type, pattern: &str| Action {
+            name: name.to_string(),
+            match_type,
+            patterns: vec![MatchPattern { pattern: pattern.to_string(), compiled_regex: None }],
+            command: "wave $1".to_string(),
+            ..Action::default()
+        };
+        assert_eq!(pattern_problem(MatchType::Regexp, "* waves at you.").as_deref(), Some("repetition operator missing expression"));
+        assert_eq!(pattern_problem(MatchType::Wildcard, "* waves at you."), None);
+        assert_eq!(pattern_problem(MatchType::Regexp, r"^(\w+) waves at you\.$"), None);
+        assert_eq!(pattern_problem(MatchType::Regexp, ""), None, "no pattern is a manual action");
+        assert!(pattern_problem(MatchType::Regexp, "(unclosed").is_some());
+        // Anything is a wildcard pattern.
+        for odd in ["(", "[a", "a{", "\\", "*+?", "a|b)"] {
+            assert_eq!(pattern_problem(MatchType::Wildcard, odd), None, "{odd}");
+        }
+
+        let bad = action("wave_back", MatchType::Regexp, "* waves at you.");
+        assert_eq!(
+            bad.pattern_problems(),
+            ["Action 'wave_back' will never match \"* waves at you.\": not a valid regular expression (repetition operator missing expression). For * and ? wildcards, set its Match Type to Wildcard."]
+        );
+        assert!(Action { enabled: false, ..bad.clone() }.pattern_problems().is_empty(), "a disabled action matches nothing anyway");
+        assert!(action("wave_back", MatchType::Wildcard, "* waves at you.").pattern_problems().is_empty());
+
+        // Only an action that is new or matches differently is spoken of.
+        let good = action("quiet_crier", MatchType::Wildcard, "The town crier shouts, *");
+        assert_eq!(new_pattern_problems(&[], &[good.clone(), bad.clone()]).len(), 1);
+        assert!(new_pattern_problems(&[bad.clone()], &[good.clone(), bad.clone()]).is_empty(), "saved as it was");
+        let reenabled = [Action { enabled: false, ..bad.clone() }];
+        assert_eq!(new_pattern_problems(&reenabled, &[bad.clone()]).len(), 1, "switched back on");
+
+        // A client's save (either server handler): that client is told, in its world.
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("w"));
+        app.settings.actions.clear();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.gui_tx = Some(tx);
+        app.handle_update_actions(0, vec![good.clone(), bad.clone()]);
+        let mut told = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let WsMessage::ServerData { data, world_index: 0, .. } = msg {
+                told.push(data);
+            }
+        }
+        assert_eq!(told, bad.pattern_problems());
+        assert_eq!(app.settings.actions.len(), 2, "it is saved all the same, as typed");
+        app.handle_update_actions(0, vec![good, bad]);
+        assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|m| matches!(m, WsMessage::ServerData { .. })), "nothing new to say");
+    }
+
+    /// The console's own Save says it too, after "Action '...' created.".
+    #[test]
+    fn the_consoles_action_save_names_a_pattern_that_can_never_match() {
+        use popup::definitions::actions::{EDITOR_BTN_SAVE, EDITOR_FIELD_COMMAND, EDITOR_FIELD_NAME, EDITOR_FIELD_PATTERNS};
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("w"));
+        app.settings.actions.clear();
+        app.open_action_editor_popup(None);
+        {
+            let state = app.popup_manager.current_mut().expect("the editor");
+            state.set_text(EDITOR_FIELD_NAME, "wave_back".to_string());
+            state.set_text(EDITOR_FIELD_PATTERNS, "* waves at you.".to_string());
+            state.set_text(EDITOR_FIELD_COMMAND, "wave $1".to_string());
+            state.select_button(EDITOR_BTN_SAVE);
+        }
+        crate::input_handler::handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        assert_eq!(app.settings.actions.len(), 1);
+        assert!(app.settings.actions[0].enabled, "a new action is enabled");
+        let said: Vec<&str> = app.worlds[0].output_lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(said.iter().any(|l| l.contains("Action 'wave_back' created.")), "{said:?}");
+        assert!(said.iter().any(|l| l.starts_with("Action 'wave_back' will never match \"* waves at you.\"")), "{said:?}");
+    }
+
+    /// The splash is `SPLASH_LINES` lines wherever it is made, and both GUIs draw what
+    /// follows them under their picture (the console draws every line under its art):
+    /// a connection that failed was hidden behind the logo.
+    #[test]
+    fn a_splash_world_shows_what_clay_said_since() {
+        assert_eq!(World::new_with_splash("w", true).output_lines.len(), SPLASH_LINES);
+        assert_eq!(crate::daemon::generate_splash_strings().len(), SPLASH_LINES);
+
+        let js = include_str!("web/app.js");
+        assert!(js.contains(&format!("const SPLASH_LINES = {SPLASH_LINES};")));
+        assert!(js.contains(&format!("const SPLASH_NOTICES_MAX = {SPLASH_NOTICES_MAX};")));
+        // The picture's draw puts them under it, and a line arriving redraws it.
+        let start = js.find("        if (pictureSplashShown(world)) {\n            // Under the picture").expect("renderOutput's splash");
+        assert!(js[start..start + 1500].contains("splashNotices(world)"));
+        let start = js.find("    function appendNewLine(").expect("appendNewLine");
+        let head = &js[start..start + 900];
+        assert!(head.contains("if (worldIndex === currentWorldIndex && pictureSplashShown(world)) {\n            renderOutput();\n            return;"), "{head}");
+
+        let native = include_str!("native_gui/ui/mod.rs");
+        let start = native.find("    fn splash(&self) -> gpui::Div {").expect("the native splash");
+        assert!(native[start..start + 1500].contains("w.splash_notices()"));
+
+        // The server side of it: a failed connect's line lands after the splash's own and
+        // leaves the splash up (only the game's text takes it down).
+        let mut app = App::new();
+        app.worlds.clear();
+        app.ensure_has_world();
+        assert!(app.worlds[0].showing_splash);
+        let failure = daemon::ConnectFailure::at("127.0.0.1", "1", "Connection refused");
+        app.report_connect_failure(0, &failure, true, false);
+        assert!(app.worlds[0].showing_splash);
+        assert_eq!(app.worlds[0].output_lines.len(), SPLASH_LINES + 1);
+        assert!(app.worlds[0].output_lines[SPLASH_LINES].text.starts_with("Connection failed: "));
+    }
+
+    /// Every action example in the manual's Actions chapter names its Match Type and has
+    /// patterns that can match under it. Most had none, so they were Regexp, a new
+    /// action's default, where their `*` patterns are no pattern: copied as printed,
+    /// they never ran.
+    #[test]
+    fn the_manuals_action_examples_can_match() {
+        use crate::actions::{pattern_problem, MatchPattern, MatchType};
+        let text = include_str!("../docs/markdown/09-actions.md");
+        let mut examples = 0;
+        let mut by_name = std::collections::HashMap::new();
+        for block in text.split("```").skip(1).step_by(2) {
+            let field = |label: &str| block.lines().find_map(|l| l.strip_prefix(label)).map(str::trim);
+            let Some(name) = field("Name:") else { continue };
+            let patterns: Vec<&str> = block.lines().filter_map(|l| l.strip_prefix("Pattern:")).map(str::trim).filter(|p| *p != "(empty)").collect();
+            if patterns.is_empty() {
+                continue;
+            }
+            let match_type = field("Match Type:").unwrap_or_else(|| panic!("the example '{name}' names no Match Type"));
+            assert!(["Regexp", "Wildcard"].contains(&match_type), "{name}: {match_type}");
+            let match_type = MatchType::parse(match_type);
+            for pattern in &patterns {
+                assert_eq!(pattern_problem(match_type, pattern), None, "{name}: {pattern}");
+            }
+            let mut action = Action {
+                name: name.to_string(),
+                match_type,
+                patterns: patterns.iter().map(|p| MatchPattern { pattern: p.to_string(), compiled_regex: None }).collect(),
+                command: field("Command:").unwrap_or_default().to_string(),
+                ..Action::default()
+            };
+            action.compile_regex();
+            by_name.insert(name.to_string(), action);
+            examples += 1;
+        }
+        assert!(examples >= 12, "the chapter's examples were found: {examples}");
+        assert!(!text.contains("\nMatch: "), "an example writes 'Match Type:', as the editor does");
+        assert!(!text.lines().any(|l| l.starts_with("Command:") && l.contains('#')), "Clay has no # command prefix");
+
+        // What the chapter says of them.
+        let fire = |name: &str, line: &str| check_action_triggers(line, "MyMUD", std::slice::from_ref(&by_name[name]));
+        assert_eq!(fire("tell_thanks", "Bob tells you: Hello!").expect("fires").commands, ["tell Bob Thanks for the message!"]);
+        assert_eq!(fire("auto_heal", "HP: 42/100").expect("below 50").commands, ["cast heal"]);
+        assert!(fire("auto_heal", "HP: 50/100").is_none() && fire("auto_heal", "HP: 100/100").is_none());
+        let hit = fire("quiet_combat", "The goblin misses you by a mile.").expect("fires");
+        assert!(hit.should_gag);
+        assert_eq!(hit.commands, ["/echo (a miss)"]);
+        assert_eq!(fire("log_ooc", "[OOC] Maren: anyone about?").expect("fires").commands, ["/echo [Logged] [OOC] Maren: anyone about?"]);
+        assert!(fire("log_ooc", "Maren says [OOC] is quiet").is_none());
+        assert!(fire("mymud_heal", "Ouch. You are bleeding badly.").is_some());
+    }
+
+    /// The Android app offers no host of its own: a fresh install filled both Host boxes
+    /// with addresses of the developer's.
+    #[test]
+    fn the_android_app_ships_no_default_host() {
+        let java = include_str!("../android/app/src/main/java/com/clay/mudclient/MainActivity.java");
+        assert!(java.contains("prefs.getString(KEY_SERVER_HOST, \"\")"));
+        assert!(java.contains("prefs.getString(KEY_REMOTE_HOSTNAME, \"\")"));
+        for line in java.lines().filter(|l| l.contains("prefs.getString(KEY_SERVER_HOST") || l.contains("prefs.getString(KEY_REMOTE_HOSTNAME")) {
+            assert!(line.contains(", \"\")"), "a default host: {line}");
+        }
+        let html = include_str!("web/index.html");
+        let at = html.find("id=\"cs-remote-host\"").expect("the Remote Host box");
+        let tag = &html[at..at + html[at..].find('>').unwrap()];
+        assert!(!tag.contains("dynu") && !tag.contains("192.168."), "{tag}");
+    }
 }

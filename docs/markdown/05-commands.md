@@ -266,7 +266,7 @@ machine in `~/.clay/client.dat`, the password and key encrypted; `clay --gui` an
 ```
 
 ### /web
-Open Web Settings popup for HTTP/WebSocket configuration.
+Open the Web Settings popup: the web server's port and password, and who may connect.
 
 ```
 /web
@@ -286,6 +286,18 @@ type on the other device. The same panel is the **Remote Access** button in `/we
 ```
 
 See the **Web Interface** chapter, "Reaching Clay from outside your network".
+
+### /ban and /unban
+List the addresses banned from connecting to this Clay, and lift a ban.
+
+```
+/ban                    List the banned addresses
+/unban 192.168.1.30     Let that address connect again
+```
+
+An address is banned after five wrong passwords, or after repeated probing. A ban is
+kept in `~/.clay/bans.dat` across restarts until `/unban`. See the
+[Security](28-security.md) chapter.
 
 ### /actions
 Open the Actions editor to create triggers, or one action's editor by its name.

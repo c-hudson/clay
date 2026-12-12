@@ -1,0 +1,103 @@
+/* Print stylesheet of clay-documentation.pdf (docs/guide/build.py prints it with Chrome). */
+
+@font-face { font-family: "Guide Sans"; src: url("../../assets/native-gui/fonts/Nunito-Regular.ttf"); font-weight: 400; }
+@font-face { font-family: "Guide Sans"; src: url("../../assets/native-gui/fonts/Nunito-Bold.ttf"); font-weight: 700; }
+@font-face { font-family: "Guide Mono"; src: url("../../assets/native-gui/fonts/JetBrainsMonoNL-Regular.ttf"); font-weight: 400; }
+@font-face { font-family: "Guide Mono"; src: url("../../assets/native-gui/fonts/JetBrainsMonoNL-Bold.ttf"); font-weight: 700; }
+
+@page {
+    size: Letter;
+    margin: 0.8in 0.85in 0.85in 0.85in;
+    @bottom-left { content: "Clay User Guide"; font: 8.5pt "Guide Sans", sans-serif; color: #7a7f8a; }
+    @bottom-right { content: counter(page); font: 8.5pt "Guide Sans", sans-serif; color: #7a7f8a; }
+}
+@page cover {
+    margin: 0;
+    @bottom-left { content: none; }
+    @bottom-right { content: none; }
+}
+
+:root { --ink: #1c2230; --soft: #5b6270; --line: #d5d9e0; --accent: #2456c4; --wash: #f3f5f9; }
+
+html { font: 10.5pt/1.45 "Guide Sans", "DejaVu Sans", sans-serif; color: var(--ink); }
+body { margin: 0; }
+p { margin: 0 0 7pt; orphans: 2; widows: 2; }
+a { color: var(--accent); text-decoration: none; }
+strong { font-weight: 700; }
+
+/* ---- cover ---- */
+.cover { page: cover; height: 11in; box-sizing: border-box; padding: 2.3in 1in 0; text-align: center;
+    background: #141a28; color: #e9edf5; break-after: page; }
+.cover .logo { width: 2.1in; height: 2.1in; }
+.cover-title { font-size: 54pt; font-weight: 700; margin-top: 0.25in; letter-spacing: 1pt; }
+.cover-subtitle { font-size: 19pt; margin-top: 4pt; color: #9fb4e8; }
+.cover-list { font-size: 11pt; margin-top: 0.55in; color: #c3cad8; }
+.cover-foot { font-size: 9.5pt; margin-top: 2.2in; color: #8f98aa; line-height: 1.6; }
+
+/* ---- contents ---- */
+.contents { break-after: page; }
+.toc { columns: 2; column-gap: 0.4in; font-size: 9.6pt; line-height: 1.32; }
+.toc a { display: flex; align-items: baseline; color: var(--ink); break-inside: avoid; }
+.toc-chapter { font-weight: 700; margin-top: 7pt; }
+.toc-chapter:first-child { margin-top: 0; }
+.toc-section { padding-left: 15pt; color: #3a4252; }
+.toc-num { display: inline-block; width: 15pt; color: var(--accent); }
+.toc-dots { flex: 1; border-bottom: 1px dotted #b3b9c5; margin: 0 4pt 2.5pt; }
+.toc-page { font-variant-numeric: tabular-nums; min-width: 12pt; text-align: right; }
+
+/* ---- headings ---- */
+h1 { font-size: 22pt; line-height: 1.15; margin: 0 0 12pt; padding-bottom: 7pt; border-bottom: 2px solid var(--accent);
+    break-before: page; break-after: avoid; }
+h1.plain { break-before: auto; }
+h1 .num { color: var(--accent); margin-right: 10pt; }
+h2 { font-size: 13pt; line-height: 1.2; margin: 14pt 0 5pt; break-after: avoid; }
+
+/* ---- text pieces ---- */
+code, kbd, pre { font-family: "Guide Mono", "DejaVu Sans Mono", monospace; }
+code { font-size: 8.9pt; background: var(--wash); border: 1px solid #e3e6ec; border-radius: 3px; padding: 0 2.5pt; white-space: nowrap; }
+kbd { font-size: 8.4pt; background: #fff; border: 1px solid #aeb5c2; border-bottom-width: 2px; border-radius: 3px; padding: 0 3.5pt; white-space: nowrap; }
+pre { font-size: 7.9pt; line-height: 1.4; background: var(--wash); border: 1px solid var(--line); border-radius: 4px;
+    padding: 6pt 8pt; margin: 4pt 0 9pt; white-space: pre-wrap; break-inside: avoid; }
+pre, table, figure, ol, ul { break-before: avoid; }
+.tight table { font-size: 9pt; margin-bottom: 6pt; }
+.tight td, .tight th { padding: 2.1pt 6pt; }
+pre code { font-size: inherit; background: none; border: 0; padding: 0; white-space: inherit; }
+ul, ol { margin: 0 0 7pt; padding-left: 17pt; break-inside: avoid; }
+li { margin-bottom: 2.5pt; }
+li > p { margin-bottom: 2.5pt; }
+
+table { width: 100%; border-collapse: collapse; margin: 4pt 0 10pt; font-size: 9.4pt; break-inside: avoid; }
+th { text-align: left; font-weight: 700; background: var(--wash); border-bottom: 1.5px solid #aab2c0; padding: 3pt 6pt; }
+td { border-bottom: 1px solid var(--line); padding: 3pt 6pt; vertical-align: top; }
+td:first-child { white-space: nowrap; }
+
+/* ---- asides: "> **In a terminal:** ...", "> **Tip:** ...", "> **Note:** ..." ---- */
+blockquote { margin: 6pt 0 9pt; padding: 5pt 9pt; border-left: 3px solid var(--line); background: var(--wash);
+    border-radius: 0 4px 4px 0; font-size: 9.7pt; break-inside: avoid; }
+blockquote p:last-child { margin-bottom: 0; }
+blockquote.terminal { border-left-color: #2d8a57; background: #eff7f1; }
+blockquote.tip { border-left-color: var(--accent); background: #eef3fd; }
+blockquote.note { border-left-color: #c58a12; background: #fdf6e6; }
+
+/* ---- pictures ---- */
+figure { margin: 7pt auto 10pt; break-inside: avoid; text-align: center; }
+figure img { display: block; width: 100%; border-radius: 5px; border: 1px solid #b9bfca; box-sizing: border-box; }
+figcaption { font-size: 8.6pt; color: var(--soft); margin-top: 3.5pt; line-height: 1.3; }
+figure.w30 { width: 30%; } figure.w40 { width: 40%; } figure.w50 { width: 50%; } figure.w60 { width: 60%; }
+figure.w70 { width: 70%; } figure.w80 { width: 80%; } figure.w90 { width: 90%; }
+figure.right { float: right; margin: 2pt 0 8pt 14pt; }
+figure.left { float: left; margin: 2pt 14pt 8pt 0; }
+.clear { clear: both; }
+.row { display: flex; gap: 12pt; align-items: flex-start; margin: 7pt 0 10pt; break-inside: avoid; }
+.row figure { margin: 0; flex: 1; }
+.row figure.narrow { flex: 0 0 27%; }
+.row.small { width: 78%; margin-left: auto; margin-right: auto; }
+
+/* A browser picture gets an address bar: <figure class="browser" data-url="https://…">. */
+figure.browser::before { content: attr(data-url); display: block; text-align: left; font: 8pt "Guide Mono", monospace;
+    color: #2a3142; background: #e6e9ef; border: 1px solid #b9bfca; border-bottom: 0; border-radius: 5px 5px 0 0;
+    padding: 3.5pt 9pt; }
+figure.browser img { border-radius: 0 0 5px 5px; }
+
+/* ---- diagrams (inline SVG) ---- */
+figure svg { display: block; width: 100%; height: auto; }

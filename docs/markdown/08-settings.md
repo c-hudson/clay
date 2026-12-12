@@ -282,56 +282,59 @@ See the **Telnet Features** chapter for what each of these actually negotiates.
 
 ## Web Settings (/web)
 
-Open with `/web` command:
+Open with `/web` in a terminal, or **☰ > Settings > Web** in the desktop app and the web
+page:
 
 ![Web Settings](images/tui/web.png)
 
-### WebSocket/Web Server
-
-There's a single server, not separate secure/non-secure WebSocket listeners — it
-serves the web UI and WebSocket connections on one port, and is TLS-capable for
-remote clients while always serving localhost plain (see [Security](28-security.md)). The
-live settings keys (`persistence.rs`) are `http_port` (default 9000) and `web_path`
-(the stealth URL prefix, default `clay`).
-
-### HTTP/HTTPS Web Interface
+There is a single server, not separate secure and non-secure listeners: it serves the web
+page and the connection its clients use on one port, encrypted for other machines and
+plain for this one (see [Security](28-security.md)).
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| HTTP enabled | Enable HTTP web server | Off |
-| HTTP port | Port for HTTP | 9000 |
-| HTTPS enabled | Enable HTTPS web server | Off |
-| HTTPS port | Port for HTTPS | 9001 |
+| Port | **9000**, **Custom** (with **Custom Port**) or **Disabled**, which turns the web server off | 9000 in the desktop app, Disabled in a terminal |
+| SSH Pipe | On lets the account running Clay attach without the password, here or over SSH (see the Web Interface chapter) | Off |
+| Web Path | The path the page is served under | `clay` |
+| Remote Lines | Lines of a world sent to a device when it connects (10-5000) | 100 |
+| Password | What other devices log in with; none can until it is set | None |
+| WS Allow List | Addresses allowed to connect; empty allows any | Empty |
+| Custom Cert File | Yes to use your own certificate, in **Cert File** and **Key File** | No |
 
-**Note:** HTTP automatically starts the non-secure WebSocket server if needed.
+The Web Interface chapter walks through setting it up. In `settings.dat` the port is
+`http_enabled` and `http_port`, the path `web_path`.
 
 ## Settings Persistence
 
-Settings are automatically saved to `~/.clay.dat`:
+Settings are saved to `~/.clay/settings.dat` (`~/clay/settings.dat` on Windows):
 
-- Global settings saved when closing the Settings popup
-- World settings saved when closing the World Editor
-- File format is INI-like with `[global]` and `[world:name]` sections
+- Global settings are saved when you save the Settings popup
+- World settings are saved when you save the World Editor
+- The file is INI-like, with a `[global]` section and a `[world:name]` section for each
+  world; passwords are stored encrypted (`ENC:...`) with a key kept beside it
 
-### Example ~/.clay.dat
+### Example settings.dat
+
+A shortened example (Clay writes more keys than these):
 
 ```ini
 [global]
-more_mode_enabled=true
-spell_check_enabled=true
-world_switch_mode=unseen_first
+more_mode=true
+spell_check=true
+world_switch_mode=Unseen First
 http_enabled=false
 http_port=9000
+web_path=clay
 
 [world:MyMUD]
 world_type=mud
 hostname=mud.example.com
 port=4000
 user=myname
-password=secret
+password=ENC:HV2hHPZqMKStFrMkXOdpgsH1jhIeOTg7QyIdenWyKHaBHw==
 use_ssl=true
 encoding=utf8
-auto_connect_type=connect
+auto_connect_type=Connect
 ```
 
 \newpage

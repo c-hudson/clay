@@ -133,6 +133,63 @@ impl Action {
     }
 }
 
+/// Why `pattern` can never match under `match_type`, or `None` when it can: a Regexp
+/// pattern the regex crate refuses (its reason is the last line of its report). Such a
+/// pattern is dropped by `compile_regex`, so its action never fires; the commonest is a
+/// wildcard pattern (`* waves at you.`) left at Match Type Regexp, a new action's default.
+/// An empty pattern is no pattern (a manual action), not a bad one.
+pub fn pattern_problem(match_type: MatchType, pattern: &str) -> Option<String> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let source = match match_type {
+        MatchType::Wildcard => wildcard_to_regex(pattern),
+        MatchType::Regexp => pattern.to_string(),
+    };
+    let error = RegexBuilder::new(&source).case_insensitive(true).build().err()?;
+    let report = error.to_string();
+    let reason = report.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it is not valid");
+    Some(reason.strip_prefix("error: ").unwrap_or(reason).to_string())
+}
+
+impl Action {
+    /// One line for each of this action's patterns that can never match
+    /// ([`pattern_problem`]), for whoever just saved it; none for a disabled action,
+    /// which matches nothing anyway.
+    pub fn pattern_problems(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.patterns
+            .iter()
+            .filter_map(|mp| pattern_problem(self.match_type, &mp.pattern).map(|why| (mp, why)))
+            .map(|(mp, why)| {
+                let hint = if self.match_type == MatchType::Regexp { " For * and ? wildcards, set its Match Type to Wildcard." } else { "" };
+                format!("Action '{}' will never match \"{}\": not a valid regular expression ({}).{}", self.name, mp.pattern, why, hint)
+            })
+            .collect()
+    }
+
+    /// Whether `other` matches lines as this action does: the same name, match type,
+    /// enabled state and patterns.
+    pub fn matches_as(&self, other: &Action) -> bool {
+        self.name == other.name
+            && self.match_type == other.match_type
+            && self.enabled == other.enabled
+            && self.patterns.len() == other.patterns.len()
+            && self.patterns.iter().zip(&other.patterns).all(|(a, b)| a.pattern == b.pattern)
+    }
+}
+
+/// The lines to tell whoever saved `new` over `old`: the pattern problems of every action
+/// that is new or whose matching changed. An action saved as it was says nothing again.
+pub fn new_pattern_problems(old: &[Action], new: &[Action]) -> Vec<String> {
+    new.iter()
+        .filter(|a| !old.iter().any(|o| o.matches_as(a)))
+        .flat_map(Action::pattern_problems)
+        .collect()
+}
+
 /// Returns `true` when an action's `world` field names no specific world — i.e. the
 /// field is empty or contains only blank comma segments.  Such an action applies to
 /// all worlds.

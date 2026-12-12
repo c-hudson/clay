@@ -35,6 +35,69 @@ use std::sync::Arc;
 /// that the launcher ran and the pipe opened (and where a shell's own chatter ends).
 pub const BRIDGE_HELLO: &str = "CLAY-BRIDGE 1";
 
+/// What the launcher sets for the bridge it runs: "the Clay that wrote me reads an origin
+/// line". A Clay from before the line existed wrote a launcher without it, and would take
+/// the line for a bad WebSocket handshake - and the bridge is whatever binary is on disk,
+/// which an update replaces while the old Clay still runs.
+pub const ORIGIN_ENV: &str = "CLAY_BRIDGE_ORIGIN";
+
+/// How the bridge's origin line starts: `CLAY-ORIGIN <address>`, written into the pipe
+/// before the SSH client's bytes. It is where the SSH login came from, for `/remote` and
+/// the logs to show in place of 127.0.0.1 (user report 2026-12-11). **Shown, never
+/// trusted**: any process of this account can open the pipe and write any address, so no
+/// allow list, ban, whitelist or "is this the GUI's own window" may be decided by it
+/// beyond what a remote address already means (it is not this machine).
+const ORIGIN_MARK: &str = "CLAY-ORIGIN ";
+/// The longest origin line read; an address is far shorter.
+const ORIGIN_MAX: usize = 96;
+/// How long a pipe connection has to say its first bytes.
+const ORIGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An IP address as text (a zone such as `%eth0` dropped, an IPv4-mapped IPv6 address as
+/// its IPv4), or `None` for anything else.
+fn origin_address(text: &str) -> Option<String> {
+    let bare = text.split('%').next().unwrap_or(text);
+    bare.parse::<std::net::IpAddr>().ok().map(|_| crate::util::normalize_client_ip(bare))
+}
+
+/// The address an SSH login came from, as sshd leaves it in the session's environment:
+/// the first word of `SSH_CONNECTION` ("client port server port"), else of `SSH_CLIENT`.
+pub fn ssh_origin(ssh_connection: Option<&str>, ssh_client: Option<&str>) -> Option<String> {
+    [ssh_connection, ssh_client].into_iter().flatten().find_map(|v| origin_address(v.split_whitespace().next()?))
+}
+
+/// A pipe connection's first bytes: the address in the bridge's origin line when it sent
+/// one, and the bytes read past it, which are already the WebSocket's. A connection made
+/// without the bridge (a Clay on this machine) starts with its WebSocket handshake, and
+/// so does one through an older bridge: both are handed back whole.
+async fn read_origin<S>(stream: &mut S) -> (Option<String>, Vec<u8>)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mark = ORIGIN_MARK.as_bytes();
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let seen = head.len().min(mark.len());
+        if head[..seen] != mark[..seen] {
+            return (None, head);
+        }
+        // The mark holds no newline, so a line that got here starts with the whole mark.
+        if let Some(end) = head.iter().position(|&b| b == b'\n') {
+            let origin = origin_address(String::from_utf8_lossy(&head[mark.len()..end]).trim());
+            return (origin, head[end + 1..].to_vec());
+        }
+        if head.len() >= ORIGIN_MAX {
+            return (None, head);
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return (None, head),
+            Ok(n) => head.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
 /// What an SSH client runs, in the order tried, relative to the home directory an SSH exec
 /// starts in (OpenSSH, and OpenSSH for Windows): the launchers [`start`] writes.
 pub const LAUNCHERS: [&str; 2] = [".clay/sock/bridge", "clay\\sock\\bridge.cmd"];
@@ -83,11 +146,16 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let _live = live;
+    // The bridge's origin line, if this came through one: what `/remote` shows for it.
+    let mut stream = stream;
+    let Ok((origin, head)) = tokio::time::timeout(ORIGIN_WAIT, read_origin(&mut stream)).await else { return };
+    let stream = crate::http::PrefixedStream::new(head, stream);
     let client_id = state.next_client_id();
     let pw_hash = state.password_hash.read().unwrap().clone();
     let pw_enabled = *state.password_enabled.read().unwrap();
+    // Every rule about addresses sees this machine's own: the origin is only shown.
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-    let _ = crate::websocket::handle_ws_client(
+    let _ = crate::websocket::handle_ws_client_shown(
         stream,
         client_id,
         state.backend.clone(),
@@ -99,6 +167,7 @@ where
         state.ban_list.clone(),
         false,
         true,
+        origin,
     ).await;
 }
 
@@ -217,7 +286,7 @@ fn write_launcher(path: &Path, exe: &Path) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let text = format!(
-        "#!/bin/sh\n# Clay's SSH Pipe: an SSH login as this account runs this to reach Clay.\nexec {} --ssh-bridge\n",
+        "#!/bin/sh\n# Clay's SSH Pipe: an SSH login as this account runs this to reach Clay.\n{ORIGIN_ENV}=1\nexport {ORIGIN_ENV}\nexec {} --ssh-bridge\n",
         sh_quote(&exe.to_string_lossy()),
     );
     let mut file = std::fs::OpenOptions::new()
@@ -449,7 +518,7 @@ fn create_instance(name: &str, sd: &win::UserOnly, first: bool) -> std::io::Resu
 fn write_launcher(path: &Path, exe: &Path) -> Result<(), String> {
     // `%` would be expanded in a .cmd file; a path can't hold `"`.
     let exe = exe.to_string_lossy().replace('%', "%%");
-    let text = format!("@rem Clay's SSH Pipe: an SSH login as this account runs this to reach Clay.\r\n@\"{exe}\" --ssh-bridge\r\n");
+    let text = format!("@rem Clay's SSH Pipe: an SSH login as this account runs this to reach Clay.\r\n@set {ORIGIN_ENV}=1\r\n@\"{exe}\" --ssh-bridge\r\n");
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -597,13 +666,22 @@ pub async fn open_local() -> Result<PipeStream, LocalPipe> {
 /// side ends. Nothing else of a start - no settings, no files, no terminal.
 pub async fn run_bridge() -> ! {
     use tokio::io::AsyncWriteExt;
-    let pipe = match open_local().await {
+    let mut pipe = match open_local().await {
         Ok(pipe) => pipe,
         Err(e) => {
             eprintln!("clay: {}", e.message());
             crate::crashlog::exit_process(1, "ssh bridge: no pipe");
         }
     };
+    // Where this SSH login came from, for the Clay that said it reads the line.
+    if std::env::var_os(ORIGIN_ENV).is_some() {
+        let var = |name: &str| std::env::var(name).ok();
+        if let Some(origin) = ssh_origin(var("SSH_CONNECTION").as_deref(), var("SSH_CLIENT").as_deref()) {
+            if pipe.write_all(format!("{ORIGIN_MARK}{origin}\n").as_bytes()).await.is_err() {
+                crate::crashlog::exit_process(1, "ssh bridge: the pipe closed");
+            }
+        }
+    }
     let mut stdout = tokio::io::stdout();
     if stdout.write_all(format!("{BRIDGE_HELLO}\n").as_bytes()).await.is_err() || stdout.flush().await.is_err() {
         crate::crashlog::exit_process(1, "ssh bridge: no stdout");
@@ -678,6 +756,60 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// User report 2026-12-11: `/remote` said 127.0.0.1 for a GUI attached over SSH.
+    #[test]
+    fn the_ssh_logins_address_is_read_from_sshds_environment() {
+        assert_eq!(ssh_origin(Some("203.0.113.9 51234 192.168.1.20 22"), None).as_deref(), Some("203.0.113.9"));
+        // SSH_CLIENT ("client port serverport") when SSH_CONNECTION is missing or no address.
+        assert_eq!(ssh_origin(None, Some("198.51.100.7 40000 22")).as_deref(), Some("198.51.100.7"));
+        assert_eq!(ssh_origin(Some("nonsense 1 2 3"), Some("198.51.100.7 40000 22")).as_deref(), Some("198.51.100.7"));
+        // IPv6, a zone dropped, an IPv4-mapped address as its IPv4.
+        assert_eq!(ssh_origin(Some("2001:db8::1 51234 2001:db8::2 22"), None).as_deref(), Some("2001:db8::1"));
+        assert_eq!(ssh_origin(Some("fe80::1%eth0 51234 fe80::2%eth0 22"), None).as_deref(), Some("fe80::1"));
+        assert_eq!(ssh_origin(Some("::ffff:203.0.113.9 51234 ::1 22"), None).as_deref(), Some("203.0.113.9"));
+        // Only an address: never a name, and never more than the address itself, so what
+        // goes into the pipe is one line whatever the variable held.
+        for bad in ["", "   ", "example.org 1 2 3", "$(reboot) 1 2 3", "203.0.113.9;x 1 2 3"] {
+            assert_eq!(ssh_origin(Some(bad), None), None, "{bad:?}");
+        }
+        assert_eq!(ssh_origin(Some("203.0.113.9\nCLAY-ORIGIN 1.2.3.4 1 2 3"), None).as_deref(), Some("203.0.113.9"));
+        assert_eq!(ssh_origin(None, None), None, "not an SSH login: a Clay on this machine");
+    }
+
+    /// The server's side: an origin line is taken off the front, and a connection without
+    /// one (a local attach, or an older bridge) keeps every byte it sent.
+    #[tokio::test]
+    async fn the_origin_line_is_read_and_anything_else_is_left_alone() {
+        async fn read(sent: &[&[u8]]) -> (Option<String>, Vec<u8>) {
+            use tokio::io::AsyncWriteExt;
+            let (mut near, mut far) = tokio::io::duplex(4096);
+            let sent: Vec<Vec<u8>> = sent.iter().map(|p| p.to_vec()).collect();
+            // The far end writes its pieces and closes, as a peer that has no more to say.
+            tokio::spawn(async move {
+                for piece in sent {
+                    far.write_all(&piece).await.unwrap();
+                    far.flush().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            });
+            read_origin(&mut near).await
+        }
+        let handshake = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        // The bridge's line, then the client's handshake - in one read or several.
+        let line = b"CLAY-ORIGIN 203.0.113.9\n";
+        assert_eq!(read(&[&[line.as_slice(), handshake.as_slice()].concat()]).await, (Some("203.0.113.9".into()), handshake.to_vec()));
+        assert_eq!(read(&[b"CLAY-OR", b"IGIN 203.0", b".113.9\nGET /", b" HTTP/1.1\r\n"]).await, (Some("203.0.113.9".into()), b"GET /".to_vec()));
+        // No line: the handshake comes back whole, from its first byte.
+        assert_eq!(read(&[handshake]).await, (None, handshake.to_vec()));
+        assert_eq!(read(&[b"C"]).await.0, None);
+        // A line that isn't an address is taken off and shows nothing.
+        assert_eq!(read(&[b"CLAY-ORIGIN not-an-address\nGET /"]).await, (None, b"GET /".to_vec()));
+        // Nothing reads without end for a newline that never comes.
+        let long = [b"CLAY-ORIGIN ".as_slice(), &[b'1'; 200]].concat();
+        let (origin, back) = read(&[&long]).await;
+        assert_eq!((origin, back.len()), (None, 200 + ORIGIN_MARK.len()));
+    }
+
     #[test]
     fn only_this_account_and_a_closed_directory_pass() {
         assert!(uid_allowed(1000, 1000));
@@ -746,11 +878,20 @@ mod tests {
         let first = take_lock(&base.join("lock")).unwrap();
         assert!(take_lock(&base.join("lock")).is_err());
         drop(first);
-        assert!(take_lock(&base.join("lock")).is_ok());
+        // The lock goes with the last copy of the open file. A test running alongside
+        // that starts a program holds a copy from its fork until its exec (the file is
+        // close-on-exec), so the lock may outlive the drop by a moment: this failed
+        // once in a few dozen runs (2026-12-11).
+        let retaken = (0..100).any(|_| {
+            take_lock(&base.join("lock")).is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(retaken, "the lock is free once its holder lets go");
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The whole way in: a connection to the socket is this account's, its hello says
     /// No socket, or one a Clay left behind when it ended, is no pipe at all: a start with
     /// no host goes on without a word (user ruling 2026-12-03).
     #[cfg(unix)]
@@ -760,10 +901,22 @@ mod tests {
         assert_eq!(open_own_pipe_in(&dir).await.err(), Some(LocalPipe::Absent));
         drop(std::os::unix::net::UnixListener::bind(dir.join("clay.sock")).unwrap());
         assert!(dir.join("clay.sock").exists(), "the socket file stays behind");
-        assert_eq!(open_own_pipe_in(&dir).await.err(), Some(LocalPipe::Absent));
+        // The listener lives on for a moment in any child a test alongside has just
+        // forked (until its exec), and a connect still succeeds until then: this failed
+        // twice on a busy machine (2026-12-11). Stale within a second is stale.
+        let mut answer = open_own_pipe_in(&dir).await.err();
+        for _ in 0..100 {
+            if answer.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            answer = open_own_pipe_in(&dir).await.err();
+        }
+        assert_eq!(answer, Some(LocalPipe::Absent));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The whole way in: a connection to the socket is this account's, its hello says
     /// `peer_login`, and a login with no credential succeeds - with no password set at all.
     #[cfg(unix)]
     #[tokio::test]
@@ -819,6 +972,43 @@ mod tests {
             }
         }).await.unwrap();
         assert!(forwarded, "the login goes on to the App for its InitialState");
+        let shown = || -> Vec<String> {
+            let mut all: Vec<(u64, String)> = clients.read().unwrap().iter().map(|(id, c)| (*id, c.ip_address.clone())).collect();
+            all.sort();
+            all.into_iter().map(|(_, ip)| ip).collect()
+        };
+        assert_eq!(shown(), ["127.0.0.1"], "a Clay on this machine is shown as this machine");
+
+        // Through the bridge of an SSH login: its origin line, then the same WebSocket.
+        // `/remote` shows where the login came from (user report 2026-12-11), and the
+        // login is still the pipe's own.
+        let mut stream = open_own_pipe_in(&dir).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"CLAY-ORIGIN 203.0.113.9\n").await.unwrap();
+        let (ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream).await.unwrap();
+        let (_sink2, mut source2) = ws.split();
+        let hello = read(source2.next().await);
+        assert!(matches!(hello, Some(WsMessage::ServerHello { peer_login: true, .. })), "{hello:?}");
+        assert_eq!(shown(), ["127.0.0.1", "203.0.113.9"]);
+
+        // The launcher tells the bridge it runs that this Clay reads the line.
+        let fake = base.join("fake-clay");
+        std::fs::write(&fake, "#!/bin/sh\necho \"origin=$CLAY_BRIDGE_ORIGIN args=$*\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let launcher = base.join("launcher");
+        write_launcher(&launcher, &fake).unwrap();
+        // Read to the end of its output, never `output()`: that also waits for the exit
+        // status, which `platform::reap_zombie_children` may have taken first when a test
+        // alongside runs an App's loop ("No child processes", twice in thirty busy runs).
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg(&launcher)
+            .env_remove(ORIGIN_ENV)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut printed = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut printed).unwrap();
+        let _ = child.wait();
+        assert_eq!(printed.trim(), "origin=1 args=--ssh-bridge");
 
         drop(pipe);
         assert!(!dir.join("clay.sock").exists() && !dir.join("bridge").exists(), "stopping tidies up");

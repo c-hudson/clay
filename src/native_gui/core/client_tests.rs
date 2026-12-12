@@ -2647,3 +2647,56 @@ fn the_shared_input_area_comes_in_and_goes_out() {
     old.keep(e);
     assert!(!old.sent().iter().any(|m| matches!(m, WsMessage::InputEntered { .. })));
 }
+
+/// A world still on its splash: what Clay has said in it since the splash's own lines is
+/// what the window draws under its picture (`World::splash_notices`). The picture alone
+/// hid them, so a connection that was refused looked like a button that did nothing.
+#[test]
+fn a_splash_worlds_notices_are_what_clay_said_since() {
+    // The world as the real server sends it while its splash shows.
+    let mut app = crate::App::new();
+    app.worlds.clear();
+    app.ensure_has_world();
+    let WsMessage::InitialState { worlds, .. } = app.build_initial_state(0) else { panic!("InitialState") };
+    assert!(worlds[0].showing_splash);
+    assert_eq!(worlds[0].output_lines_ts.len(), crate::SPLASH_LINES);
+    let mut h = H::password();
+    h.connect_and_login().initial(worlds);
+    let notices = |h: &H| h.core.current_world().expect("a world").splash_notices().into_iter().map(str::to_string).collect::<Vec<_>>();
+    assert!(h.core.current_world().unwrap().showing_splash);
+    assert!(notices(&h).is_empty(), "the splash's own lines are not notices");
+
+    // Unnumbered, as the server's "Connecting to..." comes; numbered, as a failure's line.
+    let said = |text: &str, seq: u64| WsMessage::ServerData {
+        world_index: 0,
+        data: format!("{text}\n"),
+        is_viewed: true,
+        ts: 1_000,
+        from_server: false,
+        seq,
+        end_seq: (seq > 0).then_some(seq),
+        flush: false,
+        gagged: false,
+        archive_sourced: false,
+        highlight_colors: Vec::new(),
+        originals: Vec::new(),
+    };
+    let next = crate::SPLASH_LINES as u64;
+    h.msg(said("Connecting to 127.0.0.1:1...", 0));
+    h.msg(said("Connection failed: Connection refused", next));
+    assert!(h.core.current_world().unwrap().showing_splash, "nothing from the game yet: still the splash");
+    assert_eq!(notices(&h), ["Connecting to 127.0.0.1:1...", "Connection failed: Connection refused"]);
+
+    // A blank line and a line of colour codes are not drawn, here or anywhere.
+    h.msg(said("", next + 1));
+    h.msg(said("\x1b[0;36m \x1b[1m", next + 2));
+    assert_eq!(notices(&h).len(), 2);
+
+    // Only the newest few fit under the picture.
+    for i in 0..10 {
+        h.msg(said(&format!("note {i}"), next + 3 + i));
+    }
+    let shown = notices(&h);
+    assert_eq!(shown.len(), crate::SPLASH_NOTICES_MAX);
+    assert_eq!(shown.last().map(String::as_str), Some("note 9"));
+}

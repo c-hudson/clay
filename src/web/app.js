@@ -11104,7 +11104,7 @@
             { l: '/disconnect [world|-ALL] (or /dc)', r: 'Disconnect a world (the current one if none)' },
             { l: '/connections (or /l)', r: 'List connected worlds' },
             { l: '/chat [channels|users|to|msg]', r: 'Slack/Discord world (or /discord, /slack)' },
-            { l: '/server', r: "This machine's default server (Settings > Server)" },
+            { l: '/server', r: "This machine's default server (Settings > Remote)" },
             { l: '/server &lt;host[:port]&gt;', r: 'Attach to a remote Clay server' },
             { l: '/server --close', r: 'Detach and become an independent master' },
             { l: '/server --cancel', r: 'Cancel a pending confirmation' },
@@ -11443,7 +11443,10 @@
             return;
         }
         if (p.switchWorld) {
-            const idx = worlds.findIndex(w => (w.name || '').toLowerCase() === String(p.switchWorld).toLowerCase());
+            let idx = worlds.findIndex(w => (w.name || '').toLowerCase() === String(p.switchWorld).toLowerCase());
+            // The world editor's Connect names the world's place as well: the name it just
+            // saved may not be this window's yet.
+            if (idx < 0 && Number.isInteger(p.index) && p.index >= 0 && p.index < worlds.length) idx = p.index;
             if (idx < 0) return;
             selectedWorldIndex = idx;
             if (p.connect) connectSelectedWorld();
@@ -13463,11 +13466,18 @@
         // "http://clay.localhost/"). Do NOT use window.location.origin here — Android loads
         // index.html via file:///android_asset/..., so origin is "file://" and an
         // origin-absolute src would resolve to a nonexistent path on the device filesystem.
-        if ((window.WEBVIEW_MODE || typeof Android !== 'undefined') && world.showing_splash) {
+        if (pictureSplashShown(world)) {
+            // Under the picture, what Clay has said in this world since (splashNotices): a
+            // connection that failed, a reload's notice. The console draws them under its
+            // art; the picture alone hid them.
+            const notices = splashNotices(world).map(function(text) {
+                return '<div style="max-width:90%;text-align:center;overflow-wrap:anywhere;">' + sanitizeHtml(parseAnsi(text)) + '</div>';
+            });
             elements.output.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:5px;">' +
                 '<img src="clay2.png" alt="Clay" style="width:200px;height:200px;">' +
                 '<div style="color:#ff87ff;font-style:italic;">A 90dies mud client written today</div>' +
                 '<div style="color:#888;">/help for how to use clay</div>' +
+                (notices.length ? '<div style="height:1em;"></div>' + notices.join('') : '') +
                 '</div>';
             return;
         }
@@ -13658,8 +13668,42 @@
     // reference for what a line should look like; keep the two in step.
     // `lineIndex`: the line's index in output_lines, or the line object itself (more-mode's
     // held lines pass the object: older history put in front moves every index).
+    // The splash is the picture here (the WebView GUI and the Android app), not the ASCII
+    // art a browser draws as lines.
+    function pictureSplashShown(world) {
+        return !!(world && world.showing_splash && (window.WEBVIEW_MODE || typeof Android !== 'undefined'));
+    }
+
+    // main.rs SPLASH_LINES and SPLASH_NOTICES_MAX: the splash's own lines head a splash
+    // world's, and a GUI draws the newest few of what follows under its picture.
+    const SPLASH_LINES = 12;
+    const SPLASH_NOTICES_MAX = 6;
+
+    // What a world still on its splash has been told since: its lines after the splash's
+    // own, those that are drawn at all, the newest SPLASH_NOTICES_MAX (the native GUI's
+    // World::splash_notices).
+    function splashNotices(world) {
+        const shown = [];
+        const lines = (world && world.output_lines) || [];
+        for (let i = SPLASH_LINES; i < lines.length; i++) {
+            const line = lines[i];
+            const text = String(line && typeof line === 'object' ? line.text : line).replace(/[\r\n]+/g, '');
+            const gagged = !!(line && typeof line === 'object' && line.gagged);
+            if (gagged || isFillerLine(text) || stripAnsiForFilter(text).trim().length === 0) continue;
+            shown.push(text);
+        }
+        return shown.slice(-SPLASH_NOTICES_MAX);
+    }
+
     function appendNewLine(text, ts, worldIndex, lineIndex, markedNew, fromServer = true, highlightColor = null, archiveSourced = false) {
         const world = worlds[worldIndex];
+        // Under the picture splash a line is not appended (it landed below the picture,
+        // out of sight until the next full draw took it away again): the splash is drawn
+        // again, with the line under it.
+        if (worldIndex === currentWorldIndex && pictureSplashShown(world)) {
+            renderOutput();
+            return;
+        }
         // The window has slid up into history (setRenderRange): the tail isn't drawn, so
         // neither is this; sliding back down draws it.
         if (world && world._renderEndLine && worldIndex === currentWorldIndex) return;
@@ -20540,7 +20584,18 @@
         // name connects nothing.
         if (!saveWorldEditor()) return;
 
-        // Then connect using the saved index
+        // Then show the world and connect it, as the selector's Connect and the console's
+        // editor do: left on another world, a new world's text was only a count on the bar.
+        if (popupWindowMode && popupWindowMode.kind === 'worlds') {
+            // The Worlds window: the connect goes on this window's own connection, behind
+            // the save it just sent; the main window is only asked to show the world (by
+            // its place too: a name this save changed may not have reached it yet).
+            send({ type: 'ConnectWorld', world_index: indexToConnect });
+            sendIpc('main-action:' + JSON.stringify({ switchWorld: worlds[indexToConnect].name, index: indexToConnect, connect: false }));
+            if (worldSelectorPopupOpen) closeWorldSelectorPopup();
+            return;
+        }
+        switchWorldLocal(indexToConnect);
         send({
             type: 'ConnectWorld',
             world_index: indexToConnect

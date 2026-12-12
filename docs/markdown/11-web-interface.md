@@ -4,25 +4,30 @@ Clay includes a browser-based client that connects via WebSocket to control your
 
 ## Setup
 
-### 1. Configure WebSocket Server
+Clay has one web server. It serves the page and the connection the page, the Android app
+and other Clays talk over, on one port: encrypted (HTTPS) for every other device, plain
+for this machine itself.
 
-Open `/web` settings:
+### 1. Turn it on and set a password
 
-```
-/web
-```
+Open the Web settings: **☰ > Settings > Web** in the desktop app or the web page, `/web`
+in a terminal.
 
-Set up either secure (recommended) or non-secure WebSocket:
+| Field | What it is | Default |
+|-------|------------|---------|
+| Port | **9000**, **Custom** (then **Custom Port** holds the number) or **Disabled** (no web server) | 9000 in the desktop app, Disabled in a terminal |
+| Password | What a browser, the Android app or another Clay logs in with | None: nothing else can log in until you set one |
+| Web Path | The page is served under this path only | `clay` (the page is at `/clay/`) |
+| Remote Lines | How many of a world's newest lines a device gets when it connects (10-5000); older ones load as you scroll up | 100 |
+| WS Allow List | Addresses allowed to connect; empty allows any (the password is still needed) | Empty |
+| Custom Cert File | **No**: Clay makes its own certificate. **Yes**: your own, in **Cert File** and **Key File** | No |
 
-**Secure WebSocket (wss://):**
-- Enable "WS enabled"
-- Set "WS port" (default: 9000)
-- Set "WS password" (required)
-- Optionally configure TLS certificate/key
+Set a **Password** and save. With Port set to Disabled, only Port, SSH Pipe and Remote
+Lines are shown: the rest is the web server's.
 
-**Non-Secure WebSocket (ws://):**
-- Enable "WS Nonsecure"
-- Set "WS NS port" (default: 9003)
+If another program already has the port when Clay starts (a second Clay, as a rule), Clay
+takes the next free port above it and says so in its output, naming the port to attach
+to; the setting is left as it is.
 
 **SSH Pipe** (an On/Off switch under Port, off by default): On lets anyone logged in to
 this machine as the account running Clay use Clay without the Clay password - `clay`,
@@ -32,28 +37,27 @@ works with the web server disabled: with Port set to Disabled the page shows onl
 SSH Pipe and Remote Lines, the rest being the web server's. See the Remote Console
 chapter, "SSH Tunnel (--ssh)".
 
-### 2. Enable HTTP Server
+### 2. Open the page
 
-Still in `/web`:
+On the machine Clay runs on:
 
-**For HTTP (ws://):**
-- Enable "HTTP enabled"
-- Set "HTTP port" (default: 9000). If another program already has that port when Clay
-  starts (a second Clay, as a rule), Clay takes the next free port above it and says so in
-  its output, naming the port to attach to; the setting is left as it is.
+```
+http://localhost:9000/clay/
+```
 
-**For HTTPS (wss://):**
-- Enable "HTTPS enabled"
-- Set "HTTPS port" (default: 9001)
-- Requires TLS cert/key configured
+From any other device, with the address `/reach` reports:
 
-### 3. Access the Web Interface
+```
+https://192.168.1.20:9000/clay/
+```
 
-Open in your browser:
-- HTTP: `http://your-server:9000`
-- HTTPS: `https://your-server:9001`
+Another device is always served HTTPS. With Clay's own certificate the browser warns once
+that it can't verify it: choose to continue (see [Security](28-security.md) for your own
+certificate). Then enter the password. An address that gets it wrong five times is banned
+until `/unban`.
 
-Enter your WebSocket password to authenticate.
+To reach Clay from outside your home network, see
+[Reaching Clay from outside your network](#reaching-clay-from-outside-your-network).
 
 ## Features
 

@@ -1288,7 +1288,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
             app.handle_request_world_state(client_id, world_index);
         }
         WsMessage::UpdateActions { actions } => {
-            app.handle_update_actions(actions);
+            app.handle_update_actions(client_id, actions);
         }
         WsMessage::CreateWorld { name } => {
             app.create_world(client_id, &name);

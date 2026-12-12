@@ -50,14 +50,8 @@ sudo dnf install words
 
 ### Enable/Disable
 
-1. Open `/setup`
+1. Open `/setup` (**☰ > Settings** in the GUIs)
 2. Toggle "Spell check"
-
-Or with TinyFugue commands:
-```
-#set spell_check on
-#set spell_check off
-```
 
 ## How It Works
 

@@ -10,34 +10,35 @@ Download Termux from F-Droid (recommended) or Google Play Store.
 
 F-Droid: https://f-droid.org/packages/com.termux/
 
-### Install Rust
+### Download Clay
+
+Each release has three Termux binaries (see the
+[releases page](https://github.com/c-hudson/clay/releases/latest)):
+
+| File | For |
+|------|-----|
+| `clay-termux-aarch64-nogui` | Any 64-bit phone or tablet: the terminal interface |
+| `clay-termux-aarch64` | The same, plus a GUI window under [Termux:X11](https://github.com/termux/termux-x11) |
+| `clay-termux-armv7-32bit-nogui` | 32-bit phones: the terminal interface |
+
+```bash
+chmod +x clay-termux-aarch64-nogui
+./clay-termux-aarch64-nogui
+```
+
+### Or build it yourself
 
 ```bash
 pkg update
-pkg install rust
-```
+pkg install rust git
 
-### Build Clay
-
-```bash
-# Clone the repository
-git clone https://github.com/your-repo/clay
+git clone https://github.com/c-hudson/clay
 cd clay
 
-# Build (no GUI features)
+# The terminal interface (no GUI features)
 cargo build --no-default-features --features ssh-transport,shell-worlds
 
-# Run
 ./target/debug/clay
-```
-
-### Pre-built Binary
-
-If a pre-built ARM64 binary is available:
-
-```bash
-chmod +x clay-linux-aarch64
-./clay-linux-aarch64
 ```
 
 ## Limitations
@@ -51,7 +52,8 @@ Some features are unavailable on Termux due to Android restrictions:
 | Hot reload | `exec()` is limited on Android |
 | TLS proxy | Requires `exec()` for reload |
 | Process suspension (Ctrl+Z) | Signal handling restricted |
-| Remote GUI client | No display server |
+| A GUI window | Only with the `clay-termux-aarch64` binary under Termux:X11 |
+| `/update` and `--upgrade` | Download a newer binary yourself |
 | SIGUSR1 reload trigger | Signal handling restricted |
 
 ### What Works
@@ -79,7 +81,11 @@ Clay has a companion Android app that provides:
 
 ### Installing the App
 
-The APK can be built from the `android/` directory in the repository.
+The app needs no Termux. Download `clay-android.apk` from the
+[releases page](https://github.com/c-hudson/clay/releases/latest) and open it on the
+device. When it first starts it asks how to run: **Run on This Phone** makes the phone a
+complete Clay of its own, and **Connect to a Server** attaches it to a Clay running on
+another machine (see the Web Interface chapter).
 
 ### Notifications
 
@@ -92,7 +98,8 @@ Use `/notify` to send notifications:
 Or in actions:
 ```
 Name: page_alert
-Pattern: *pages you*
+Match Type: Wildcard
+Pattern: * pages you*
 Command: /notify Page from $1
 ```
 
@@ -200,7 +207,7 @@ Initial build takes a while on mobile:
 ### Settings Not Saving
 
 1. Check Termux has storage permission
-2. Verify ~/.clay.dat is writable
+2. Verify `~/.clay/settings.dat` is writable
 3. Check disk isn't full
 
 ## Recommended Setup
@@ -208,11 +215,11 @@ Initial build takes a while on mobile:
 ```bash
 # One-time setup
 pkg update
-pkg install rust tmux
+pkg install rust git tmux
 termux-setup-storage
 
 # Clone and build
-git clone https://github.com/your-repo/clay
+git clone https://github.com/c-hudson/clay
 cd clay
 cargo build --no-default-features --features ssh-transport,shell-worlds
 

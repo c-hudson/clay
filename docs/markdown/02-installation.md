@@ -183,7 +183,7 @@ A server build started with no options runs its server; `clay --multiuser` or
 ./clay --help
 ```
 
-On first run, Clay creates a settings file at `~/.clay.dat` and displays a colorful splash screen with quick command hints.
+On first run, Clay creates its settings directory, `~/.clay/` (`~/clay/` on Windows), with the settings file `settings.dat` in it, and shows its splash screen.
 
 With no flag, a binary that has a GUI opens it wherever a window can be shown (a desktop
 session; on Linux, a display server listening), and the console otherwise - in a terminal
