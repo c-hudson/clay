@@ -231,7 +231,13 @@ fn take_handed_from(value: &str) {
         // blocking (the password was written before this process started), then closed.
         unsafe {
             let mut st: libc::stat = std::mem::zeroed();
-            if libc::fstat(fd, &mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+            if libc::fstat(fd, &mut st) != 0 {
+                return;
+            }
+            // mode_t is u16 on 32-bit Android (Termux armv7), where st_mode is u32.
+            #[allow(clippy::unnecessary_cast)]
+            let is_fifo = (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFIFO as u32;
+            if !is_fifo {
                 return;
             }
             let flags = libc::fcntl(fd, libc::F_GETFL);
