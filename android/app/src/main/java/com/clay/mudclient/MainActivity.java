@@ -1200,6 +1200,30 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** Let the page use the strip beside a camera on the screen's short edge, which in
+     *  landscape was left black (user request 2026-12-13; no setting, Android only). The
+     *  theme lets the window into it (windowLayoutInDisplayCutoutMode=shortEdges, which is
+     *  enough on Android 9 and 10), but from Android 11 the window's own padding counts the
+     *  camera's strip along with the status bar, the navigation bar and an adjustResize
+     *  keyboard, so the page stayed out of it. Here the page's container takes the bars and
+     *  the keyboard as padding itself and leaves the strip to the page; the camera hole then
+     *  sits over a little of it. In portrait the camera is inside the status bar, so nothing
+     *  changes there. What reaches the page's views has the padding taken off, and still
+     *  says whether the keyboard is up (the keyboard-force listener on the WebView reads it). */
+    private void layOutBesideTheCamera() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        android.view.View content = findViewById(android.R.id.content);
+        if (content == null) return;
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
+            androidx.core.graphics.Insets pad = insets.getInsets(
+                androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                | androidx.core.view.WindowInsetsCompat.Type.ime());
+            v.setPadding(pad.left, pad.top, pad.right, pad.bottom);
+            return insets.inset(pad);
+        });
+    }
+
     /** Paint the chrome around the page in the theme's colours: the status and navigation
      *  bars and the window ground in its background, with dark bar icons on a light theme,
      *  and the connecting overlay in the same ground with text that reads on it. Called
@@ -1244,6 +1268,7 @@ public class MainActivity extends AppCompatActivity {
                 ? " (Activity recreated, process survived)"
                 : " (fresh process)"));
         setContentView(R.layout.activity_main);
+        layOutBesideTheCamera();
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {

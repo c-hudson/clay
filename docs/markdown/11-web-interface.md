@@ -99,6 +99,11 @@ the output at least a line. The new height is saved as that device's Input heigh
 comes back on the next start. A tap on the bar's world name, More or ACT still works as a
 tap.
 
+**The Android app in landscape** uses the strip beside the front camera, which Android
+otherwise leaves black, so the camera hole sits over a little of the screen on that side.
+A phone's own per-app camera cutout setting, where it has one (Samsung's Camera cutout),
+still decides: set to hide the cutout, it keeps the strip black.
+
 **The Android app with a keyboard and a mouse** looks like the desktop GUI: the button
 row goes, the separator bar carries the menu and the font slider, the icon bar (until
 the app has an Icon Bar place of its own) and the output's scroll bar appear, and the menu offers the
