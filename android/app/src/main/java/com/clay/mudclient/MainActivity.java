@@ -1208,8 +1208,11 @@ public class MainActivity extends AppCompatActivity {
      *  keyboard, so the page stayed out of it. Here the page's container takes the bars and
      *  the keyboard as padding itself and leaves the strip to the page; the camera hole then
      *  sits over a little of it. In portrait the camera is inside the status bar, so nothing
-     *  changes there. What reaches the page's views has the padding taken off, and still
-     *  says whether the keyboard is up (the keyboard-force listener on the WebView reads it). */
+     *  changes there. The insets stop here, as they did when the window's own padding took
+     *  them: passed on, they reached the views inside and woke an old listener on the WebView
+     *  that put the keyboard straight back up whenever it went down, and the keyboard bounced
+     *  at every tap (user report 2026-12-14, v1.8.14). The page follows the keyboard by its
+     *  own size. */
     private void layOutBesideTheCamera() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
         android.view.View content = findViewById(android.R.id.content);
@@ -1220,7 +1223,7 @@ public class MainActivity extends AppCompatActivity {
                 androidx.core.view.WindowInsetsCompat.Type.systemBars()
                 | androidx.core.view.WindowInsetsCompat.Type.ime());
             v.setPadding(pad.left, pad.top, pad.right, pad.bottom);
-            return insets.inset(pad);
+            return androidx.core.view.WindowInsetsCompat.CONSUMED;
         });
     }
 
@@ -2325,22 +2328,11 @@ public class MainActivity extends AppCompatActivity {
         // Add JavaScript interface for Android communication
         webView.addJavascriptInterface(new AndroidInterface(), "Android");
 
-        // Reliability fix for the Back-dismiss gap: dismissing the IME with the system Back
-        // button does NOT blur the WebView's focused <textarea> (the WebView keeps DOM focus
-        // the whole time), so nothing on the JS side can observe it happened and no JS refocus
-        // mechanism ever fires. This is the one piece JS structurally cannot do — react to the
-        // real window-insets IME-visibility signal and re-show it ourselves when force is on.
-        // isVisible(ime()) is only reliable on API 30+; below that, onWindowFocusChanged()
-        // below is the fallback re-show path.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
-                if (keyboardForceActive && !insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())) {
-                    new androidx.core.view.WindowInsetsControllerCompat(getWindow(), webView)
-                        .show(androidx.core.view.WindowInsetsCompat.Type.ime());
-                }
-                return insets;
-            });
-        }
+        // No listener on the WebView's window insets: they never reach it (they stop at the
+        // page's container, layOutBesideTheCamera, as they stopped at the window's own padding
+        // before). One that showed the keyboard whenever the insets said it was down, while
+        // Keyboard Always Visible was in force, made the keyboard bounce at every tap once
+        // v1.8.14 let them through (user report 2026-12-14).
 
         final MainActivity activity = this;
 
