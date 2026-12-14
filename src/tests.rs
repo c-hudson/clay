@@ -28910,6 +28910,33 @@ fn app_js_builds_the_filter_test_once_per_pattern() {
     assert!(js.contains("if (pattern !== filterTesterPattern) {"), "the test is rebuilt only for a new pattern");
 }
 
+/// Keyboard Visible: a tap on the main screen keeps the focus in the input, so the phone's
+/// keyboard never goes down and comes back (user report 2026-12-14: a tap on the output did
+/// that). The tap's mousedown is cancelled - only a touch's, only while the keyboard is
+/// forced, only on the main screen the user named, never on a field.
+#[test]
+fn app_js_keeps_the_input_focused_at_a_main_screen_tap() {
+    let js = include_str!("web/app.js");
+    let at = js.find("const KEYBOARD_KEPT_AT = ").expect("the main screen's selector");
+    let rest = &js[at..];
+    let scope = &rest[..rest.find(";\n").expect("its end")];
+    for id in [
+        "#output-column", "#status-bar", "#nav-bar", "#input-container",
+        "#tabs-ribbon", "#icon-bar", "#menu-dropdown", "#world-menu-dropdown",
+    ] {
+        assert!(scope.contains(id), "{id} is part of the main screen: {scope}");
+    }
+    assert!(!scope.contains("map-pane") && !scope.contains("modal"), "dialogs and the map are handled normally");
+    let listener = &rest[rest.find("document.addEventListener('mousedown', function(e) {").expect("the listener")..];
+    let listener = &listener[..listener.find("}, true);").expect("a capture listener")];
+    assert!(listener.contains("if (!keyboardForceEnabled() || !mouseDownFromTouch(e)) return;"));
+    assert!(listener.contains("if (document.activeElement !== elements.input) return;"));
+    assert!(listener.contains("t.closest(KEYBOARD_KEPT_AT)"));
+    assert!(listener.contains("if (t.closest('input, textarea, select, [contenteditable]')) return;"));
+    assert!(listener.contains("e.preventDefault();"));
+    assert!(rest.contains("return !!e.sourceCapabilities.firesTouchEvents;"), "a real mouse still selects text");
+}
+
 /// The shared input area in the web page and the Android app (user request 2026-11-30):
 /// the page says it takes the lines (`UpdateViewState.input_sync`), reports each line it
 /// enters only to a server that keeps one, skips its own coming back, and takes the

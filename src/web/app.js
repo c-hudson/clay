@@ -23631,6 +23631,42 @@
                 setTimeout(function() { outputPointerDown = false; }, 200);
             });
 
+            // A tap on the main screen keeps the focus in the input, so the keyboard never
+            // goes down (user report 2026-12-14: a tap on the output put the keyboard down,
+            // the output grew to the whole screen, and the keyboard came back). A tap on
+            // anything that isn't a field moved the focus off the input - the default action
+            // of the mousedown a browser makes from a tap - and the WebView puts the keyboard
+            // down with it; the refocusing below brought it back up to 700 ms later. The
+            // mousedown is cancelled, never the touchend (as the nav bar's buttons do): that
+            // would also stop the click that links, the bar's items, tabs and menu items act on.
+            // Only a tap's: a real mouse still selects text by dragging. The main screen is
+            // the user's (rulings 2026-12-14): the output, the separator bar, the input area,
+            // the tabs ribbon, the icon bar and the two menus that open from the bar; a
+            // dialog or the map pane is handled as anywhere else.
+            const KEYBOARD_KEPT_AT = '#output-column, #status-bar, #nav-bar, #input-container, '
+                + '#tabs-ribbon, #icon-bar, #menu-dropdown, #world-menu-dropdown';
+            let lastTouchEndAt = -Infinity;
+            document.addEventListener('touchend', function() {
+                lastTouchEndAt = performance.now();
+            }, { capture: true, passive: true });
+            function mouseDownFromTouch(e) {
+                // Chrome and the Android WebView say so; elsewhere, a touch just ended.
+                if (e.sourceCapabilities) return !!e.sourceCapabilities.firesTouchEvents;
+                return performance.now() - lastTouchEndAt < 1000;
+            }
+            document.addEventListener('mousedown', function(e) {
+                if (!keyboardForceEnabled() || !mouseDownFromTouch(e)) return;
+                if (document.activeElement !== elements.input) return;
+                const t = e.target;
+                if (!t || !t.closest || !t.closest(KEYBOARD_KEPT_AT)) return;
+                // A field takes the focus itself (the input places its cursor; the font
+                // sliders slide).
+                if (t.closest('input, textarea, select, [contenteditable]')) return;
+                const sel = window.getSelection();
+                if (sel && sel.toString().length > 0) return;
+                e.preventDefault();
+            }, true);
+
             // Global touchend handler - refocus input after any touch interaction
             document.addEventListener('touchend', function(e) {
                 if (!keyboardForceEnabled()) return;
