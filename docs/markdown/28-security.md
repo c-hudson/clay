@@ -166,12 +166,14 @@ console, the GUIs and the Android app).
 **Web Settings > SSH Pipe** (off by default) lets the account running Clay use it
 without the Clay password:
 
-- **Over SSH:** `clay --console=host --ssh`, `clay --gui=host --ssh` and the Android
-  app's SSH connection type log in with nothing but your SSH login. It works with the web
+- **Over SSH:** `clay --console=host --ssh`, `clay --gui=host --ssh`,
+  `clay --grep=host --ssh` and the Android app's SSH connection type log in with nothing
+  but your SSH login. It works with the web
   server off and no Clay password set. Over SSH this is the only way in: with the switch
   off, `--ssh` says so and stops.
 - **On the same machine:** `clay`, `clay --gui` and `clay --console` attach to the
-  running Clay through it (`--local` insists on it).
+  running Clay through it (`--local` insists on it), and `clay --grep` with no host
+  searches it.
 
 **An SSH password** (the Remote Server page's SSH Password, or one Clay asked for) is
 sent only to the SSH login it was saved or typed for. Clay first asks the server which

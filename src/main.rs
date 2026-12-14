@@ -26304,8 +26304,9 @@ async fn main() -> io::Result<()> {
     let mut ssh_proxy_target: Option<String> = None;
     #[allow(unused_variables)]
     let mut ssh_proxy_listen_port: Option<u16> = None;
-    // `--grep[=host]`: `grep_mode` for either form, `grep_arg` the host when one is named.
-    // With no host only `-D` (this machine's archive) can be searched.
+    // `--grep[=host]`: `grep_mode` for either form, `grep_arg` the host as typed when one is
+    // named. With no host, the Clay running here through its pipe; with `--ssh`, that host's
+    // SSH Pipe (`remote_client::grep_route`).
     let mut grep_mode = false;
     let mut grep_arg: Option<String> = None;
     let mut grep_extra_args: Vec<String> = Vec::new();
@@ -26325,12 +26326,9 @@ async fn main() -> io::Result<()> {
                 grep_mode = true;
                 let host = arg.strip_prefix("--grep=").unwrap_or("");
                 if !host.is_empty() {
-                    let mut addr = host.to_string();
-                    // Default to port 9000 if no port specified
-                    if !addr.contains(':') {
-                        addr.push_str(":9000");
-                    }
-                    grep_arg = Some(addr);
+                    // As typed: an SSH target or a Clay's address, port 9000 unless named
+                    // (`remote_client::grep_route` decides which).
+                    grep_arg = Some(host.to_string());
                 }
                 // Collect all remaining args for grep
                 grep_extra_args = args[i + 1..].to_vec();
@@ -26733,6 +26731,8 @@ async fn main() -> io::Result<()> {
                 "-f" => grep_follow_mode = true,
                 "-D" => grep_archive = true,
                 "-o" => grep_original = true,
+                // `--grep=[user@]host --ssh`: the order on the command line doesn't matter.
+                "--ssh" => ssh_mode = true,
                 other if other.starts_with('-') => {
                     eprintln!("Error: Unknown grep option '{}'. Use -h for help.", other);
                     std::process::exit(1);
@@ -26748,16 +26748,12 @@ async fn main() -> io::Result<()> {
             }
             gi += 1;
         }
-        if grep_arg.is_none() && !grep_archive {
-            eprintln!("Error: --grep needs a host to search live output (--grep=host); --grep -D searches this machine's archive. Use -h for help.");
-            std::process::exit(1);
-        }
         if grep_follow_mode && grep_archive {
             eprintln!("Error: -f follows new output from a running Clay; -D searches what is stored. Use one of them.");
             std::process::exit(1);
         }
         if grep_pattern.is_none() {
-            eprintln!("Error: Missing search pattern. Usage: clay --grep[=host[:port]] [OPTIONS] <pattern>");
+            eprintln!("Error: Missing search pattern. Usage: clay --grep[=host[:port] | =[user@]host[:sshport] --ssh] [OPTIONS] <pattern>");
             std::process::exit(1);
         }
     }
@@ -26771,7 +26767,8 @@ async fn main() -> io::Result<()> {
         eprintln!("Error: -D/--multiuser cannot be combined with --console/--web-gui.");
         std::process::exit(1);
     }
-    if ssh_mode && !matches!(console_arg, Some(Some(_))) && !matches!(web_gui_arg, Some(Some(_))) {
+    // `--grep` says itself what its --ssh lacks (`remote_client::grep_route`).
+    if ssh_mode && !grep_mode && !matches!(console_arg, Some(Some(_))) && !matches!(web_gui_arg, Some(Some(_))) {
         eprintln!("Error: --ssh requires --console=<target>, --gui=<target> or --web-gui=<target>.");
         std::process::exit(1);
     }
@@ -26783,7 +26780,7 @@ async fn main() -> io::Result<()> {
         let addr_to_check = match (&console_arg, &web_gui_arg) {
             (Some(Some(addr)), _) => Some(addr.as_str()),
             (_, Some(Some(addr))) => Some(addr.as_str()),
-            _ => None,
+            _ => grep_arg.as_deref(),
         };
         if let Some(addr) = addr_to_check {
             if ssh::looks_like_ssh_target(addr) {
@@ -26837,46 +26834,6 @@ async fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    // `--grep -D` with no host: this machine's archive, read directly, no Clay running
-    // needed (what `--grep-archive` was). The pattern is matched as `--grep` matches it.
-    if grep_mode && grep_arg.is_none() {
-        let db_path = clay_config_path("scrollback.db");
-        if !db_path.exists() {
-            eprintln!("Error: Archive database not found at {}. Set \"Archiver\" in Clay's Settings first.", db_path.display());
-            std::process::exit(1);
-        }
-        let regex = remote_client::grep_regex(grep_pattern.as_deref().unwrap_or("*"), grep_use_regex);
-        let mut results = scrollback::query(&db_path, &scrollback::ArchiveQuery {
-            regex: None,
-            world: grep_world_filter.as_deref(),
-            pattern: &regex,
-            kind: scrollback::PatternKind::Regex,
-            before_wseq: None,
-            since_ms: None,
-            until_ms: None,
-            limit: 100_000,
-            // The newest matches, so a large archive doesn't hide the recent ones.
-            newest_first: true,
-            original: grep_original,
-            strip_tag: false,
-            inverse: false,
-        });
-        // Every world's wseq counts on its own: time is the one order across worlds.
-        results.sort_by_key(|l| l.ts_ms);
-        for line in &results {
-            let text = match &line.original {
-                Some(original) if grep_original => original,
-                _ => &line.text,
-            };
-            println!("{}", remote_client::grep_line(line.ts_ms / 1000, true, &line.world, text, grep_strip_ansi));
-        }
-        // grep's convention: 1 when nothing matched.
-        if results.is_empty() {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
     // Handle --dump (offline CSV export of the scrollback archive)
     if dump_mode {
         let db_path = clay_config_path("scrollback.db");
@@ -26902,18 +26859,19 @@ async fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    // Handle --grep mode (before multiuser/daemon since it's a client mode)
-    if let Some(ref addr) = grep_arg {
-        return remote_client::run_grep_client(
-            addr,
-            grep_pattern.as_ref().unwrap(),
-            grep_world_filter.as_deref(),
-            grep_use_regex,
-            grep_strip_ansi,
-            grep_follow_mode,
-            grep_archive,
-            grep_original,
-        ).await;
+    // Handle --grep mode (before multiuser/daemon since it's a client mode): a host, a host's
+    // SSH Pipe (--ssh), or with no host the Clay running here through its pipe, else (-D)
+    // this machine's archive file.
+    if grep_mode {
+        return remote_client::run_grep(grep_arg, ssh_mode, remote_client::GrepOptions {
+            pattern: grep_pattern.unwrap_or_default(),
+            world: grep_world_filter,
+            regex: grep_use_regex,
+            strip_ansi: grep_strip_ansi,
+            follow: grep_follow_mode,
+            archive: grep_archive,
+            original: grep_original,
+        }).await;
     }
 
     // Handle --local-server mode (headless, loopback-only, for an embedding client such as

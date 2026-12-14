@@ -76,35 +76,249 @@ pub(crate) fn grep_line(ts_secs: i64, dated: bool, world: &str, text: &str, stri
     format!("{date}{:02}:{:02}:{:02}:{world}  {text}", lt.hour, lt.minute, lt.second)
 }
 
-/// Run as grep client connecting to remote daemon (--grep=host:port)
-/// Searches world output for matching lines and prints to stdout; with `archive` (`-D`)
-/// the host's archive too (`GrepArchive`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_grep_client(
-    addr: &str,
-    pattern: &str,
-    world_filter: Option<&str>,
-    use_regex: bool,
-    strip_ansi: bool,
-    follow_mode: bool,
-    archive: bool,
-    // -o: a line a /substitute rewrote is matched and printed as the MUD sent it
-    // (`OutputLine::original`); without it, as it is shown.
-    original: bool,
-) -> io::Result<()> {
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
-    use futures::SinkExt;
-    use regex::RegexBuilder;
+/// What `clay --grep` searches for and how it prints: its options after `--grep`.
+pub(crate) struct GrepOptions {
+    pub pattern: String,
+    /// `-w`: that world only.
+    pub world: Option<String>,
+    /// `--regexp`: a regular expression, else a TF glob found anywhere in a line.
+    pub regex: bool,
+    /// `--noesc`: the lines without their escape codes.
+    pub strip_ansi: bool,
+    /// `-f`: follow new output until Ctrl+C.
+    pub follow: bool,
+    /// `-D`: the archive too, each line dated.
+    pub archive: bool,
+    /// `-o`: a line a /substitute rewrote is matched and printed as the MUD sent it
+    /// (`OutputLine::original`); without it, as it is shown.
+    pub original: bool,
+}
 
-    // Read password from environment
-    let password = match std::env::var("CLAY_PASSWORD") {
-        Ok(p) if !p.is_empty() => p,
-        _ => {
-            eprintln!("Error: CLAY_PASSWORD environment variable not set.");
-            eprintln!("Set it with: export CLAY_PASSWORD=yourpassword");
+/// Whether this account's pipe opened (`sshpipe::open_local`), as [`grep_route`] is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PipeAnswer {
+    Open,
+    /// No Clay with its SSH Pipe on is running here.
+    Absent,
+    /// One is there and can't be used: why.
+    Problem(String),
+}
+
+/// Where `clay --grep` asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrepRoute {
+    /// The Clay running here, through its pipe: no password.
+    Pipe,
+    /// That machine's Clay through its SSH Pipe: no Clay password.
+    Ssh(crate::ssh::SshTarget),
+    /// A Clay's port (`host:port`), logged in with `CLAY_PASSWORD`.
+    Direct(String),
+    /// This machine's archive file, read directly (`-D` with no Clay to ask); `note` is
+    /// said first when the pipe is there but couldn't be used.
+    ArchiveFile { note: Option<String> },
+    /// Nothing to ask: why, said after "Error: ".
+    Refuse(String),
+}
+
+/// Where `clay --grep` asks (user request 2026-12-13: "use clay's own pipe to query the main
+/// instance ... if a hostname is not provided with --grep. If the ssh option is provided,
+/// then it should also attempt to use the clay's pipe"): a host with `--ssh` is that
+/// machine's SSH Pipe, a host without it the Clay's port; no host is the Clay running here
+/// through its pipe (`pipe`, read only then). With no Clay to ask here, `-D` reads this
+/// machine's archive file as it always did, and anything else is refused with the other ways
+/// (rulings the same day).
+pub(crate) fn grep_route(host: Option<&str>, ssh: bool, archive: bool, pipe: &PipeAnswer) -> GrepRoute {
+    const ELSEWHERE: &str = "name one with --grep=host[:port] (its password in CLAY_PASSWORD) \
+        or --grep=[user@]host[:sshport] --ssh, or search this machine's archive with --grep -D";
+    match (host.filter(|h| !h.is_empty()), ssh) {
+        (Some(host), true) => match crate::ssh::parse_ssh_target(host) {
+            Ok(target) => GrepRoute::Ssh(target),
+            Err(e) => GrepRoute::Refuse(format!("invalid --ssh target: {e}")),
+        },
+        // Port 9000 unless one is named (a URL names its own).
+        (Some(host), false) if host.contains(':') => GrepRoute::Direct(host.to_string()),
+        (Some(host), false) => GrepRoute::Direct(format!("{host}:9000")),
+        (None, true) => GrepRoute::Refuse("--ssh needs a host: --grep=[user@]host[:sshport] --ssh".to_string()),
+        (None, false) => match pipe {
+            PipeAnswer::Open => GrepRoute::Pipe,
+            PipeAnswer::Absent if archive => GrepRoute::ArchiveFile { note: None },
+            PipeAnswer::Problem(why) if archive => GrepRoute::ArchiveFile {
+                note: Some(format!("The Clay running here can't be asked ({why}); reading this machine's archive instead.")),
+            },
+            PipeAnswer::Absent => GrepRoute::Refuse(format!("{}; {ELSEWHERE}.", crate::sshpipe::LocalPipe::Absent.message())),
+            PipeAnswer::Problem(why) => GrepRoute::Refuse(format!("{why}; {ELSEWHERE}.")),
+        },
+    }
+}
+
+/// How `clay --grep` logs in once connected.
+enum GrepLogin {
+    /// Through a pipe: the peer login, nothing else (`ServerHello.peer_login`).
+    Peer,
+    /// To a Clay's port: `CLAY_PASSWORD`.
+    Password(String),
+}
+
+/// `clay --grep[=host] [--ssh]`: search the Clay that [`grep_route`] names and print the
+/// matching lines to stdout, which carries nothing else (a pipe to `less` or `grep` reads
+/// only matches); every other word goes to stderr.
+pub(crate) async fn run_grep(host: Option<String>, ssh: bool, opts: GrepOptions) -> io::Result<()> {
+    // Opened once: the stream that answered is the one searched through.
+    let mut opened: Option<crate::sshpipe::PipeStream> = None;
+    let pipe = if host.as_deref().is_none_or(str::is_empty) && !ssh {
+        match crate::sshpipe::open_local().await {
+            Ok(stream) => {
+                opened = Some(stream);
+                PipeAnswer::Open
+            }
+            Err(crate::sshpipe::LocalPipe::Absent) => PipeAnswer::Absent,
+            Err(crate::sshpipe::LocalPipe::Problem(why)) => PipeAnswer::Problem(why),
+        }
+    } else {
+        PipeAnswer::Absent
+    };
+    match grep_route(host.as_deref(), ssh, opts.archive, &pipe) {
+        GrepRoute::Refuse(why) => {
+            eprintln!("Error: {why}");
             std::process::exit(1);
         }
-    };
+        GrepRoute::ArchiveFile { note } => {
+            if let Some(note) = note {
+                eprintln!("{note}");
+            }
+            grep_archive_file(&opts)
+        }
+        GrepRoute::Pipe => {
+            let label = "The Clay running here";
+            let Some(stream) = opened else { unreachable!("grep_route answers Pipe only for an opened pipe") };
+            let (ws_write, ws_read) = connected_or_exit(pipe_websocket(stream).await);
+            run_grep_client(ws_write, ws_read, GrepLogin::Peer, label, &opts).await
+        }
+        GrepRoute::Ssh(target) => {
+            #[cfg(feature = "ssh-transport")]
+            {
+                // Keys, the saved or a typed SSH password, a new host's fingerprint: all on
+                // stderr and the terminal.
+                let Some(link) = crate::ssh::log_in_asking_on_terminal(&target).await else {
+                    std::process::exit(1);
+                };
+                let label = target.spec();
+                let (ws_write, ws_read) = connected_or_exit(ConnectTarget::Ssh { link }.open(true).await);
+                run_grep_client(ws_write, ws_read, GrepLogin::Peer, &label, &opts).await
+            }
+            #[cfg(not(feature = "ssh-transport"))]
+            {
+                // main.rs refuses --ssh in a build without it before this.
+                let _ = target;
+                eprintln!("clay: --ssh requires the 'ssh-transport' feature.");
+                std::process::exit(1);
+            }
+        }
+        GrepRoute::Direct(addr) => {
+            let password = match std::env::var("CLAY_PASSWORD") {
+                Ok(p) if !p.is_empty() => p,
+                _ => {
+                    eprintln!("Error: CLAY_PASSWORD environment variable not set.");
+                    eprintln!("Set it with: export CLAY_PASSWORD=yourpassword");
+                    std::process::exit(1);
+                }
+            };
+            // The console's connect: wss://, plain ws:// tried only for this machine.
+            let remote = crate::util::RemoteAddr::parse(&addr);
+            let (ws_url, try_fallback) = match remote.scheme {
+                Some(scheme) => (remote.url(scheme), false),
+                None => (remote.url("wss"), true),
+            };
+            let plaintext_ok = crate::util::is_loopback_host(crate::util::host_of_addr(&remote.host_port));
+            if ws_url.starts_with("ws://") && !plaintext_ok {
+                eprintln!("Refusing unencrypted ws:// to a remote host (the login would be sent in the clear). Use wss:// or --ssh.");
+                std::process::exit(1);
+            }
+            let fallback_url = (try_fallback && plaintext_ok).then(|| remote.url("ws"));
+            let mut target = ConnectTarget::Direct { ws_url, fallback_url, remote };
+            let (ws_write, ws_read) = connected_or_exit(target.open(true).await);
+            run_grep_client(ws_write, ws_read, GrepLogin::Password(password), &addr, &opts).await
+        }
+    }
+}
+
+/// The connection `clay --grep` searches through, or the reason it has none, said, and the
+/// process ended: a changed certificate is never trusted from here (the console asks).
+fn connected_or_exit(result: Result<(BoxedWsWrite, BoxedWsRead), ConnectError>) -> (BoxedWsWrite, BoxedWsRead) {
+    match result {
+        Ok(pair) => pair,
+        Err(ConnectError::CertChanged(mismatch)) => {
+            eprintln!(
+                "TLS certificate for {} has changed! Was {}, now {}.",
+                mismatch.host, mismatch.old_fingerprint, mismatch.new_fingerprint
+            );
+            eprintln!("Refusing to connect (possible MITM, or the server was reinstalled/re-keyed).");
+            eprintln!("If you trust the new certificate, remove its old pin from ~/.clay/known_hosts.dat and reconnect.");
+            std::process::exit(1);
+        }
+        Err(ConnectError::Failed(msg) | ConnectError::Refused(msg)) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `clay --grep -D` with no Clay to ask here: this machine's archive, read directly (no Clay
+/// need be running), the newest 100,000 matches. The pattern is matched as `--grep` matches
+/// it.
+fn grep_archive_file(opts: &GrepOptions) -> io::Result<()> {
+    let db_path = crate::clay_config_path("scrollback.db");
+    if !db_path.exists() {
+        eprintln!("Error: Archive database not found at {}. Set \"Archiver\" in Clay's Settings first.", db_path.display());
+        std::process::exit(1);
+    }
+    let regex = grep_regex(&opts.pattern, opts.regex);
+    let mut results = crate::scrollback::query(&db_path, &crate::scrollback::ArchiveQuery {
+        regex: None,
+        world: opts.world.as_deref(),
+        pattern: &regex,
+        kind: crate::scrollback::PatternKind::Regex,
+        before_wseq: None,
+        since_ms: None,
+        until_ms: None,
+        limit: 100_000,
+        // The newest matches, so a large archive doesn't hide the recent ones.
+        newest_first: true,
+        original: opts.original,
+        strip_tag: false,
+        inverse: false,
+    });
+    // Every world's wseq counts on its own: time is the one order across worlds.
+    results.sort_by_key(|l| l.ts_ms);
+    for line in &results {
+        let text = match &line.original {
+            Some(original) if opts.original => original,
+            _ => &line.text,
+        };
+        println!("{}", grep_line(line.ts_ms / 1000, true, &line.world, text, opts.strip_ansi));
+    }
+    // grep's convention: 1 when nothing matched.
+    if results.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Searches a Clay's output through `ws_write`/`ws_read` and prints the matching lines to
+/// stdout; with `-D` (`opts.archive`) its archive too (`GrepArchive`). `label` names the
+/// Clay in what is said on stderr.
+async fn run_grep_client(
+    ws_write: BoxedWsWrite,
+    mut ws_read: BoxedWsRead,
+    login: GrepLogin,
+    label: &str,
+    opts: &GrepOptions,
+) -> io::Result<()> {
+    use tokio_tungstenite::tungstenite::Message;
+    use regex::RegexBuilder;
+    let (pattern, world_filter, use_regex, strip_ansi, follow_mode, archive, original) = (
+        opts.pattern.as_str(), opts.world.as_deref(), opts.regex, opts.strip_ansi, opts.follow, opts.archive, opts.original,
+    );
 
     // Compile pattern
     let regex_pattern = grep_regex(pattern, use_regex);
@@ -116,87 +330,15 @@ pub(crate) async fn run_grep_client(
         }
     };
 
-    // Connect to WebSocket server (same logic as run_console_client)
-    let remote = crate::util::RemoteAddr::parse(addr);
-    let (ws_url, try_fallback) = match remote.scheme {
-        Some(scheme) => (remote.url(scheme), false),
-        None => (remote.url("wss"), true),
-    };
-    // Plaintext ws:// only to this machine; see util::is_loopback_host.
-    let plaintext_ok = crate::util::is_loopback_host(crate::util::host_of_addr(&remote.host_port));
-    if ws_url.starts_with("ws://") && !plaintext_ok {
-        eprintln!("Refusing unencrypted ws:// to a remote host (the login would be sent in the clear). Use wss:// or --ssh.");
-        std::process::exit(1);
-    }
-    let try_fallback = try_fallback && plaintext_ok;
-
-    let host_port_key = remote.host_port.clone();
-
-    let connect_result = if ws_url.starts_with("wss://") {
-        let tls_config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(platform::danger_rustls::TofuVerifier::new(host_port_key.clone())))
-            .with_no_client_auth();
-        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_config));
-        tokio_tungstenite::connect_async_tls_with_config(
-            &ws_url,
-            None,
-            false,
-            Some(connector),
-        ).await
-    } else {
-        connect_async(&ws_url).await
-    };
-
-    let (ws_stream, _) = match connect_result {
-        Ok(result) => result,
-        Err(_) if try_fallback => {
-            let fallback_url = remote.url("ws");
-            match connect_async(&fallback_url).await {
-                Ok(result) => result,
-                Err(e2) => {
-                    eprintln!("Failed to connect to {}: {}{}", fallback_url, e2, remote.path_hint(&e2));
-                    std::process::exit(1);
-                }
-            }
-        }
-        Err(e) => {
-            if let Some(mismatch) = platform::danger::take_cert_mismatch() {
-                eprintln!(
-                    "TLS certificate for {} has changed! Was {}, now {}.",
-                    mismatch.host, mismatch.old_fingerprint, mismatch.new_fingerprint
-                );
-                eprintln!("Refusing to connect (possible MITM, or the server was reinstalled/re-keyed).");
-                eprintln!("If you trust the new certificate, remove its old pin from ~/.clay/known_hosts.dat and reconnect.");
-                std::process::exit(1);
-            }
-            eprintln!("Failed to connect to {}: {}{}", ws_url, e, remote.path_hint(&e));
-            std::process::exit(1);
-        }
-    };
-
-    let (mut ws_write, mut ws_read) = ws_stream.split();
-
-    // Create a channel for sending messages to the WebSocket
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<WsMessage>();
-
-    // Spawn task to forward messages to WebSocket
-    tokio::spawn(async move {
-        while let Some(msg) = ws_rx.recv().await {
-            if let Ok(json) = serde_json::to_string(&msg) {
-                if ws_write.send(Message::Text(json)).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
+    // Messages to the server go through this channel to the writer task.
+    let (ws_tx, _ws_write_handle) = spawn_ws_writer(ws_write);
 
     // Wait for ServerHello to get challenge
-    let server_challenge = loop {
+    let (server_challenge, peer_login) = loop {
         match ws_read.next().await {
             Some(Ok(Message::Text(text))) => {
-                if let Ok(WsMessage::ServerHello { challenge, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                    break challenge;
+                if let Ok(WsMessage::ServerHello { challenge, peer_login, .. }) = serde_json::from_str::<WsMessage>(&text) {
+                    break (challenge, peer_login);
                 }
             }
             Some(Ok(Message::Close(_))) | None => {
@@ -207,14 +349,21 @@ pub(crate) async fn run_grep_client(
         }
     };
 
-    // Authenticate with challenge-response
-    let password_hash = hash_password(&password);
-    let challenge_hash = hash_with_challenge(&password_hash, &server_challenge);
+    // Through a pipe the peer login is the only one (a password is never asked there);
+    // otherwise the challenge answered with the password's hash.
+    let password_hash = match &login {
+        GrepLogin::Peer if !peer_login => {
+            eprintln!("{label} doesn't offer the SSH Pipe's login (an older Clay?): search it through its port instead, --grep=host[:port] with CLAY_PASSWORD.");
+            std::process::exit(1);
+        }
+        GrepLogin::Peer => String::new(),
+        GrepLogin::Password(password) => hash_with_challenge(&hash_password(password), &server_challenge),
+    };
     // `resume` is intentionally empty: this process holds no prior per-world seq state at
     // this point (it's a one-shot invocation, not a reconnect - there is no persisted
     // client-side state to resume from). See docs/design/PROTOCOL-ROADMAP.md Step 6.
     let _ = ws_tx.send(WsMessage::AuthRequest {
-        password_hash: challenge_hash,
+        password_hash,
         username: None,
         current_world: None,
         auth_key: None,
@@ -517,7 +666,7 @@ pub(crate) async fn run_grep_client(
         let mut archive_open = false;
         let mut live_open = false;
         if archive && !server_greps_archive {
-            eprintln!("{addr} can't search its archive (an older Clay); searching its live output only.");
+            eprintln!("{label} can't search its archive (an older Clay); searching its live output only.");
         } else if archive {
             let _ = ws_tx.send(WsMessage::GrepArchive {
                 request_id: ARCHIVE,
@@ -542,13 +691,13 @@ pub(crate) async fn run_grep_client(
                     Ok(WsMessage::GrepArchiveLines { request_id, lines, done, error }) => {
                         if request_id == ARCHIVE && archive_open {
                             if let Some(error) = error {
-                                eprintln!("{addr}: {error}; searching its live output only.");
+                                eprintln!("{label}: {error}; searching its live output only.");
                             }
                             archive_hits.extend(lines);
                             archive_open = !done;
                         } else if request_id == LIVE && live_open {
                             if let Some(error) = error {
-                                eprintln!("{addr}: {error}");
+                                eprintln!("{label}: {error}");
                             }
                             live_hits.extend(lines);
                             live_open = !done;
@@ -943,8 +1092,10 @@ impl ConnectTarget {
                         ConnectError::Failed(crate::ssh::render_ssh_error(&e))
                     }
                 })?;
+                // On stderr: before the console's screen it shows the same, and `clay --grep`
+                // keeps stdout for its matches.
                 if first {
-                    println!("Connecting to Clay through its SSH Pipe...");
+                    eprintln!("Connecting to Clay through its SSH Pipe...");
                 }
                 // Plaintext ws:// over the channel: SSH already encrypts everything.
                 match tokio_tungstenite::client_async("ws://localhost/", tunnel).await {
@@ -959,17 +1110,23 @@ impl ConnectTarget {
                 let stream = crate::sshpipe::open_local().await
                     .map_err(|e| ConnectError::Failed(format!("Couldn't attach to the Clay running here: {}", e.message())))?;
                 if first {
-                    println!("Attaching to the Clay running here...");
+                    eprintln!("Attaching to the Clay running here...");
                 }
-                match tokio_tungstenite::client_async("ws://localhost/", stream).await {
-                    Ok((stream, _)) => {
-                        let (w, r) = stream.split();
-                        Ok((Box::new(w), Box::new(r)))
-                    }
-                    Err(e) => Err(ConnectError::Failed(format!("WebSocket handshake through the pipe failed: {e}"))),
-                }
+                pipe_websocket(stream).await
             }
         }
+    }
+}
+
+/// The WebSocket through this account's pipe (`sshpipe::open_local`): plain `ws://`, the
+/// operating system having vouched for both ends.
+async fn pipe_websocket(stream: crate::sshpipe::PipeStream) -> Result<(BoxedWsWrite, BoxedWsRead), ConnectError> {
+    match tokio_tungstenite::client_async("ws://localhost/", stream).await {
+        Ok((stream, _)) => {
+            let (w, r) = stream.split();
+            Ok((Box::new(w), Box::new(r)))
+        }
+        Err(e) => Err(ConnectError::Failed(format!("WebSocket handshake through the pipe failed: {e}"))),
     }
 }
 
@@ -4193,6 +4350,63 @@ pub(crate) fn handle_remote_filter_popup_key(app: &mut App, key: KeyEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `clay --grep` with no host asks the Clay running here through its pipe; with `--ssh`
+    /// that host's SSH Pipe; with a host its port. With no Clay here, `-D` reads the archive
+    /// file and anything else is refused with the other ways (user request and rulings
+    /// 2026-12-13).
+    #[test]
+    fn grep_asks_the_pipe_when_no_host_is_named() {
+        use crate::ssh::SshTarget;
+        let open = PipeAnswer::Open;
+        let absent = PipeAnswer::Absent;
+        let broken = PipeAnswer::Problem("~/.clay/sock/clay.sock belongs to another account".to_string());
+
+        // No host: the pipe, with or without -D.
+        assert_eq!(grep_route(None, false, false, &open), GrepRoute::Pipe);
+        assert_eq!(grep_route(None, false, true, &open), GrepRoute::Pipe);
+        assert_eq!(grep_route(Some(""), false, false, &open), GrepRoute::Pipe);
+
+        // No Clay to ask here: -D reads the file, saying why when the pipe is there but broken.
+        assert_eq!(grep_route(None, false, true, &absent), GrepRoute::ArchiveFile { note: None });
+        let GrepRoute::ArchiveFile { note: Some(note) } = grep_route(None, false, true, &broken) else {
+            panic!("a broken pipe with -D still reads the archive file");
+        };
+        assert!(note.contains("belongs to another account") && note.contains("archive"), "{note}");
+
+        // ... and the live search is refused, naming the three other ways.
+        let GrepRoute::Refuse(why) = grep_route(None, false, false, &absent) else { panic!("no pipe, no -D") };
+        assert!(why.contains("SSH Pipe on is running here"), "{why}");
+        for way in ["--grep=host[:port]", "CLAY_PASSWORD", "--grep=[user@]host[:sshport] --ssh", "--grep -D"] {
+            assert!(why.contains(way), "{why} names {way}");
+        }
+        let GrepRoute::Refuse(why) = grep_route(None, false, false, &broken) else { panic!("a broken pipe, no -D") };
+        assert!(why.starts_with("~/.clay/sock/clay.sock belongs to another account;") && why.contains("--ssh"), "{why}");
+
+        // --ssh: that host's SSH Pipe; never this machine's pipe, whatever it answers.
+        assert_eq!(
+            grep_route(Some("ann@mud.example:2222"), true, false, &open),
+            GrepRoute::Ssh(SshTarget { user: "ann".into(), host: "mud.example".into(), ssh_port: 2222 }),
+        );
+        assert_eq!(
+            grep_route(Some("ann@mud.example"), true, true, &absent),
+            GrepRoute::Ssh(SshTarget { user: "ann".into(), host: "mud.example".into(), ssh_port: 22 }),
+        );
+        let GrepRoute::Refuse(why) = grep_route(None, true, false, &open) else { panic!("--ssh with no host") };
+        assert!(why.contains("--ssh needs a host"), "{why}");
+        let GrepRoute::Refuse(why) = grep_route(Some("ann@mud.example:22:9000"), true, false, &absent) else {
+            panic!("a Clay port in an SSH target");
+        };
+        assert!(why.starts_with("invalid --ssh target"), "{why}");
+
+        // A host without --ssh: its port, 9000 unless one is named; the pipe isn't asked.
+        assert_eq!(grep_route(Some("mud.example"), false, false, &open), GrepRoute::Direct("mud.example:9000".into()));
+        assert_eq!(grep_route(Some("mud.example:9100"), false, true, &absent), GrepRoute::Direct("mud.example:9100".into()));
+        assert_eq!(
+            grep_route(Some("wss://mud.example/clay"), false, false, &absent),
+            GrepRoute::Direct("wss://mud.example/clay".into()),
+        );
+    }
 
     /// A server's text printed before the TUI is up carries no control characters: an
     /// escape sequence in a refusal's reason would be the server writing to this terminal.

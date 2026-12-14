@@ -227,8 +227,9 @@ Clay you are attached to.
 | `--local-server` | Run headless, loopback-only, for an embedding client (e.g. the Android app); with `CLAY_LOCAL_SERVER_LAN=1` in the environment it listens on every interface (the app's Allow Other Devices) |
 | `--port=<N>` | Override the listen port (used with `--local-server`) |
 | `--upgrade` | Download the newest stable release (1.8.0, 1.9.0, ...) from GitHub, install it over this binary and exit, without starting the console or a GUI (`/update`'s install, from the command line). With `--newest`, the newest release of any kind, alphas too. A Clay already running from the same file keeps its version until it restarts or `/reload`s. Not on Termux |
-| `--grep=host[:port] <pattern>` | Search a running Clay's output and print the matching lines (`CLAY_PASSWORD` holds its password): `-w <world>` one world, `--regexp` a regular expression instead of a glob, `--noesc` without colour codes, `-f` follow new output like `tail -f`, `-D` its archive too, each line dated, `-o` a line an action's `/substitute` rewrote matched and printed as the MUD sent it |
-| `--grep -D <pattern>` | Search this machine's archive (`~/.clay/scrollback.db`) directly, with no Clay running; `-w`, `--regexp`, `--noesc` and `-o` as above |
+| `--grep[=host[:port]] <pattern>` | Search a running Clay's output and print the matching lines (and nothing else, so it can be piped): with no host, the Clay running here through its SSH Pipe, no password; with one, its port and the password in `CLAY_PASSWORD`. `-w <world>` one world, `--regexp` a regular expression instead of a glob, `--noesc` without colour codes, `-f` follow new output like `tail -f`, `-D` its archive too, each line dated, `-o` a line an action's `/substitute` rewrote matched and printed as the MUD sent it |
+| `--grep=[user@]host[:sshport] --ssh <pattern>` | The same for the Clay on that machine, through its SSH Pipe: no Clay password (see the Remote Console chapter) |
+| `--grep -D <pattern>` | With no Clay running here with its SSH Pipe on: this machine's archive (`~/.clay/scrollback.db`), read directly; `-w`, `--regexp`, `--noesc` and `-o` as above |
 | `--dump[=<dir>]` | Export the archive to `scrollback_dump.csv` (default: the current directory) |
 
 `clay -h` lists the common options. Inside Clay, `/help clay` lists them all, the

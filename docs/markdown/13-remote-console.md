@@ -311,6 +311,12 @@ a Clay of their own - with no message when there is no pipe.
 and ends. `--standalone` is what `--console` and `--gui` did before: a Clay of its own,
 whatever is running or saved.
 
+`clay --grep <pattern>` with no host searches the Clay running here through the same
+pipe, and `clay --grep=alice@your-server.com --ssh <pattern>` the one on that machine
+through its SSH Pipe; neither needs `CLAY_PASSWORD`. With no Clay running here,
+`--grep -D` reads this machine's archive file instead, and `--grep` without `-D` says so
+and ends.
+
 ## Tips
 
 ### Manual SSH Forwarding
