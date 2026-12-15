@@ -128,7 +128,9 @@ that stops reading loses lines rather than slowing Clay down; when the quote end
 runs `/echo hi` five times, the first time 30 seconds from now (`-n`: now;
 no `-<time>`: `%ptime`). `-P` runs on prompts; with `%lpquote` on, every
 process does. `/ps` lists them in TF's table (`-s` just the pids, `-r`/`-q`
-only repeats/quotes), `/kill <pid>` stops one.
+only repeats/quotes), `/kill <pid>` stops one. `/ps -c<count> <pid>` (Clay's
+own) changes how many runs a `/repeat` has left: `-c5` sets it to 5, `-c+2`
+adds 2, `-c-1` takes 1 away. A count that comes to 0 ends the repeat.
 
 ## Shell
 

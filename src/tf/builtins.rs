@@ -2192,14 +2192,16 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 /// a quote's disposition (s/e/x), world, the interval when one was given, the runs a
 /// /repeat has left, and the command. `-s` lists just the pids, one a line; `-r`/`-q`
 /// only /repeats or /quotes; `-w` one world's (bare: the current one); a <pid> just that.
+/// `-c<count> <pid>` (Clay's own) changes a /repeat's count instead (`ps_set_count`).
 pub fn cmd_ps(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let mut remaining = args.trim();
     let mut short = false;
     let mut repeats_only = false;
     let mut quotes_only = false;
     let mut world_arg: Option<Option<String>> = None; // Some(None) = bare -w; Some(Some(name)) = -w<name>
+    let mut count_arg: Option<String> = None; // -c<count>, Clay's own
 
-    while let Some(rest) = remaining.strip_prefix('-') {
+    'options: while let Some(rest) = remaining.strip_prefix('-') {
         if rest.is_empty() {
             break;
         }
@@ -2217,16 +2219,36 @@ pub fn cmd_ps(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             remaining = tail.trim_start();
             break;
         }
-        for c in token.chars() {
+        for (at, c) in token.char_indices() {
             match c {
                 's' => short = true,
                 'r' => repeats_only = true,
                 'q' => quotes_only = true,
+                // The rest of the word is the count (`-c5`, `-c+2`, `-c-1`), else the next
+                // word (`-c 5`, `-c -1`).
+                'c' => {
+                    let attached = &token[at + 1..];
+                    let tail = tail.trim_start();
+                    if attached.is_empty() {
+                        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+                        count_arg = Some(tail[..end].to_string());
+                        remaining = tail[end..].trim_start();
+                    } else {
+                        count_arg = Some(attached.to_string());
+                        remaining = tail;
+                    }
+                    continue 'options;
+                }
                 // tf's error (user request 2026-12-10; it used to read as "Invalid pid").
+                // Its options line is tf's own, word for word: -c is Clay's.
                 other => return invalid_option(engine, "PS", other, "-srq -w<string>"),
             }
         }
         remaining = tail.trim_start();
+    }
+
+    if let Some(count) = count_arg {
+        return ps_set_count(engine, &count, remaining);
     }
 
     let world_filter = match world_arg {
@@ -2282,6 +2304,55 @@ pub fn cmd_ps(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             p.id, next, kind, disposition, p.world.as_deref().unwrap_or(""), ptime, count, p.command));
     }
     TfCommandResult::Success(Some(lines.join("\n")))
+}
+
+/// `/ps -c<count> <pid>` (Clay's own; user request 2026-12-15): set the runs a /repeat has
+/// left (its COUNT): `5` sets it, `+2` adds to it, `-1` takes from it. A count that comes to
+/// 0 ends the process at once, as a /repeat ends when its count runs out (no KILL hook:
+/// that is /kill's). One that repeats forever (COUNT `i`) can be given a count, never added
+/// to; a /quote has no count. Silent on success, as /kill is.
+fn ps_set_count(engine: &mut TfEngine, count: &str, pid: &str) -> TfCommandResult {
+    enum Change { Set(u32), Add(u32), Sub(u32) }
+    let number = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<u32>().unwrap_or(u32::MAX));
+    let change = if let Some(n) = count.strip_prefix('+') {
+        number(n).map(Change::Add)
+    } else if let Some(n) = count.strip_prefix('-') {
+        number(n).map(Change::Sub)
+    } else {
+        number(count).map(Change::Set)
+    };
+    let Some(change) = change else {
+        return TfCommandResult::Error(format!(
+            "PS -c: Invalid count \"{}\" (a number, +number or -number)", count));
+    };
+    let pid = pid.trim();
+    if pid.is_empty() {
+        return TfCommandResult::Error("Usage: /ps -c<count> <pid>".to_string());
+    }
+    let Ok(pid) = pid.parse::<u32>() else {
+        return TfCommandResult::Error(format!("Invalid pid: {}", pid));
+    };
+    let Some(i) = engine.processes.iter().position(|p| p.id == pid) else {
+        return TfCommandResult::Error(format!("PS -c: no process {}", pid));
+    };
+    let p = &mut engine.processes[i];
+    if p.kind == super::ProcessKind::Quote {
+        return TfCommandResult::Error(format!("PS -c: process {} is a /quote, which has no count", pid));
+    }
+    let left = match (change, p.remaining) {
+        (Change::Set(n), _) => n,
+        (Change::Add(n), Some(r)) => r.saturating_add(n),
+        (Change::Sub(n), Some(r)) => r.saturating_sub(n),
+        (_, None) => return TfCommandResult::Error(format!(
+            "PS -c: process {} repeats forever; give it a count without + or -", pid)),
+    };
+    if left == 0 {
+        engine.processes.remove(i);
+    } else {
+        p.remaining = Some(left);
+    }
+    TfCommandResult::Success(None)
 }
 
 /// A /ps time, as TF shows one: seconds to the millisecond under a minute, else h:mm:ss.
@@ -5086,6 +5157,79 @@ mod tests {
                 assert!(!s.contains("line"), "should not contain the other process: {s:?}");
             }
             other => panic!("expected a one-row table, got {:?}", other),
+        }
+    }
+
+    /// `/ps -c` (Clay's own, user request 2026-12-15) sets a /repeat's runs left (`-c5`,
+    /// `-c 5`), adds to them (`-c+2`) or takes from them (`-c-1`, `-c -1`); at 0 the repeat
+    /// ends; a /quote has no count, a forever repeat takes a count but no + or -; a bad
+    /// count, a missing pid and an unknown pid are errors that change nothing.
+    #[test]
+    fn test_ps_c_changes_a_repeats_count() {
+        let mut engine = TfEngine::new();
+        let make = |id: u32, kind: ProcessKind, remaining: Option<u32>| TfProcess {
+            id,
+            command: "/echo hi".to_string(),
+            interval: Duration::from_secs(10),
+            count: remaining,
+            remaining,
+            next_run: Instant::now(),
+            world: None,
+            synchronous: false,
+            on_prompt: false,
+            priority: 0,
+            kind,
+            interval_given: true,
+            lines: Default::default(),
+            disposition: Default::default(),
+        };
+        engine.processes.push(make(1, ProcessKind::Repeat, Some(5)));
+        engine.processes.push(make(2, ProcessKind::Repeat, None));
+        engine.processes.push(make(3, ProcessKind::Quote, Some(1)));
+        let left = |engine: &TfEngine, id: u32| engine.processes.iter().find(|p| p.id == id).map(|p| p.remaining);
+
+        for (args, want) in [
+            ("-c8 1", Some(8)), ("-c+2 1", Some(10)), ("-c-3 1", Some(7)),
+            ("-c 4 1", Some(4)), ("-c -1 1", Some(3)), ("-c +1 1", Some(4)),
+            ("-sc2 1", Some(2)), ("-c+4294967295 1", Some(u32::MAX)), ("-c3 1", Some(3)),
+        ] {
+            assert!(matches!(cmd_ps(&mut engine, args), TfCommandResult::Success(None)), "{args}: not silent");
+            assert_eq!(left(&engine, 1), Some(want), "{args}");
+        }
+        // The table shows the new count.
+        match cmd_ps(&mut engine, "1") {
+            TfCommandResult::Success(Some(s)) => assert!(s.lines().nth(1).unwrap().contains("    3 /echo hi"), "{s:?}"),
+            other => panic!("expected pid 1's row, got {other:?}"),
+        }
+
+        // Bad input changes nothing.
+        for (args, says) in [
+            ("-cx 1", "Invalid count \"x\""), ("-c+ 1", "Invalid count \"+\""), ("-c1.5 1", "Invalid count"),
+            ("-c2", "Usage: /ps -c<count> <pid>"), ("-c2 one", "Invalid pid: one"),
+            ("-c2 9", "PS -c: no process 9"),
+            ("-c2 3", "process 3 is a /quote"),
+            ("-c+1 2", "process 2 repeats forever"), ("-c-1 2", "process 2 repeats forever"),
+        ] {
+            match cmd_ps(&mut engine, args) {
+                TfCommandResult::Error(e) => assert!(e.contains(says), "{args}: {e:?}"),
+                other => panic!("{args}: expected an error, got {other:?}"),
+            }
+        }
+        assert_eq!((left(&engine, 1), left(&engine, 2), left(&engine, 3)), (Some(Some(3)), Some(None), Some(Some(1))));
+
+        // A forever repeat takes a count; the count coming to 0 ends a repeat, by - or by 0.
+        assert!(matches!(cmd_ps(&mut engine, "-c6 2"), TfCommandResult::Success(None)));
+        assert_eq!(left(&engine, 2), Some(Some(6)));
+        assert!(matches!(cmd_ps(&mut engine, "-c-9 1"), TfCommandResult::Success(None)));
+        assert_eq!(left(&engine, 1), None, "taken below 0: ended");
+        assert!(matches!(cmd_ps(&mut engine, "-c0 2"), TfCommandResult::Success(None)));
+        assert_eq!(left(&engine, 2), None, "set to 0: ended");
+        assert_eq!(engine.processes.len(), 1, "the quote is left");
+
+        // A bad option still gets real tf's options line, without -c.
+        match cmd_ps(&mut engine, "-z") {
+            TfCommandResult::Success(Some(s)) | TfCommandResult::Error(s) => assert_eq!(s, "PS: options: -srq -w<string>"),
+            other => panic!("expected tf's lines, got {other:?}"),
         }
     }
 

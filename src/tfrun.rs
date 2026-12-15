@@ -1274,6 +1274,43 @@ mod tests {
         assert!(app.tf_engine.processes.iter().all(|p| p.id != 1));
     }
 
+    /// `/ps -c` changes the runs a live /repeat has left, and the process loop honours it: a
+    /// repeat set to 1 runs once more and ends; one set to 0 ends without running.
+    #[test]
+    fn test_ps_c_count_is_what_the_process_loop_runs() {
+        let mut app = app_with_world();
+        let now = std::time::Instant::now();
+        let make = |id: u32, command: &str| crate::tf::TfProcess {
+            id,
+            command: command.to_string(),
+            interval: std::time::Duration::from_millis(500),
+            count: Some(5),
+            remaining: Some(5),
+            next_run: now,
+            world: None,
+            synchronous: false,
+            on_prompt: false,
+            priority: 0,
+            kind: crate::tf::ProcessKind::Repeat,
+            interval_given: true,
+            lines: Default::default(),
+            disposition: Default::default(),
+        };
+        app.register_repeat_process(make(1, "/echo one"));
+        app.register_repeat_process(make(2, "/echo two"));
+        assert!(matches!(app.tf_engine.execute("/ps -c-4 1"), crate::tf::TfCommandResult::Success(None)));
+        assert!(matches!(app.tf_engine.execute("/ps -c0 2"), crate::tf::TfCommandResult::Success(None)));
+        assert!(app.tf_engine.processes.iter().all(|p| p.id != 2), "set to 0: ended at once");
+
+        let runs = app.tick_tf_processes(now, false);
+        let outputs: Vec<&str> = runs.iter().flat_map(|(_, effects)| effects.iter()).filter_map(|e| match e {
+            TfEffect::Output { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(outputs, vec!["one"]);
+        assert!(app.tf_engine.processes.is_empty(), "its last run ended it");
+    }
+
     /// Synchronous code applies output at once and leaves everything from the first Clay
     /// command on for the event loop, in order.
     #[test]

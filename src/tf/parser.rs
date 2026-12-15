@@ -2200,7 +2200,7 @@ Examples:
   /repeat -S 3 /echo sync       - 3 times, right now"#.to_string()
             )),
             "ps" => TfCommandResult::Success(Some(
-                "/ps [-srq] [-w[<world>]] [<pid>]\n\nList background /repeat and /quote processes, or one specific <pid>,\nas TF does: PID, NEXT (time to the next run, or P for on-prompt), T (q or r),\nD (a quote's disposition: s, e or x), WORLD, PTIME (the interval, when one\nwas given), COUNT (runs a /repeat has left) and COMMAND.\n\nOptions:\n  -s           Short form: the PIDs only, one a line\n  -r           List /repeats only\n  -q           List /quotes only\n  -w[<world>]  List only processes for <world> (bare -w: current world)".to_string()
+                "/ps [-srq] [-w[<world>]] [<pid>]\n/ps -c[+|-]<count> <pid>\n\nList background /repeat and /quote processes, or one specific <pid>,\nas TF does: PID, NEXT (time to the next run, or P for on-prompt), T (q or r),\nD (a quote's disposition: s, e or x), WORLD, PTIME (the interval, when one\nwas given), COUNT (runs a /repeat has left) and COMMAND.\n\nOptions:\n  -s           Short form: the PIDs only, one a line\n  -r           List /repeats only\n  -q           List /quotes only\n  -w[<world>]  List only processes for <world> (bare -w: current world)\n  -c<count>    Set the runs /repeat <pid> has left; -c+<n> adds n, -c-<n>\n               takes n away. At 0 the repeat ends. Clay's own option.".to_string()
             )),
             "kill" => TfCommandResult::Success(Some(
                 "/kill <pid>...\n\nKill each background process named by <pid>. Each pid is processed\nindependently - a bad pid doesn't stop the rest. Silent on success.\nUse /ps to see running processes.".to_string()
