@@ -1348,11 +1348,6 @@ pub async fn start_https_server(
     let ws_counter = ConnectionCounter::new();
     let conn_rate = ConnRateLimiter::new(CONN_RATE_MAX, CONN_RATE_WINDOW);
     tokio::spawn(async move {
-        // Signal ready INSIDE the spawned task — ensures the accept loop is actually
-        // running (this is the one server-start path; webview_gui.rs's startup wait
-        // loop watches this exact flag).
-        crate::GUI_HTTP_PORT.store(server_port, std::sync::atomic::Ordering::SeqCst);
-        crate::GUI_HTTP_READY.store(true, std::sync::atomic::Ordering::SeqCst);
         loop {
             tokio::select! {
                 result = listener.accept() => {
@@ -1805,11 +1800,10 @@ impl Drop for ConnectionGuard {
 
 /// The web server couldn't have its port.
 ///
-/// `Display` is the long form, for the GUIs' "Clay failed to start" dialog
-/// (`GUI_HTTP_FAILED`): when another program holds the port, which one, where
+/// `Display` is the long form: when another program holds the port, which one, where
 /// `platform::port_owner` can tell (Windows lets a loopback bind succeed beside a program
-/// listening on all interfaces, so the GUIs' own check can miss it). The line every
-/// interface prints is the short form, [`start_warning`].
+/// listening on all interfaces). The line every interface prints is the short form,
+/// [`start_warning`].
 #[derive(Debug)]
 pub(crate) struct BindError {
     what: &'static str,

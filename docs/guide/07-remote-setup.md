@@ -21,12 +21,13 @@ the devices, and chapter 9 connects them.
 </figure>
 
 1. Click **☰**, then **Settings**, then **Web** at the left.
-2. Type a password in the **Password** box.
-3. Leave **Port** at `9000` and **Web Path** at `clay`.
+2. Set **Port** to `9000`. It starts at Disabled, and the other fields appear once it
+   isn't.
+3. Type a password in the **Password** box, and leave **Web Path** at `clay`.
 4. Click **Save**.
 
-That is all the desktop app needs. It was already listening on port 9000; until you save
-a password of your own, it guards that port with a random one nobody knows.
+Clay starts listening on port 9000 when you save. Until you turn the port on, nothing
+outside your computer can reach Clay.
 
 > **In a terminal:** type `/web`. **Port** starts at Disabled: press Space to change it
 > to 9000, and the other fields appear. Enter a **Password**, then save.

@@ -184,8 +184,9 @@ pub const ACTIONS: &[ActionInfo] = &[
     ActionInfo { id: "kbnum_negative", name: "Numeric Prefix Negative", category: "Numeric prefix" },
 
     // The native GUI's window zoom (src/zoom.rs; user request 2026-11-10): the text and
-    // the window together, per window, in memory. The console has no window and a
-    // browser keeps its own zoom on these keys, so only the native GUI acts.
+    // the window together, per window, in memory. The Android app zooms its text by the
+    // same steps (app.js zoomText, 2026-12-15). The console has no window and a browser
+    // keeps its own zoom on these keys.
     ActionInfo { id: "zoom_in", name: "Zoom In (GUI window)", category: "Clay" },
     ActionInfo { id: "zoom_out", name: "Zoom Out (GUI window)", category: "Clay" },
     ActionInfo { id: "zoom_reset", name: "Zoom Reset (GUI window)", category: "Clay" },

@@ -598,8 +598,9 @@ impl InstanceManager {
                             .with_shared_client_ids(counter);
                         let prepared = crate::apploop::prepare_app(crate::apploop::SetupOptions {
                             load_reload_state: false,
-                            ws_override: None,
+                            local_server_password: None,
                             port_override: None,
+                            in_process_window: false,
                             web_server: crate::apploop::WebServer::None,
                             template,
                             signals: false,

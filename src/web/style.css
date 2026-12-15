@@ -1759,6 +1759,16 @@ body.device-phone #nav-bar {
     height: 40px;
 }
 body.device-phone #input { font-size: inherit; }
+
+/* The Android app's text zoom (Ctrl+plus/minus/0, app.js zoomText, user request
+   2026-12-15): the output, a /split's other pane and the line being typed take the zoomed
+   size; the bars, the button row, Send and every dialog keep the font size setting's, as
+   the native GUI's zoom leaves its chrome alone. */
+body.text-zoomed #output-container,
+body.text-zoomed #split-output-container,
+body.text-zoomed #input-container #input-sent,
+body.text-zoomed #input-container #prompt,
+body.text-zoomed #input-container #input { font-size: var(--text-zoom-px); }
 body.device-phone #status-bar { height: 26px; gap: 8px; padding: 0 10px; }
 /* Hide menu and font slider from phone status bar */
 body.device-phone .status-menu-btn { display: none; }

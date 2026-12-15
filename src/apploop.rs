@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::{App, AppEvent, OutputLine, Settings, WorldSettings, WriteCommand, WsOverride};
+use crate::{App, AppEvent, OutputLine, Settings, WorldSettings, WriteCommand};
 use crate::websocket::{WebSocketServer, WsMessage};
 use crate::http::SecurityGate;
 use crate::telnet::{KeepAliveType, StreamReader, StreamWriter, TelnetConfig, TELNET_IAC, TELNET_NOP};
@@ -78,8 +78,13 @@ pub(crate) struct SetupOptions {
     /// Read `~/.clay/reload.<pid>` when started with `--reload`/`--crash` and reconstruct
     /// the carried-over connections (the main Clay only).
     pub load_reload_state: bool,
-    pub ws_override: Option<WsOverride>,
+    /// The Android app's own server: its password, which switches the web server on
+    /// (`apply_local_server_password`).
+    pub local_server_password: Option<String>,
     pub port_override: Option<u16>,
+    /// A GUI in this process: its windows come in through the in-process link
+    /// (`App::open_in_process_link`), not the web server.
+    pub in_process_window: bool,
     pub web_server: WebServer,
     /// A visitor's in-memory settings; `None` loads settings.dat.
     pub template: Option<InstanceTemplate>,
@@ -133,7 +138,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Build the App: files or the reload state, the connections carried over, the client
 /// table, the web server, TinyFugue's startup.
 pub(crate) async fn prepare_app(opts: SetupOptions) -> io::Result<Prepared> {
-    let SetupOptions { load_reload_state, ws_override, port_override, web_server, template, signals, gui_tx, gui_repaint, ws_server } = opts;
+    let SetupOptions { load_reload_state, local_server_password, port_override, in_process_window, web_server, template, signals, gui_tx, gui_repaint, ws_server } = opts;
     let mut app = App::new();
     app.gui_tx = gui_tx.clone();
     app.gui_repaint = gui_repaint.clone();
@@ -166,6 +171,10 @@ pub(crate) async fn prepare_app(opts: SetupOptions) -> io::Result<Prepared> {
         match persistence::load_reload_state(&mut app) {
             Ok(true) => {
                 debug_log(is_debug_enabled(), "HEADLESS STARTUP: Reload state loaded successfully");
+                // The web server's switch and password: settings.dat's, never a GUI
+                // predecessor's forced ones (App::web_fields_from_settings_dat).
+                #[cfg(not(target_os = "android"))]
+                app.web_fields_from_settings_dat();
                 for (idx, world) in app.worlds.iter().enumerate() {
                     debug_log(is_debug_enabled(), &format!(
                         "HEADLESS RELOAD STATE: World[{}] '{}' showing_splash={} output_lines={} connected={}",
@@ -257,12 +266,11 @@ pub(crate) async fn prepare_app(opts: SetupOptions) -> io::Result<Prepared> {
         reconstruct_connections(&mut app, &event_tx, is_crash).await?;
     }
 
-    // In GUI master mode, enable the web interface with the GUI's password: the one the
-    // user saved, or a session one that is never written to settings.dat (WsOverride).
-    // The server always runs TLS-capable now (see http::route_connection's loopback
-    // branch): localhost - where the WebView connects - is served plain regardless,
-    // so there's no cert prompt for the desktop GUI; remote clients get TLS.
-    crate::apply_ws_override(&mut app, ws_override);
+    // The Android app's own server: the web server on (loopback unless the app allows other
+    // devices), with the app's password for this run, never written to settings.dat. A GUI
+    // in this process leaves the web server as the user set it: its windows come in
+    // through the in-process link, below.
+    crate::apply_local_server_password(&mut app, local_server_password);
     if let Some(port) = port_override {
         app.settings.http_port = port;
     }
@@ -351,6 +359,11 @@ pub(crate) async fn prepare_app(opts: SetupOptions) -> io::Result<Prepared> {
     }
     // The SSH Pipe, if switched on (src/sshpipe.rs; never for an instance, by its policy).
     app.apply_ssh_pipe(false);
+    // A GUI's windows: the in-process link, made after the web server so its listener is
+    // never handed a client table without a login (`web_ws_state`).
+    if in_process_window {
+        app.open_in_process_link();
+    }
 
     // Re-set gui_tx and repaint callback after potential reload state load (reload clears them)
     app.gui_tx = gui_tx;

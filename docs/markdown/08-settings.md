@@ -323,7 +323,7 @@ plain for this one (see [Security](28-security.md)).
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Port | **9000**, **Custom** (with **Custom Port**) or **Disabled**, which turns the web server off | 9000 in the desktop app, Disabled in a terminal |
+| Port | **9000**, **Custom** (with **Custom Port**) or **Disabled**, which turns the web server off | Disabled |
 | SSH Pipe | On lets the account running Clay attach without the password, here or over SSH (see the Web Interface chapter) | Off |
 | Web Path | The path the page is served under | `clay` |
 | Remote Lines | Lines of a world sent to a device when it connects (10-5000) | 100 |

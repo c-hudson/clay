@@ -197,15 +197,6 @@ pub static GUI_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// second (forty counting the runtime's own) for the life of every GUI's Clay and of the
 /// Android app's bundled server, which never sets it.
 pub static GUI_RELOAD_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
-/// Flag set by HTTP server after successful bind — checked by GUI readiness wait
-pub static GUI_HTTP_READY: AtomicBool = AtomicBool::new(false);
-/// The port that server bound (set with `GUI_HTTP_READY`): the configured one, or the next
-/// free one when another program had it (`http::free_web_port`), which is where the GUI's
-/// own window then connects.
-pub static GUI_HTTP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-/// Why the GUI's in-process server didn't start (a bind or certificate failure), for the
-/// GUIs' start-up waits: they say so at once rather than waiting out their timeout.
-pub static GUI_HTTP_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// A Clay is running in this process (`run_app_headless`, for a GUI or `--local-server`)
 /// and answers `quit_in_process_clay`.
 static IN_PROCESS_CLAY: AtomicBool = AtomicBool::new(false);
@@ -1872,56 +1863,30 @@ fn resolve_web_cert_files(app: &mut App) -> Option<(String, String)> {
     resolve_web_cert_files_inner(app, true)
 }
 
-/// The web password a GUI or the Android app hands `run_app_headless` for its in-process
-/// server, and whether it may be saved.
-///
-/// The desktop GUIs' windows log in over loopback with it, and the server listens on
-/// every interface for other devices with it. For those devices to log in with the
-/// password the user set in Settings > Web, the GUI must use that one; it used to make a
-/// random one at every start, which the server then took instead (locking the phone out
-/// at the next restart) and `save_settings` wrote over the user's.
-pub enum WsOverride {
-    /// For this run only, never written to settings.dat: the GUI's random password when
-    /// none is saved, and the Android app's (it keeps its own in its prefs and passes it
-    /// at every start).
-    Session(String),
-    /// The password already in settings.dat, re-read by the GUI so its window can log in.
+/// Who `run_app_headless` runs Clay for.
+pub enum HeadlessHost {
+    /// A GUI in this process: its windows reach Clay through the in-process link
+    /// (`sshpipe::open_in_process`), and the web server is only ever what the user set.
+    /// The GUIs used to switch it on, on every interface, because their windows came in
+    /// through it - and that `true` was then saved to settings.dat (user request
+    /// 2026-12-15: "This should not be done and should only be invoked if the user
+    /// specifically adds it").
     #[cfg_attr(not(any(feature = "native-gui", feature = "webview-gui")), allow(dead_code))]
-    Saved(String),
+    Gui,
+    /// The Android app's own server (`--local-server`): the web server on, on loopback
+    /// (`LOCAL_SERVER_LOOPBACK_ONLY`), at the app's port, with the password the app keeps
+    /// and passes at every start. Its WebView has no other way in (no SSH Pipe there).
+    LocalServer { password: String, port: Option<u16> },
 }
 
-impl WsOverride {
-    pub(crate) fn password(&self) -> &str {
-        match self {
-            WsOverride::Session(p) | WsOverride::Saved(p) => p,
-        }
-    }
-}
-
-/// The password a desktop GUI runs its server with: the one saved in settings.dat
-/// (`saved`, decrypted) when there is one, else 32 random bytes as hex for this run only -
-/// unguessable, since the server listens on every interface. `Err` is the OS's reason no
-/// randomness was available: the GUI must not start without a password.
-#[cfg_attr(not(any(feature = "native-gui", feature = "webview-gui")), allow(dead_code))]
-pub(crate) fn gui_session_password(saved: &str) -> Result<WsOverride, String> {
-    if !saved.is_empty() {
-        return Ok(WsOverride::Saved(saved.to_string()));
-    }
-    let mut random = [0u8; 32];
-    getrandom::getrandom(&mut random).map_err(|e| format!("could not make a session password: {e}"))?;
-    Ok(WsOverride::Session(hex::encode(random)))
-}
-
-/// Apply a GUI's or the Android app's password to the App it runs in-process: the web
-/// server comes on with it, and a session password is remembered so `write_settings_dat`
-/// never saves it while it is still the current password.
-pub(crate) fn apply_ws_override(app: &mut App, ws_override: Option<WsOverride>) {
-    let Some(o) = ws_override else { return };
+/// The Android app's password on the App its server runs: the web server comes on with it,
+/// and it is remembered as a session password so `write_settings_dat` never saves it while
+/// it is still the current one.
+pub(crate) fn apply_local_server_password(app: &mut App, password: Option<String>) {
+    let Some(password) = password else { return };
     app.settings.http_enabled = true;
-    app.settings.websocket_password = o.password().to_string();
-    if let WsOverride::Session(p) = o {
-        app.session_ws_password = Some(p);
-    }
+    app.settings.websocket_password = password.clone();
+    app.session_ws_password = Some(password);
 }
 
 
@@ -12977,18 +12942,7 @@ impl App {
             return;
         }
         let Some(event_tx) = self.event_tx.clone() else { return };
-        if self.ws_server.is_none() {
-            self.ws_server = Some(WebSocketServer::new(
-                &self.settings.websocket_password,
-                self.settings.http_port,
-                &self.settings.websocket_allow_list,
-                self.settings.websocket_whitelisted_host.clone(),
-                false,
-                self.ban_list.clone(),
-            ));
-        }
-        let Some(server) = self.ws_server.as_ref() else { return };
-        let state = std::sync::Arc::new(server.connection_state(event_tx));
+        let state = std::sync::Arc::new(self.ensure_ws_server().connection_state(event_tx));
         match sshpipe::start(state) {
             Ok(pipe) => {
                 self.ssh_pipe_server = Some(pipe);
@@ -13001,6 +12955,32 @@ impl App {
                 self.add_output(&format!("SSH Pipe not started: {e}"));
             }
         }
+    }
+
+    /// The client table, made here if there is none: the SSH Pipe and a GUI's in-process
+    /// link need no password or auth key (the web server's own listener still serves no
+    /// WebSocket without one, `web_ws_state`).
+    fn ensure_ws_server(&mut self) -> &WebSocketServer {
+        if self.ws_server.is_none() {
+            self.ws_server = Some(WebSocketServer::new(
+                &self.settings.websocket_password,
+                self.settings.http_port,
+                &self.settings.websocket_allow_list,
+                self.settings.websocket_whitelisted_host.clone(),
+                false,
+                self.ban_list.clone(),
+            ));
+        }
+        self.ws_server.as_ref().expect("made above")
+    }
+
+    /// A GUI in this process (`HeadlessHost::Gui`): its windows reach this Clay through
+    /// the in-process link (`sshpipe::open_in_process`), never the web port, so the web
+    /// server is only ever what the user set (user request 2026-12-15).
+    pub(crate) fn open_in_process_link(&mut self) {
+        let Some(event_tx) = self.event_tx.clone() else { return };
+        let state = std::sync::Arc::new(self.ensure_ws_server().connection_state(event_tx));
+        sshpipe::serve_in_process(state);
     }
 
     /// The web server's WebSocket hand-off: only when a login is possible over it (a
@@ -16064,19 +16044,23 @@ impl App {
         }
     }
 
-    /// A GUI reloading into the console (`platform::exec_reload`): the web password and
-    /// switch go back to the ones settings.dat holds, in place of the GUI's own
-    /// (`apply_ws_override`), so the console neither serves with nor saves the GUI's.
+    /// A reload's or crash restart's successor, once it has loaded the reload state: the
+    /// web server's switch and password are the ones settings.dat holds, never the
+    /// predecessor's. A GUI before 2026-12-15 ran with the web server forced on and a
+    /// session password of its own, and its reload state carries both - an `/update` reloads into
+    /// this version through exactly that - so the successor would serve on every interface
+    /// and could save that password over the user's. Every interface, since a GUI's reload
+    /// can come back as the console (no display).
     #[cfg(not(target_os = "android"))]
-    pub(crate) fn drop_gui_web_override(&mut self) {
+    pub(crate) fn web_fields_from_settings_dat(&mut self) {
         let saved = std::fs::read_to_string(get_settings_path()).unwrap_or_default();
-        self.drop_gui_web_override_from(&saved);
+        self.web_fields_from_settings_dat_text(&saved);
     }
 
-    /// `drop_gui_web_override` with settings.dat's text (none: the defaults - never the
-    /// GUI's password).
+    /// `web_fields_from_settings_dat` with settings.dat's text (none: the defaults - never
+    /// a GUI's password).
     #[cfg(not(target_os = "android"))]
-    fn drop_gui_web_override_from(&mut self, settings_dat: &str) {
+    pub(crate) fn web_fields_from_settings_dat_text(&mut self, settings_dat: &str) {
         let mut saved = App::new();
         persistence::load_settings_from_str(&mut saved, settings_dat);
         self.settings.websocket_password = saved.settings.websocket_password;
@@ -16095,12 +16079,7 @@ impl App {
         match running {
             None => Some("/reload --console and --gui need a console or GUI to switch, and this Clay runs neither.".to_string()),
             Some(running) if running == kind => None,
-            Some(_) => {
-                // The GUI's server binds the settings' port: free if this Clay holds it (the
-                // reload lets it go), else it has to be bindable now.
-                let port = self.web_port();
-                platform::ui_switch_problem(kind, Some((port, self.web_listener_port() == Some(port))))
-            }
+            Some(_) => platform::ui_switch_problem(kind),
         }
     }
 
@@ -27115,15 +27094,14 @@ fn web_port_taken_notice(configured: u16, port: u16) -> String {
 /// the predecessor held (a reload or crash successor waits for it, override or not), else
 /// the configured port or, with another program on it, the next free one above it, said
 /// in the output. Always HTTPS-capable (`resolve_web_cert_files`: a user cert, else the
-/// generated one); localhost is served plain by the accept loop itself. A failure is left
-/// in `GUI_HTTP_FAILED` for the GUIs' start-up wait.
+/// generated one); localhost is served plain by the accept loop itself. A failure is said
+/// in the output: no window depends on it (the GUIs use the in-process link).
 async fn start_web_server_at_startup(app: &mut App, ws_state: Option<Arc<crate::http::WsConnectionState>>, gate: SecurityGate) {
     if !app.settings.http_enabled {
         return;
     }
     let Some((cert_file, key_file)) = resolve_web_cert_files(app) else {
         app.add_output("Warning: No TLS certificate available — web server not started.");
-        *GUI_HTTP_FAILED.lock().unwrap_or_else(|p| p.into_inner()) = Some("no TLS certificate available for its web server".to_string());
         return;
     };
     let configured = app.settings.http_port;
@@ -27148,9 +27126,6 @@ async fn start_web_server_at_startup(app: &mut App, ws_state: Option<Arc<crate::
         }
         Err(e) => {
             app.add_output(&http::start_warning("HTTPS", e.as_ref()));
-            // The GUIs' "Clay failed to start" dialog gets the long form (the port's owner,
-            // where known).
-            *GUI_HTTP_FAILED.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
         }
     }
 }
@@ -27254,14 +27229,18 @@ fn pull_in_deadline(mut sleep: std::pin::Pin<&mut tokio::time::Sleep>, at: std::
 pub async fn run_app_headless(
     gui_tx: mpsc::UnboundedSender<WsMessage>,
     gui_rx: mpsc::UnboundedReceiver<WsMessage>,
-    ws_override: Option<WsOverride>,  // the GUI's/Android app's web password (`apply_ws_override`)
+    host: HeadlessHost,
     gui_repaint: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    port_override: Option<u16>,   // force http_port (e.g. --local-server on Android)
 ) -> io::Result<()> {
+    let (local_server_password, port_override, in_process_window) = match host {
+        HeadlessHost::Gui => (None, None, true),
+        HeadlessHost::LocalServer { password, port } => (Some(password), port, false),
+    };
     let prepared = apploop::prepare_app(apploop::SetupOptions {
         load_reload_state: true,
-        ws_override,
+        local_server_password,
         port_override,
+        in_process_window,
         web_server: apploop::WebServer::Headless,
         template: None,
         signals: true,
@@ -27352,6 +27331,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
             Ok(true) => {
                 debug_log(is_debug_enabled(), "STARTUP: Reload state loaded successfully");
                 // Silent on success - only show errors
+                #[cfg(not(target_os = "android"))]
+                app.web_fields_from_settings_dat();
             }
             Ok(false) => {
                 debug_log(is_debug_enabled(), "STARTUP: No reload state found");

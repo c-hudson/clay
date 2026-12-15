@@ -2,13 +2,15 @@
 
 Clay's web server is how every other device reaches your Clay: the web page, the Android
 app, the desktop GUI and the remote console all connect through its one port (9000 unless
-you change it). This chapter explains what protects that port, how bans work, how Clay
+you change it). It is off until you turn it on in Web Settings; the GUI running Clay
+itself doesn't need it, and doesn't turn it on. This chapter explains what protects that port, how bans work, how Clay
 checks the servers it connects out to, and the SSH Pipe. Settings are in `/web` (Web
 Settings in every interface).
 
 **This machine is always let in.** Connections from the same machine (`127.0.0.1`) skip
 the gate, are never banned and use plain, unencrypted connections, since there is no
-network to intercept. The desktop GUI's own window depends on this, so it needs no setup.
+network to intercept. The desktop GUI's own window isn't one of them: it reaches the Clay
+it runs through a private link inside the program, with no port at all.
 
 ## The web port
 
@@ -92,8 +94,8 @@ Pipe still work.
 - **A plain web browser** shows a one-time "not secure" warning for a self-signed
   certificate. To avoid it, set **Custom Cert File** to Yes and give a certificate signed
   by a real authority (**Cert File**, **Key File**).
-- **This machine is never encrypted,** so the desktop GUI's own window never shows a
-  certificate warning.
+- **This machine is never encrypted,** so a GUI or browser attached on the same machine
+  never shows a certificate warning.
 
 ### Your Clay password on the network
 
@@ -202,7 +204,8 @@ is never used to decide who gets in.
   the key that decrypts the stored Clay password.
 - **The tunnels' local ends are locked to their program.** The ends the WebView GUI and
   the Android app open on your computer or phone need a per-run token, so another
-  account or app there can't ride in.
+  account or app there can't ride in. The WebView GUI running Clay itself reaches it the
+  same way, through the private link inside the program.
 - **Never on the server builds** (`clay_multi`, `clay_web`), where every user shares one
   account.
 

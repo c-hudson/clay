@@ -373,8 +373,9 @@ pub(crate) fn restart_args(args: Vec<String>, switch: Option<UiKind>) -> Vec<Str
 }
 
 /// The interface the Clay that takes this one's place runs (see `restart_args`), `None` when
-/// this Clay is attached to another or is a server without one (`-D`).
-#[cfg(not(target_os = "android"))]
+/// this Clay is attached to another or is a server without one (`-D`). Only Windows asks
+/// (its successor is started by what it will be, `take_new_console`).
+#[cfg(windows)]
 pub(crate) fn successor_kind(switch: Option<UiKind>) -> Option<UiKind> {
     successor_ui(RUNNING_UI.get().copied(), switch).map(UiKind::of_flag)
 }
@@ -386,16 +387,6 @@ fn successor_ui(running: Option<&'static str>, switch: Option<UiKind>) -> Option
     match switch {
         Some(kind) if running.map(UiKind::of_flag) != Some(kind) => Some(kind.flag()),
         _ => running,
-    }
-}
-
-/// A GUI reloading into the console: the GUI ran its server with a password and switch of
-/// its own (`apply_ws_override`), which the console would otherwise inherit through the
-/// reload state and save into settings.dat. The user's own come back instead.
-#[cfg(not(target_os = "android"))]
-fn leaving_gui_for_console(app: &mut App) {
-    if running_ui() == Some(UiKind::Gui) && successor_kind(app.reload_ui) == Some(UiKind::Console) {
-        app.drop_gui_web_override();
     }
 }
 
@@ -529,10 +520,9 @@ pub(crate) fn console_can_run() -> bool {
 }
 
 /// Why `/reload --console|--gui` can't take this Clay to `kind`, or `None`. Asked before
-/// anything is saved or sent: a successor that can't start would lose every connection.
-/// `web_port`: for the main Clay switching to a GUI, the port that GUI's server binds, and
-/// whether this Clay holds it now (the restart frees it then).
-pub(crate) fn ui_switch_problem(kind: UiKind, web_port: Option<(u16, bool)>) -> Option<String> {
+/// anything is saved or sent: a successor that can't start would lose every connection. A
+/// GUI needs no port: its window reaches its Clay in-process (`sshpipe::open_in_process`).
+pub(crate) fn ui_switch_problem(kind: UiKind) -> Option<String> {
     let why = match kind {
         UiKind::Gui if !GUI_BUILT => "this build of Clay has no GUI".to_string(),
         UiKind::Gui if !display_can_open() => if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -540,12 +530,7 @@ pub(crate) fn ui_switch_problem(kind: UiKind, web_port: Option<(u16, bool)>) -> 
         } else {
             "a session reached over SSH has no desktop to open it on".to_string()
         },
-        UiKind::Gui => match web_port {
-            Some((port, false)) if ["127.0.0.1", "0.0.0.0"].iter()
-                .any(|host| std::net::TcpListener::bind((*host, port)).is_err()) =>
-                format!("port {port}, which the GUI's server needs, is in use"),
-            _ => return None,
-        },
+        UiKind::Gui => return None,
         UiKind::Console if !console_can_run() => "this GUI has no terminal to run the console in (it wasn't started from one, in the foreground)".to_string(),
         UiKind::Console => return None,
     };
@@ -2460,8 +2445,6 @@ pub fn exec_reload(app: &mut App) -> io::Result<()> {
         }
     }
 
-    leaving_gui_for_console(app);
-
     // Save the current state
     debug_log(is_debug_enabled(), "RELOAD: Saving state...");
     persistence::save_reload_state(app)?;
@@ -2602,7 +2585,6 @@ pub fn exec_reload(app: &mut App) -> io::Result<()> {
             let _ = tx.send(());
         }
     }
-    leaving_gui_for_console(app);
     debug_log(is_debug_enabled(), "RELOAD: Saving state...");
     persistence::save_reload_state(app)?;
     debug_log(is_debug_enabled(), "RELOAD: State saved successfully");

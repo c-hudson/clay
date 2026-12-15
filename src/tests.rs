@@ -12896,46 +12896,72 @@ third
             "ws_password must actually be applied - daemon's copy used to ignore this field entirely");
     }
 
-    /// The web password a GUI runs its server with (gui_session_password): the saved one
-    /// when there is one, so other devices can log in with it; else a random session one
-    /// of this run's own.
+    /// The Android app's own server (`apply_local_server_password`) turns the web server on
+    /// with the app's password, remembered as a session one so it is never saved; a
+    /// password set afterwards in Settings > Web is what a later save writes.
     #[test]
-    fn test_gui_session_password_reuses_the_saved_one() {
-        match gui_session_password("mine").unwrap() {
-            WsOverride::Saved(p) => assert_eq!(p, "mine"),
-            WsOverride::Session(_) => panic!("a saved password is reused"),
-        }
-        let (a, b) = (gui_session_password("").unwrap(), gui_session_password("").unwrap());
-        for o in [&a, &b] {
-            assert!(matches!(o, WsOverride::Session(p) if p.len() == 64 && p.chars().all(|c| c.is_ascii_hexdigit())),
-                "a random session password, 32 bytes as hex");
-        }
-        assert_ne!(a.password(), b.password(), "random every time");
-    }
-
-    /// apply_ws_override turns the server on with the password; only a session one is
-    /// remembered as such, and a password set afterwards in Settings > Web is what a later
-    /// save writes.
-    #[test]
-    fn test_apply_ws_override_remembers_only_a_session_password() {
+    fn test_local_server_password_is_never_saved_but_a_set_one_is() {
         let mut app = App::new();
-        apply_ws_override(&mut app, Some(WsOverride::Saved("mine".into())));
+        apply_local_server_password(&mut app, None);
+        assert!(!app.settings.http_enabled, "no password, nothing switched on");
+
+        apply_local_server_password(&mut app, Some("r4nd0m".into()));
         assert!(app.settings.http_enabled);
-        assert_eq!(app.settings.websocket_password, "mine");
-        assert_eq!(app.session_ws_password, None, "a saved password is no session password");
-
-        let mut app = App::new();
-        apply_ws_override(&mut app, Some(WsOverride::Session("r4nd0m".into())));
         assert_eq!(app.settings.websocket_password, "r4nd0m");
         assert_eq!(app.session_ws_password.as_deref(), Some("r4nd0m"));
         call_update_global_settings(&mut app, 1.0, 0, 5, 14.0, "newpassword");
         assert_eq!(app.settings.websocket_password, "newpassword");
-        let tmp = std::env::temp_dir().join(format!("clay_test_apply_ws_override_{}.dat", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("clay_test_local_server_password_{}.dat", std::process::id()));
         persistence::save_settings_to_path(&app, &tmp).unwrap();
         let on_disk = std::fs::read_to_string(&tmp).unwrap();
         let _ = std::fs::remove_file(&tmp);
         let line = on_disk.lines().find(|l| l.starts_with("websocket_password=")).expect("the set password is saved");
         assert_eq!(persistence::decrypt_password(line.trim_start_matches("websocket_password=")), "newpassword");
+    }
+
+    /// Nothing but the Android app's own server switches the web server on by itself (user
+    /// request 2026-12-15: "This should not be done and should only be invoked if the user
+    /// specifically adds it"). The GUIs used to, for their own window, on every interface,
+    /// and the `true` was saved to settings.dat. Every other way it comes on is the user's
+    /// Port choice in Settings > Web (or `/import`, by the user's ruling the same day).
+    #[test]
+    fn only_the_android_apps_server_switches_the_web_server_on() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (n, line) in text.lines().enumerate() {
+                        if line.contains("http_enabled = true") {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        walk(&src, &mut found);
+        assert_eq!(found.len(), 1, "one place switches the web server on by itself: {found:?}");
+        let main = include_str!("main.rs");
+        let at = main.find("pub(crate) fn apply_local_server_password(").expect("the Android app's server");
+        let body = &main[at..at + main[at..].find("\n}\n").unwrap()];
+        assert!(body.contains("app.settings.http_enabled = true;"), "and it is the Android app's");
+
+        // The GUIs run Clay with HeadlessHost::Gui, which carries no password and so
+        // switches nothing on; their windows use the in-process link.
+        let native = include_str!("native_gui/mod.rs");
+        assert!(native.contains("crate::run_app_headless(to_gui, from_gui, crate::HeadlessHost::Gui, None)"));
+        assert!(native.contains("core::net::Target::in_process()"));
+        let webview = include_str!("webview_gui.rs");
+        assert!(webview.contains("crate::HeadlessHost::Gui,"));
+        assert!(webview.contains("pipe_relay(&runtime, PipeSource::InProcess)?"));
+        assert!(main.contains("HeadlessHost::Gui => (None, None, true),"), "a GUI: no password, its in-process link");
+        let apploop = include_str!("apploop.rs");
+        assert!(apploop.contains("crate::apply_local_server_password(&mut app, local_server_password);"));
+        assert!(apploop.contains("if in_process_window {\n        app.open_in_process_link();\n    }"));
     }
 
     #[test]
@@ -27143,32 +27169,54 @@ fn a_reload_switch_is_judged_against_what_this_clay_runs() {
     assert!(app.reload_switch_problem_from(None, Some(Gui)).is_some_and(|m| m.contains("runs neither")));
 }
 
-/// A GUI reloading into the console gives back the GUI's own web password and switch: the
-/// user's from settings.dat return, and nothing marks the password as a session one any
-/// more - else the console would save the GUI's session password over the user's.
+/// A reload's or crash restart's successor takes the web server's switch and password
+/// from settings.dat, never from the reload state: a GUI before 2026-12-15 ran with the
+/// server forced on and a session password of its own, and its reload state carries both
+/// (an `/update` reloads into the new version through exactly that). Both successor load
+/// paths call it.
 #[test]
-fn a_gui_reloading_into_the_console_takes_the_users_web_password_back() {
+fn a_successor_takes_the_web_switch_and_password_from_settings_dat() {
     let mut user = App::new();
     user.settings.websocket_password = "mine".to_string();
     user.settings.http_enabled = false;
-    let tmp = std::env::temp_dir().join(format!("clay_test_drop_override_{}.dat", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("clay_test_web_fields_{}.dat", std::process::id()));
     persistence::save_settings_to_path(&user, &tmp).expect("save");
     let settings_dat = std::fs::read_to_string(&tmp).expect("read");
     let _ = std::fs::remove_file(&tmp);
 
-    let mut gui = App::new();
-    apply_ws_override(&mut gui, Some(WsOverride::Session("r4nd0m".to_string())));
-    assert!(gui.settings.http_enabled);
-    gui.drop_gui_web_override_from(&settings_dat);
-    assert_eq!(gui.settings.websocket_password, "mine");
-    assert!(!gui.settings.http_enabled);
-    assert_eq!(gui.session_ws_password, None);
+    // What an older GUI's reload state held.
+    let mut successor = App::new();
+    successor.settings.http_enabled = true;
+    successor.settings.websocket_password = "r4nd0m".to_string();
+    successor.session_ws_password = Some("r4nd0m".to_string());
+    successor.web_fields_from_settings_dat_text(&settings_dat);
+    assert_eq!(successor.settings.websocket_password, "mine");
+    assert!(!successor.settings.http_enabled);
+    assert_eq!(successor.session_ws_password, None);
 
-    // No settings.dat at all: the defaults, never the GUI's password.
-    let mut gui = App::new();
-    apply_ws_override(&mut gui, Some(WsOverride::Session("r4nd0m".to_string())));
-    gui.drop_gui_web_override_from("");
-    assert_eq!(gui.settings.websocket_password, "");
+    // A web server the user switched on stays on.
+    user.settings.http_enabled = true;
+    persistence::save_settings_to_path(&user, &tmp).expect("save");
+    let settings_dat = std::fs::read_to_string(&tmp).expect("read");
+    let _ = std::fs::remove_file(&tmp);
+    let mut successor = App::new();
+    successor.web_fields_from_settings_dat_text(&settings_dat);
+    assert!(successor.settings.http_enabled);
+
+    // No settings.dat at all: the defaults, never the predecessor's password.
+    let mut successor = App::new();
+    successor.settings.http_enabled = true;
+    successor.settings.websocket_password = "r4nd0m".to_string();
+    successor.web_fields_from_settings_dat_text("");
+    assert_eq!(successor.settings.websocket_password, "");
+    assert!(!successor.settings.http_enabled);
+
+    let apploop = include_str!("apploop.rs");
+    let main = include_str!("main.rs");
+    for (file, text) in [("apploop.rs", apploop), ("main.rs", main)] {
+        let at = text.find("Reload state loaded successfully").unwrap_or_else(|| panic!("{file}: the load"));
+        assert!(text[at..at + 400].contains("app.web_fields_from_settings_dat();"), "{file}: the successor takes settings.dat's");
+    }
 }
 
 /// app.js answers `/reload --console|--gui` in a browser, and a word `/reload` doesn't know,
@@ -28421,6 +28469,45 @@ fn app_js_sends_the_page_keys_to_a_shell_from_the_button_row() {
     // The key names are the ones the shell's key encoder takes (shell/keys.rs), as
     // shellKeyFromEvent sends them.
     assert!(js.contains("Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',"));
+}
+
+/// Ctrl+plus/minus/0 in the Android app zoom the text, not the WebView's page (user request
+/// 2026-12-15): the native GUI's steps and levels (src/zoom.rs), in memory, the setting's size
+/// back at Ctrl+0; only the output and the input are zoomed, and every px measure of them
+/// reads the shown size; the WebView's own zoom is cancelled for those keys everywhere in the
+/// app, and a browser keeps its own.
+#[test]
+fn app_js_zooms_the_android_apps_text() {
+    let js = include_str!("web/app.js");
+    let num = |name: &str| -> f64 {
+        let at = js.find(name).unwrap_or_else(|| panic!("{name} is gone"));
+        let rest = &js[at + name.len()..];
+        rest[..rest.find(|c: char| c == ',' || c == ';').unwrap()].trim().parse().unwrap()
+    };
+    assert_eq!(num("const TEXT_ZOOM_STEP = ") as f32, crate::zoom::STEP);
+    assert_eq!(num("const TEXT_ZOOM_MIN = ") as i8, crate::zoom::MIN_LEVEL);
+    assert_eq!(num("TEXT_ZOOM_MAX = ") as i8, crate::zoom::MAX_LEVEL);
+    for part in [
+        "function zoomsText() {\n        return !!window.Android;\n    }",
+        "const level = step === 0 ? 0 : Math.max(TEXT_ZOOM_MIN, Math.min(TEXT_ZOOM_MAX, textZoomLevel + step));",
+        "textZoomLevel = level;\n        setFontSize(currentFontSize, false);\n        setInputHeight(inputHeight);",
+        "document.body.style.fontSize = px + 'px';\n        document.body.classList.toggle('text-zoomed', textZoomLevel !== 0);\n        document.body.style.setProperty('--text-zoom-px', shownFontPx() + 'px');",
+        "                if (!zoomsText()) return false;\n                zoomText(actionId === 'zoom_in' ? 1 : actionId === 'zoom_out' ? -1 : 0);\n                return true;",
+        "if (e.ctrlKey && !e.altKey && key === '=' && zoomsText()) return '^+';",
+        "if (e.ctrlKey && !e.altKey && !e.metaKey && PAGE_ZOOM_KEYS.has(e.key)) e.preventDefault();",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    // The zoom sizes the output and the input alone; the bars and dialogs keep the setting's.
+    let css = include_str!("web/style.css");
+    assert!(css.contains("body.text-zoomed #output-container,\nbody.text-zoomed #split-output-container,\nbody.text-zoomed #input-container #input-sent,\nbody.text-zoomed #input-container #prompt,\nbody.text-zoomed #input-container #input { font-size: var(--text-zoom-px); }"));
+    assert_eq!(css.matches("text-zoomed").count(), 5, "nothing else is zoomed");
+    // The font size setting is only ever read for itself: a measure in px takes the zoom.
+    for (i, line) in js.lines().enumerate() {
+        if line.contains("currentFontSize || 14") {
+            assert!(line.contains("const px = currentFontSize || 14;"), "line {} measures by the setting alone: {line}", i + 1);
+        }
+    }
 }
 
 /// The page's General tab (user request 2026-12-04): Archiver is one select of

@@ -57,9 +57,7 @@ pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>
     // Optional: without it (and without a stored key for this server) the window asks.
     let mut password = std::env::var("CLAY_PASSWORD").ok().filter(|p| !p.is_empty());
     let target = if local {
-        let (target, session_password) = start_clay(&runtime);
-        password = Some(session_password);
-        target
+        start_clay(&runtime)
     } else if local_attach {
         core::net::Target::local()
     } else if ssh {
@@ -156,27 +154,11 @@ pub fn run(target: Option<String>, snapshot: Option<String>, verify: Option<u64>
 }
 
 /// `--gui` alone: Clay itself, in this process, as `--web-gui` runs it
-/// (webview_gui::run_master_webgui): the app on the settings' port (or the next free one,
-/// when another program has it) with a session
-/// password of its own (the server listens for remote clients too, so it mustn't be
-/// guessable), and this window logged in to it over the loopback.
-fn start_clay(runtime: &tokio::runtime::Handle) -> (core::net::Target, String) {
-    // The port, and the web password the user saved (Settings > Web): the server runs
-    // with that one, so phones and browsers can log in with it; without one, a session
-    // password of this run's own (crate::gui_session_password).
-    let (port, saved_password) = {
-        let mut app = crate::App::new();
-        let _ = crate::persistence::load_settings(&mut app);
-        (app.settings.http_port, app.settings.websocket_password.clone())
-    };
-    // A port already taken (another Clay, as a rule) is the server's to handle: it takes
-    // the next free one and says so (start_web_server_at_startup), and GUI_HTTP_PORT is
-    // where this window then connects.
-    let ws_override = match crate::gui_session_password(&saved_password) {
-        Ok(o) => o,
-        Err(e) => fail(format!("Clay failed to start: {e}")),
-    };
-    let password = ws_override.password().to_string();
+/// (webview_gui::run_master_webgui), and this window connected to it through the
+/// in-process link (`sshpipe::open_in_process`, the peer login). No port and no password:
+/// the web server is only ever what the user set in Settings > Web (user request
+/// 2026-12-15: the GUI used to switch it on, on every interface, for its own window).
+fn start_clay(runtime: &tokio::runtime::Handle) -> core::net::Target {
     // The app's GUI channels (run_app_headless's API): kept open for the whole run.
     let (to_gui, from_app) = tokio::sync::mpsc::unbounded_channel::<crate::WsMessage>();
     let (to_app, from_gui) = tokio::sync::mpsc::unbounded_channel::<crate::WsMessage>();
@@ -185,19 +167,21 @@ fn start_clay(runtime: &tokio::runtime::Handle) -> (core::net::Target, String) {
     // (`ws_broadcast`). `to_app` stays open so the App's own receiver never ends.
     drop(from_app);
     std::mem::forget(to_app);
-    crate::GUI_HTTP_READY.store(false, std::sync::atomic::Ordering::SeqCst);
-    *crate::GUI_HTTP_FAILED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let failed = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let failure = failed.clone();
     runtime.spawn(async move {
-        let _ = crate::run_app_headless(to_gui, from_gui, Some(ws_override), None, None).await;
+        if let Err(e) = crate::run_app_headless(to_gui, from_gui, crate::HeadlessHost::Gui, None).await {
+            *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+        }
     });
-    // Wait for the server to have its port (it sets GUI_HTTP_READY once bound), or to
-    // say why it can't (GUI_HTTP_FAILED: the port taken after all, no certificate).
+    // Wait for Clay to take this window's connections (it opens the link once it is set
+    // up), or to say why it can't.
     let ready = tokio::task::block_in_place(|| {
         for _ in 0..100 {
-            if crate::GUI_HTTP_READY.load(std::sync::atomic::Ordering::SeqCst) {
+            if crate::sshpipe::in_process_ready() {
                 return true;
             }
-            if let Some(why) = crate::GUI_HTTP_FAILED.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            if let Some(why) = failed.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 fail(format!("Clay failed to start: {why}"));
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -205,13 +189,11 @@ fn start_clay(runtime: &tokio::runtime::Handle) -> (core::net::Target, String) {
         false
     });
     if !ready {
-        fail(format!("Clay failed to start: its server did not come up on port {port} within 10 seconds."));
+        fail("Clay failed to start: it was not ready within 10 seconds.".to_string());
     }
-    let port = crate::GUI_HTTP_PORT.load(std::sync::atomic::Ordering::SeqCst);
-    crate::debug_log(crate::is_debug_enabled(), &format!("native-gui: Clay's server is up on port {port}"));
+    crate::debug_log(crate::is_debug_enabled(), "native-gui: Clay is running in this process");
     LOCAL.store(true, std::sync::atomic::Ordering::Relaxed);
-    let target = core::net::Target::parse(Some(&format!("127.0.0.1:{port}"))).expect("a loopback address");
-    (target, password)
+    core::net::Target::in_process()
 }
 
 /// Starting Clay failed: said on the terminal and in debug.log, since a GUI started from

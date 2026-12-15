@@ -55,6 +55,94 @@ pub struct InputLayout {
 
 pub type InputHandle = Rc<RefCell<InputLayout>>;
 
+impl InputRow {
+    /// The offset on this row nearest window x.
+    fn nearest(&self, x: f32) -> Option<usize> {
+        let k = self.stops.windows(2).position(|w| x < (w[0].1 + w[1].1) / 2.0).unwrap_or(self.stops.len().saturating_sub(1));
+        self.stops.get(k).map(|s| s.0)
+    }
+}
+
+/// A place in the lines sent above the field: a line of them (`sent_lines`, every entry's
+/// lines in order) and a byte in its drawn text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SentPos {
+    pub line: usize,
+    pub at: usize,
+}
+
+/// The moving end of a selection begun on the lines sent: still on them, or carried down
+/// into the field, whose own selection (from its start) then shows that part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SentHead {
+    Sent(SentPos),
+    Field(usize),
+}
+
+/// A selection begun on the lines sent above the field (user report 2026-12-15: text shown
+/// in the input area but not on the line being typed couldn't be selected, so it couldn't
+/// be copied). `anchor` is what the press took: a place, or a word or a whole line on a
+/// double or triple click. Copied with Ctrl+C or the input's menu, never cut: the lines
+/// sent are only shown. Any edit or caret move in the field ends it (`input_touched`), and
+/// so does any change to the lines sent (`InputState::sent_changed`).
+#[derive(Clone, Copy, Debug)]
+pub struct SentSelection {
+    pub anchor: (SentPos, SentPos),
+    pub head: SentHead,
+    pub dragging: bool,
+}
+
+impl SentSelection {
+    /// Its part on the lines sent, in order; `end_of_sent` is where they end, for a head
+    /// carried into the field.
+    fn sent_range(&self, end_of_sent: SentPos) -> (SentPos, SentPos) {
+        match self.head {
+            SentHead::Field(_) => (self.anchor.0, end_of_sent),
+            SentHead::Sent(h) => (self.anchor.0.min(h), self.anchor.1.max(h)),
+        }
+    }
+}
+
+/// The rows of the lines sent as last painted (`paint_sent`): each one's line and stops.
+#[derive(Default)]
+pub struct SentLayout {
+    pub rows: Vec<(usize, InputRow)>,
+}
+
+impl SentLayout {
+    /// The place nearest window point (x, y) on the rows shown.
+    fn hit(&self, x: f32, y: f32) -> Option<SentPos> {
+        let first = self.rows.first()?;
+        let (line, row) = if y < first.1.top { first } else { self.rows.iter().rev().find(|(_, r)| y >= r.top).unwrap_or(first) };
+        row.nearest(x).map(|at| SentPos { line: *line, at })
+    }
+}
+
+/// The text between two places in the lines sent, a line break between lines.
+fn sent_text(lines: &[StyledLine], from: SentPos, to: SentPos) -> String {
+    let mut out = String::new();
+    let count = (to.line + 1).saturating_sub(from.line);
+    for (k, line) in lines.iter().enumerate().skip(from.line).take(count) {
+        let text = &line.text;
+        let clamp = |mut at: usize| {
+            at = at.min(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let a = if k == from.line { clamp(from.at) } else { 0 };
+        let b = if k == to.line { clamp(to.at) } else { text.len() };
+        if k > from.line {
+            out.push('\n');
+        }
+        if a < b {
+            out.push_str(&text[a..b]);
+        }
+    }
+    out
+}
+
 impl InputLayout {
     /// The row holding text offset `at` (the one it ends, when it ends a row).
     fn row_of(&self, at: usize) -> Option<usize> {
@@ -78,8 +166,7 @@ impl InputLayout {
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let first = self.rows.first()?;
         let row = if y < first.top { first } else { self.rows.iter().rev().find(|r| y >= r.top).unwrap_or(first) };
-        let k = row.stops.windows(2).position(|w| x < (w[0].1 + w[1].1) / 2.0).unwrap_or(row.stops.len().saturating_sub(1));
-        row.stops.get(k).map(|s| s.0)
+        row.nearest(x)
     }
 
     /// The offset one row up (or down) at the same x: `None` past the first (last) row.
@@ -291,33 +378,70 @@ struct Sent {
     font_size: f32,
     row_h: f32,
     fonts: Fonts,
+    /// The part of a selection on them, in order.
+    sel: Option<(SentPos, SentPos)>,
+    selection_bg: Rgb,
+    layout: Rc<RefCell<SentLayout>>,
 }
 
 /// The last `rows` rows of the lines sent (TF's %cleardone off), wrapped at the input's
-/// width, one per row from the top of `bounds`.
+/// width, one per row from the top of `bounds`, with a selection on them under the text;
+/// the rows are left in `s.layout` for the mouse.
 fn paint_sent(bounds: Bounds<Pixels>, s: Sent, window: &mut Window, cx: &mut App) {
     let width = f32::from(bounds.size.width);
-    let top0 = bounds.origin.y + px(PAD);
-    let mut shaped: Vec<gpui::ShapedLine> = Vec::new();
-    for line in s.lines.iter().rev() {
+    let top0 = f32::from(bounds.origin.y) + PAD;
+    let left = f32::from(bounds.origin.x);
+    // Each row: its line, where it starts in that line, and the row shaped.
+    let mut shaped: Vec<(usize, usize, gpui::ShapedLine)> = Vec::new();
+    for (k, line) in s.lines.iter().enumerate().rev() {
         if shaped.len() >= s.rows {
             break;
         }
         let (base, rows) = wrap_styled(line, None, s.font_size, width, &s.fonts, window);
-        let mut these: Vec<gpui::ShapedLine> = rows
+        let mut these: Vec<(usize, usize, gpui::ShapedLine)> = rows
             .iter()
-            .map(|r| window.text_system().shape_line(line.text[r.clone()].to_string().into(), px(s.font_size), &cut_runs(&base, r.start, r.len()), None))
+            .map(|r| (k, r.start, window.text_system().shape_line(line.text[r.clone()].to_string().into(), px(s.font_size), &cut_runs(&base, r.start, r.len()), None)))
             .collect();
         these.append(&mut shaped);
         shaped = these;
     }
     let skip = shaped.len().saturating_sub(s.rows);
+    let shown: Vec<(usize, usize, gpui::ShapedLine)> = shaped.into_iter().skip(skip).collect();
+    let laid: Vec<(usize, InputRow)> = shown
+        .iter()
+        .enumerate()
+        .map(|(k, (line, start, row))| {
+            let text = row.text.as_ref();
+            let mut stops: Vec<(usize, f32)> = text.char_indices().map(|(o, _)| (start + o, left + f32::from(row.x_for_index(o)))).collect();
+            stops.push((start + text.len(), left + f32::from(row.x_for_index(text.len()))));
+            (*line, InputRow { top: top0 + k as f32 * s.row_h, stops })
+        })
+        .collect();
     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-        for (k, row) in shaped.iter().skip(skip).enumerate() {
-            let top = top0 + px(k as f32 * s.row_h);
-            let _ = row.paint(point(bounds.origin.x, top), px(s.row_h), gpui::TextAlign::Left, None, window, cx);
+        if let Some((a, b)) = s.sel {
+            for (line, r) in &laid {
+                if *line < a.line || *line > b.line {
+                    continue;
+                }
+                let (Some(first), Some(last)) = (r.stops.first(), r.stops.last()) else { continue };
+                let from = if *line == a.line { a.at.max(first.0) } else { first.0 };
+                let to = if *line == b.line { b.at.min(last.0) } else { last.0 };
+                // The line's break is selected too: a little more past its last row.
+                let past_end = *line < b.line && s.lines.get(*line).is_some_and(|l| last.0 >= l.text.len());
+                if from > to || (from == to && !past_end) {
+                    continue;
+                }
+                let x = |at: usize| r.stops.iter().find(|st| st.0 >= at).map_or(last.1, |st| st.1);
+                let (x0, x1) = (x(from), x(to) + if past_end { s.font_size * 0.5 } else { 0.0 });
+                window.paint_quad(fill(Bounds::new(point(px(x0), px(r.top)), size(px(x1 - x0), px(s.row_h))), hsla(s.selection_bg)));
+            }
+        }
+        for (k, (_, _, row)) in shown.iter().enumerate() {
+            let top = top0 + k as f32 * s.row_h;
+            let _ = row.paint(point(bounds.origin.x, px(top)), px(s.row_h), gpui::TextAlign::Left, None, window, cx);
         }
     });
+    s.layout.borrow_mut().rows = laid;
 }
 
 fn paint_field(bounds: Bounds<Pixels>, f: Field, window: &mut Window, cx: &mut App) {
@@ -431,6 +555,8 @@ impl ClayView {
     /// Something was typed or edited: the caret shows, and blinks again from now, and the
     /// spelling is looked at again.
     pub(super) fn input_touched(&mut self, cx: &mut Context<Self>) {
+        // An edit or a caret move in the field ends a selection on the lines sent.
+        self.input.sent_sel = None;
         self.input.activity = Instant::now();
         self.input.caret_was = true;
         self.check_spelling();
@@ -559,16 +685,34 @@ impl ClayView {
                 }),
             ));
         // The lines sent (TF's %cleardone off), the whole width, above the prompt and field.
+        // They can be selected and copied, by themselves or on into the field (a press
+        // there, a drag on).
         if sent_rows > 0 {
+            let lines = self.sent_styled();
+            let sel = self.sent_selection_range(&lines);
             let sent = Sent {
-                lines: self.input.sent.iter().flat_map(|e| sent_lines(e, self)).collect(),
+                lines,
                 rows: sent_rows,
                 font_size: self.text_size(),
                 row_h,
                 fonts: self.fonts.clone(),
+                sel,
+                selection_bg: [self.theme.selection_bg.r, self.theme.selection_bg.g, self.theme.selection_bg.b],
+                layout: self.input.sent_layout.clone(),
             };
             let h = PAD + sent_rows as f32 * row_h;
-            bar = bar.child(div().w_full().h(px(h)).flex_shrink_0().child(canvas(|_, _, _| {}, move |bounds, _, window, cx| paint_sent(bounds, sent, window, cx)).size_full()));
+            bar = bar.child(
+                div()
+                    .id("input-sent")
+                    .w_full()
+                    .h(px(h))
+                    .flex_shrink_0()
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _w, cx| this.sent_mouse_down(ev, cx)))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| this.sent_mouse_move(ev, cx)))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _w, _cx| this.input.end_drags()))
+                    .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| paint_sent(bounds, sent, window, cx)).size_full()),
+            );
         }
         let mut line = div().flex().items_start().w_full();
         // The prompt sits on the field's first row, at its height (the web centres it in
@@ -595,7 +739,7 @@ impl ClayView {
                 .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| paint_field(bounds, field, window, cx)).size_full())
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _w, cx| this.input_mouse_down(ev, cx)))
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| this.input_mouse_move(ev, cx)))
-                .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _w, _cx| this.input.dragging = false)),
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _w, _cx| this.input.end_drags())),
         ))
         .into_any_element()
     }
@@ -625,6 +769,7 @@ impl ClayView {
                 self.input.sent_rows += self.sent_entry_rows(&entry, width, window);
                 self.input.sent.push_back(entry);
             }
+            self.input.sent_changed();
         }
         if self.input.sent.is_empty() {
             self.input.sent_rows = 0;
@@ -649,7 +794,10 @@ impl ClayView {
         }
         self.input.sent_rows = want.min(got);
         let drop = self.input.sent.len() - keep;
-        self.input.sent.drain(..drop);
+        if drop > 0 {
+            self.input.sent.drain(..drop);
+            self.input.sent_changed();
+        }
         self.input.sent_rows
     }
 
@@ -669,6 +817,7 @@ impl ClayView {
         }
         self.input.sent_rows += self.sent_entry_rows(&entry, self.sent_width(window), window);
         self.input.sent.push_back(entry);
+        self.input.sent_changed();
     }
 
     /// The input's line height (Settings > Font > Input Ht, web_font_line_height); the
@@ -720,6 +869,79 @@ impl ClayView {
             let fx = self.session.send(msg);
             self.after(fx, cx);
         }
+    }
+
+    /// The lines sent above the field, one styled line per line of them, as drawn.
+    fn sent_styled(&self) -> Vec<StyledLine> {
+        self.input.sent.iter().flat_map(|e| sent_lines(e, self)).collect()
+    }
+
+    /// The part of a selection on the lines sent, in order, if it holds anything.
+    fn sent_selection_range(&self, lines: &[StyledLine]) -> Option<(SentPos, SentPos)> {
+        let sel = self.input.sent_sel?;
+        let last = lines.len().checked_sub(1)?;
+        let (a, b) = sel.sent_range(SentPos { line: last, at: lines[last].text.len() });
+        (a < b || matches!(sel.head, SentHead::Field(_))).then_some((a, b))
+    }
+
+    /// What a selection begun on the lines sent copies: its text there, then, when it was
+    /// carried into the field, a line break and the field's part (never a password's).
+    pub(super) fn sent_selection_text(&self) -> Option<String> {
+        let sel = self.input.sent_sel?;
+        let lines = self.sent_styled();
+        let (a, b) = self.sent_selection_range(&lines)?;
+        let mut out = sent_text(&lines, a, b);
+        if let SentHead::Field(_) = sel.head {
+            let masked = self.session.core.current_world().is_some_and(|w| w.echo_masked);
+            out.push('\n');
+            if !masked {
+                out.push_str(self.editor.selected_text().unwrap_or(""));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// A press on the lines sent: a selection begins there (a word on a double click, the
+    /// line on a triple), the output's and the field's go.
+    fn sent_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let hit = self.input.sent_layout.borrow().hit(f32::from(ev.position.x), f32::from(ev.position.y));
+        let Some(pos) = hit else { return };
+        self.input.menu = None;
+        self.select.sel = None;
+        let lines = self.sent_styled();
+        let text = lines.get(pos.line).map_or("", |l| l.text.as_str());
+        let (a, b) = match ev.click_count {
+            2 => {
+                let w = super::select::word_at(text, pos.at);
+                (w.start, w.end)
+            }
+            n if n >= 3 => (0, text.len()),
+            _ => (pos.at, pos.at),
+        };
+        let cursor = self.editor.cursor;
+        self.editor.set_cursor(cursor, false);
+        let (from, to) = (SentPos { line: pos.line, at: a }, SentPos { line: pos.line, at: b });
+        self.input.sent_sel = Some(SentSelection { anchor: (from, to), head: SentHead::Sent(to), dragging: true });
+        cx.notify();
+    }
+
+    /// The mouse on the lines sent while a selection begun there is dragged.
+    fn sent_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(mut sel) = self.input.sent_sel.filter(|s| s.dragging) else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.input.end_drags();
+            return;
+        }
+        let hit = self.input.sent_layout.borrow().hit(f32::from(ev.position.x), f32::from(ev.position.y));
+        let Some(pos) = hit else { return };
+        // Back up out of the field: its part goes.
+        if matches!(sel.head, SentHead::Field(_)) {
+            let cursor = self.editor.cursor;
+            self.editor.set_cursor(cursor, false);
+        }
+        sel.head = SentHead::Sent(pos);
+        self.input.sent_sel = Some(sel);
+        cx.notify();
     }
 
     fn input_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -783,7 +1005,7 @@ impl ClayView {
         // A right-click outside the selection moves the cursor there. Its end is on it: a
         // click on the right half of the last letter selected lands there, and moving the
         // cursor dropped the selection Copy was opened for.
-        if let Some(at) = at {
+        if let Some(at) = at.filter(|_| self.sent_selection_text().is_none()) {
             if !self.editor.selection().is_some_and(|s| s.start <= at && at <= s.end) {
                 self.editor.set_cursor(at, false);
             }
@@ -797,7 +1019,8 @@ impl ClayView {
     pub(super) fn input_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, suggest) = self.input.menu.clone()?;
         let t = &self.chrome.tokens;
-        let has_sel = self.editor.selection().is_some();
+        let on_sent = self.sent_selection_text().is_some();
+        let has_sel = self.editor.selection().is_some() || on_sent;
         let item = |id: gpui::SharedString, label: String, enabled: bool| {
             let (hover, fg) = (t.hover, t.fg);
             let d = div().id(id).px(px(11.0)).py(px(6.0)).rounded(px(4.0)).font_weight(gpui::FontWeight::MEDIUM).child(label);
@@ -834,7 +1057,7 @@ impl ClayView {
             panel = panel.child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.border));
         }
         panel = panel
-            .child(item("in-cut".into(), "Cut".into(), has_sel).on_click(cx.listener(|this, _, _w, cx| {
+            .child(item("in-cut".into(), "Cut".into(), has_sel && !on_sent).on_click(cx.listener(|this, _, _w, cx| {
                 this.input.menu = None;
                 this.copy_input(true, cx);
             })))
@@ -860,6 +1083,23 @@ impl ClayView {
     }
 
     fn input_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // A drag begun on the lines sent, carried down into the field: from the field's
+        // start to the mouse.
+        if let Some(mut sel) = self.input.sent_sel.filter(|s| s.dragging) {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.input.end_drags();
+                return;
+            }
+            let at = self.input.layout.borrow().hit(f32::from(ev.position.x), f32::from(ev.position.y));
+            if let Some(at) = at {
+                sel.head = SentHead::Field(at);
+                self.input.sent_sel = Some(sel);
+                self.editor.set_cursor(0, false);
+                self.editor.set_cursor(at, true);
+                cx.notify();
+            }
+            return;
+        }
         if !self.input.dragging || ev.pressed_button != Some(MouseButton::Left) {
             self.input.dragging = false;
             return;
@@ -897,6 +1137,11 @@ impl ClayView {
     }
 
     pub(super) fn copy_input(&mut self, cut: bool, cx: &mut Context<Self>) -> bool {
+        // A selection on the lines sent is copied, never cut: they are only shown.
+        if let Some(text) = self.sent_selection_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return true;
+        }
         let Some(text) = self.editor.selected_text().map(str::to_string) else { return false };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         if cut {
@@ -1418,6 +1663,9 @@ pub struct InputState {
     pub arriving_sent: Vec<crate::input::SentEntry>,
     /// Clear Input on Send, from the settings: then nothing is kept.
     pub clear_on_send: bool,
+    /// A selection begun on the lines sent, and their rows as last painted.
+    pub sent_sel: Option<SentSelection>,
+    pub sent_layout: Rc<RefCell<SentLayout>>,
 }
 
 /// A misspelled word in the input and what it might have been.
@@ -1443,6 +1691,8 @@ impl Default for InputState {
             sent_rows: 0,
             arriving_sent: Vec::new(),
             clear_on_send: false,
+            sent_sel: None,
+            sent_layout: Rc::new(RefCell::new(SentLayout::default())),
         }
     }
 }
@@ -1453,6 +1703,21 @@ impl InputState {
         self.sent.clear();
         self.sent_rows = 0;
         self.arriving_sent.clear();
+        self.sent_changed();
+    }
+
+    /// The lines sent changed (one kept, some scrolled off, cleared, restored): a selection
+    /// on them no longer names the same text.
+    pub fn sent_changed(&mut self) {
+        self.sent_sel = None;
+    }
+
+    /// The left button came up: no drag goes on, in the field or from the lines sent.
+    pub fn end_drags(&mut self) {
+        self.dragging = false;
+        if let Some(sel) = self.sent_sel.as_mut() {
+            sel.dragging = false;
+        }
     }
 }
 
@@ -1476,6 +1741,35 @@ mod tests {
         assert_eq!(l.vertical(2, false), None, "nothing above the first row");
         assert_eq!(l.hit(24.0, 25.0), Some(8));
         assert_eq!(l.hit(500.0, 5.0), Some(6));
+    }
+
+    /// The lines sent above the field can be selected and copied (user report 2026-12-15:
+    /// only the line being typed could be): a press finds the line and the byte, the
+    /// selection runs in order whichever way it was dragged, and what it copies keeps the
+    /// line breaks between lines.
+    #[test]
+    fn a_selection_on_the_lines_sent_finds_and_copies_their_text() {
+        let line = |text: &str| StyledLine { text: text.to_string(), ..StyledLine::default() };
+        let lines = vec![line("look at the fountain"), line("say hello"), line(""), line("north")];
+        // Rows 20px apart, 10px a character; the second line's last row is a wrap of it.
+        let row = |top: f32, from: usize, to: usize| InputRow { top, stops: (from..=to).map(|i| (i, (i - from) as f32 * 10.0)).collect() };
+        let laid = SentLayout { rows: vec![(0, row(0.0, 0, 20)), (1, row(20.0, 0, 4)), (1, row(40.0, 4, 9)), (3, row(60.0, 0, 5))] };
+        assert_eq!(laid.hit(54.0, 5.0), Some(SentPos { line: 0, at: 5 }));
+        assert_eq!(laid.hit(24.0, 45.0), Some(SentPos { line: 1, at: 6 }), "a wrapped row is still its line's");
+        assert_eq!(laid.hit(500.0, 65.0), Some(SentPos { line: 3, at: 5 }));
+        assert_eq!(laid.hit(0.0, -10.0), Some(SentPos { line: 0, at: 0 }), "above the rows: the first");
+
+        let p = |line: usize, at: usize| SentPos { line, at };
+        assert_eq!(sent_text(&lines, p(0, 8), p(1, 9)), "the fountain\nsay hello");
+        assert_eq!(sent_text(&lines, p(1, 4), p(3, 5)), "hello\n\nnorth", "an empty line sent is a line too");
+        assert_eq!(sent_text(&lines, p(3, 2), p(3, 99)), "rth", "clamped to the line");
+
+        // Dragged up, the anchor's end is the selection's end.
+        let sel = SentSelection { anchor: (p(1, 4), p(1, 9)), head: SentHead::Sent(p(0, 8)), dragging: false };
+        assert_eq!(sel.sent_range(p(3, 5)), (p(0, 8), p(1, 9)));
+        // Carried into the field: to the end of the lines sent.
+        let sel = SentSelection { anchor: (p(1, 4), p(1, 4)), head: SentHead::Field(3), dragging: false };
+        assert_eq!(sel.sent_range(p(3, 5)), (p(1, 4), p(3, 5)));
     }
 
     #[test]

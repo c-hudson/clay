@@ -2282,6 +2282,37 @@
         return Math.max(7, Math.min(20, Math.round(px)));  // 7 = MIN_WEB_FONT_SIZE (main.rs)
     }
 
+    // Ctrl+plus / Ctrl+minus / Ctrl+0 in the Android app zoom the text (user request
+    // 2026-12-15: the WebView's own zoom, which took an unhandled Ctrl+=, magnified the
+    // whole page, bars and all, past the screen's edges - "isn't helpful"). As the native
+    // GUI's zoom does a maximized window's (src/zoom.rs): 1.2x a level, seven levels each
+    // way, in memory only. The font size setting and its slider stay as they are, nothing is
+    // saved, and Ctrl+0 returns to the setting's size. Full screen or in a window, the same.
+    // A browser keeps its own page zoom on these keys, the WebView GUI has none.
+    const TEXT_ZOOM_STEP = 1.2;                          // src/zoom.rs STEP
+    const TEXT_ZOOM_MIN = -7, TEXT_ZOOM_MAX = 7;         // src/zoom.rs MIN_LEVEL, MAX_LEVEL
+    let textZoomLevel = 0;
+    function zoomsText() {
+        return !!window.Android;
+    }
+    // The output's and the input's text size in px: the setting's, times the zoom. What
+    // every measure of them in px reads (rows, cells, the input's height), never
+    // currentFontSize alone.
+    function shownFontPx() {
+        const px = currentFontSize || 14;
+        if (!textZoomLevel) return px;
+        return Math.round(px * Math.pow(TEXT_ZOOM_STEP, textZoomLevel) * 100) / 100;
+    }
+    // One step in (1) or out (-1), or back to the setting's size (0). A step past either
+    // end does nothing.
+    function zoomText(step) {
+        const level = step === 0 ? 0 : Math.max(TEXT_ZOOM_MIN, Math.min(TEXT_ZOOM_MAX, textZoomLevel + step));
+        if (level === textZoomLevel) return;
+        textZoomLevel = level;
+        setFontSize(currentFontSize, false);
+        setInputHeight(inputHeight);
+    }
+
     // Device mode: 'desktop', 'tablet', or 'phone'
     let deviceMode = 'desktop';
 
@@ -3715,7 +3746,7 @@
     // pause, PgDn's screenful, the History count and TF's line scroll about a fifth short.
     function lineHeightPx() {
         const px = parseFloat(getComputedStyle(elements.output).lineHeight);
-        return px > 0 ? px : (currentFontSize || 14);
+        return px > 0 ? px : shownFontPx();
     }
 
     // Get visible line count in output area: whole rows in the container's content box.
@@ -3755,7 +3786,7 @@
     // which would wrap its rows; it is also a better NAWS width than the 0.6 estimate.
     let measuredCellCache = { fontSize: null, width: 0 };
     function measuredCharWidth() {
-        const fontSize = currentFontSize || 14;
+        const fontSize = shownFontPx();
         if (measuredCellCache.fontSize === fontSize && measuredCellCache.width > 0) {
             return measuredCellCache.width;
         }
@@ -16724,7 +16755,7 @@
     // Set input area height (number of lines)
     function setInputHeight(lines) {
         inputHeight = Math.max(1, Math.min(15, lines));
-        const fontSize = currentFontSize || 14;
+        const fontSize = shownFontPx();
         const lineHeight = (webFontLineHeight || 1.2) * fontSize; // the input's own line height
         elements.input.style.height = (inputHeight * lineHeight) + 'px';
         elements.input.rows = inputHeight;
@@ -16748,7 +16779,7 @@
     }
 
     function inputRowPx() {
-        return (webFontLineHeight || 1.2) * (currentFontSize || 14);
+        return (webFontLineHeight || 1.2) * shownFontPx();
     }
 
     // What is typed now, to leave on screen once sent (keepSentLine): the text alone, never
@@ -18727,12 +18758,21 @@
     function openEditorPage(page) {
         var url;
         var pagePath = basePath() + (page ? '/' + page : '/');
-        // Through a pipe there is no web port to load the page from.
+        // Through a pipe there is no web port to load the page from. The WebView GUI running
+        // Clay itself comes in through the in-process link (a pipe) too, and its Clay
+        // serves the pages only once the user turns the web server on (user request
+        // 2026-12-15: a GUI no longer turns it on for its own window).
         if (window.CLAY_PIPE === true && !window.SERVER_URL) {
-            appendClientLine('The editor pages need the web port: attach to it Direct to use them.');
-            return;
-        }
-        if (window.SERVER_URL) {
+            if (!window.WEBVIEW_MASTER) {
+                appendClientLine('The editor pages need the web port: attach to it Direct to use them.');
+                return;
+            }
+            if (!httpEnabled) {
+                appendClientLine('The editor pages need the web server: turn it on in Settings > Web (Port).');
+                return;
+            }
+            url = 'http://127.0.0.1:' + httpPort + pagePath;
+        } else if (window.SERVER_URL) {
             url = window.SERVER_URL + pagePath;
         } else {
             var proto = window.WS_PROTOCOL === 'wss' ? 'https' : 'http';
@@ -20978,6 +21018,9 @@
         if (e.ctrlKey && e.altKey && /^[A-Za-z]$/.test(key)) {
             return 'Esc-^' + key.toUpperCase();
         }
+        // The Android app: Ctrl+= is Ctrl+plus as well (zoomText), the key its WebView zoomed
+        // in with. `^=` itself can never be bound (keybindings.dat and /bind split at '=').
+        if (e.ctrlKey && !e.altKey && key === '=' && zoomsText()) return '^+';
         if (e.ctrlKey && key.length === 1) {
             return '^' + key.toUpperCase();
         }
@@ -21488,7 +21531,8 @@
     // mirrors input_handler::dispatch_action's own wrapper exactly, and is what makes
     // bell/^G cancel a pending prefix without honoring it, with no special case in 'bell'.
     // The actions a browser's own key handling must keep when Clay doesn't act on them:
-    // Ctrl+plus/minus/0 are the browser's page zoom (the native GUI zooms its window).
+    // Ctrl+plus/minus/0 are the browser's page zoom (the native GUI zooms its window, the
+    // Android app its text: zoomText).
     const ZOOM_ACTIONS = new Set(['zoom_in', 'zoom_out', 'zoom_reset']);
 
     function dispatchAction(actionId) {
@@ -21812,7 +21856,7 @@
                 noteUserScrollIntent();
                 const n = takeKbnum();
                 const pgH = elements.outputContainer.clientHeight;
-                const pgLH = (currentFontSize || 14) * 1.2;
+                const pgLH = shownFontPx() * 1.2;
                 const rows = Math.max(1, Math.abs(n));
                 const amount = (pgH - pgLH) * rows;
                 elements.outputContainer.scrollBy(0, n >= 0 ? -amount : amount);
@@ -21823,7 +21867,7 @@
                 noteUserScrollIntent();
                 const n = takeKbnum();
                 const pgH = elements.outputContainer.clientHeight;
-                const pgLH = (currentFontSize || 14) * 1.2;
+                const pgLH = shownFontPx() * 1.2;
                 const rows = Math.max(1, Math.abs(n));
                 const amount = (pgH - pgLH) * rows;
                 elements.outputContainer.scrollBy(0, n >= 0 ? amount : -amount);
@@ -22007,13 +22051,16 @@
                 return true;
 
             // Zoom (^+/^-/^0): the native GUI's window and its text together, per window
-            // (src/zoom.rs). Ruled out here 2026-11-10: a browser tab keeps its own page
+            // (src/zoom.rs). The Android app zooms its text (zoomText, user request
+            // 2026-12-15). Ruled out elsewhere 2026-11-10: a browser tab keeps its own page
             // zoom (the key handlers leave the browser's default alone for these three,
             // ZOOM_ACTIONS) and the WebView GUI does nothing.
             case 'zoom_in':
             case 'zoom_out':
             case 'zoom_reset':
-                return false;
+                if (!zoomsText()) return false;
+                zoomText(actionId === 'zoom_in' ? 1 : actionId === 'zoom_out' ? -1 : 0);
+                return true;
 
             // System
             case 'help':
@@ -22883,8 +22930,11 @@
             webFontSizeDesktop = px;
         }
 
-        // Update body font size
+        // Update body font size. The Android app's text zoom (zoomText) sizes the output and
+        // the input alone (style.css body.text-zoomed): its bars and dialogs keep this size.
         document.body.style.fontSize = px + 'px';
+        document.body.classList.toggle('text-zoomed', textZoomLevel !== 0);
+        document.body.style.setProperty('--text-zoom-px', shownFontPx() + 'px');
         invalidateViewMetrics();
         wrapEmojiFont = null;
 
@@ -22924,6 +22974,16 @@
 
     // Setup event listeners
     function setupEventListeners() {
+        // The Android app: Ctrl+plus/minus/0 never reach the WebView's own page zoom, from
+        // anywhere in the page (a dialog's field too). Only the default is cancelled: the
+        // key handlers still see the keys, and on the main screen zoom the text (zoomText).
+        if (zoomsText()) {
+            const PAGE_ZOOM_KEYS = new Set(['=', '+', '-', '_', '0', ')']);
+            document.addEventListener('keydown', function(e) {
+                if (e.ctrlKey && !e.altKey && !e.metaKey && PAGE_ZOOM_KEYS.has(e.key)) e.preventDefault();
+            }, true);
+        }
+
         // Send button
         elements.sendBtn.onclick = sendCommand;
 

@@ -254,6 +254,8 @@ impl ClayView {
             return;
         }
         self.select.menu = None;
+        // One selection at a time: one on the lines sent above the input goes.
+        self.input.sent_sel = None;
         // The mouse takes over from link mode's keys.
         self.leave_link_mode(cx);
         // The scroll bar: take the thumb where it was pressed, or, pressed beside it, by

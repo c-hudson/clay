@@ -2809,7 +2809,7 @@ section = "input"
 phase = 3
 status = "done"
 feature = "lines sent stay in the input area above the next one until they scroll off the top (TF's %cleardone off, Settings::clear_input_on_send), each with its prompt, a masked one with only its prompt; redraw clears them"
-note = "ui/input_view.rs fit_sent/paint_sent; app.js keepSentLine/layoutInputArea; console InputArea::sent"
+note = "ui/input_view.rs fit_sent/paint_sent; app.js keepSentLine/layoutInputArea; console InputArea::sent. Selectable and copyable as the page's document text is (SentSelection, sent_mouse_down; a drag carries on into the field)"
 
 [[item]]
 id = "ui:input.editing"
@@ -3625,7 +3625,7 @@ section = "windows"
 phase = 0
 status = "done"
 feature = "action zoom_in"
-note = "ui/zoom.rs: Ctrl+plus zooms this window's text and size together (src/zoom.rs), per window, in memory; on Wayland a step that would outgrow the output maximizes instead (ZoomState::step_unplaced). app.js returns false by ruling 2026-11-10: a browser keeps its own zoom, the WebView GUI none"
+note = "ui/zoom.rs: Ctrl+plus zooms this window's text and size together (src/zoom.rs), per window, in memory; on Wayland a step that would outgrow the output maximizes instead (ZoomState::step_unplaced). app.js: the Android app zooms its text, the output's and the input's, by the same steps in memory (zoomText, user request 2026-12-15); elsewhere it returns false by ruling 2026-11-10: a browser keeps its own zoom, the WebView GUI none"
 
 [[item]]
 id = "action:zoom_out"

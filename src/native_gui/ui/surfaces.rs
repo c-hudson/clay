@@ -334,7 +334,7 @@ impl ClayView {
                 return;
             }
         } else if ui == Some(UiKind::Console) {
-            if let Some(why) = crate::platform::ui_switch_problem(UiKind::Console, None) {
+            if let Some(why) = crate::platform::ui_switch_problem(UiKind::Console) {
                 self.client_line(&why, cx);
                 return;
             }
@@ -597,6 +597,7 @@ impl ClayView {
         self.editor.cursor = cursor;
         self.input.sent = saved.sent.into_iter().map(crate::input::SentEntry::new).collect();
         self.input.sent_rows = saved.sent_rows;
+        self.input.sent_changed();
         if let Some(split) = saved.split {
             self.split_restore(split);
         }

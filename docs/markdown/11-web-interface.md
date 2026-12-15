@@ -15,7 +15,7 @@ in a terminal.
 
 | Field | What it is | Default |
 |-------|------------|---------|
-| Port | **9000**, **Custom** (then **Custom Port** holds the number) or **Disabled** (no web server) | 9000 in the desktop app, Disabled in a terminal |
+| Port | **9000**, **Custom** (then **Custom Port** holds the number) or **Disabled** (no web server) | Disabled |
 | Password | What a browser, the Android app or another Clay logs in with | None: nothing else can log in until you set one |
 | Web Path | The page is served under this path only | `clay` (the page is at `/clay/`) |
 | Remote Lines | How many of a world's newest lines a device gets when it connects (10-5000); older ones load as you scroll up | 100 |
@@ -264,7 +264,7 @@ and the Android app since all three run the same interface code.
 | `F8` | Toggle action highlighting |
 | `Enter` | Send command |
 | `Escape` | Close popup |
-| `Ctrl+plus` / `Ctrl+minus` / `Ctrl+0` | In a browser, the browser's own page zoom: Clay leaves these keys alone here (the native GUI zooms its window with them; see the Desktop GUI chapter) |
+| `Ctrl+plus` / `Ctrl+minus` / `Ctrl+0` | In a browser, the browser's own page zoom: Clay leaves these keys alone here (the native GUI zooms its window with them; see the Desktop GUI chapter). In the Android app they make the output's and the input's text bigger or smaller, 20% a step and seven steps each way (`Ctrl+=` zooms in too); the bars, buttons and dialogs keep their size, nothing is saved, and `Ctrl+0` returns to your font size. In a shell world these keys go to the shell |
 
 These clients share the console's keymap, so the full table in
 `07-keyboard-shortcuts.md` applies: chords (`^X^R`), the numeric repeat prefix

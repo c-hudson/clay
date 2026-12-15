@@ -21,6 +21,10 @@
 //! `websocket::handle_ws_client` with `peer_verified`, so its `ServerHello` says
 //! `peer_login` and an `AuthRequest` with no credential logs it in.
 //!
+//! The same `serve` also takes the windows of a GUI running Clay in this process, through
+//! the in-process link ([`open_in_process`], user request 2026-12-15): no socket at all, so
+//! a GUI never needs the web server switched on for its own window.
+//!
 //! Why that is safe: the account that can open the pipe can already read `~/.clay`'s key
 //! file and decrypt the Clay password, so nobody gets anything they didn't have. Never for
 //! the many Clays of `clay_multi`/`clay_web` (`Policy::ssh_pipe`): they share one account,
@@ -661,6 +665,58 @@ pub async fn open_local() -> Result<PipeStream, LocalPipe> {
     }
 }
 
+// ============================================================================
+// The in-process link: a GUI's windows and the Clay in their own process
+// ============================================================================
+//
+// User request 2026-12-15: the GUIs no longer turn the web server on ("This should not be
+// done and should only be invoked if the user specifically adds it"). Their windows reached
+// the Clay they run through its web port, so the server was forced on, listening on every
+// interface. Now a window's connection is a pair of in-memory pipes into the same
+// `serve` as the SSH Pipe's: no socket, nothing another program or account can open, and
+// the peer login, since the process vouches for both ends. The web server is the user's
+// to switch on, and a window never notices it come or go.
+
+/// The Clay this process runs for its GUI (`App::open_in_process_link`): its client table,
+/// the runtime it runs on, and its connections' count.
+struct InProcess {
+    state: Arc<crate::http::WsConnectionState>,
+    runtime: tokio::runtime::Handle,
+    live: Arc<AtomicUsize>,
+}
+
+static IN_PROCESS: std::sync::Mutex<Option<InProcess>> = std::sync::Mutex::new(None);
+
+/// Bytes either half of an in-process connection holds before its writer waits.
+const IN_PROCESS_BUFFER: usize = 256 * 1024;
+
+/// Take connections from this process's GUI (called on the Clay's own runtime, once it is
+/// ready for clients).
+pub(crate) fn serve_in_process(state: Arc<crate::http::WsConnectionState>) {
+    let link = InProcess { state, runtime: tokio::runtime::Handle::current(), live: Arc::new(AtomicUsize::new(0)) };
+    *IN_PROCESS.lock().unwrap_or_else(|p| p.into_inner()) = Some(link);
+}
+
+/// Whether the Clay in this process takes its GUI's connections yet.
+pub fn in_process_ready() -> bool {
+    IN_PROCESS.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+}
+
+/// A new connection to the Clay this process runs, for one of its GUI's windows: a
+/// WebSocket like a pipe's, logged in with the peer login (`ServerHello.peer_login`).
+pub fn open_in_process() -> Result<PipeStream, String> {
+    let guard = IN_PROCESS.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(link) = guard.as_ref() else {
+        return Err("the Clay in this process isn't running".to_string());
+    };
+    let Some(live) = over_cap(&link.live) else {
+        return Err(format!("the Clay in this process already has {MAX_CONNECTIONS} windows connected"));
+    };
+    let (window, clay) = tokio::io::duplex(IN_PROCESS_BUFFER);
+    link.runtime.spawn(serve(clay, link.state.clone(), live));
+    Ok(Box::new(window))
+}
+
 /// `clay --ssh-bridge`, as an SSH login runs it through the launcher: open the pipe, say
 /// [`BRIDGE_HELLO`], then carry stdin to the pipe and the pipe to stdout until either
 /// side ends. Nothing else of a start - no settings, no files, no terminal.
@@ -1013,5 +1069,69 @@ mod tests {
         drop(pipe);
         assert!(!dir.join("clay.sock").exists() && !dir.join("bridge").exists(), "stopping tidies up");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A GUI's window and the Clay in its own process (user request 2026-12-15: the GUIs no
+    /// longer switch the web server on for their window): a connection with no socket and
+    /// no port, whose hello says `peer_login` and whose login needs no password - with none
+    /// set at all - shown as this machine. The only test that opens the process's link.
+    #[tokio::test]
+    async fn a_window_in_this_process_logs_in_with_no_port_and_no_password() {
+        use crate::websocket::{WsClientInfo, WsMessage};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Raw;
+        let clients: Arc<std::sync::RwLock<std::collections::HashMap<u64, WsClientInfo>>> = Default::default();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+        let state = Arc::new(crate::http::WsConnectionState {
+            backend: crate::http::Backend::Single { clients: clients.clone(), event_tx },
+            next_client_id: Arc::new(std::sync::Mutex::new(1)),
+            password_hash: Arc::new(std::sync::RwLock::new(String::new())),
+            password_enabled: Arc::new(std::sync::RwLock::new(false)),
+            allow_list: Default::default(),
+            whitelisted_host: Default::default(),
+            ban_list: crate::http::BanList::new(),
+        });
+        serve_in_process(state);
+        assert!(in_process_ready());
+
+        let read = |m: Option<Result<Raw, _>>| match m {
+            Some(Ok(Raw::Text(t))) => serde_json::from_str::<WsMessage>(&t).ok(),
+            _ => None,
+        };
+        // Two windows at once (the WebView's popups each open their own).
+        for window in 1..=2 {
+            let stream = open_in_process().unwrap();
+            let (ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream).await.unwrap();
+            let (mut sink, mut source) = ws.split();
+            let hello = read(source.next().await);
+            assert!(matches!(hello, Some(WsMessage::ServerHello { peer_login: true, .. })), "{hello:?}");
+            let login = WsMessage::AuthRequest {
+                username: None, password_hash: String::new(), current_world: None, auth_key: None,
+                request_key: false, challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(),
+                client_version: String::new(), client_uid: String::new(), instance_id: String::new(),
+                interface_key: String::new(),
+            };
+            sink.send(Raw::Text(serde_json::to_string(&login).unwrap())).await.unwrap();
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if let Some(WsMessage::AuthResponse { success, .. }) = read(source.next().await) {
+                        return success;
+                    }
+                }
+            }).await.unwrap();
+            assert!(answer, "window {window}: its own process needs no password");
+            let forwarded = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if let Some(crate::AppEvent::WsClientMessage(_, msg)) = event_rx.recv().await {
+                        return matches!(*msg, WsMessage::AuthRequest { .. });
+                    }
+                }
+            }).await.unwrap();
+            assert!(forwarded, "the login goes on to the App for its InitialState");
+            // Kept open, so the next window is a second connection.
+            std::mem::forget((sink, source));
+        }
+        let shown: Vec<String> = clients.read().unwrap().values().map(|c| c.ip_address.clone()).collect();
+        assert_eq!(shown, ["127.0.0.1", "127.0.0.1"], "this machine: the GUI's own window (App::own_gui_client)");
     }
 }

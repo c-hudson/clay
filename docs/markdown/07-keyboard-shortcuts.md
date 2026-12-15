@@ -216,7 +216,7 @@ the full list of changed defaults.
 | `^R` / `^X^R` | Hot reload (same as `/reload`). Clay keeps this on `^R`; TF's own `^R` is "refresh line", available as the unbound `refresh_line` action or `/dokey REFRESH` |
 | `^X^V` | Show version (same as `/version`) |
 | `^Z` | Suspend (resume with `fg` in your shell) |
-| `^+` / `^-` / `^0` | Zoom the native GUI's window (`--gui`), as xfce4-terminal does: the text and the window grow or shrink together, 20% a step and seven steps each way; a window that would outgrow its monitor becomes the size of the screen instead (the whole usable area, frame included), and further steps do nothing; `^0` returns to 1:1 and the window's original size and place. The zoom is that window's alone and never saved. The console has no window, and in a browser these keys stay the browser's own page zoom |
+| `^+` / `^-` / `^0` | Zoom the native GUI's window (`--gui`), as xfce4-terminal does: the text and the window grow or shrink together, 20% a step and seven steps each way; a window that would outgrow its monitor becomes the size of the screen instead (the whole usable area, frame included), and further steps do nothing; `^0` returns to 1:1 and the window's original size and place. The zoom is that window's alone and never saved. In the Android app the same keys (and `Ctrl+=`) size the text of the output and the input line by the same steps, full screen or in a window, never the bars, the buttons or dialogs; nothing is saved and the font size setting stays as it is, so `^0` returns to it. The console has no window, and in a browser these keys stay the browser's own page zoom |
 | `Ctrl-C` (twice within 15 seconds) | Quit |
 | `Enter` | Send the current input line |
 

@@ -49,6 +49,9 @@ pub struct Target {
     pub ssh: Option<SshVia>,
     /// The Clay running on this machine, through its pipe.
     pub local: bool,
+    /// The Clay running in this process (`--gui` alone), through the in-process link
+    /// (`sshpipe::open_in_process`): no port, so its web server is only what the user set.
+    pub in_process: bool,
 }
 
 /// The SSH link a [`Target`] is reached through, shared by every connection it makes.
@@ -120,6 +123,7 @@ impl Target {
             #[cfg(feature = "ssh-transport")]
             ssh: None,
             local: false,
+            in_process: false,
         })
     }
 
@@ -143,7 +147,7 @@ impl Target {
     /// encrypts. The host and port are only the WebSocket's URL.
     #[cfg(feature = "ssh-transport")]
     pub fn ssh(link: crate::ssh::SshLink, name: String) -> Target {
-        Target { host: "localhost".into(), port: DEFAULT_PORT, secure: false, path: None, name: Some(name), ssh: Some(SshVia(Arc::new(link))), local: false }
+        Target { host: "localhost".into(), port: DEFAULT_PORT, secure: false, path: None, name: Some(name), ssh: Some(SshVia(Arc::new(link))), local: false, in_process: false }
     }
 
     /// The Clay running on this machine, through its pipe (src/sshpipe.rs `open_local`).
@@ -153,7 +157,15 @@ impl Target {
             #[cfg(feature = "ssh-transport")]
             ssh: None,
             local: true,
+            in_process: false,
         }
+    }
+
+    /// The Clay this process runs (`--gui` alone), through the in-process link
+    /// (src/sshpipe.rs `open_in_process`). Kept under the same name as [`Target::local`]:
+    /// both are the Clay running here.
+    pub fn in_process() -> Target {
+        Target { in_process: true, local: false, ..Target::local() }
     }
 
     pub fn url(&self, web_path: &str) -> String {
@@ -281,6 +293,11 @@ async fn tcp(target: &Target) -> Result<TcpStream, Failure> {
 
 /// The WebSocket, and whether it runs through a Clay's pipe.
 async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &AtomicBool) -> Result<(Ws, bool), Failure> {
+    // The Clay in this process: a pipe like the local one, so the peer login.
+    if target.in_process {
+        let stream = crate::sshpipe::open_in_process().map_err(Failure::Other)?;
+        return handshake(target, Box::new(stream), web_path).await.map(|ws| (ws, true));
+    }
     if target.local {
         let stream = crate::sshpipe::open_local().await
             .map_err(|e| Failure::Other(format!("the Clay running here: {}", e.message())))?;

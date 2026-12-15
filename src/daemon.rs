@@ -32,10 +32,10 @@ use crate::commands::{execute_send_command, execute_log_command,
 /// the Android app's bundled server, spawned as a child process. No TUI, no native WebView; the
 /// embedding client (e.g. the Android WebView) connects over ws://127.0.0.1:<port> using the
 /// password supplied via the CLAY_WS_PASSWORD environment variable - for this run only, never
-/// written to settings.dat (`WsOverride::Session`): the app keeps it and passes it at every
-/// start. This mirrors desktop GUI master mode (`webview_gui::run_master_webgui` ->
-/// `run_app_headless`) minus opening a window — the caller supplies its own client instead
-/// of a native WebView.
+/// written to settings.dat (`HeadlessHost::LocalServer`): the app keeps it and passes it at
+/// every start. The one Clay that switches its web server on by itself: the app's WebView
+/// has no other way in (the desktop GUIs' windows use the in-process link, user request
+/// 2026-12-15).
 pub async fn run_local_server(port_override: Option<u16>) -> io::Result<()> {
     let password = match std::env::var("CLAY_WS_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
@@ -62,7 +62,7 @@ pub async fn run_local_server(port_override: Option<u16>) -> io::Result<()> {
     drop(gui_rx);
     let (_gui_to_app_tx, gui_to_app_rx) = mpsc::unbounded_channel::<WsMessage>();
 
-    crate::run_app_headless(gui_tx, gui_to_app_rx, Some(crate::WsOverride::Session(password)), None, port_override).await
+    crate::run_app_headless(gui_tx, gui_to_app_rx, crate::HeadlessHost::LocalServer { password, port: port_override }, None).await
 }
 
 /// `clay -D`: a headless Clay on the configured web port, for every interface to attach
@@ -72,8 +72,9 @@ pub async fn run_local_server(port_override: Option<u16>) -> io::Result<()> {
 pub async fn run_daemon_server() -> io::Result<()> {
     let prepared = crate::apploop::prepare_app(crate::apploop::SetupOptions {
         load_reload_state: true,
-        ws_override: None,
+        local_server_password: None,
         port_override: None,
+        in_process_window: false,
         web_server: crate::apploop::WebServer::Daemon,
         template: None,
         signals: true,

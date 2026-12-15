@@ -3657,7 +3657,7 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
         Command::Reload { ui, bad } if !from_server => {
             if let Some(bad) = bad {
                 app.add_output(&crate::util::bad_argument(crate::RELOAD_USAGE, &bad));
-            } else if let Some(why) = ui.and_then(|kind| crate::platform::ui_switch_problem(kind, None)) {
+            } else if let Some(why) = ui.and_then(crate::platform::ui_switch_problem) {
                 app.add_output(&why);
             } else {
                 app.reload_ui = ui;

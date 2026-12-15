@@ -569,32 +569,6 @@ pub fn run_master_webgui() -> io::Result<()> {
         disable_a11y_bridge_if_broken();
     }
 
-    // The web password the user saved, which the server runs with so other devices can
-    // log in with it (see below). The port is the server's to pick (GUI_HTTP_PORT, below).
-    let saved_password = {
-        let mut tmp_app = crate::App::new();
-        let _ = crate::persistence::load_settings(&mut tmp_app);
-        tmp_app.settings.websocket_password.clone()
-    };
-
-    // A port already taken (another Clay, as a rule) is the server's to handle: it takes
-    // the next free one and says so (start_web_server_at_startup), and GUI_HTTP_PORT is
-    // where this window then connects.
-
-    // The saved web password, or a random session one from the OS CSPRNG (the server
-    // listens on all interfaces for remote clients, so it must not be guessable) that is
-    // never written to settings.dat. Fail closed.
-    let ws_override = match crate::gui_session_password(&saved_password) {
-        Ok(o) => o,
-        Err(e) => {
-            let msg = format!("Could not generate a secure session password: {}", e);
-            show_error_dialog("Clay", &msg);
-            return Err(io::Error::other(msg));
-        }
-    };
-    let password = ws_override.password().to_string();
-    let password_hash = hash_password(&password);
-
     // Build tokio runtime for the App
     let runtime = tokio::runtime::Runtime::new()?;
     let handle = runtime.handle().clone();
@@ -606,62 +580,60 @@ pub fn run_master_webgui() -> io::Result<()> {
     drop(app_to_gui_rx);
     let (gui_to_app_tx, gui_to_app_rx) = tokio::sync::mpsc::unbounded_channel::<crate::WsMessage>();
 
-    // Spawn the headless App with WS override (a failure to start it is reported fresh)
-    *crate::GUI_HTTP_FAILED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    // Clay itself, in this process. Its web server is only what the user set (user request
+    // 2026-12-15): the pages come in through the in-process link, below.
+    let failed = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let failure = failed.clone();
     handle.spawn(async move {
-        if let Err(_e) = crate::run_app_headless(
+        if let Err(e) = crate::run_app_headless(
             app_to_gui_tx,
             gui_to_app_rx,
-            Some(ws_override),
+            crate::HeadlessHost::Gui,
             None, // No GUI repaint callback (webview is event-driven)
-            None, // Port comes from settings.http_port (already probed above)
         ).await {
+            *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
         }
     });
 
-    // Wait for the HTTP server to signal it has bound the port.
-    // Uses an atomic flag set by start_https_server after successful bind,
-    // avoiding the race where TCP connect succeeds against a dying old socket.
-    crate::GUI_HTTP_READY.store(false, std::sync::atomic::Ordering::SeqCst);
-    let ws_ready = {
-        let mut ready = false;
-        for _ in 0..100 {
-            if let Some(why) = crate::GUI_HTTP_FAILED.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                let msg = format!("Clay failed to start: {why}");
-                show_error_dialog("Clay", &msg);
-                runtime.shutdown_background();
-                return Err(io::Error::other(msg));
-            }
-            if crate::GUI_HTTP_READY.load(std::sync::atomic::Ordering::SeqCst) {
-                // Server has bound — give the accept loop a moment to start
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                ready = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+    // Wait for Clay to take this window's connections, or to say why it can't.
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Some(why) = failed.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let msg = format!("Clay failed to start: {why}");
+            show_error_dialog("Clay", &msg);
+            runtime.shutdown_background();
+            return Err(io::Error::other(msg));
         }
-        ready
-    };
-
-    if !ws_ready {
+        if crate::sshpipe::in_process_ready() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !ready {
+        let msg = "Clay failed to start: it was not ready within 10 seconds.".to_string();
+        show_error_dialog("Clay", &msg);
         runtime.shutdown_background();
-        return Err(io::Error::other("WebSocket server did not start within 3 seconds"));
+        return Err(io::Error::other(msg));
     }
 
-    // The port the server bound: the configured one, or the next free one when another
-    // program had it (said in the output).
-    let port = crate::GUI_HTTP_PORT.load(std::sync::atomic::Ordering::SeqCst);
+    // WebKit reaches only TCP, so the pages come in through the token-locked loopback relay
+    // a `--local` attach uses, each connection a new in-process one (the peer login). The
+    // page still logs in at once with AUTO_PASSWORD, which also marks it the master
+    // (WEBVIEW_MASTER); the link logs any login in without looking at it, so it is a
+    // token of this run's, not a password.
+    let (relay_port, token) = pipe_relay(&runtime, PipeSource::InProcess)?;
     let params = WebViewParams {
         ws_host: "127.0.0.1".to_string(),
-        ws_port: port,
+        ws_port: relay_port,
         ws_protocol: "ws".to_string(),
-        auto_password: Some(password_hash),
+        auto_password: Some(hash_password(&token)),
         theme_css: load_user_theme_css(),
         server_host: None, // Master mode — no separate server URL needed
         server_port: None,
         server_secure: false,
         saved_login: None,
-        pipe_token: None,
+        pipe_token: Some(token),
     };
 
     let result = create_webview_window("Clay", &params, Some(gui_to_app_tx));
@@ -742,27 +714,7 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: 
             Some(_) => return Err(io::Error::other("--ssh requires the 'ssh-transport' feature")),
             None => (PipeSource::Local, "localhost".to_string()),
         };
-        // What every connection to the local proxy must show (another account or app here
-        // can reach the port).
-        let mut token_bytes = [0u8; 16];
-        getrandom::getrandom(&mut token_bytes).map_err(|e| io::Error::other(format!("no random numbers: {e}")))?;
-        let token = hex::encode(token_bytes);
-
-        let local_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let local_port = local_listener.local_addr()?.port();
-        local_listener.set_nonblocking(true)?;
-        let tokio_listener = tokio::net::TcpListener::from_std(local_listener)?;
-
-        let proxy_token = token.clone();
-        runtime.handle().spawn(async move {
-            loop {
-                let Ok((local_stream, _)) = tokio_listener.accept().await else { continue };
-                let (source, token) = (source.clone(), proxy_token.clone());
-                tokio::spawn(async move {
-                    let _ = ws_proxy_bridge(local_stream, "", None, Some(source), Some(token)).await;
-                });
-            }
-        });
+        let (local_port, token) = pipe_relay(&runtime, source)?;
 
         // No server port: through a pipe there is no Clay port to open an editor page on.
         let params = WebViewParams {
@@ -944,6 +896,8 @@ enum PipeSource {
     #[cfg(feature = "ssh-transport")]
     Ssh(crate::ssh::SshLink),
     Local,
+    /// The Clay this process runs (`--gui` alone, the master): `sshpipe::open_in_process`.
+    InProcess,
 }
 
 impl PipeSource {
@@ -955,8 +909,40 @@ impl PipeSource {
                 Err(e) => Err(crate::ssh::render_ssh_error(&e)),
             },
             PipeSource::Local => crate::sshpipe::open_local().await.map_err(|e| e.message()),
+            PipeSource::InProcess => crate::sshpipe::open_in_process(),
         }
     }
+}
+
+/// The loopback relay in front of a pipe: a listener on `127.0.0.1:0` whose every
+/// connection must name the run's token (`?t=`, `proxy_token_ok`) - any account or app on
+/// this machine can reach the port, and through the pipe the login needs no password
+/// (`.claude/rules/security.md`, the SSH Pipe's rule 3) - and becomes a new pipe
+/// connection. The port and the token, for the page's `WS_PORT` and `WS_TOKEN`.
+fn pipe_relay(runtime: &tokio::runtime::Runtime, source: PipeSource) -> io::Result<(u16, String)> {
+    let mut token_bytes = [0u8; 16];
+    getrandom::getrandom(&mut token_bytes).map_err(|e| io::Error::other(format!("no random numbers: {e}")))?;
+    let token = hex::encode(token_bytes);
+
+    let local_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let local_port = local_listener.local_addr()?.port();
+    local_listener.set_nonblocking(true)?;
+    let tokio_listener = {
+        let _guard = runtime.enter();
+        tokio::net::TcpListener::from_std(local_listener)?
+    };
+
+    let proxy_token = token.clone();
+    runtime.handle().spawn(async move {
+        loop {
+            let Ok((local_stream, _)) = tokio_listener.accept().await else { continue };
+            let (source, token) = (source.clone(), proxy_token.clone());
+            tokio::spawn(async move {
+                let _ = ws_proxy_bridge(local_stream, "", None, Some(source), Some(token)).await;
+            });
+        }
+    });
+    Ok((local_port, token))
 }
 
 /// Whether the WebView's request names the run's token (`?t=`), compared in constant time.
@@ -1931,7 +1917,7 @@ fn create_webview_window(
                 // `/reload --console`: a console attached to the same server, only where the
                 // console can run (platform::ui_switch_problem).
                 if let Some(why) = to_console
-                    .then(|| crate::platform::ui_switch_problem(crate::platform::UiKind::Console, None))
+                    .then(|| crate::platform::ui_switch_problem(crate::platform::UiKind::Console))
                     .flatten()
                 {
                     show(&why);

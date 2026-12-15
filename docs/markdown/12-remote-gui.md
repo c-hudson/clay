@@ -53,9 +53,10 @@ Reload chapter).
 `--web-gui` runs in one of two modes:
 
 - **Master mode** (`--web-gui`, no address): runs the whole `App` headlessly in this same
-  process and opens a WebView window connected to it over a local, loopback-only
-  WebSocket. This is what Clay starts with no flag when the build has no native GUI (see
-  above) and a window can be shown.
+  process and opens a WebView window connected to it through a private link inside the
+  program (a loopback relay only that window's page can use), never the web server's
+  port. This is what Clay starts with no flag when the build has no native GUI (see above)
+  and a window can be shown.
 - **Remote mode** (`--web-gui=host[:port]`): opens a WebView window that connects to an
   *already-running* Clay instance elsewhere, exactly like the remote console in the next
   chapter, just rendered in a native window instead of a terminal. Default port: 9000.
@@ -103,12 +104,15 @@ on Android regardless of GUI support.
 
 ## Login
 
-Master mode authenticates automatically — there is no password prompt, since the
-WebView is talking to the instance it was just launched alongside. Other devices connect
-to it with the password set in Settings › Web (see **Web Interface**); until one is set,
-the GUI protects its server with a random password made fresh at each start, so only its
-own window can log in. Remote mode shows the same password screen as the web interface
-unless the connecting address is whitelisted, in which case it auto-connects.
+Master mode needs no login: the WebView talks to the Clay running in the same program,
+through a private link inside it, not through a network port. Starting the GUI doesn't
+turn the web server on. Other devices can connect only once you turn it on and set a
+password in Settings › Web (see **Web Interface**). Until then nothing listens for them.
+Remote mode shows the same password screen as the web interface unless the connecting
+address is whitelisted, in which case it auto-connects.
+
+With the web server off, the theme, keybinding and action editor pages (which open in a
+browser) are not available in master mode, and Clay says so when you open one.
 
 ## Interface
 
