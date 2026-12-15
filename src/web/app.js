@@ -3633,6 +3633,7 @@
         // focused, keys for them (capture phase: before the page's own key handling); the
         // output can take the focus (F6) to be read and scrolled.
         a11yUpgrade(document);
+        commandBoxAutocomplete();
         setupMapPane();
         watchDialogs();
         sizePopupBaseline();
@@ -13537,10 +13538,13 @@
         if (!el) return;
         const already = el.dataset.shellMode === '1';
         if (on === already) return;
-        if (typeof Android !== 'undefined' && Android.setShellKeyboard) {
-            try { Android.setShellKeyboard(on); } catch (e) { /* an older app */ }
-        }
+        const tellApp = function(v) {
+            if (typeof Android !== 'undefined' && Android.setShellKeyboard) {
+                try { Android.setShellKeyboard(v); } catch (e) { /* an older app */ }
+            }
+        };
         if (on) {
+            tellApp(true);
             el.dataset.shellMode = '1';
             el.spellcheck = false;
             el.setAttribute('autocorrect', 'off');
@@ -13548,11 +13552,36 @@
             el.setAttribute('autocomplete', 'off');
         } else {
             delete el.dataset.shellMode;
-            el.spellcheck = true;
+            el.spellcheck = !!spellCheckEnabled;
             el.removeAttribute('autocorrect');
             el.setAttribute('autocapitalize', 'off');
-            el.setAttribute('autocomplete', 'off');
+            commandBoxAutocomplete();
+            // The app restarts the keyboard with what the WebView last heard of the box, and
+            // the box's new attributes reach it only with the page's next frame (a change of
+            // them restarts nothing). Told at once, the keyboard kept the shell world's "no
+            // suggestions" until the box was focused again (emulator, 2026-12-15).
+            requestAnimationFrame(function() {
+                requestAnimationFrame(function() {
+                    if (el.dataset.shellMode !== '1') tellApp(false);
+                });
+            });
         }
+    }
+
+    // The command box's autocomplete="off" (index.html) keeps a desktop browser from
+    // putting old text back in it at a reload. Android's WebView and Chrome pass it on to
+    // the keyboard as "no suggestions" (TYPE_TEXT_FLAG_NO_SUGGESTIONS), and Samsung
+    // Keyboard obeys: no suggestions, no misspelled word marked (Gboard ignores it). So
+    // wherever an on-screen keyboard may type into the box - the Android app, a touch
+    // screen - it goes (user report 2026-12-15). A live shell world puts it back
+    // (setShellInputMode), as it should: no suggestions there.
+    function commandBoxAutocomplete() {
+        const el = elements.input;
+        if (!el) return;
+        const onScreenKeyboard = !!window.Android || 'ontouchstart' in window
+            || navigator.maxTouchPoints > 0;
+        if (onScreenKeyboard) el.removeAttribute('autocomplete');
+        else el.setAttribute('autocomplete', 'off');
     }
 
     function renderOutput(opts) {

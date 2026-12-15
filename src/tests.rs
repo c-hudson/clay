@@ -28471,6 +28471,29 @@ fn app_js_sends_the_page_keys_to_a_shell_from_the_button_row() {
     assert!(js.contains("Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',"));
 }
 
+/// The command box's autocomplete="off" reaches an Android keyboard as "no suggestions", and
+/// Samsung Keyboard then marks no misspelled word (user report 2026-12-15): it goes wherever
+/// an on-screen keyboard may type, from the start and after a shell world; a desktop browser
+/// keeps it, and leaving a shell world gives back the Spell Check setting, not `true`, and
+/// restarts the app's keyboard only after the box has changed.
+#[test]
+fn app_js_lets_a_phone_keyboard_check_spelling_in_the_command_box() {
+    let js = include_str!("web/app.js");
+    for part in [
+        "const onScreenKeyboard = !!window.Android || 'ontouchstart' in window\n            || navigator.maxTouchPoints > 0;\n        if (onScreenKeyboard) el.removeAttribute('autocomplete');\n        else el.setAttribute('autocomplete', 'off');",
+        "a11yUpgrade(document);\n        commandBoxAutocomplete();",
+        "delete el.dataset.shellMode;\n            el.spellcheck = !!spellCheckEnabled;\n            el.removeAttribute('autocorrect');\n            el.setAttribute('autocapitalize', 'off');\n            commandBoxAutocomplete();",
+        // The app hears of a shell world's end only once the box's attributes have reached
+        // the WebView, or the keyboard keeps "no suggestions".
+        "requestAnimationFrame(function() {\n                requestAnimationFrame(function() {\n                    if (el.dataset.shellMode !== '1') tellApp(false);",
+        "if (on) {\n            tellApp(true);",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    let html = include_str!("web/index.html");
+    assert!(html.contains(r#"<textarea id="input" autocomplete="off" autocapitalize="off" spellcheck="true""#));
+}
+
 /// Ctrl+plus/minus/0 in the Android app zoom the text, not the WebView's page (user request
 /// 2026-12-15): the native GUI's steps and levels (src/zoom.rs), in memory, the setting's size
 /// back at Ctrl+0; only the output and the input are zoomed, and every px measure of them
