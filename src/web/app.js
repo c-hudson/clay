@@ -3228,6 +3228,12 @@
         return hardwareKeyboardPresent && hardwareMousePresent;
     }
 
+    // A phone's or a tablet's layout, with its button row (#nav-bar): not the desktop's, and
+    // not the Android app's with a keyboard and a mouse, which draws the desktop chrome.
+    function touchLayout() {
+        return deviceMode !== 'desktop' && !desktopInputAttached();
+    }
+
     // Custom dropdown for mobile (replaces native select with styled dropdown)
     let activeCustomDropdown = null;
 
@@ -3576,6 +3582,8 @@
             document.body.classList.add('is-mobile');
         }
         document.body.classList.toggle('desktop-input', desktopInputAttached());
+        // Hide Input draws a phone's or tablet's layout differently (applyShellFull).
+        applyShellFull();
         // The separator bar is the input's drag handle here (attachBarDrag); style.css lets
         // a finger on it drag rather than pan.
         document.body.classList.toggle('separator-drag', separatorDragOn());
@@ -8493,7 +8501,7 @@
 
     // clay_web's Help: what the page does, nothing about commands or settings it has not.
     function buildWebFrontHelpHtml() {
-        const touch = deviceMode !== 'desktop' && !desktopInputAttached();
+        const touch = touchLayout();
         const rows = [
             ['Typing', 'Everything you type goes to the game as it is. Up and Down recall what you typed before' + (touch ? '; hold the arrow buttons for history' : '') + '.'],
             ['Catching up', (touch ? 'PgUp and PgDn scroll; when output is held back, PgDn releases a screenful.' : 'Page Up and Page Down scroll; Tab or Page Down releases held-back output.')],
@@ -10325,8 +10333,16 @@
     // letters, an IME and paste reach the shell only through it, and the Android app's
     // soft keyboard types into it. The rows freed reach the PTY through the repin
     // ResizeObserver's sendViewStateIfChanged, as any resize does.
+    // A phone's or a tablet's layout (touchLayout) hides nothing (user report 2026-12-14:
+    // only the button row was left; "The input area should still be a place holder"; the
+    // user chose the whole separator bar and an empty input): the bar, the button row and
+    // the input stay as in a shell world without Hide Input, and the input shows nothing of
+    // what is in it (body.shell-placeholder, style.css). Typing goes to the shell as ever.
     function applyShellFull() {
-        const on = !splitPane && hidesInput(worlds[currentWorldIndex]);
+        const hides = !splitPane && hidesInput(worlds[currentWorldIndex]);
+        const touch = touchLayout();
+        document.body.classList.toggle('shell-placeholder', hides && touch);
+        const on = hides && !touch;
         if (on === document.body.classList.contains('shell-full')) return;
         document.body.classList.toggle('shell-full', on);
         // The output area just changed size: what it holds is measured afresh (the grid
@@ -11605,7 +11621,7 @@
         let html = '<div class="help-quickstart">';
         // A touch layout's wording: a phone or tablet, unless the Android app has a
         // keyboard and mouse (it then draws the desktop chrome).
-        for (const card of buildHelpQuickStartCards(deviceMode !== 'desktop' && !desktopInputAttached())) {
+        for (const card of buildHelpQuickStartCards(touchLayout())) {
             html += '<div class="help-card">' +
                 '<span class="help-card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' + card.icon + '</svg></span>' +
                 '<div><h3>' + card.title + '</h3><p>' + card.desc + '</p></div>' +
@@ -23170,8 +23186,16 @@
             elements.navDownBtn.addEventListener('touchend', guard('navDown/end', downBtnEnd), { passive: false });
         }
 
-        // Page up/down buttons (nav bar)
+        // Page up/down buttons (nav bar). In a live shell world they are the keys, as a
+        // keyboard's Page Up and Page Down are there (handleShellKeydown): the program in
+        // the shell gets them (user report 2026-12-14: the buttons did nothing there).
+        function shellPageKey(key) {
+            if (!shellActive()) return false;
+            send({ type: 'ShellInput', world_index: currentWorldIndex, key: { key: key, ctrl: false, alt: false, shift: false } });
+            return true;
+        }
         function handlePgUp() {
+            if (shellPageKey('PageUp')) return;
             noteUserScrollIntent();
             const container = elements.outputContainer;
             const pageHeight = container.clientHeight * 0.9;
@@ -23180,6 +23204,7 @@
             updateStatusBar();
         }
         function handlePgDn() {
+            if (shellPageKey('PageDown')) return;
             noteUserScrollIntent();
             const container = elements.outputContainer;
             userScrolled(false);

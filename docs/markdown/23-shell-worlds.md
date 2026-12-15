@@ -52,11 +52,14 @@ still switch worlds. Switch to another world and its status bar and input are ba
   The last screen moves up so the exit note stays in view.
 - **Not while split:** with `/split`, the status bar and the input serve both panes, so
   they stay.
-- **What stays:** the GUI's and the web page's tabs and icon bar. On a phone the nav bar
-  stays too, because its ▲/▼ buttons are the way to switch worlds without a keyboard.
-- **In the web page and the Android app:** typing still goes through the (now invisible)
-  input box. Click or tap the terminal if the keys stop reaching it, and on a phone a
-  tap brings the keyboard back.
+- **What stays:** the GUI's and the web page's tabs and icon bar.
+- **On a phone or a tablet** (the Android app, or a phone's browser), Hide Input hides
+  nothing: the status bar, the button row and the input area stay, and the input area
+  stays empty, because what you type goes to the shell. The Android app with a keyboard
+  and a mouse attached looks like the desktop, and there the shell takes the whole window.
+- **In the web page and the Android app:** typing still goes through the input box, which
+  is invisible where the shell takes the whole window. Click or tap the terminal if the
+  keys stop reaching it.
 - **Size:** a shell's terminal is as big as the smallest window showing it. If another
   window (the console, another browser) shows the same shell world with less room, the
   shell keeps that smaller size.
@@ -81,6 +84,8 @@ exception is the keys bound to **switching between worlds**:
 
 Those still switch worlds. Everything else — all other TinyFugue keys, triggers, Actions
 and macros — does not apply inside a shell world; the terminal gets the keystrokes raw.
+On a phone or a tablet, the **PgUp** and **PgDn** buttons send Page Up and Page Down to
+the terminal too, and the **▲**/**▼** buttons still switch worlds.
 Pressing **Escape** sends Escape to the terminal immediately (so `vi` works), and still
 begins a world-switch chord, so a slow "Escape then `}`" also switches.
 

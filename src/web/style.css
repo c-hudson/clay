@@ -1600,8 +1600,8 @@ body.device-phone #input-sent {
    Android app's soft keyboard reach the shell only through it, and an element that isn't
    rendered can't be focused. It is one invisible pixel, fixed at the shell's cursor
    (placeShellInput). A fixed child isn't clipped by its container's overflow. !important
-   over layoutInputArea's inline heights and paddings. The nav bar stays: on a phone it
-   holds the only world-switch buttons. */
+   over layoutInputArea's inline heights and paddings. Not on a phone's or a tablet's
+   layout: body.shell-placeholder below. */
 body.shell-full #status-bar { display: none !important; }
 body.shell-full #input-container {
     position: fixed;
@@ -1627,6 +1627,17 @@ body.shell-full #input {
     color: transparent;
     caret-color: transparent;
 }
+/* Hide Input on a phone's or a tablet's layout (app.js applyShellFull, user ruling
+   2026-12-14): nothing is hidden - the separator bar, the button row and the input area
+   stay - and the input is an empty placeholder. What the textarea holds (a line left from
+   another world, a word the keyboard is composing) isn't drawn: typing goes to the shell.
+   The textarea itself must stay focusable, so its text is transparent, never hidden. */
+body.shell-placeholder #input {
+    color: transparent;
+    caret-color: transparent;
+}
+body.shell-placeholder #input-sent,
+body.shell-placeholder #prompt { visibility: hidden; }
 
 /* ECHO masking (plan Phase 3, step 3.4): the server told us the connected MUD sent
    IAC WILL ECHO (a password/login prompt) - mask what's typed so it isn't shown in the

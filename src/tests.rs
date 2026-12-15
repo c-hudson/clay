@@ -28363,7 +28363,9 @@ fn app_js_hides_the_input_like_the_server() {
     for part in [
         "function hidesInput(w) {",
         "return !!(w && w.settings && w.settings.world_type === 'shell' && w.settings.hide_input === true\n            && w.shell && w.shell.live);",
-        "const on = !splitPane && hidesInput(worlds[currentWorldIndex]);",
+        "const hides = !splitPane && hidesInput(worlds[currentWorldIndex]);",
+        "document.body.classList.toggle('shell-placeholder', hides && touch);",
+        "const on = hides && !touch;",
         "document.body.classList.toggle('shell-full', on);",
         "if (!drawingSplit) applyShellFull();",
         "if (e.target.closest('#output-container') && !document.body.classList.contains('shell-full')) {",
@@ -28378,6 +28380,47 @@ fn app_js_hides_the_input_like_the_server() {
     let input = css.split("body.shell-full #input {").nth(1).and_then(|r| r.split('}').next()).expect("a body.shell-full #input rule");
     assert!(input.contains("position: fixed;") && !input.contains("display") && !input.contains("visibility"), "{input}");
     assert!(include_str!("web/index.html").contains("<div id=\"world-edit-hide-input-toggle\" class=\"toggle\"></div>"));
+}
+
+/// Hide Input on a phone's or a tablet's layout (user report and ruling 2026-12-14: only
+/// the button row was left; "The input area should still be a place holder"): the
+/// separator bar, the button row and the input stay, the input an empty placeholder. The
+/// layout is decided again whenever it changes (a rotation, a keyboard and mouse plugged
+/// into the Android app), and the textarea is never hidden, only its text.
+#[test]
+fn app_js_keeps_the_bar_and_an_empty_input_for_hide_input_on_a_phone() {
+    let js = include_str!("web/app.js");
+    for part in [
+        "function touchLayout() {\n        return deviceMode !== 'desktop' && !desktopInputAttached();\n    }",
+        "const touch = touchLayout();\n        document.body.classList.toggle('shell-placeholder', hides && touch);",
+        "document.body.classList.toggle('desktop-input', desktopInputAttached());\n        // Hide Input draws a phone's or tablet's layout differently (applyShellFull).\n        applyShellFull();",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    let css = include_str!("web/style.css");
+    let input = css.split("body.shell-placeholder #input {").nth(1).and_then(|r| r.split('}').next()).expect("a body.shell-placeholder #input rule");
+    assert!(input.contains("color: transparent;") && input.contains("caret-color: transparent;"), "{input}");
+    assert!(!input.contains("display") && !input.contains("visibility"), "the textarea must stay focusable: {input}");
+    assert!(!css.contains("body.shell-placeholder #status-bar") && !css.contains("body.shell-placeholder #input-container"),
+        "nothing of the bar or the input area is hidden on a phone");
+}
+
+/// The phone's PgUp and PgDn buttons are the keys in a live shell world, as a keyboard's
+/// Page Up and Page Down are there (user report 2026-12-14: the buttons did nothing there):
+/// each sends its key to the shell before anything scrolls.
+#[test]
+fn app_js_sends_the_page_keys_to_a_shell_from_the_button_row() {
+    let js = include_str!("web/app.js");
+    for part in [
+        "function shellPageKey(key) {\n            if (!shellActive()) return false;\n            send({ type: 'ShellInput', world_index: currentWorldIndex, key: { key: key, ctrl: false, alt: false, shift: false } });",
+        "function handlePgUp() {\n            if (shellPageKey('PageUp')) return;",
+        "function handlePgDn() {\n            if (shellPageKey('PageDown')) return;",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    // The key names are the ones the shell's key encoder takes (shell/keys.rs), as
+    // shellKeyFromEvent sends them.
+    assert!(js.contains("Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',"));
 }
 
 /// The page's General tab (user request 2026-12-04): Archiver is one select of
