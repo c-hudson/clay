@@ -198,8 +198,10 @@ async fn handle_daemon_client_message(
     if !app.policy.parse_commands {
         if let WsMessage::SendCommand { command, .. } = msg {
             app.auto_resume_if_user_action(client_id, &WsMessage::SendCommand { world_index: 0, command: command.clone() });
-            if !app.worlds.is_empty() {
-                app.send_to_world_and_mark_sent(0, command);
+            // A typed line: it answers the prompt, as everywhere (App::answer_prompt).
+            if !app.worlds.is_empty() && app.send_to_world(0, command) {
+                app.worlds[0].last_send_time = Some(std::time::Instant::now());
+                app.answer_prompt(0);
             }
             return;
         }
@@ -220,7 +222,7 @@ async fn handle_daemon_client_message(
             app.auto_resume_if_user_action(client_id, &msg);
             app.tf_echo_line(world_index, "kecho", "kprefix", command);
             let effects = app.run_typed_tf_in_world(world_index, &line);
-            let ctx = crate::tfrun::TfEffectCtx::for_world(world_index, true);
+            let ctx = crate::tfrun::TfEffectCtx::typed_by_client(world_index, true);
             crate::tfrun::run_tf_effects_daemon(app, client_id, effects, ctx, event_tx).await;
             return;
         }
@@ -292,7 +294,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 crate::tfrun::TypedSlashForm::SendText(text) if !masked => {
                     if world_index < app.worlds.len() && app.send_to_world(world_index, text.to_string()) {
                         app.worlds[world_index].last_send_time = Some(std::time::Instant::now());
-                        app.worlds[world_index].clear_prompt_after_send();
+                        app.answer_prompt(world_index);
                     }
                     return;
                 }
@@ -363,14 +365,14 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                         // etc.). A command TF doesn't know either comes back as a Clay command,
                         // which tfrun reports as unknown rather than bouncing it around.
                         let effects = app.run_typed_tf_in_world(world_index, &command);
-                        let ctx = crate::tfrun::TfEffectCtx::for_world(world_index, true);
+                        let ctx = crate::tfrun::TfEffectCtx::typed_by_client(world_index, true);
                         Box::pin(crate::tfrun::run_tf_effects_daemon(app, client_id, effects, ctx, event_tx)).await;
                     }
                 }
                 Command::NotACommand { text } if app.tf_engine.sub_mode() != crate::tf::SubMode::Off => {
                     // With %sub on or full, typed plain text is TF's to process (`/help sub`).
                     let effects = app.run_typed_tf_in_world(world_index, &text);
-                    let ctx = crate::tfrun::TfEffectCtx::for_world(world_index, true);
+                    let ctx = crate::tfrun::TfEffectCtx::typed_by_client(world_index, true);
                     Box::pin(crate::tfrun::run_tf_effects_daemon(app, client_id, effects, ctx, event_tx)).await;
                 }
                 Command::NotACommand { text } => {
@@ -384,7 +386,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                         if !suppressed {
                             if app.send_to_world(world_index, text) {
                                 app.worlds[world_index].last_send_time = Some(std::time::Instant::now());
-                                app.worlds[world_index].clear_prompt_after_send();
+                                app.answer_prompt(world_index);
                             } else if !app.worlds[world_index].connected {
                                 // As at the console, to the client that typed it.
                                 app.ws_tell(client_id, world_index, "Not connected. Use /worlds to connect.");
@@ -454,7 +456,10 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                     app.emit_client_text(world_index, &format!("Unknown command: {}", cmd), true);
                 }
                 Command::Send { text, all_worlds, target_world, world_type, no_newline, run_hook } => {
-                    execute_send_command(app, &text, all_worlds, &target_world, &world_type, no_newline, run_hook, world_index, true);
+                    // A client's typed /send answers the prompt, as the console's (through TF) does.
+                    for idx in execute_send_command(app, &text, all_worlds, &target_world, &world_type, no_newline, run_hook, world_index, true) {
+                        app.answer_prompt(idx);
+                    }
                 }
                 Command::Log { world, log_input, log_local: _, log_global: _, action } => {
                     execute_log_command(app, &world, log_input, &action, world_index, true);

@@ -6338,7 +6338,8 @@ impl World {
     }
 
     /// Sending a line answers a MUD's prompt, so it goes. A chat world's prompt is
-    /// its send-target indicator (`App::refresh_chat_prompt`) and stays.
+    /// its send-target indicator (`App::refresh_chat_prompt`) and stays. This side only:
+    /// a send goes through `App::answer_prompt`, which tells every client.
     pub(crate) fn clear_prompt_after_send(&mut self) {
         if self.settings.world_type.is_mud() {
             self.prompt.clear();
@@ -9393,6 +9394,9 @@ impl App {
                     // The connection's echo mask ends with it (the server resets its own
                     // in clear_connection_state and says so too; this is the belt).
                     world.protocol.echo_masked = false;
+                    // So does its prompt (the server put it in the output as a line, and an
+                    // empty PromptUpdate follows from a server that sends one).
+                    world.prompt.clear();
                     // A shell world: freeze its screen (the session is gone server-side).
                     if let Some(screen) = world.shell_screen.as_mut() {
                         screen.set_exited();
@@ -17464,7 +17468,10 @@ impl App {
         // What the Pueblo filter was still waiting to finish (half a tag) is text now.
         let unfinished = self.worlds[world_idx].pueblo.flush();
         self.worlds[world_idx].trigger_partial_line.push_str(&unfinished);
+        let had_prompt = !self.worlds[world_idx].prompt.is_empty();
         self.worlds[world_idx].clear_connection_state(true, true);
+        // The prompt went into the output above; the clients drop theirs too.
+        self.tell_prompt_gone(world_idx, had_prompt);
         if !gagged {
             // Show disconnection message
             let seq = self.worlds[world_idx].next_seq;
@@ -17805,6 +17812,14 @@ impl App {
             AppEvent::ReleaseHeldBlanks(world_name) => {
                 let idx = self.find_world_index(&world_name)?;
                 (!self.worlds[idx].held_blanks.is_empty()).then(|| AppEvent::ServerData(world_name, Vec::new()))
+            }
+            AppEvent::PromptReadEnd(world_name) => {
+                if let Some(watch) = self.find_world_index(&world_name)
+                    .and_then(|idx| self.worlds[idx].login_watch.as_mut())
+                {
+                    watch.read_ended();
+                }
+                None
             }
             AppEvent::TlsCipher(world_name, conn_id, cipher) => {
                 if let Some(idx) = self.find_world_index(&world_name) {
@@ -18465,11 +18480,8 @@ impl App {
             return Err("Not connected: the link's command was not sent.");
         }
         self.worlds[world_index].last_send_time = Some(std::time::Instant::now());
-        // The line answers the prompt; nobody typed it, so no client cleared its own copy.
-        if !self.worlds[world_index].prompt.is_empty() {
-            self.worlds[world_index].clear_prompt_after_send();
-            self.set_world_prompt(world_index, String::new());
-        }
+        // The line answers the prompt, here and in every client.
+        self.answer_prompt(world_index);
         // A link's command is the user's own line, as a typed one: it ends `/pause -w`.
         self.typed_line_for(world_index, !self.console_tui);
         Ok(())
@@ -18590,7 +18602,9 @@ impl App {
             // then `return` without broadcasting anything, so a pre-connect banner/prompt
             // showed locally and the client saw nothing.
             self.push_and_broadcast_line(world_idx, prompt_line, more_mode);
+            let had_prompt = !self.worlds[world_idx].prompt.is_empty();
             self.worlds[world_idx].prompt.clear();
+            self.tell_prompt_gone(world_idx, had_prompt);
             if world_idx == self.current_world_index {
                 self.needs_output_redraw = true;
             }
@@ -18633,6 +18647,33 @@ impl App {
             world_index: world_idx,
             prompt,
         });
+    }
+
+    /// A line sent to `world_idx` answers its prompt: cleared here and in every client
+    /// (user report 2026-12-16: a password typed on the phone left "Password:" in a GUI
+    /// elsewhere - the server cleared its copy silently, and only the client that typed
+    /// the line cleared its own). Nothing goes out when there was no prompt, so a world
+    /// without prompts costs no message per line; a chat world's prompt is its send
+    /// target and stays (`World::clear_prompt_after_send`).
+    pub(crate) fn answer_prompt(&mut self, world_idx: usize) {
+        let Some(world) = self.worlds.get_mut(world_idx) else { return };
+        if !world.settings.world_type.is_mud() {
+            return;
+        }
+        let had_prompt = !world.prompt.is_empty();
+        world.clear_prompt_after_send();
+        if had_prompt {
+            self.set_world_prompt(world_idx, String::new());
+        }
+    }
+
+    /// The world's prompt went with its connection (`clear_connection_state`): the clients
+    /// are told, as they are of every prompt change, if it had one (`had_prompt`, read
+    /// before the clear).
+    pub(crate) fn tell_prompt_gone(&mut self, world_idx: usize, had_prompt: bool) {
+        if had_prompt && self.worlds.get(world_idx).is_some_and(|w| w.prompt.is_empty()) {
+            self.set_world_prompt(world_idx, String::new());
+        }
     }
 
     /// Count one prompt against this world and send the next auto-login step if one is
@@ -18710,8 +18751,7 @@ impl App {
                     // Clear the prompt since we auto-answered it (a guessed one goes into
                     // the output, see `World::answer_timed_prompt`), here and in every
                     // client that was just sent it.
-                    world.clear_prompt_after_send();
-                    self.set_world_prompt(world_idx, String::new());
+                    self.answer_prompt(world_idx);
                     if last_step {
                         self.run_login_commands(world_idx);
                     }
@@ -18746,8 +18786,7 @@ impl App {
                     if seen == Seen::Guess {
                         watch.forget_unfinished();
                     }
-                    world.clear_prompt_after_send();
-                    self.set_world_prompt(world_idx, String::new());
+                    self.answer_prompt(world_idx);
                 }
                 return;
             }
@@ -18779,8 +18818,7 @@ impl App {
             world.login_watch = None;
         }
         if seen.is_prompt() {
-            world.clear_prompt_after_send();
-            self.set_world_prompt(world_idx, String::new());
+            self.answer_prompt(world_idx);
         }
         if done {
             self.run_login_commands(world_idx);
@@ -20525,7 +20563,7 @@ impl App {
             Some(line) => {
                 self.tf_echo_line(world_index, "kecho", "kprefix", command);
                 let effects = self.run_typed_tf_in_world(world_index, &line);
-                self.run_tf_effects_client(client_id, effects, tfrun::TfEffectCtx::for_world(world_index, false), event_tx)
+                self.run_tf_effects_client(client_id, effects, tfrun::TfEffectCtx::typed_by_client(world_index, false), event_tx)
             }
             None => self.handle_ws_send_command_impl(client_id, world_index, command, event_tx),
         };
@@ -20612,7 +20650,7 @@ impl App {
             tfrun::TypedSlashForm::SendText(text) if !masked => {
                 if world_index < self.worlds.len() && self.send_to_world(world_index, text.to_string()) {
                     self.worlds[world_index].last_send_time = Some(std::time::Instant::now());
-                    self.worlds[world_index].clear_prompt_after_send();
+                    self.answer_prompt(world_index);
                 }
                 return WsAsyncAction::Done;
             }
@@ -20676,14 +20714,14 @@ impl App {
                     // as a Clay command, which tfrun reports as unknown rather than bouncing
                     // it around.
                     let effects = self.run_typed_tf_in_world(world_index, command);
-                    let ctx = tfrun::TfEffectCtx::for_world(world_index, false);
+                    let ctx = tfrun::TfEffectCtx::typed_by_client(world_index, false);
                     return self.run_tf_effects_client(client_id, effects, ctx, event_tx);
                 }
             }
             Command::NotACommand { text } if self.tf_engine.sub_mode() != tf::SubMode::Off => {
                 // With %sub on or full, typed plain text is TF's to process (`/help sub`).
                 let effects = self.run_typed_tf_in_world(world_index, &text);
-                let ctx = tfrun::TfEffectCtx::for_world(world_index, false);
+                let ctx = tfrun::TfEffectCtx::typed_by_client(world_index, false);
                 return self.run_tf_effects_client(client_id, effects, ctx, event_tx);
             }
             Command::NotACommand { text } => {
@@ -20697,7 +20735,7 @@ impl App {
                     if !suppressed {
                         if self.send_to_world(world_index, text) {
                             self.worlds[world_index].last_send_time = Some(std::time::Instant::now());
-                            self.worlds[world_index].clear_prompt_after_send();
+                            self.answer_prompt(world_index);
                         } else if !self.worlds[world_index].connected {
                             self.ws_tell(client_id, world_index, "Not connected. Use /worlds to connect.");
                         }
@@ -20731,7 +20769,10 @@ impl App {
                 self.emit_client_text(world_index, &format!("Unknown command: {}", cmd), false);
             }
             Command::Send { text, all_worlds, target_world, world_type, no_newline, run_hook } => {
-                execute_send_command(self, &text, all_worlds, &target_world, &world_type, no_newline, run_hook, world_index, false);
+                // A client's typed /send answers the prompt, as the console's (through TF) does.
+                for idx in execute_send_command(self, &text, all_worlds, &target_world, &world_type, no_newline, run_hook, world_index, false) {
+                    self.answer_prompt(idx);
+                }
             }
             Command::Log { world, log_input, log_local: _, log_global: _, action } => {
                 execute_log_command(self, &world, log_input, &action, world_index, false);
@@ -23218,6 +23259,12 @@ pub enum AppEvent {
     /// or nothing when a read has taken them since. Sent by `App::release_due_held_blanks`.
     ReleaseHeldBlanks(String),
     Prompt(String, Vec<u8>),      // world_name, prompt bytes (from telnet GA/EOR; empty: the parked line)
+    /// The read that brought a `Prompt` has been sent whole: its text, which came before
+    /// the prompt on the wire, reaches the App after the prompt (the reader's order), and
+    /// a login that answered the prompt must not count it as the MUD's reply
+    /// (`LoginWatch::read_ended`). Sent once per prompt, never per packet; handled in
+    /// `App::preprocess_event`.
+    PromptReadEnd(String),
     /// One telnet negotiation/data event for a single-user world (plan Phase 2, Step 2.7).
     /// Replaces the nine formerly-separate variants (`TelnetDetected`, `WontEchoSeen`,
     /// `NawsRequested`, `TtypeRequested`, `CharsetRequested`, `GmcpNegotiated`,
@@ -28382,7 +28429,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                                             let now = std::time::Instant::now();
                                             app.current_world_mut().last_send_time = Some(now);
                                             app.current_world_mut().last_user_command_time = Some(now);
-                                            app.current_world_mut().clear_prompt_after_send();
+                                            app.answer_prompt(world_idx_for_record);
                                             // Reset more-mode counter after successfully sending command
                                             // This ensures the counter is 0 when the server response arrives
                                             app.current_world_mut().lines_since_pause = 0;
@@ -28501,7 +28548,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             }
                         }
                     }
-                    AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ReleaseHeldBlanks(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
+                    AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ReleaseHeldBlanks(..) | AppEvent::PromptReadEnd(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
                     AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                         app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                     }
@@ -29057,7 +29104,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                         app.current_world_index = saved_current_world;
                     }
                 }
-                AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ReleaseHeldBlanks(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
+                AppEvent::Chat(..) | AppEvent::Shell(..) | AppEvent::CloseNotice(..) | AppEvent::ReleaseHeldBlanks(..) | AppEvent::PromptReadEnd(..) | AppEvent::ConnectAttemptsFailed(..) | AppEvent::TlsCipher(..) => {} // handled by the prelude above
                 AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                     app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                 }

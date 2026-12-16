@@ -1745,6 +1745,8 @@ impl ClientCore {
                     // The connection's echo mask (a password prompt's IAC WILL ECHO) ends
                     // with it; keeping it masked every key typed into the next connection.
                     w.echo_masked = false;
+                    // So does its prompt (the server put it in the output as a line).
+                    w.prompt.clear();
                     // A shell world: freeze its screen (the session is gone server-side).
                     if let Some(screen) = w.shell.as_mut() {
                         screen.set_exited();

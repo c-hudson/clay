@@ -49,17 +49,25 @@ pub(crate) struct TfEffectCtx {
     /// A web, GUI or remote-console client's command: it must never take over this
     /// machine's terminal (a /sh runs in the background instead).
     pub from_client: bool,
+    /// A line a client typed (both handlers' TF-first routes): a send from it answers the
+    /// world's prompt, as one typed at the console does (`App::answer_prompt`).
+    pub typed_line: bool,
 }
 
 impl TfEffectCtx {
     /// A line the user typed at the console.
     pub(crate) fn typed(world_idx: usize) -> Self {
-        TfEffectCtx { world_idx, daemon_mode: false, typed_at_console: true, from_client: false }
+        TfEffectCtx { world_idx, daemon_mode: false, typed_at_console: true, from_client: false, typed_line: true }
+    }
+
+    /// A line typed in a client's input box, run through TF by either handler.
+    pub(crate) fn typed_by_client(world_idx: usize, daemon_mode: bool) -> Self {
+        TfEffectCtx { typed_line: true, ..Self::for_world(world_idx, daemon_mode) }
     }
 
     /// Anything else: a client's command, a trigger, a hook, a timer, a startup action.
     pub(crate) fn for_world(world_idx: usize, daemon_mode: bool) -> Self {
-        TfEffectCtx { world_idx, daemon_mode, typed_at_console: false, from_client: false }
+        TfEffectCtx { world_idx, daemon_mode, typed_at_console: false, from_client: false, typed_line: false }
     }
 }
 
@@ -87,11 +95,12 @@ pub(crate) fn typed_slash_form(line: &str) -> TypedSlashForm<'_> {
 
 /// Whether a line typed in a world of type `world_type` (its settings name) answers that
 /// world's prompt: text going to a MUD world, as both handlers and the console route it -
-/// a line not starting with `/`, or `///x` (sent as `/x`) while echo isn't masked. Only
-/// then does the server clear the prompt (`World::clear_prompt_after_send`), so it is the
-/// only line a client clears its own for: a command that stays here (`/url`, `/dict`,
-/// `/set`) brings no new prompt, and a chat world's prompt is its send target. The native
-/// GUI calls it (`ClientCore::command_sent`); app.js `typedLineAnswersPrompt` is its port.
+/// a line not starting with `/`, or `///x` (sent as `/x`) while echo isn't masked. The
+/// typing client clears its own prompt for such a line at once, rather than a moment later
+/// when the server's empty `PromptUpdate` (`App::answer_prompt`, sent to every client)
+/// arrives: a command that stays here (`/url`, `/dict`, `/set`) brings no new prompt, and a
+/// chat world's prompt is its send target. The native GUI calls it
+/// (`ClientCore::command_sent`); app.js `typedLineAnswersPrompt` is its port.
 #[cfg(any(feature = "native-gui", test))]
 pub(crate) fn typed_line_answers_prompt(line: &str, world_type: &str, masked: bool) -> bool {
     crate::WorldType::from_name(world_type).is_mud()
@@ -493,9 +502,12 @@ impl App {
                 };
                 if sent {
                     self.worlds[idx].last_send_time = Some(std::time::Instant::now());
+                    // A typed line answers the prompt, wherever it was typed.
+                    if ctx.typed_line {
+                        self.answer_prompt(idx);
+                    }
                     if ctx.typed_at_console {
                         self.worlds[idx].last_user_command_time = Some(std::time::Instant::now());
-                        self.worlds[idx].clear_prompt_after_send();
                         self.worlds[idx].lines_since_pause = 0;
                     }
                 } else if ctx.typed_at_console {

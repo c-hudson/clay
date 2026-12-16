@@ -305,11 +305,13 @@ When Auto Login is set to "Prompt" or "MOO Prompt":
 - MOO Prompt third prompt: Username sent again
 
 The first answer goes only in the first 5 seconds after the connection opens, and each
-later one only within 3 lines of the one before (blank lines not counted); a step too
-late ends the login. "String Match" and "Custom" answer lines by what they say instead
+later one only within 3 lines of the one before (blank lines not counted; neither is text
+the server sent together with the prompt just answered, such as a welcome banner); a step
+too late ends the login. "String Match" and "Custom" answer lines by what they say instead
 of counting prompts, under the same rules - see Settings, Authentication Settings.
 
-Prompts that are auto-answered are cleared from the input area. A timed prompt answered
+Prompts that are auto-answered are cleared from the input area. So is a prompt answered
+by a line typed in any interface: every attached interface clears it. A timed prompt answered
 this way goes into the output as a line once the server replies (see Timed Prompts below).
 
 ### Timed Prompts (MUD - Timed Prompt worlds)

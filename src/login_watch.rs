@@ -73,11 +73,17 @@ pub struct LoginWatch {
     /// The unfinished line already answered: it is not matched or counted again when it
     /// comes whole or as a prompt.
     unfinished_answered: bool,
+    /// A prompt was just answered and the rest of the read that brought it is still to
+    /// come: the telnet reader hands the App a read's prompt before the text read with it
+    /// (`AppEvent::PromptReadEnd` marks where that text ends). Those lines came before the
+    /// prompt, so they are not the MUD's reply and don't count - a welcome banner sent with
+    /// the name prompt used to use up the password's 3 lines (user report 2026-12-16).
+    text_of_answered_read: bool,
 }
 
 impl LoginWatch {
     pub fn new(now: Instant) -> LoginWatch {
-        LoginWatch { started: now, step: 0, lines_since: 0, unfinished_answered: false }
+        LoginWatch { started: now, step: 0, lines_since: 0, unfinished_answered: false, text_of_answered_read: false }
     }
 
     /// The answers sent so far.
@@ -95,7 +101,8 @@ impl LoginWatch {
             }
             return None;
         }
-        if seen.counts() && !plain.trim().is_empty() {
+        let read_with_the_prompt = seen == Seen::Line && self.text_of_answered_read;
+        if seen.counts() && !read_with_the_prompt && !plain.trim().is_empty() {
             self.lines_since = self.lines_since.saturating_add(1);
         }
         Some(self.open(seen, now))
@@ -141,6 +148,13 @@ impl LoginWatch {
         self.step += 1;
         self.lines_since = 0;
         self.unfinished_answered = seen == Seen::Unfinished;
+        self.text_of_answered_read = seen == Seen::Prompt;
+    }
+
+    /// The read that brought the last prompt has been handed over whole
+    /// (`AppEvent::PromptReadEnd`): what comes now is the MUD's reply, and counts.
+    pub fn read_ended(&mut self) {
+        self.text_of_answered_read = false;
     }
 }
 
@@ -261,5 +275,42 @@ mod tests {
         // Not answered: it comes whole later and counts then.
         assert_eq!(w.note(Seen::Line, "Password: and more", t0), Some(true));
         assert!(!w.open(Seen::Unfinished, t0), "the next would be the fourth");
+    }
+
+    /// The reader hands over a read's prompt before the text read with it: a banner sent
+    /// with the name prompt comes after the name was answered, and is not the MUD's reply
+    /// (user report 2026-12-16: the password never went).
+    #[test]
+    fn the_text_read_with_an_answered_prompt_does_not_count() {
+        let t0 = Instant::now();
+        let mut w = LoginWatch::new(t0);
+        assert_eq!(w.note(Seen::Prompt, "By what name are you known?", t0), Some(true));
+        w.sent(Seen::Prompt);
+        for line in ["Welcome to the Game!", "Est. 1993", "Players online: 12", "News: none", "Have fun."] {
+            assert_eq!(w.note(Seen::Line, line, t0), Some(true), "the banner before the prompt");
+        }
+        w.read_ended();
+        assert_eq!(w.note(Seen::Line, "Welcome back.", t0), Some(true), "the reply counts");
+        assert_eq!(w.note(Seen::Line, "Last on from somewhere.", t0), Some(true));
+        assert_eq!(w.note(Seen::Prompt, "Password:", t0), Some(true), "the third line may still ask");
+
+        // Only whole lines are excused: a prompt in the same read still counts, and the
+        // excuse ends at the read's end.
+        let mut w = LoginWatch::new(t0);
+        w.sent(Seen::Prompt);
+        w.note(Seen::Prompt, "Another prompt:", t0);
+        w.read_ended();
+        for line in ["one", "two"] {
+            w.note(Seen::Line, line, t0);
+        }
+        assert_eq!(w.note(Seen::Line, "three", t0), Some(false), "1 prompt + 3 lines");
+
+        // An answer to a line (String Match) leaves nothing to excuse.
+        let mut w = LoginWatch::new(t0);
+        w.sent(Seen::Line);
+        for line in ["one", "two", "three"] {
+            w.note(Seen::Line, line, t0);
+        }
+        assert_eq!(w.note(Seen::Line, "four", t0), Some(false));
     }
 }

@@ -2136,6 +2136,22 @@ fn a_disconnect_ends_the_echo_mask() {
     assert!(!h.core.worlds[0].connected);
 }
 
+/// The prompt ends with the connection too (the server puts it in the output as a line), as
+/// it does when another interface answers it (an empty `PromptUpdate`, user report
+/// 2026-12-16: a GUI kept "Password:" the phone had answered).
+#[test]
+fn a_disconnect_or_an_answer_elsewhere_ends_the_prompt() {
+    let mut h = H::password();
+    h.connect_and_login().initial(vec![world_msg(0, "A", 0..2, 9)]);
+    h.msg(WsMessage::PromptUpdate { world_index: 0, prompt: "Password: ".into() });
+    assert_eq!(h.core.worlds[0].prompt, "Password: ");
+    h.msg(WsMessage::PromptUpdate { world_index: 0, prompt: String::new() });
+    assert!(h.core.worlds[0].prompt.is_empty(), "answered on another interface");
+    h.msg(WsMessage::PromptUpdate { world_index: 0, prompt: "Password: ".into() });
+    h.msg(WsMessage::WorldDisconnected { world_index: 0 });
+    assert!(h.core.worlds[0].prompt.is_empty(), "the prompt ends with the connection");
+}
+
 // ---- On-demand history (RequestHistory / HistoryLines) ----
 
 fn archive_line(i: i64) -> crate::websocket::ArchiveLine {

@@ -187,6 +187,13 @@ fn forward_via_telnet(target: &TelnetTarget, ev: TelnetEvent) -> Option<AppEvent
 /// only — nothing downstream needs an `AppEvent` for it. It is still surfaced —
 /// `spawn_telnet_reader` logs it via `debug_log` directly, since there is no
 /// `AppEvent::Telnet`-carried payload built for it here.
+/// The end of a read that brought a prompt (`AppEvent::PromptReadEnd`), sent after the
+/// read's text.
+fn prompt_read_end_event(target: &TelnetTarget) -> AppEvent {
+    let TelnetTarget::World(name) = target;
+    AppEvent::PromptReadEnd(name.clone())
+}
+
 pub fn to_app_event(target: &TelnetTarget, ev: TelnetEvent) -> Option<AppEvent> {
     match target {
         TelnetTarget::World(name) => match ev {
@@ -367,7 +374,9 @@ pub fn spawn_telnet_reader(
                             // forwarding below still runs first, exactly like every other
                             // event this call produced.
                             let mut compression_failed: Option<String> = None;
+                            let mut had_prompt = false;
                             for ev in outcome.events {
+                                had_prompt |= matches!(ev, TelnetEvent::Prompt(_));
                                 if let TelnetEvent::ProtocolError(ref msg) = ev {
                                     // No AppEvent to carry this; log it directly
                                     // so an abandoned subnegotiation or a tripped
@@ -392,6 +401,12 @@ pub fn spawn_telnet_reader(
 
                             if !outcome.text.is_empty() {
                                 let _ = event_tx.send(make_server_data_event(&target, outcome.text)).await;
+                            }
+                            // The prompt went ahead of the text read with it, so say where
+                            // that text ends (`AppEvent::PromptReadEnd`): a login that
+                            // answered the prompt counts only what comes after.
+                            if had_prompt {
+                                let _ = event_tx.send(prompt_read_end_event(&target)).await;
                             }
 
                             if let Some(reason) = compression_failed {
@@ -731,6 +746,7 @@ mod tests {
             h.next_event().await,
             AppEvent::ServerData(n, b) if n == "myworld" && b == b"Welcome\r\n".to_vec()
         ));
+        assert!(matches!(h.next_event().await, AppEvent::PromptReadEnd(n) if n == "myworld"));
 
         // A second, ordinary read still works after all that negotiation.
         h.send(b"MARKER\n").await;
@@ -738,6 +754,34 @@ mod tests {
             h.next_event().await,
             AppEvent::ServerData(n, b) if n == "myworld" && b == b"MARKER\n".to_vec()
         ));
+    }
+
+    /// A read's prompt reaches the App before the text read with it, so the end of that
+    /// text is marked (`AppEvent::PromptReadEnd`): a login answering the prompt must not
+    /// take a banner sent with it for the MUD's reply (user report 2026-12-16). Only a
+    /// read with a prompt is marked.
+    #[tokio::test]
+    async fn a_read_with_a_prompt_ends_with_a_marker() {
+        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut read = b"Welcome!\r\nEst. 1993\r\nName: ".to_vec();
+        read.extend_from_slice(&[TELNET_IAC, TELNET_GA]);
+        h.send(&read).await;
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(_, TelnetEvent::TelnetDetected)));
+        assert!(matches!(h.next_event().await, AppEvent::Prompt(n, b) if n == "w" && b == b"Name: ".to_vec()));
+        assert!(matches!(h.next_event().await, AppEvent::ServerData(_, b) if b == b"Welcome!\r\nEst. 1993\r\n".to_vec()));
+        assert!(matches!(h.next_event().await, AppEvent::PromptReadEnd(n) if n == "w"));
+
+        // A prompt alone in its read: the marker straight after it.
+        h.send(&[b"Password: ".as_slice(), &[TELNET_IAC, TELNET_GA]].concat()).await;
+        assert!(matches!(h.next_event().await, AppEvent::Prompt(_, b) if b == b"Password: ".to_vec()));
+        assert!(matches!(h.next_event().await, AppEvent::PromptReadEnd(_)));
+
+        // Text with no prompt: no marker.
+        h.send(b"Hello.\r\n").await;
+        assert!(matches!(h.next_event().await, AppEvent::ServerData(_, b) if b == b"Hello.\r\n".to_vec()));
+        h.send(b"Again.\r\n").await;
+        assert!(matches!(h.next_event().await, AppEvent::ServerData(_, b) if b == b"Again.\r\n".to_vec()),
+            "the read before ended with no marker");
     }
 
 

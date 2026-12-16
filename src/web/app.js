@@ -5750,7 +5750,10 @@
                         if (remembered) pushHistory(pendingReconnectCommand);
                         const resent = sentLineFor(pendingReconnectCommand);
                         elements.input.value = '';
-                        if (typedLineAnswersPrompt(pendingReconnectCommand, worlds[pendingReconnectTargetIdx])) elements.prompt.textContent = '';
+                        if (typedLineAnswersPrompt(pendingReconnectCommand, worlds[pendingReconnectTargetIdx])) {
+                            elements.prompt.textContent = '';
+                            worlds[pendingReconnectTargetIdx].prompt = '';
+                        }
                         keepSentLine(resent);
                         reportInputLine(maskedOnReconnect ? '' : resent.text, remembered ? pendingReconnectCommand : null);
                     }
@@ -6100,6 +6103,9 @@
                     // with it - or every key typed into the next connection shows as `*`.
                     // updateStatusBar() below re-applies it to #input.
                     worlds[msg.world_index].echo_masked = false;
+                    // So does its prompt (the server put it in the output as a line).
+                    worlds[msg.world_index].prompt = '';
+                    if (msg.world_index === currentWorldIndex) elements.prompt.textContent = '';
                     // A shell world (src/shell): freeze its screen, the session is gone.
                     if (worlds[msg.world_index].shell) {
                         worlds[msg.world_index].shell.live = false;
@@ -8874,6 +8880,7 @@
             historyIndex = -1;
             elements.input.value = '';
             elements.prompt.textContent = '';
+            if (worlds[0]) worlds[0].prompt = '';
             return;
         }
 
@@ -9113,7 +9120,13 @@
         if (cmd.length > 0 && !maskedWorld) pushHistory(cmd);
         historyIndex = -1;
         elements.input.value = '';
-        if (typedLineAnswersPrompt(cmd, worlds[currentWorldIndex])) elements.prompt.textContent = '';
+        // The server clears it too and tells every client (App::answer_prompt); clearing
+        // here at once saves a flash, and the stored copy goes with it, or a redraw of this
+        // world (a split swap, redisplayCurrentPrompt) would bring the answered prompt back.
+        if (typedLineAnswersPrompt(cmd, worlds[currentWorldIndex])) {
+            elements.prompt.textContent = '';
+            worlds[currentWorldIndex].prompt = '';
+        }
     }
 
     // Whether a line typed in `world` answers its prompt (tfrun::typed_line_answers_prompt):

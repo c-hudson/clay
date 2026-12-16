@@ -967,8 +967,8 @@
             "function typedLineAnswersPrompt(line, world) {",
             "if (worldType !== 'mud' && worldType !== 'mud_timed_prompt') return false;",
             "return !line.startsWith('/') || (!masked && line.startsWith('///'));",
-            "if (typedLineAnswersPrompt(cmd, worlds[currentWorldIndex])) elements.prompt.textContent = '';",
-            "if (typedLineAnswersPrompt(pendingReconnectCommand, worlds[pendingReconnectTargetIdx])) elements.prompt.textContent = '';",
+            "if (typedLineAnswersPrompt(cmd, worlds[currentWorldIndex])) {\n            elements.prompt.textContent = '';",
+            "if (typedLineAnswersPrompt(pendingReconnectCommand, worlds[pendingReconnectTargetIdx])) {\n                            elements.prompt.textContent = '';",
         ] {
             assert!(js.contains(part), "app.js no longer has {part:?}: keep typedLineAnswersPrompt and tfrun::typed_line_answers_prompt in step");
         }
@@ -29115,6 +29115,93 @@ fn app_js_shares_its_input_area_through_the_server() {
     assert_eq!(js.matches("commandHistory.push(").count(), 1, "every history push goes through pushHistory");
 }
 
+/// A world with a marked prompt, connected, with a second client (`phase_c_register_client`,
+/// id 1) attached to watch what it is told.
+fn prompted_world() -> (App, mpsc::Receiver<WriteCommand>, tokio::sync::mpsc::Receiver<crate::websocket::Outbound>) {
+    let mut app = App::new();
+    app.worlds.clear();
+    app.worlds.push(World::new("test"));
+    app.current_world_index = 0;
+    app.worlds[0].login_capture_guard = 0;
+    app.worlds[0].connected = true;
+    let (tx, mud) = mpsc::channel::<WriteCommand>(16);
+    app.worlds[0].command_tx = Some(tx);
+    let (_id, mut rx) = phase_c_register_client(&mut app);
+    app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
+    assert!(!app.worlds[0].prompt.is_empty());
+    let _ = drain_ws_messages(&mut rx);
+    (app, mud, rx)
+}
+
+/// The `PromptUpdate`s a client was sent, as their prompts.
+fn prompt_updates(rx: &mut tokio::sync::mpsc::Receiver<crate::websocket::Outbound>) -> Vec<String> {
+    drain_ws_messages(rx).into_iter().filter_map(|m| match m {
+        WsMessage::PromptUpdate { prompt, .. } => Some(prompt),
+        _ => None,
+    }).collect()
+}
+
+/// The user's report (2026-12-16): a password typed on the phone left "Password:" in a GUI
+/// on another machine. The server cleared its own copy and told nobody; only the client that
+/// typed the line cleared its own. Now every client is told - from either handler, for text,
+/// `///x` and a line TF sends (`/send`) - and a line with no prompt to clear sends nothing.
+#[tokio::test]
+async fn a_sent_line_clears_the_prompt_for_every_client() {
+    for handler_b in [false, true] {
+        for line in ["secret", "///secret", "/send secret"] {
+            let (mut app, mut mud, mut rx) = prompted_world();
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
+            for round in 0..2 {
+                // Client 7 (the phone) types; client 1 (the GUI) is watching.
+                let msg = WsMessage::SendCommand { world_index: 0, command: line.to_string() };
+                if handler_b {
+                    crate::daemon::handle_daemon_ws_message(&mut app, 7, msg, &event_tx).await;
+                } else {
+                    let _ = app.handle_ws_client_msg(7, msg, &event_tx);
+                }
+                assert!(matches!(mud.try_recv(), Ok(WriteCommand::Text(_) | WriteCommand::Script { .. })), "B={handler_b} {line}: sent");
+                assert!(app.worlds[0].prompt.is_empty(), "B={handler_b} {line}");
+                let told = prompt_updates(&mut rx);
+                if round == 0 {
+                    assert_eq!(told, vec![String::new()], "B={handler_b} {line}: the other client is told");
+                } else {
+                    assert!(told.is_empty(), "B={handler_b} {line}: no prompt, nothing to tell");
+                }
+            }
+        }
+    }
+}
+
+/// A disconnect takes the prompt with it (`handle_disconnected` puts it in the output as a
+/// line), and every client is told: they kept showing it.
+#[test]
+fn a_disconnect_tells_the_clients_the_prompt_is_gone() {
+    for by_dc in [false, true] {
+        let (mut app, _mud, mut rx) = prompted_world();
+        if by_dc {
+            crate::commands::disconnect_world(&mut app, 0, false);
+        } else {
+            app.handle_disconnected(0, &crate::telnet_reader::CloseReason::ByServer);
+        }
+        assert!(app.worlds[0].prompt.is_empty());
+        assert_eq!(prompt_updates(&mut rx), vec![String::new()], "by /dc: {by_dc}");
+    }
+}
+
+/// The clients drop a world's prompt when it disconnects, and app.js keeps no answered
+/// prompt to draw again (a split swap, `redisplayCurrentPrompt`); the console's Enter clears
+/// through `App::answer_prompt`, which tells every client.
+#[test]
+fn every_client_lets_an_answered_prompt_go() {
+    let js = include_str!("web/app.js");
+    assert!(js.contains("if (typedLineAnswersPrompt(cmd, worlds[currentWorldIndex])) {\n            elements.prompt.textContent = '';\n            worlds[currentWorldIndex].prompt = '';"));
+    assert!(js.contains("worlds[msg.world_index].echo_masked = false;\n                    // So does its prompt (the server put it in the output as a line).\n                    worlds[msg.world_index].prompt = '';"));
+    let main = include_str!("main.rs");
+    assert!(main.contains("app.current_world_mut().last_user_command_time = Some(now);\n                                            app.answer_prompt(world_idx_for_record);"));
+    assert!(main.contains("world.protocol.echo_masked = false;\n                    // So does its prompt"));
+    assert_eq!(main.matches(".clear_prompt_after_send()").count(), 1, "only App::answer_prompt clears on a send");
+}
+
 /// The short guide (docs/guide, printed as clay-documentation.pdf) says only what Clay does.
 /// The old PDF went eleven months without a rebuild (user report 2026-12-11); these read the
 /// guide's source from disk, as `test_docs_key_table_matches_defaults` reads its chapter.
@@ -29740,6 +29827,8 @@ mod login_types {
 
         let (mut app, mut rx) = connected(AutoConnectType::Prompt);
         app.handle_prompt(0, b"Name: ", crate::PromptSource::Marker);
+        // The name prompt's read ends (the reader's `PromptReadEnd`); the lines are the reply.
+        let _ = app.preprocess_event(AppEvent::PromptReadEnd("Game".to_string()));
         assert_eq!(sent(&mut rx), vec!["bob"]);
         says(&mut app, "One.\r\nTwo.\r\nThree.\r\n");
         app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
@@ -29750,6 +29839,26 @@ mod login_types {
         app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
         app.handle_prompt(0, b"Character: ", crate::PromptSource::Marker);
         assert_eq!(sent(&mut rx), vec!["bob", "pw", "bob", "look"], "an ordinary prompt login is unchanged");
+    }
+
+    /// The user's report (2026-12-16): after a reconnect the name went and the password
+    /// didn't. The reader hands the App a read's prompt before the text read with it, so a
+    /// welcome banner sent with the name prompt arrived after the name was answered and
+    /// used up the password's 3 lines. `AppEvent::PromptReadEnd` marks where that text
+    /// ends; only what comes after it counts.
+    #[test]
+    fn the_banner_read_with_the_name_prompt_doesnt_stop_the_password() {
+        for auto in [AutoConnectType::Prompt, AutoConnectType::StringMatch] {
+            let (mut app, mut rx) = connected(auto);
+            app.handle_prompt(0, b"What is your character name? ", crate::PromptSource::Marker);
+            assert_eq!(sent(&mut rx), vec!["bob"], "{auto:?}");
+            says(&mut app, "Welcome to the Game!\r\nEst. 1993\r\nPlayers online: 12\r\nNews: none\r\nHave fun.\r\n");
+            assert!(app.preprocess_event(AppEvent::PromptReadEnd("Game".to_string())).is_none(), "consumed");
+            says(&mut app, "Welcome back.\r\n");
+            app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
+            assert_eq!(sent(&mut rx), vec!["pw", "look"], "{auto:?}: the banner came before the name prompt");
+        }
+        // The reply itself still counts: `prompt_logins_are_guarded_too`.
     }
 
     #[test]

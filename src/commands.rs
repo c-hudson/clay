@@ -1892,7 +1892,7 @@ pub(crate) fn execute_send_command(
     run_hook: bool,
     message_world_idx: usize,
     is_daemon_mode: bool,
-) {
+) -> Vec<usize> {
     // The world's encoding, IAC-escaped, with any telnet command a script wrote into the
     // line (char(255) and its byte) sent as that command (telnet::script_send_bytes); -n
     // leaves off the end-of-line. What is recorded is the line without its commands.
@@ -1926,17 +1926,17 @@ pub(crate) fn execute_send_command(
             Some(idx) if app.worlds[idx].connected => vec![idx],
             Some(_) => {
                 app.emit_client_text(message_world_idx, &format!("World '{}' is not connected.", target), is_daemon_mode);
-                return;
+                return Vec::new();
             }
             None => {
                 app.emit_client_text(message_world_idx, &format!("World '{}' not found.", target), is_daemon_mode);
-                return;
+                return Vec::new();
             }
         }
     } else if message_world_idx < app.worlds.len() {
         if !app.worlds[message_world_idx].connected {
             app.emit_client_text(message_world_idx, "Not connected. Use /worlds to connect.", is_daemon_mode);
-            return;
+            return Vec::new();
         }
         vec![message_world_idx]
     } else {
@@ -1949,11 +1949,11 @@ pub(crate) fn execute_send_command(
             None => "No connected worlds to send to.".to_string(),
         };
         app.emit_client_text(message_world_idx, &msg, is_daemon_mode);
-        return;
+        return Vec::new();
     }
 
     let single_target = targets.len() == 1 && !all_worlds && world_type.is_none();
-    let mut sent_count = 0;
+    let mut sent = Vec::new();
     for idx in targets {
         if run_hook {
             // /help hooks' SEND rule: a matching non-quiet hook means the original text is
@@ -1973,15 +1973,16 @@ pub(crate) fn execute_send_command(
                 // for all three interfaces, so this one call covers typed AND
                 // trigger-issued /send alike.
                 app.capture_sent_line(idx, &recorded);
-                sent_count += 1;
+                sent.push(idx);
             }
         }
     }
 
-    if sent_count == 0 {
+    if sent.is_empty() {
         let msg = if single_target { "Failed to send command." } else { "No connected worlds to send to." };
         app.emit_client_text(message_world_idx, msg, is_daemon_mode);
     }
+    sent
 }
 
 /// Execute a resolved `Command::Log` - shared by console (this file's own `Command::Log`
@@ -2389,8 +2390,10 @@ pub(crate) fn disconnect_world(app: &mut App, idx: usize, is_daemon_mode: bool) 
     // A shell world ends by dropping its session (clear_connection_state does that: SIGHUP
     // + reap on the session's wrapper thread, and the screen freezes). The stale Exited
     // event the wrapper later sends is ignored on the bumped connection_id.
+    let had_prompt = !world.prompt.is_empty();
     if world.shell.is_some() {
         world.clear_connection_state(true, true);
+        app.tell_prompt_gone(idx, had_prompt);
         app.ws_broadcast(WsMessage::WorldDisconnected { world_index: idx });
         return;
     }
@@ -2409,6 +2412,7 @@ pub(crate) fn disconnect_world(app: &mut App, idx: usize, is_daemon_mode: bool) 
         kill_proxy_process(proxy_pid);
     }
     world.clear_connection_state(true, true);
+    app.tell_prompt_gone(idx, had_prompt);
     app.emit_client_text(idx, "Disconnected.", is_daemon_mode);
     app.ws_broadcast(WsMessage::WorldDisconnected { world_index: idx });
 }
