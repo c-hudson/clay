@@ -4633,6 +4633,8 @@ pub struct World {
     pub scroll_offset: usize,
     pub connected: bool,
     pub command_tx: Option<mpsc::Sender<WriteCommand>>,
+    /// Lines that found `command_tx` full, waiting their turn (`telnet_writer::queue_write`).
+    pub(crate) send_backlog: Option<crate::telnet_writer::SendBacklog>,
     pub unseen_lines: usize,
     /// Lines of the packet being added that a TF trigger gave the `L` (nolog), `A`
     /// (noactivity) or `G` (nohistory) attribute, by text: `add_output` doesn't log them /
@@ -5090,6 +5092,7 @@ impl World {
             scroll_offset,
             connected: false,
             command_tx: None,
+            send_backlog: None,
             unseen_lines: 0,
             tf_nolog: Vec::new(),
             tf_nohistory: Vec::new(),
@@ -5316,6 +5319,7 @@ impl World {
         }
         self.chat_target = None;
         self.command_tx = None;
+        self.send_backlog = None;
         self.connected = false;
         self.tls_cipher = None;
         self.connected_at = None;
@@ -14443,8 +14447,12 @@ impl App {
     /// `send_to_world`'s body: send `cmd`, then record `text` as the line sent - unless
     /// `record` is false (a line that was only telnet commands).
     fn send_command_to_world(&mut self, world_idx: usize, cmd: WriteCommand, text: &str, record: bool) -> bool {
-        if let Some(tx) = self.worlds.get(world_idx).and_then(|w| w.command_tx.as_ref()) {
-            let sent = tx.try_send(cmd).is_ok();
+        if let Some(world) = self.worlds.get_mut(world_idx).filter(|w| w.command_tx.is_some()) {
+            // Never dropped: a line that finds the writer's queue full waits its turn.
+            let sent = match world.command_tx.as_ref() {
+                Some(tx) => crate::telnet_writer::queue_write(tx, &mut world.send_backlog, cmd),
+                None => false,
+            };
             if sent && record {
                 self.tf_echo_line(world_idx, "secho", "sprefix", text);
                 self.capture_sent_line(world_idx, text);
@@ -21176,6 +21184,8 @@ impl App {
             kind: tf::ProcessKind::Quote,
             lines: lines.into(),
             disposition: q.disposition,
+            name: None,
+            quiet: false,
         });
         None
     }

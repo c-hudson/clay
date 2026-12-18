@@ -279,3 +279,15 @@ debug = "line-tables-only"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# `./build.sh --fast` (user request 2026-12-16): a build made in the least time, size no
+# object - no LTO, many codegen units, incremental - for trying a change, never for a
+# release. Its own profile, so it builds in target/fast and leaves target/release alone.
+# Measured (.claude/rules/performance.md): a rebuild after a one-line change 20 s against
+# 6 min 17 s, the binary 105 MB against 66 and 6% slower on a flood. Clay's own crate stays
+# at opt-level 3: 0 saved 13 s more a rebuild and made it 6 times slower, 1 saved 3 s.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

@@ -11462,6 +11462,49 @@ third
         assert!(app.tf_engine.processes.is_empty(), "done after its last line");
     }
 
+    /// User report 2026-12-18: a `/quote` of name.cmds (5,052 lines, all at once) sent only
+    /// 2,434 of them, in 18 runs with gaps and no error: every line past the writer's
+    /// queue of 100 was dropped by `try_send`. All of a burst must reach the writer, in
+    /// order - for `-S` (done at once) and `-0` (a process that sends them all on its run).
+    #[test]
+    fn test_quote_of_a_file_bigger_than_the_writer_queue_sends_every_line() {
+        let n = 5 * crate::telnet_writer::WRITE_CHANNEL_CAPACITY;
+        let want: Vec<String> = (0..n).map(|i| format!("think #{i} | [name(#{i})]")).collect();
+        let path = std::env::temp_dir().join(format!("clay-quote-burst-{}.cmds", std::process::id()));
+        std::fs::write(&path, want.join("\n") + "\n").unwrap();
+
+        for option in ["-S", "-0"] {
+            let mut app = App::new();
+            app.worlds.clear();
+            app.worlds.push(World::new("alpha"));
+            app.current_world_index = 0;
+            app.worlds[0].connected = true;
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<WriteCommand>(crate::telnet_writer::WRITE_CHANNEL_CAPACITY);
+            app.worlds[0].command_tx = Some(cmd_tx);
+
+            let effects = app.tf_engine.run(&format!("/quote {option} '{}", path.display()));
+            app.apply_tf_effects_now(effects, crate::tfrun::TfEffectCtx::for_world(0, false));
+            let due = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            for (ctx, effects) in app.tick_tf_processes(due, false) {
+                app.apply_tf_effects_now(effects, ctx);
+            }
+            assert!(app.tf_engine.processes.is_empty(), "{option}: the quote is done");
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut got = Vec::new();
+            while got.len() < n && std::time::Instant::now() < deadline {
+                match cmd_rx.try_recv() {
+                    Ok(WriteCommand::Text(line)) => got.push(line),
+                    Ok(other) => panic!("{option}: only the quoted lines go out, got {other:?}"),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+            assert_eq!(got.len(), n, "{option}: every quoted line reaches the writer, none dropped");
+            assert_eq!(got, want, "{option}: in the file's order");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn test_start_quote_on_prompt_waits_for_a_prompt_from_its_world() {
         let mut app = App::new();
@@ -28411,9 +28454,7 @@ fn app_js_hides_the_input_like_the_server() {
     for part in [
         "function hidesInput(w) {",
         "return !!(w && w.settings && w.settings.world_type === 'shell' && w.settings.hide_input === true\n            && w.shell && w.shell.live);",
-        "const hides = !splitPane && hidesInput(worlds[currentWorldIndex]);",
-        "document.body.classList.toggle('shell-placeholder', hides && touch);",
-        "const on = hides && !touch;",
+        "const on = !splitPane && hidesInput(worlds[currentWorldIndex]);",
         "document.body.classList.toggle('shell-full', on);",
         "if (!drawingSplit) applyShellFull();",
         "if (e.target.closest('#output-container') && !document.body.classList.contains('shell-full')) {",
@@ -28430,27 +28471,18 @@ fn app_js_hides_the_input_like_the_server() {
     assert!(include_str!("web/index.html").contains("<div id=\"world-edit-hide-input-toggle\" class=\"toggle\"></div>"));
 }
 
-/// Hide Input on a phone's or a tablet's layout (user report and ruling 2026-12-14: only
-/// the button row was left; "The input area should still be a place holder"): the
-/// separator bar, the button row and the input stay, the input an empty placeholder. The
-/// layout is decided again whenever it changes (a rotation, a keyboard and mouse plugged
-/// into the Android app), and the textarea is never hidden, only its text.
+/// Hide Input acts in a phone's or a tablet's layout as everywhere else (user ruling
+/// 2026-12-18, undoing 2026-12-14's placeholder, which kept the bar and the input there
+/// whatever the world's switch said): applyShellFull asks nothing of the layout, and the
+/// button row (#nav-bar), the world-switch buttons there, is never hidden with the rest.
 #[test]
-fn app_js_keeps_the_bar_and_an_empty_input_for_hide_input_on_a_phone() {
+fn app_js_hide_input_acts_on_a_phone_too() {
     let js = include_str!("web/app.js");
-    for part in [
-        "function touchLayout() {\n        return deviceMode !== 'desktop' && !desktopInputAttached();\n    }",
-        "const touch = touchLayout();\n        document.body.classList.toggle('shell-placeholder', hides && touch);",
-        "document.body.classList.toggle('desktop-input', desktopInputAttached());\n        // Hide Input draws a phone's or tablet's layout differently (applyShellFull).\n        applyShellFull();",
-    ] {
-        assert!(js.contains(part), "app.js no longer has {part:?}");
-    }
     let css = include_str!("web/style.css");
-    let input = css.split("body.shell-placeholder #input {").nth(1).and_then(|r| r.split('}').next()).expect("a body.shell-placeholder #input rule");
-    assert!(input.contains("color: transparent;") && input.contains("caret-color: transparent;"), "{input}");
-    assert!(!input.contains("display") && !input.contains("visibility"), "the textarea must stay focusable: {input}");
-    assert!(!css.contains("body.shell-placeholder #status-bar") && !css.contains("body.shell-placeholder #input-container"),
-        "nothing of the bar or the input area is hidden on a phone");
+    assert!(!js.contains("shell-placeholder") && !css.contains("shell-placeholder"));
+    let body = js.split("function applyShellFull() {").nth(1).and_then(|r| r.split("\n    }\n").next()).expect("applyShellFull");
+    assert!(!body.contains("touchLayout") && !body.contains("deviceMode") && !body.contains("desktopInputAttached"), "{body}");
+    assert!(!css.contains("body.shell-full #nav-bar"), "the button row stays");
 }
 
 /// The phone's PgUp and PgDn buttons are the keys in a live shell world, as a keyboard's

@@ -524,8 +524,9 @@ impl App {
             }
             TfEffect::StartProcess(process) => {
                 // Typed (at the console, or by a client - whose command is running while
-                // `client_keyboard` is set): TF says it started, to whoever typed it.
-                if ctx.typed_at_console || self.client_keyboard.is_some() {
+                // `client_keyboard` is set): TF says it started, to whoever typed it -
+                // unless `/repeat -q` asked for quiet.
+                if (ctx.typed_at_console || self.client_keyboard.is_some()) && !process.quiet {
                     let id = process.id;
                     let interval = crate::format_duration_short(process.interval);
                     let count_str = process.count.map_or("infinite".to_string(), |c| c.to_string());
@@ -1264,6 +1265,8 @@ mod tests {
             interval_given: true,
             lines: Default::default(),
             disposition: Default::default(),
+            name: None,
+            quiet: false,
         };
         app.register_repeat_process(make(1, "/echo a%; /echo b", now));
         app.register_repeat_process(make(2, "/echo later", now + std::time::Duration::from_secs(60)));
@@ -1307,6 +1310,8 @@ mod tests {
             interval_given: true,
             lines: Default::default(),
             disposition: Default::default(),
+            name: None,
+            quiet: false,
         };
         app.register_repeat_process(make(1, "/echo one"));
         app.register_repeat_process(make(2, "/echo two"));
@@ -1321,6 +1326,21 @@ mod tests {
         }).collect();
         assert_eq!(outputs, vec!["one"]);
         assert!(app.tf_engine.processes.is_empty(), "its last run ended it");
+    }
+
+    /// A typed `/repeat` says it started; `/repeat -q` (Clay's own, user request 2026-12-16)
+    /// starts just the same, saying nothing.
+    #[test]
+    fn test_a_quiet_repeat_starts_without_its_notice() {
+        let mut app = app_with_world();
+        for line in ["/repeat -30 2 /echo loud", "/repeat -q -i quiet -30 2 /echo quiet"] {
+            let effects = app.run_typed_tf_in_world(0, line);
+            app.apply_tf_effects_now(effects, TfEffectCtx::typed(0));
+        }
+        assert_eq!(app.tf_engine.processes.len(), 2, "both started");
+        let notices: Vec<String> = texts(&app).into_iter().filter(|t| t.contains("% Process")).collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("/echo loud"), "{notices:?}");
     }
 
     /// Synchronous code applies output at once and leaves everything from the first Clay

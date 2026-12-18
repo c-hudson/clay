@@ -400,6 +400,12 @@ pub struct TfProcess {
     /// A /quote's lines still to go, and what is done with each.
     pub lines: std::collections::VecDeque<String>,
     pub disposition: QuoteDisposition,
+    /// `/repeat -i <name>` (Clay's own; user request 2026-12-16): a second /repeat with the
+    /// name is refused while this one lives (`-o` replaces it), /ps shows it, and /kill,
+    /// /ps and /ps -c take it in place of the pid (`TfEngine::process_ref`).
+    pub name: Option<String>,
+    /// `/repeat -q`: started without the "% Process N started" notice.
+    pub quiet: bool,
 }
 
 /// Disposition for /quote command output
@@ -1771,6 +1777,40 @@ impl TfEngine {
         match self.effect_frames.last_mut() {
             Some(frame) => frame.push(effect),
             None => self.effects.push(effect),
+        }
+    }
+
+    /// The live process named `name` (`/repeat -i`): registered, or started earlier in a
+    /// command still running, whose `StartProcess` waits in a frame or the queue for the App.
+    pub fn process_named(&self, name: &str) -> Option<u32> {
+        let named = |p: &TfProcess| p.name.as_deref() == Some(name);
+        self.processes.iter().find(|p| named(p)).map(|p| p.id).or_else(|| {
+            self.effect_frames.iter().flatten().chain(self.effects.iter()).find_map(|e| match e {
+                effects::TfEffect::StartProcess(p) if named(p) => Some(p.id),
+                _ => None,
+            })
+        })
+    }
+
+    /// Take away the process named `name` (`/repeat -o`), registered or still pending.
+    pub fn remove_process_named(&mut self, name: &str) {
+        self.processes.retain(|p| p.name.as_deref() != Some(name));
+        let pending = |e: &effects::TfEffect| {
+            matches!(e, effects::TfEffect::StartProcess(p) if p.name.as_deref() == Some(name))
+        };
+        for frame in &mut self.effect_frames {
+            frame.retain(|e| !pending(e));
+        }
+        self.effects.retain(|e| !pending(e));
+    }
+
+    /// A word where a pid goes (/kill, /ps, /ps -c): digits are the pid, anything else a
+    /// process's name (`/repeat -i`; a name is never all digits).
+    pub fn process_ref(&self, word: &str) -> Option<u32> {
+        if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+            word.parse().ok()
+        } else {
+            self.process_named(word)
         }
     }
 

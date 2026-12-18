@@ -2646,6 +2646,14 @@ public class MainActivity extends AppCompatActivity {
     private void hideConnectingOverlay() {
         connectingOverlay.setVisibility(android.view.View.GONE);
         webView.setVisibility(android.view.View.VISIBLE);
+        // The page gets the window's focus back (user report 2026-12-18). The overlay made the
+        // WebView INVISIBLE, which took its focus, and nothing gave it back: the page stood
+        // without focus until a tap, so Keyboard Always Visible put the keyboard up typing into
+        // nothing (inputType 0) - the first key was lost, and the first tap re-attached the
+        // keyboard to the input, putting it down and up again - and a hardware keyboard's
+        // keys went nowhere. Focusing the view shows no keyboard by itself.
+        webView.requestFocus();
+        if (keyboardForceActive) applyKeyboardForce(true);
     }
 
     /**

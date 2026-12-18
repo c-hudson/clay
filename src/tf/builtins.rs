@@ -1992,13 +1992,67 @@ pub fn parse_tf_time(s: &str) -> Option<Duration> {
     }
 }
 
-/// /repeat [-w[world]] [-n] {[-time]|-S|-P} count command
+/// /repeat [-w[world]] [-n] [-i <name> [-o]] [-q] {[-time]|-S|-P} count command
+///
+/// `-i <name>`, `-o` and `-q` are Clay's own (user request 2026-12-16): a name a second
+/// /repeat may not take while this one lives (`-o` replaces the one that has it), and
+/// quiet - no message at all, the start notice included (`TfProcess::quiet`). A failure
+/// sets `%?` to 0, and with `-q` says nothing.
 pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
+    let quiet = repeat_is_quiet(args);
+    match repeat_command(engine, args, quiet) {
+        Ok(result) => result,
+        Err(mut lines) => {
+            engine.set_global("?", super::TfValue::Integer(0));
+            if quiet {
+                return TfCommandResult::Success(None);
+            }
+            let last = lines.pop().unwrap_or_default();
+            for line in lines {
+                engine.emit(super::effects::TfEffect::error(line));
+            }
+            TfCommandResult::Error(last)
+        }
+    }
+}
+
+/// Whether /repeat's options hold `-q`: read before the rest, so that every error the
+/// options or the arguments after them cause is silent too.
+fn repeat_is_quiet(args: &str) -> bool {
+    let mut words = args.split_whitespace();
+    while let Some(word) = words.next() {
+        // The options end at the first word that isn't one (the count), and at `--`.
+        let Some(letters) = word.strip_prefix('-') else { return false };
+        if letters.is_empty() || letters == "-" {
+            return false;
+        }
+        if letters.starts_with(|c: char| c.is_ascii_digit()) {
+            continue; // the interval
+        }
+        for (at, c) in letters.char_indices() {
+            match c {
+                'q' => return true,
+                // The rest of the word is the option's value; a bare `-i` takes the next.
+                'w' | 'p' => break,
+                'i' => {
+                    if at + 1 == letters.len() {
+                        words.next();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// `/repeat`'s work; `Err` holds the lines to say (the last one the error itself).
+fn repeat_command(engine: &mut TfEngine, args: &str, quiet: bool) -> Result<TfCommandResult, Vec<String>> {
+    const REPEAT_USAGE: &str = "-<time> -PS -w<string> -n";
     let args = args.trim();
     if args.is_empty() {
-        return TfCommandResult::Error(
-            "Usage: /repeat [-w[world]] [-n] {[-time]|-S|-P} count command".to_string()
-        );
+        return Err(vec!["Usage: /repeat [-w[world]] [-n] {[-time]|-S|-P} count command".to_string()]);
     }
 
     let mut world: Option<String> = None;
@@ -2007,7 +2061,24 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
     let mut on_prompt = false;
     let mut interval: Option<Duration> = None;
     let mut priority: i32 = 0;
+    let mut name: Option<String> = None;
+    let mut replace = false;
     let mut remaining = args;
+
+    // `-i`'s name: the rest of the word, else the next word.
+    fn take_name<'a>(attached: &str, rest: &'a str) -> Result<(String, &'a str), Vec<String>> {
+        let (value, tail) = if attached.is_empty() {
+            let rest = rest.trim_start();
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        } else {
+            (attached, rest)
+        };
+        if value.is_empty() || value.starts_with('-') {
+            return Err(vec!["/repeat: -i needs a name".to_string()]);
+        }
+        Ok((value.to_string(), tail))
+    }
 
     // Parse flags
     loop {
@@ -2032,19 +2103,38 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             continue;
         }
 
-        if remaining.starts_with("-n") && (remaining.len() == 2 || remaining[2..].starts_with(char::is_whitespace)) {
+        if let Some(rest) = remaining.strip_prefix("-i") {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (value, tail) = take_name(&rest[..end], &rest[end..])?;
+            name = Some(value);
+            remaining = tail;
+            continue;
+        }
+
+        let flag = |remaining: &str, f: &str| remaining.starts_with(f)
+            && (remaining.len() == 2 || remaining[2..].starts_with(char::is_whitespace));
+        if flag(remaining, "-n") {
             no_initial_delay = true;
             remaining = &remaining[2..];
             continue;
         }
+        if flag(remaining, "-o") {
+            replace = true;
+            remaining = &remaining[2..];
+            continue;
+        }
+        if flag(remaining, "-q") {
+            remaining = &remaining[2..];
+            continue;
+        }
 
-        if remaining.starts_with("-S") && (remaining.len() == 2 || remaining[2..].starts_with(char::is_whitespace)) {
+        if flag(remaining, "-S") {
             synchronous = true;
             remaining = &remaining[2..];
             continue;
         }
 
-        if remaining.starts_with("-P") && (remaining.len() == 2 || remaining[2..].starts_with(char::is_whitespace)) {
+        if flag(remaining, "-P") {
             on_prompt = true;
             remaining = &remaining[2..];
             continue;
@@ -2076,31 +2166,45 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             }
         }
 
-        // Bundled letters (`-nS`), `--`, or an option tf doesn't have: its error (user
-        // request 2026-12-10; it used to read as "invalid count").
+        // Bundled letters (`-nS`, `-oqi foo`), `--`, or an option tf doesn't have: its error
+        // (user request 2026-12-10; it used to read as "invalid count"). The options line
+        // is tf's own, word for word: -i, -o and -q are Clay's.
         let token = remaining.split_whitespace().next().unwrap_or("");
         if token == "--" {
             remaining = &remaining[2..];
             break;
         }
         if token.len() > 1 && token.starts_with('-') && !token[1..].starts_with(|c: char| c.is_ascii_digit()) {
-            let (opts, _) = match scan_options(token, "nSPw:p:") {
+            let (opts, _) = match scan_options(token, "nSPoqi:w:p:") {
                 Ok(found) => found,
-                Err(opt) => return invalid_option(engine, "REPEAT", opt, "-<time> -PS -w<string> -n"),
+                Err(opt) => {
+                    let (first, second) = invalid_option_lines("REPEAT", opt, REPEAT_USAGE);
+                    return Err(vec![first, second]);
+                }
             };
+            remaining = &remaining[token.len()..];
             for (opt, value) in opts {
                 match opt {
                     'n' => no_initial_delay = true,
                     'S' => synchronous = true,
                     'P' => on_prompt = true,
+                    'o' => replace = true,
+                    'q' => {}
                     'w' => world = Some(value),
+                    'i' => {
+                        let (value, tail) = take_name(&value, remaining)?;
+                        name = Some(value);
+                        remaining = tail;
+                    }
                     _ => match value.parse::<i32>() {
                         Ok(p) => priority = p,
-                        Err(_) => return invalid_option(engine, "REPEAT", 'p', "-<time> -PS -w<string> -n"),
+                        Err(_) => {
+                            let (first, second) = invalid_option_lines("REPEAT", 'p', REPEAT_USAGE);
+                            return Err(vec![first, second]);
+                        }
                     },
                 }
             }
-            remaining = &remaining[token.len()..];
             continue;
         }
 
@@ -2116,18 +2220,36 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         None // infinite
     } else if let Ok(n) = count_str.parse::<u32>() {
         if n == 0 {
-            return TfCommandResult::Error("/repeat: count must be > 0".to_string());
+            return Err(vec!["/repeat: count must be > 0".to_string()]);
         }
         Some(n)
     } else {
-        return TfCommandResult::Error(format!("/repeat: invalid count '{}'", count_str));
+        return Err(vec![format!("/repeat: invalid count '{}'", count_str)]);
     };
     remaining = remaining[count_end..].trim_start();
 
     // Parse command (rest of args)
     let command = remaining.to_string();
     if command.is_empty() {
-        return TfCommandResult::Error("/repeat: no command specified".to_string());
+        return Err(vec!["/repeat: no command specified".to_string()]);
+    }
+
+    // The name: never a number (it would read as a pid where a pid goes), and while a
+    // process has it, a second one is refused - or, with -o, takes its place.
+    if replace && name.is_none() {
+        return Err(vec!["/repeat: -o needs -i <name>".to_string()]);
+    }
+    if let Some(name) = &name {
+        if name.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(vec!["/repeat: a process name can't be a number".to_string()]);
+        }
+        if let Some(pid) = engine.process_named(name) {
+            if !replace {
+                return Err(vec![format!("/repeat: process {} is already running (pid {}); -o replaces it", name, pid)]);
+            }
+            // Replaced, not killed: no KILL hook (that is /kill's), as /ps -c0 ends one.
+            engine.remove_process_named(name);
+        }
     }
 
     // Synchronous mode: execute all iterations immediately, each one's effects in order
@@ -2138,7 +2260,7 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                 engine.emit(effect);
             }
         }
-        return TfCommandResult::Success(None);
+        return Ok(TfCommandResult::Success(None));
     }
 
     // Need an interval for async mode: %ptime when none is given (`/help repeat`)
@@ -2182,9 +2304,11 @@ pub fn cmd_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         kind: super::ProcessKind::Repeat,
         lines: Default::default(),
         disposition: Default::default(),
+        name,
+        quiet,
     };
 
-    TfCommandResult::RepeatProcess(process)
+    Ok(TfCommandResult::RepeatProcess(process))
 }
 
 /// /ps [-srq] [-w[<world>]] [<pid>] - List the background /quote and /repeat
@@ -2263,12 +2387,13 @@ pub fn cmd_ps(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         None => None,
     };
 
+    // A pid, or a process's name (`/repeat -i`).
     let pid_filter: Option<u32> = if remaining.is_empty() {
         None
     } else {
-        match remaining.parse::<u32>() {
-            Ok(pid) => Some(pid),
-            Err(_) => return TfCommandResult::Error(format!("Invalid pid: {}", remaining)),
+        match engine.process_ref(remaining) {
+            Some(pid) => Some(pid),
+            None => return TfCommandResult::Error(format!("Invalid pid: {}", remaining)),
         }
     };
 
@@ -2287,8 +2412,16 @@ pub fn cmd_ps(engine: &mut TfEngine, args: &str) -> TfCommandResult {
         return TfCommandResult::Success(Some(ids.join("\n")));
     }
 
+    // A NAME column before COMMAND when a listed process has a name (`/repeat -i`); with
+    // none, tf's own table.
+    let name_width = procs.iter().filter_map(|p| p.name.as_deref()).map(|n| n.chars().count()).max()
+        .map(|w| w.max(4));
+    let name_cell = |name: Option<&str>| match name_width {
+        Some(width) => format!("{:<width$} ", name.unwrap_or("")),
+        None => String::new(),
+    };
     let now = Instant::now();
-    let mut lines = vec!["  PID     NEXT T D WORLD       PTIME COUNT COMMAND".to_string()];
+    let mut lines = vec![format!("  PID     NEXT T D WORLD       PTIME COUNT {}COMMAND", name_cell(Some("NAME")))];
     for p in procs {
         let (next, ptime) = if p.on_prompt {
             ("P".to_string(), "P".to_string())
@@ -2300,8 +2433,9 @@ pub fn cmd_ps(engine: &mut TfEngine, args: &str) -> TfCommandResult {
             super::ProcessKind::Quote => ('q', p.disposition.letter(), String::new()),
             super::ProcessKind::Repeat => ('r', ' ', p.remaining.map_or("i".to_string(), |r| r.to_string())),
         };
-        lines.push(format!("{:>5} {:>8} {} {} {:<8.8} {:>8} {:>5} {}",
-            p.id, next, kind, disposition, p.world.as_deref().unwrap_or(""), ptime, count, p.command));
+        lines.push(format!("{:>5} {:>8} {} {} {:<8.8} {:>8} {:>5} {}{}",
+            p.id, next, kind, disposition, p.world.as_deref().unwrap_or(""), ptime, count,
+            name_cell(p.name.as_deref()), p.command));
     }
     TfCommandResult::Success(Some(lines.join("\n")))
 }
@@ -2330,7 +2464,8 @@ fn ps_set_count(engine: &mut TfEngine, count: &str, pid: &str) -> TfCommandResul
     if pid.is_empty() {
         return TfCommandResult::Error("Usage: /ps -c<count> <pid>".to_string());
     }
-    let Ok(pid) = pid.parse::<u32>() else {
+    // A pid, or a process's name (`/repeat -i`).
+    let Some(pid) = engine.process_ref(pid) else {
         return TfCommandResult::Error(format!("Invalid pid: {}", pid));
     };
     let Some(i) = engine.processes.iter().position(|p| p.id == pid) else {
@@ -2383,8 +2518,9 @@ pub fn cmd_kill(engine: &mut TfEngine, args: &str) -> TfCommandResult {
 
     let mut messages = Vec::new();
     for tok in args.split_whitespace() {
-        match tok.parse::<u32>() {
-            Ok(pid) => {
+        // A pid, or a process's name (`/repeat -i`); the KILL hook is told the pid.
+        match engine.process_ref(tok) {
+            Some(pid) => {
                 let before = engine.processes.len();
                 engine.processes.retain(|p| p.id != pid);
                 if engine.processes.len() < before {
@@ -2399,7 +2535,7 @@ pub fn cmd_kill(engine: &mut TfEngine, args: &str) -> TfCommandResult {
                     messages.push(engine.format_diag(&format!("KILL: no process {}", pid)));
                 }
             }
-            Err(_) => {
+            None => {
                 messages.push(engine.format_diag("KILL: invalid or missing numeric argument"));
             }
         }
@@ -5057,6 +5193,8 @@ mod tests {
                 interval_given: true,
                 lines: Default::default(),
                 disposition: Default::default(),
+                name: None,
+                quiet: false,
             });
         }
 
@@ -5084,6 +5222,8 @@ mod tests {
             interval_given: true,
             lines: Default::default(),
             disposition: Default::default(),
+            name: None,
+            quiet: false,
         });
         assert!(matches!(cmd_kill(&mut engine, "3"), TfCommandResult::Success(None)));
     }
@@ -5112,6 +5252,8 @@ mod tests {
             interval_given: true,
             lines: Default::default(),
             disposition: Default::default(),
+            name: None,
+            quiet: false,
         });
         engine.processes.push(TfProcess {
             id: 2,
@@ -5128,6 +5270,8 @@ mod tests {
             interval_given: true,
             lines: Default::default(),
             disposition: Default::default(),
+            name: None,
+            quiet: false,
         });
 
         match cmd_ps(&mut engine, "-s") {
@@ -5182,6 +5326,8 @@ mod tests {
             interval_given: true,
             lines: Default::default(),
             disposition: Default::default(),
+            name: None,
+            quiet: false,
         };
         engine.processes.push(make(1, ProcessKind::Repeat, Some(5)));
         engine.processes.push(make(2, ProcessKind::Repeat, None));
@@ -5231,6 +5377,153 @@ mod tests {
             TfCommandResult::Success(Some(s)) | TfCommandResult::Error(s) => assert_eq!(s, "PS: options: -srq -w<string>"),
             other => panic!("expected tf's lines, got {other:?}"),
         }
+    }
+
+    /// `/repeat` as the App would start it: the process registered, and `started <pid>`.
+    fn start_repeat(engine: &mut TfEngine, args: &str) -> TfCommandResult {
+        match cmd_repeat(engine, args) {
+            TfCommandResult::RepeatProcess(p) => {
+                let id = p.id;
+                engine.processes.push(p);
+                TfCommandResult::Success(Some(format!("started {id}")))
+            }
+            other => other,
+        }
+    }
+
+    /// The pid of a /repeat that `start_repeat` started.
+    fn started(result: TfCommandResult) -> u32 {
+        match result {
+            TfCommandResult::Success(Some(s)) if s.starts_with("started ") => s[8..].parse().unwrap(),
+            other => panic!("not started: {other:?}"),
+        }
+    }
+
+    fn status(engine: &TfEngine) -> String {
+        engine.get_var("?").map(|v| v.to_string_value()).unwrap_or_default()
+    }
+
+    /// `/repeat -i <name>`, `-o`, `-q` (Clay's own; user request 2026-12-16): a name a second
+    /// /repeat can't take while the first runs, `-o` to replace that one, and quiet.
+    #[test]
+    fn test_repeat_names_replace_and_quiet() {
+        let mut engine = TfEngine::new();
+        let named = |engine: &TfEngine, name: &str| -> Vec<(u32, String)> {
+            engine.processes.iter().filter(|p| p.name.as_deref() == Some(name))
+                .map(|p| (p.id, p.command.clone())).collect()
+        };
+        let first = started(start_repeat(&mut engine, "-i foo -30 i /echo hi"));
+        assert_eq!(status(&engine), first.to_string());
+        match start_repeat(&mut engine, "-i foo -30 i /echo again") {
+            TfCommandResult::Error(e) => assert_eq!(e, format!("/repeat: process foo is already running (pid {first}); -o replaces it")),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(status(&engine), "0", "a refused /repeat returns 0");
+        assert_eq!(named(&engine, "foo"), vec![(first, "/echo hi".to_string())], "the first keeps running");
+
+        // -o replaces it, with a new pid; bundled, and with the name attached.
+        let second = started(start_repeat(&mut engine, "-o -i foo -10 2 /echo bye"));
+        assert!(second > first);
+        assert_eq!(named(&engine, "foo"), vec![(second, "/echo bye".to_string())]);
+        let third = started(start_repeat(&mut engine, "-oifoo -10 2 /echo three"));
+        let fourth = started(start_repeat(&mut engine, "-oi foo -n -10 2 /echo four"));
+        assert!(fourth > third);
+        assert_eq!(named(&engine, "foo"), vec![(fourth, "/echo four".to_string())]);
+        assert_eq!(engine.processes.len(), 1);
+        // A different name, or none, is another process; names are case-sensitive.
+        started(start_repeat(&mut engine, "-i Foo -10 2 /echo cap"));
+        started(start_repeat(&mut engine, "-10 2 /echo anon"));
+        assert_eq!(engine.processes.len(), 3);
+
+        // Refused, nothing started: a number for a name, -o alone, -i with no name.
+        for (args, says) in [
+            ("-i 42 -10 1 x", "/repeat: a process name can't be a number"),
+            ("-o -10 1 x", "/repeat: -o needs -i <name>"),
+            ("-i", "/repeat: -i needs a name"),
+            ("-i -10 1 x", "/repeat: -i needs a name"),
+        ] {
+            match start_repeat(&mut engine, args) {
+                TfCommandResult::Error(e) => assert_eq!(e, says, "{args}"),
+                other => panic!("{args}: expected an error, got {other:?}"),
+            }
+        }
+        assert_eq!(engine.processes.len(), 3);
+
+        // -q: every refusal and error is silent, and %? is 0; a start carries `quiet`.
+        let _ = engine.take_effects();
+        for args in ["-q -i foo -10 1 x", "-q -10 0 x", "-q -10 x y", "-qz 1 x", "-z -q 1 x",
+                     "-q -10 1", "-qi 42 -10 1 x", "-q -o -10 1 x"] {
+            assert!(matches!(start_repeat(&mut engine, args), TfCommandResult::Success(None)), "{args}: not silent");
+            assert_eq!(status(&engine), "0", "{args}");
+        }
+        assert!(engine.take_effects().is_empty(), "-q said something");
+        let quiet = started(start_repeat(&mut engine, "-q -i bar -10 1 x"));
+        assert!(engine.processes.iter().any(|p| p.id == quiet && p.quiet));
+        assert!(!engine.processes.iter().find(|p| p.id == fourth).unwrap().quiet);
+        // Without -q a bad option is still tf's two lines, tf's options line.
+        match start_repeat(&mut engine, "-z 1 x") {
+            TfCommandResult::Error(e) => assert_eq!(e, "REPEAT: options: -<time> -PS -w<string> -n"),
+            other => panic!("expected tf's lines, got {other:?}"),
+        }
+    }
+
+    /// Two `/repeat -i a` in one macro body: the first is still a `StartProcess` waiting for
+    /// the App when the second runs, and it is found there.
+    #[test]
+    fn test_repeat_name_is_seen_before_the_app_registers_it() {
+        let mut engine = TfEngine::new();
+        let started = |effects: &[crate::tf::effects::TfEffect]| -> Vec<String> {
+            effects.iter().filter_map(|e| match e {
+                crate::tf::effects::TfEffect::StartProcess(p) => Some(p.command.clone()),
+                _ => None,
+            }).collect()
+        };
+        let effects = engine.run_body("/repeat -i a -10 1 one%;/repeat -i a -10 1 two");
+        assert_eq!(started(&effects), vec!["one"], "the second was refused");
+        let effects = engine.run_body("/repeat -i b -10 1 one%;/repeat -o -i b -10 1 two");
+        assert_eq!(started(&effects), vec!["two"], "the second replaced the first");
+    }
+
+    /// A process's name works wherever a pid goes, and /ps shows it in a NAME column only
+    /// when a listed process has one.
+    #[test]
+    fn test_a_name_works_where_a_pid_goes_and_ps_shows_it() {
+        let mut engine = TfEngine::new();
+        let plain = started(start_repeat(&mut engine, "-10 5 /echo plain"));
+        let header = |engine: &mut TfEngine, args: &str| match cmd_ps(engine, args) {
+            TfCommandResult::Success(Some(s)) => s,
+            other => panic!("{args}: {other:?}"),
+        };
+        assert_eq!(header(&mut engine, "").lines().next().unwrap(), "  PID     NEXT T D WORLD       PTIME COUNT COMMAND", "no names: tf's table");
+
+        let hp = started(start_repeat(&mut engine, "-i hpwatch -10 i /echo hp"));
+        let table = header(&mut engine, "");
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[0], "  PID     NEXT T D WORLD       PTIME COUNT NAME    COMMAND");
+        assert!(lines[1].ends_with("    5         /echo plain"), "{:?}", lines[1]);
+        assert!(lines[2].ends_with("    i hpwatch /echo hp"), "{:?}", lines[2]);
+        // One process by name; a listing with no named process is tf's again.
+        let one = header(&mut engine, "hpwatch");
+        assert_eq!(one.lines().count(), 2);
+        assert!(one.lines().nth(1).unwrap().starts_with(&format!("{hp:>5} ")));
+        assert_eq!(header(&mut engine, &plain.to_string()).lines().next().unwrap(),
+            "  PID     NEXT T D WORLD       PTIME COUNT COMMAND");
+        match cmd_ps(&mut engine, "nosuch") {
+            TfCommandResult::Error(e) => assert_eq!(e, "Invalid pid: nosuch"),
+            other => panic!("{other:?}"),
+        }
+
+        // /ps -c and /kill take the name.
+        assert!(matches!(cmd_ps(&mut engine, "-c3 hpwatch"), TfCommandResult::Success(None)));
+        assert_eq!(engine.processes.iter().find(|p| p.id == hp).unwrap().remaining, Some(3));
+        assert!(matches!(cmd_kill(&mut engine, "hpwatch"), TfCommandResult::Success(None)));
+        assert!(engine.processes.iter().all(|p| p.id != hp));
+        match cmd_kill(&mut engine, "hpwatch") {
+            TfCommandResult::Success(Some(s)) => assert!(s.contains("KILL: invalid or missing numeric argument"), "{s}"),
+            other => panic!("{other:?}"),
+        }
+        // The name is free again.
+        started(start_repeat(&mut engine, "-i hpwatch -10 i /echo hp"));
     }
 
     /// /recordline's options and errors, in real tf's words: a bad option names itself and

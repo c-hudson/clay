@@ -2177,7 +2177,7 @@ Examples:
   /trigger -hSEND greet bob"#.to_string()
             )),
             "repeat" => TfCommandResult::Success(Some(
-                r#"/repeat [-w[world]] [-n] {[-time]|-S|-P} count command
+                r#"/repeat [-w[world]] [-n] [-i <name> [-o]] [-q] {[-time]|-S|-P} count command
 
 Run command (a macro body: substituted each time it runs) count times, as a
 background process (/ps, /kill). The first run comes one interval after the
@@ -2190,20 +2190,27 @@ Options:
   -S         Synchronous: every run now, before the next command
   -P         A run each time a prompt arrives (from <world>, with -w)
   -time      Interval: seconds, H:M, or H:M:S; default %ptime (1 second)
+  -i <name>  Name the process: while it runs, another /repeat -i <name> is
+             refused. /ps shows the name; /kill and /ps take it for the pid.
+  -o         With -i: replace the process that has the name
+  -q         Quiet: no message at all, not even the start notice
+  (-i, -o and -q are Clay's own.)
 
-Count: integer or "i" for infinite. %? is the new process's pid.
+Count: integer or "i" for infinite. %? is the new process's pid (0 if it
+was refused).
 With %lpquote on, every process runs on prompts instead of its timer.
 
 Examples:
   /repeat -30 5 /echo hi        - every 30s, 5 times
   /repeat -n -0:30 i /echo hi   - now, then every 30 minutes, forever
-  /repeat -S 3 /echo sync       - 3 times, right now"#.to_string()
+  /repeat -S 3 /echo sync       - 3 times, right now
+  /repeat -i hp -60 i hp        - every minute; a second one is refused"#.to_string()
             )),
             "ps" => TfCommandResult::Success(Some(
-                "/ps [-srq] [-w[<world>]] [<pid>]\n/ps -c[+|-]<count> <pid>\n\nList background /repeat and /quote processes, or one specific <pid>,\nas TF does: PID, NEXT (time to the next run, or P for on-prompt), T (q or r),\nD (a quote's disposition: s, e or x), WORLD, PTIME (the interval, when one\nwas given), COUNT (runs a /repeat has left) and COMMAND.\n\nOptions:\n  -s           Short form: the PIDs only, one a line\n  -r           List /repeats only\n  -q           List /quotes only\n  -w[<world>]  List only processes for <world> (bare -w: current world)\n  -c<count>    Set the runs /repeat <pid> has left; -c+<n> adds n, -c-<n>\n               takes n away. At 0 the repeat ends. Clay's own option.".to_string()
+                "/ps [-srq] [-w[<world>]] [<pid>]\n/ps -c[+|-]<count> <pid>\n\nList background /repeat and /quote processes, or one specific <pid>,\nas TF does: PID, NEXT (time to the next run, or P for on-prompt), T (q or r),\nD (a quote's disposition: s, e or x), WORLD, PTIME (the interval, when one\nwas given), COUNT (runs a /repeat has left) and COMMAND. When a process\nhas a name (/repeat -i), a NAME column comes before COMMAND, and the name\nworks wherever a <pid> does.\n\nOptions:\n  -s           Short form: the PIDs only, one a line\n  -r           List /repeats only\n  -q           List /quotes only\n  -w[<world>]  List only processes for <world> (bare -w: current world)\n  -c<count>    Set the runs /repeat <pid> has left; -c+<n> adds n, -c-<n>\n               takes n away. At 0 the repeat ends. Clay's own option.".to_string()
             )),
             "kill" => TfCommandResult::Success(Some(
-                "/kill <pid>...\n\nKill each background process named by <pid>. Each pid is processed\nindependently - a bad pid doesn't stop the rest. Silent on success.\nUse /ps to see running processes.".to_string()
+                "/kill <pid>...\n\nKill each background process named by <pid> (or by its /repeat -i name).\nEach pid is processed\nindependently - a bad pid doesn't stop the rest. Silent on success.\nUse /ps to see running processes.".to_string()
             )),
             "load" => TfCommandResult::Success(Some(
                 r#"/load [-q] filename

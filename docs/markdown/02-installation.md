@@ -42,6 +42,13 @@ desktop that can't build the native GUI gets a build without a GUI, and the scri
 what is missing. Audio and the SSH transport come along where they can, and a Linux
 machine with none of the GUI or audio libraries gets the static musl build below.
 
+`./build.sh --fast` builds the same Clay in a fraction of the time, for trying a change:
+it uses Cargo's `fast` profile (no link-time optimization, many code units, incremental)
+in place of the release one, so the binary is bigger and a little slower. It builds in
+`target/fast`, leaving the release build's own files in `target/release` alone, and
+`./clay` is whichever of the two was built last. The downloads are always the release
+build.
+
 ### Linux (Recommended: musl build)
 
 The musl build produces a fully static binary that works on any Linux system regardless of glibc version:

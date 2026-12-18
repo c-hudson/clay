@@ -3613,8 +3613,6 @@
             document.body.classList.add('is-mobile');
         }
         document.body.classList.toggle('desktop-input', desktopInputAttached());
-        // Hide Input draws a phone's or tablet's layout differently (applyShellFull).
-        applyShellFull();
         // The separator bar is the input's drag handle here (attachBarDrag); style.css lets
         // a finger on it drag rather than pan.
         document.body.classList.toggle('separator-drag', separatorDragOn());
@@ -10378,16 +10376,12 @@
     // letters, an IME and paste reach the shell only through it, and the Android app's
     // soft keyboard types into it. The rows freed reach the PTY through the repin
     // ResizeObserver's sendViewStateIfChanged, as any resize does.
-    // A phone's or a tablet's layout (touchLayout) hides nothing (user report 2026-12-14:
-    // only the button row was left; "The input area should still be a place holder"; the
-    // user chose the whole separator bar and an empty input): the bar, the button row and
-    // the input stay as in a shell world without Hide Input, and the input shows nothing of
-    // what is in it (body.shell-placeholder, style.css). Typing goes to the shell as ever.
+    // A phone's or a tablet's layout is no exception (user ruling 2026-12-18, undoing
+    // 2026-12-14's: the world's Hide Input had been on when "only the button row was
+    // left", and the switch is how to keep the input): the button row stays, as its ▲/▼
+    // are the world-switch keys there.
     function applyShellFull() {
-        const hides = !splitPane && hidesInput(worlds[currentWorldIndex]);
-        const touch = touchLayout();
-        document.body.classList.toggle('shell-placeholder', hides && touch);
-        const on = hides && !touch;
+        const on = !splitPane && hidesInput(worlds[currentWorldIndex]);
         if (on === document.body.classList.contains('shell-full')) return;
         document.body.classList.toggle('shell-full', on);
         // The output area just changed size: what it holds is measured afresh (the grid

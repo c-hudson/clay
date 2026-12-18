@@ -132,6 +132,13 @@ only repeats/quotes), `/kill <pid>` stops one. `/ps -c<count> <pid>` (Clay's
 own) changes how many runs a `/repeat` has left: `-c5` sets it to 5, `-c+2`
 adds 2, `-c-1` takes 1 away. A count that comes to 0 ends the repeat.
 
+`/repeat -i <name>` (Clay's own) names a repeat, so the same one can't be
+started twice: while `/repeat -i hp -60 i hp` runs, another `/repeat -i hp ...`
+is refused. `-o` replaces the running one instead, with a new pid. `-q` keeps
+`/repeat` quiet: no start notice and no error. `/ps` shows a NAME column when a
+process has a name, and `/kill`, `/ps <pid>` and `/ps -c` take the name in
+place of the pid. A name can't be a number.
+
 ## Shell
 
 `/sh <command>` runs a command with /bin/sh on the terminal: Clay's screen is
@@ -644,7 +651,7 @@ per-key/per-command ruling tables this was decided from.
 - **Commands**: `/recall -D` (also searches the long-term scrollback
   archive), `/recall -ao` (a rewritten line as the MUD sent it), `/world -e` (open the world editor), `/watchdog -w<world>`
   (spam detection), the `/connections` table, `/trigger -d` (delete
-  matching triggers), `/repeat -p<priority>`, long-form `/def -a"gag"`,
+  matching triggers), `/repeat -p<priority>`, `/repeat -i <name>`/`-o`/`-q`, long-form `/def -a"gag"`,
   `/quote -A` (keep escape sequences) and `/tfhelp` are all Clay extras kept
   alongside TF's own behavior. Clay's remote attach is `/server`; `/connect`
   is TF's.

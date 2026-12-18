@@ -67,8 +67,90 @@ use crate::encoding::Encoding;
 use crate::telnet::{push_escaped, StreamWriter, WriteCommand};
 
 /// Matches the `mpsc::channel::<WriteCommand>(100)` capacity every one of
-/// the pre-Job-13 writer loops used.
-const WRITE_CHANNEL_CAPACITY: usize = 100;
+/// the pre-Job-13 writer loops used. A line that finds it full waits in a
+/// `SendBacklog` instead of being dropped (`queue_write`).
+pub(crate) const WRITE_CHANNEL_CAPACITY: usize = 100;
+
+/// Lines that found a world's writer queue full, waiting their turn in order.
+///
+/// A burst - `/quote` of a file with no interval, a long paste, a trigger loop - used
+/// to lose every line past the queue's 100: `try_send` failed with `Full` and the line
+/// vanished, unechoed (user report 2026-12-18: 2,618 of 5,052 `think` lines). Now the
+/// first line that finds the queue full starts a backlog, and it and every later line
+/// go to the end of it until it empties, so the order is kept. A thread feeds the
+/// backlog to the writer as the writer makes room, sleeping on the backlog while it is
+/// empty (an event, not a timer).
+///
+/// The thread holds only a `WeakSender` of the writer, upgraded for one line at a
+/// time: an idle backlog never keeps a connection's writer alive (the reader's own
+/// clone already ended `/dc` leaving sockets open once; `.claude/rules/worlds.md`).
+pub(crate) struct SendBacklog {
+    writer: mpsc::WeakSender<WriteCommand>,
+    queue: mpsc::UnboundedSender<WriteCommand>,
+    /// Lines in the backlog not yet handed to the writer.
+    waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SendBacklog {
+    fn start(tx: &mpsc::Sender<WriteCommand>) -> Option<SendBacklog> {
+        use std::sync::atomic::Ordering;
+        let (queue, mut rx) = mpsc::unbounded_channel::<WriteCommand>();
+        let waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = tx.downgrade();
+        let (feed, left) = (writer.clone(), waiting.clone());
+        // A plain thread, not a task: App code that sends may run with no tokio
+        // runtime (tests, the GUIs' core), and blocking_send needs to be off one.
+        std::thread::Builder::new()
+            .name("clay-backlog".to_string())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    let sent = feed.upgrade().is_some_and(|tx| tx.blocking_send(cmd).is_ok());
+                    left.fetch_sub(1, Ordering::AcqRel);
+                    if !sent {
+                        break; // the writer is gone: the connection ended
+                    }
+                }
+            })
+            .ok()?;
+        Some(SendBacklog { writer, queue, waiting })
+    }
+}
+
+/// Queue `cmd` for the writer behind `tx`, never dropping it: straight into the
+/// writer's queue while it has room and no backlog is waiting, else at the end of
+/// `backlog` (started here if need be). False only when the writer is gone.
+pub(crate) fn queue_write(tx: &mpsc::Sender<WriteCommand>, backlog: &mut Option<SendBacklog>, cmd: WriteCommand) -> bool {
+    use std::sync::atomic::Ordering;
+    // A backlog that has emptied, or that fed an earlier connection's writer, is done
+    // with; dropping it ends its thread.
+    if backlog.as_ref().is_some_and(|b| {
+        b.waiting.load(Ordering::Acquire) == 0 || !b.writer.upgrade().is_some_and(|w| w.same_channel(tx))
+    }) {
+        *backlog = None;
+    }
+    if let Some(b) = backlog.as_ref() {
+        b.waiting.fetch_add(1, Ordering::AcqRel);
+        if b.queue.send(cmd).is_ok() {
+            return true;
+        }
+        *backlog = None; // its thread ended: the writer closed
+        return false;
+    }
+    match tx.try_send(cmd) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(cmd)) => {
+            let Some(b) = SendBacklog::start(tx) else {
+                crate::debug_log(true, "WRITE: the writer's queue is full and no backlog thread could start; a line was dropped");
+                return false;
+            };
+            b.waiting.fetch_add(1, Ordering::AcqRel);
+            let sent = b.queue.send(cmd).is_ok();
+            *backlog = Some(b);
+            sent
+        }
+    }
+}
 
 /// Spawn the one async telnet writer task for a connection and return the
 /// `Sender` half callers use to queue `WriteCommand`s — `Text` (a typed
@@ -363,6 +445,78 @@ mod tests {
     // arm" is, but the return type is: spawn_telnet_writer's signature hands
     // back a Sender only, so this test is really just pinning that signature.
     // ==================================================================
+
+    // ==================================================================
+    // queue_write: a burst bigger than the writer's queue loses nothing.
+    // ==================================================================
+
+    fn text(cmd: WriteCommand) -> String {
+        match cmd {
+            WriteCommand::Text(t) => t,
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    /// Every line still queued or in flight, read until `n` have come or 5 s pass.
+    fn read_lines(rx: &mut mpsc::Receiver<WriteCommand>, n: usize) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut got = Vec::new();
+        while got.len() < n && std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(cmd) => got.push(text(cmd)),
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn a_burst_past_the_queue_waits_its_turn_in_order() {
+        let (tx, mut rx) = mpsc::channel::<WriteCommand>(4);
+        let mut backlog = None;
+        for i in 0..1000 {
+            assert!(queue_write(&tx, &mut backlog, WriteCommand::Text(format!("line {i}"))), "line {i} refused");
+        }
+        assert!(backlog.is_some(), "the queue of 4 filled, so a backlog started");
+        let got = read_lines(&mut rx, 1000);
+        let want: Vec<String> = (0..1000).map(|i| format!("line {i}")).collect();
+        assert_eq!(got.len(), 1000, "every line arrives, none dropped");
+        assert_eq!(got, want, "in the order they were sent");
+
+        // Once it has emptied, the next line goes straight to the writer again.
+        assert!(queue_write(&tx, &mut backlog, WriteCommand::Text("after".to_string())));
+        assert!(backlog.is_none(), "an empty backlog is dropped");
+        assert_eq!(read_lines(&mut rx, 1), ["after"]);
+    }
+
+    #[test]
+    fn a_closed_writer_refuses_and_a_backlog_never_holds_it_open() {
+        let (tx, mut rx) = mpsc::channel::<WriteCommand>(2);
+        let mut backlog = None;
+        for i in 0..5 {
+            queue_write(&tx, &mut backlog, WriteCommand::Text(format!("{i}")));
+        }
+        assert_eq!(read_lines(&mut rx, 5).len(), 5);
+        // The backlog is idle but still held: dropping the last real sender (the
+        // connection ending) must close the channel, or the writer task never ends.
+        assert!(backlog.is_some());
+        drop(tx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.try_recv() {
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                _ if std::time::Instant::now() > deadline => panic!("an idle backlog kept the writer's channel open"),
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+
+        // A writer that is gone: refused, not hung, with or without a backlog.
+        let (tx, rx) = mpsc::channel::<WriteCommand>(1);
+        drop(rx);
+        let mut backlog = None;
+        assert!(!queue_write(&tx, &mut backlog, WriteCommand::Text("x".to_string())));
+        assert!(backlog.is_none());
+    }
 
     #[test]
     fn spawn_telnet_writer_returns_sender_only() {

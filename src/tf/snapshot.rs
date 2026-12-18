@@ -125,6 +125,8 @@ pub struct SnapProcess {
     /// A quote's lines still to go, and "send", "echo" or "exec".
     pub lines: Vec<String>,
     pub disposition: String,
+    /// `/repeat -i <name>`; none in a snapshot from before names.
+    pub name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -288,6 +290,7 @@ impl TfStateSnapshot {
                     QuoteDisposition::Echo => "echo",
                     QuoteDisposition::Exec => "exec",
                 }.to_string(),
+                name: p.name.clone(),
             }).collect(),
             next_process_id: engine.next_process_id,
             next_macro_sequence: engine.next_macro_sequence,
@@ -337,6 +340,8 @@ impl TfStateSnapshot {
                 "exec" => QuoteDisposition::Exec,
                 _ => QuoteDisposition::Send,
             },
+            name: p.name,
+            quiet: false,
         }).collect();
         // Never hand out an id or sequence number already in use.
         let max_pid = engine.processes.iter().map(|p| p.id + 1).max().unwrap_or(0);
@@ -414,7 +419,7 @@ mod tests {
         engine.watchdog_n1 = 3;
         let now = Instant::now();
         // As a /repeat effect would have registered it.
-        let effects = engine.run("/repeat -2 3 /echo tick");
+        let effects = engine.run("/repeat -i ticker -2 3 /echo tick");
         for effect in effects {
             if let crate::tf::effects::TfEffect::StartProcess(p) = effect {
                 engine.processes.push(p);
@@ -451,6 +456,7 @@ mod tests {
         assert_eq!(fresh.processes.len(), 1);
         let (old, new) = (&engine.processes[0], &fresh.processes[0]);
         assert_eq!((old.id, &old.command, old.interval, old.remaining), (new.id, &new.command, new.interval, new.remaining));
+        assert_eq!(new.name.as_deref(), Some("ticker"), "a /repeat -i name is kept");
         let drift = if new.next_run > old.next_run { new.next_run - old.next_run } else { old.next_run - new.next_run };
         assert!(drift < Duration::from_millis(50), "next run kept: {drift:?}");
         assert!(fresh.next_process_id > old.id);

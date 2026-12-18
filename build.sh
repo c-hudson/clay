@@ -4,7 +4,7 @@
 # Automatically detects available features and falls back gracefully.
 # The GUI it builds is the native one; the WebView GUI is built on Termux only.
 #
-# Usage: ./build.sh [--all] [--only clay|multi|web] [--no-shell-worlds]
+# Usage: ./build.sh [--all] [--only clay|multi|web] [--no-shell-worlds] [--fast]
 #
 # With no option it builds the standard Clay and nothing else (user request 2026-11-23),
 # copied to this directory (and kept out of git by .gitignore):
@@ -17,6 +17,12 @@
 # (target/servers): cargo's usual target/release/clay (and the musl path) is always the
 # client, as it was before the servers existed - release.sh and a plain `cargo build`
 # read it (a server left there once made `--gui` say "this build is a server").
+#
+# --fast (user request 2026-12-16) builds in the least time and pays for it in size: the
+# `fast` profile in Cargo.toml (no LTO, many codegen units, incremental) in place of the
+# release one (fat LTO, one codegen unit). Its binaries come from target/fast (the servers'
+# from target/servers/fast), so a fast build and a release build each keep their own
+# compiled files and never undo each other's; ./clay is whichever was built last.
 
 set -e
 
@@ -24,8 +30,9 @@ set -e
 WORLD_FEATURE="shell-worlds"
 ONLY=""
 ALL=false
+FAST=false
 usage() {
-    echo "Usage: ./build.sh [--all] [--only clay|multi|web] [--no-shell-worlds]"
+    echo "Usage: ./build.sh [--all] [--only clay|multi|web] [--no-shell-worlds] [--fast]"
     echo "  (no option)        build ./clay, the standard Clay (with shell worlds)"
     echo "  --all              build ./clay, ./clay_multi and ./clay_web"
     echo "  --only clay        build only ./clay (the same as no option)"
@@ -33,6 +40,7 @@ usage() {
     echo "  --only web         build only ./clay_web (the web gateway)"
     echo "  --multiuser        the same as --only multi"
     echo "  --no-shell-worlds  build ./clay without shell worlds"
+    echo "  --fast             build in the least time: a bigger, less optimized binary"
 }
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -41,6 +49,7 @@ while [ $# -gt 0 ]; do
         --multiuser) ONLY="multi" ;;
         --all) ALL=true ;;
         --no-shell-worlds) WORLD_FEATURE="" ;;
+        --fast) FAST=true ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1"; usage; exit 1 ;;
     esac
@@ -50,6 +59,14 @@ case "$ONLY" in
     ""|clay|multi|web) ;;
     *) echo "Unknown --only target: $ONLY (clay, multi or web)"; usage; exit 1 ;;
 esac
+# The cargo profile, and the directory under the target directory its binaries go to.
+if $FAST; then
+    PROFILE_FLAGS="--profile fast"
+    PROFILE_DIR="fast"
+else
+    PROFILE_FLAGS="--release"
+    PROFILE_DIR="release"
+fi
 if $ALL && [ -n "$ONLY" ]; then
     echo "--all builds everything and --only builds one binary: give one of them"
     usage
@@ -88,6 +105,9 @@ elif [[ "$OSTYPE" == "freebsd"* ]]; then
 fi
 
 echo "Platform:         $OS"
+if $FAST; then
+    echo "Build:            fast (no LTO: quicker to build, a bigger and slower binary)"
+fi
 
 # Check if cargo is installed
 if ! command -v cargo &> /dev/null; then
@@ -412,13 +432,13 @@ fi
 find_built_binary() {
     local dir="${1:-target}"
     if echo "$BUILD_TARGET" | grep -q "musl"; then
-        echo "$dir/x86_64-unknown-linux-musl/release/clay"
-    elif [ -f "$dir/release/clay" ] || [ -f "$dir/release/clay.exe" ]; then
-        if [ -f "$dir/release/clay.exe" ]; then echo "$dir/release/clay.exe"; else echo "$dir/release/clay"; fi
+        echo "$dir/x86_64-unknown-linux-musl/$PROFILE_DIR/clay"
+    elif [ -f "$dir/$PROFILE_DIR/clay" ] || [ -f "$dir/$PROFILE_DIR/clay.exe" ]; then
+        if [ -f "$dir/$PROFILE_DIR/clay.exe" ]; then echo "$dir/$PROFILE_DIR/clay.exe"; else echo "$dir/$PROFILE_DIR/clay"; fi
     else
         local native_target
         native_target=$(rustc -vV | grep host | cut -d' ' -f2)
-        echo "$dir/$native_target/release/clay"
+        echo "$dir/$native_target/$PROFILE_DIR/clay"
     fi
 }
 
@@ -442,7 +462,7 @@ build_server() {
     local name="$1" feature="$2"
     echo ""
     echo "Building $name (features: ssh-transport,$feature) in $SERVER_TARGET_DIR..."
-    if ! RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --release $BUILD_TARGET --target-dir "$SERVER_TARGET_DIR" --features "ssh-transport,$feature" 2>&1; then
+    if ! RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build $PROFILE_FLAGS $BUILD_TARGET --target-dir "$SERVER_TARGET_DIR" --features "ssh-transport,$feature" 2>&1; then
         echo "Error: $name failed to build"
         return 1
     fi
@@ -465,7 +485,11 @@ fi
 echo ""
 echo "Features: $FEATURES"
 echo ""
-echo "Building release..."
+if $FAST; then
+    echo "Building (fast profile)..."
+else
+    echo "Building release..."
+fi
 echo ""
 
 # --- Build with fallback ---
@@ -486,7 +510,7 @@ build_with_fallback() {
     esac
 
     echo "Attempting: $desc"
-    if RUSTFLAGS="$flags" cargo $toolchain build --release $target_flags --features "$features" 2>&1; then
+    if RUSTFLAGS="$flags" cargo $toolchain build $PROFILE_FLAGS $target_flags --features "$features" 2>&1; then
         return 0
     fi
     return 1
@@ -561,13 +585,13 @@ if $BUILD_OK && $IS_TERMUX && $HAS_WEBVIEW; then
         pkg install patchelf -y &>/dev/null || true
     fi
     if command -v patchelf &>/dev/null; then
-        patchelf --set-rpath '/system/lib64:/data/data/com.termux/files/usr/lib' target/release/clay \
+        patchelf --set-rpath '/system/lib64:/data/data/com.termux/files/usr/lib' "target/$PROFILE_DIR/clay" \
             && echo "  [+] RUNPATH reordered (system libandroid.so takes priority)" \
             || echo "  [!] patchelf failed — binary may not run (CANNOT LINK EXECUTABLE)"
     else
         echo "  [!] patchelf not found and could not be installed."
         echo "      Install manually: pkg install patchelf"
-        echo "      Then run: patchelf --set-rpath '/system/lib64:/data/data/com.termux/files/usr/lib' target/release/clay"
+        echo "      Then run: patchelf --set-rpath '/system/lib64:/data/data/com.termux/files/usr/lib' target/$PROFILE_DIR/clay"
     fi
 fi
 
@@ -586,15 +610,15 @@ fi
 
 # Find the built binary
 if echo "$BUILD_TARGET" | grep -q "musl"; then
-    BINARY_PATH="target/x86_64-unknown-linux-musl/release/clay"
+    BINARY_PATH="target/x86_64-unknown-linux-musl/$PROFILE_DIR/clay"
 else
-    BINARY_PATH="target/release/clay"
+    BINARY_PATH="target/$PROFILE_DIR/clay"
 fi
 
 if [ ! -f "$BINARY_PATH" ]; then
     # Try native target path
     NATIVE_TARGET=$(rustc -vV | grep host | cut -d' ' -f2)
-    BINARY_PATH="target/$NATIVE_TARGET/release/clay"
+    BINARY_PATH="target/$NATIVE_TARGET/$PROFILE_DIR/clay"
 fi
 
 if [ ! -f "$BINARY_PATH" ]; then
@@ -611,6 +635,9 @@ echo "=============================================="
 echo ""
 echo "Binary:   $BINARY_PATH ($SIZE)"
 echo "Features: $FEATURES"
+if $FAST; then
+    echo "Build:    fast (for trying a change; ./build.sh without --fast for the release build)"
+fi
 echo ""
 # The client's binary at ./clay too, beside the servers --all builds below; $BINARY_PATH
 # stays the client as well (the servers build in their own target directory).
