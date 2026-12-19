@@ -12911,6 +12911,29 @@ third
         assert!(!app.settings.taskbar_alert);
     }
 
+    /// Partial Magnify is the Android app's (user request 2026-12-18): set only by its save;
+    /// every other save sends `None` and leaves it, and an older server's absence of it is
+    /// `None` on the wire (the app shows no row then).
+    #[test]
+    fn test_update_global_settings_partial_magnify_none_is_unchanged() {
+        let mut app = App::new();
+        assert!(!app.settings.partial_magnify, "off by default");
+        assert_eq!(app.build_global_settings_msg().partial_magnify, Some(false));
+        call_update_global_settings_additions(&mut app, 0, crate::websocket::SettingsAdditions { partial_magnify: Some(true), ..Default::default() });
+        assert!(app.settings.partial_magnify);
+        assert_eq!(app.build_global_settings_msg().partial_magnify, Some(true));
+        call_update_global_settings(&mut app, 1.0, 0, 5, 14.0, "");
+        assert!(app.settings.partial_magnify, "a save without it must not reset it");
+        call_update_global_settings_additions(&mut app, 0, crate::websocket::SettingsAdditions { partial_magnify: Some(false), ..Default::default() });
+        assert!(!app.settings.partial_magnify);
+        let older: crate::websocket::GlobalSettingsMsg = serde_json::from_value({
+            let mut v = serde_json::to_value(app.build_global_settings_msg()).unwrap();
+            v.as_object_mut().unwrap().remove("partial_magnify");
+            v
+        }).unwrap();
+        assert_eq!(older.partial_magnify, None, "a server before it");
+    }
+
     #[test]
     fn test_update_global_settings_clamps_high_out_of_range_values() {
         let mut app = App::new();
@@ -27116,6 +27139,31 @@ async fn going_back_to_web_resets_tfs_status_line_in_both_handlers() {
     }
 }
 
+/// Partial Magnify reaches the setting through both server handlers, from the Android app's
+/// save; the console's save (`send_global_settings`) carries none and leaves it.
+#[tokio::test]
+async fn partial_magnify_is_saved_through_both_handlers() {
+    for handler_b in [false, true] {
+        let mut app = App::new();
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+        crate::remote_client::send_global_settings(&mut app, String::new(), &ws_tx);
+        let mut msg = ws_rx.try_recv().expect("an UpdateGlobalSettings");
+        assert!(matches!(msg, WsMessage::UpdateGlobalSettings { partial_magnify: None, .. }), "the console's save leaves it alone");
+        app.settings.partial_magnify = true;
+        send_to_handler(&mut app, handler_b, msg.clone(), &event_tx).await;
+        assert!(app.settings.partial_magnify, "handler_b={handler_b}: None = unchanged");
+        if let WsMessage::UpdateGlobalSettings { ref mut partial_magnify, .. } = msg {
+            *partial_magnify = Some(false);
+        }
+        // As the app sends it: JSON, the field by name.
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"partial_magnify\":false"), "{json}");
+        send_to_handler(&mut app, handler_b, serde_json::from_str(&json).unwrap(), &event_tx).await;
+        assert!(!app.settings.partial_magnify, "handler_b={handler_b}");
+    }
+}
+
 /// Separator Style (the console's bar) is one global setting, set from any interface's
 /// Settings through both server handlers and redrawn at once; `None` (an older client, or
 /// the web popup's save) leaves it. User ruling 2026-10-27: every interface's Settings
@@ -28563,6 +28611,48 @@ fn app_js_zooms_the_android_apps_text() {
             assert!(line.contains("const px = currentFontSize || 14;"), "line {} measures by the setting alone: {line}", i + 1);
         }
     }
+}
+
+/// Partial Magnify (user request 2026-12-18, the Android app only by ruling the same day):
+/// the newest lines at the text size up to 40% of the output's height, shrinking line by line
+/// to 8 px by 60%, older lines 8 px; sized by the height of the lines below (never the scroll
+/// position) whenever lines are drawn, a pane resizes or the font changes. Checked end to end
+/// in headless Firefox against a real server: every line's size, live arrivals, more-mode
+/// pages, a resize, a font change, the History count. Under a server from before it (released
+/// with an APK ahead of the servers) the app keeps it on the phone.
+#[test]
+fn app_js_partial_magnify_is_the_android_apps() {
+    let js = include_str!("web/app.js");
+    let css = include_str!("web/style.css");
+    let html = include_str!("web/index.html");
+    for part in [
+        "const PARTIAL_MAGNIFY_FULL = 0.4;",
+        "const PARTIAL_MAGNIFY_SMALL_AT = 0.6;",
+        "const PARTIAL_MAGNIFY_MIN_PX = 8;",
+        "function partialMagnifyOn() {\n        return partialMagnify === true && !!window.Android;\n    }",
+        // Shown only in the app.
+        "['setup-partial-magnify-toggle', !!window.Android],",
+        // Only the app's save changes it, and only on a server that keeps it.
+        "partial_magnify: window.Android && partialMagnifyOnServer ? partialMagnify : null,",
+        // A server before it: the app keeps it on the phone.
+        ": (window.Android ? partialMagnifyKeptHere() : null);",
+        "if (!partialMagnifyOnServer) {\n                try { localStorage.setItem(PARTIAL_MAGNIFY_KEPT_KEY, String(partialMagnify)); }",
+        // A line's size is from the height of the lines below it, its own read after it is set.
+        "for (let el = out.lastElementChild; el && fromFoot < height * PARTIAL_MAGNIFY_SMALL_AT; el = el.previousElementSibling) {",
+        // Lines appended (one at a time, or a message's batch) are sized before the frame is drawn.
+        "trimOutputDom(out);\n        schedulePartialMagnify();\n        scheduleScrollToBottom();",
+        "trimOutputDom(elements.output);\n        schedulePartialMagnify();\n        scheduleScrollToBottom();",
+        // A pane resizing (the keyboard) or its lines growing (a picture).
+        "repinObserver = new ResizeObserver(function(entries) {\n                // Partial Magnify",
+        // The History count reads each line's own rows.
+        "rowsInBottomPx(elements.output, container.scrollHeight - container.scrollTop - container.clientHeight)",
+        "rowsInBottomPx(splitPane.output, c.scrollHeight - c.scrollTop - c.clientHeight)",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    assert_eq!(js.matches("partialMagnifyWalk(elements.output, ").count(), 4, "renderOutput's three ways of putting the lines in, and both panes");
+    assert!(css.contains("#output.partial-magnify > .line, #split-output.partial-magnify > .line {\n    font-size: var(--pm-small, 8px);\n}"));
+    assert!(html.contains(r#"<span class="setting-label">Partial Magnify</span>"#) && html.contains(r#"id="setup-partial-magnify-toggle""#));
 }
 
 /// The page's General tab (user request 2026-12-04): Archiver is one select of

@@ -349,6 +349,13 @@ body {
     text-indent: calc(var(--wrapspace, 0) * -1ch);
 }
 
+/* Partial Magnify (app.js partialMagnifyWalk, the Android app's): a line the walk gave no
+   size of its own - every line above where the shrinking ends - is the small size. Rows,
+   cells, the wrapspace indent and the glow are in lh/em/ch, so they follow the line's size. */
+#output.partial-magnify > .line, #split-output.partial-magnify > .line {
+    font-size: var(--pm-small, 8px);
+}
+
 /* New Indicator's background style (src/newbg.rs): the green glow behind the first 4 cells
    of every row of a line this client owns. --new-glow is the four cells as hard stops, built
    by newGlowGradient() in app.js from the theme's background; on the block, so each wrapped

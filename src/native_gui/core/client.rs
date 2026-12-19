@@ -2808,6 +2808,8 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         log_input_enabled: s.log_input_enabled,
         clear_input_on_send: Some(s.clear_input_on_send),
         taskbar_alert: Some(s.taskbar_alert),
+        // The Android app's Partial Magnify: this GUI's save leaves it as it is.
+        partial_magnify: None,
         keyboard_always_visible: s.keyboard_always_visible,
         tabs: s.tabs.clone(),
         icon_bar: s.icon_bar.clone(),

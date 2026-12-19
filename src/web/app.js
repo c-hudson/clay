@@ -751,6 +751,7 @@
         setupScreenReaderSelect: document.getElementById('setup-screen-reader-select'),
         setupStatusPanelToggle: document.getElementById('setup-status-panel-toggle'),
         setupTaskbarAlertToggle: document.getElementById('setup-taskbar-alert-toggle'),
+        setupPartialMagnifyToggle: document.getElementById('setup-partial-magnify-toggle'),
         setupTtsSelect: document.getElementById('setup-tts-select'),
         setupTtsSpeakModeSelect: document.getElementById('setup-tts-speak-mode-select'),
         setupTabsSelect: document.getElementById('setup-tabs-select'),
@@ -1732,6 +1733,7 @@
     let setupAnnounceScreenReader = false;
     let setupStatusPanel = true;
     let setupTaskbarAlert = false;
+    let setupPartialMagnify = false;
     // TTS Engine's value (tts::engine: 'off', 'local', 'edge', 'kokoro:<voice>') and the
     // voice its Custom entry carries.
     let setupTtsEngine = 'off';
@@ -2328,6 +2330,12 @@
     // Taskbar Alert (Settings::taskbar_alert): the WebView GUI's taskbar button flashes when
     // the MUD sends text while no Clay window has focus (desktopHostSend 'alert').
     let taskbarAlert = false;
+    // Partial Magnify (Settings::partial_magnify, the Android app's; partialMagnifyWalk):
+    // null until settings arrive, and off the Android app under a server before it.
+    let partialMagnify = null;
+    // The server keeps it; a server before it doesn't, and the app keeps it on the phone
+    // (PARTIAL_MAGNIFY_KEPT_KEY).
+    let partialMagnifyOnServer = false;
     // This interface's own text-to-speech (user request 2026-10-28: each interface keeps
     // its own, set only there), under fontProfileKey - which every AuthRequest names, so
     // the server sends this page speech by it. From a server before the split, the one
@@ -5424,6 +5432,7 @@
                         if (clearInputOnSend) clearSentLines();
                     }
                     taskbarAlert = !!msg.settings.taskbar_alert;
+                    receivePartialMagnify(msg.settings);
                     applyTtsSettings(msg.settings);
                     receiveTabs(msg.settings);
                     receiveScreenReader(msg.settings);
@@ -6348,6 +6357,7 @@
                         if (clearInputOnSend) clearSentLines();
                     }
                     taskbarAlert = !!msg.settings.taskbar_alert;
+                    receivePartialMagnify(msg.settings);
                     applyTtsSettings(msg.settings);
                     receiveTabs(msg.settings);
                     receiveScreenReader(msg.settings);
@@ -10513,7 +10523,7 @@
             const w = worlds[idx];
             if (!splitPane.followBottom) {
                 const c = splitPane.container;
-                return { label: 'History', count: Math.max(0, Math.floor((c.scrollHeight - c.scrollTop - c.clientHeight) / lineHeightPx())) };
+                return { label: 'History', count: Math.max(0, rowsInBottomPx(splitPane.output, c.scrollHeight - c.scrollTop - c.clientHeight)) };
             }
             const held = moreOf(idx).held.length + ((w && w.pending_count) || 0);
             return held > 0 ? { label: 'More', count: held } : null;
@@ -10521,7 +10531,7 @@
         const world = worlds[currentWorldIndex];
         if (!isAtBottom() && !scrollRafPending) {
             const container = elements.outputContainer;
-            let linesFromBottom = Math.floor((container.scrollHeight - container.scrollTop - container.clientHeight) / lineHeightPx());
+            let linesFromBottom = rowsInBottomPx(elements.output, container.scrollHeight - container.scrollTop - container.clientHeight);
             // Slid up into history: the lines below the page count too.
             if (world && world._renderEndLine) linesFromBottom += (world.output_lines || []).length - renderEndIdx(world);
             return { label: 'History', count: linesFromBottom };
@@ -10729,6 +10739,7 @@
         if (typeof ResizeObserver !== 'undefined') {
             pane.observer = new ResizeObserver(() => {
                 if (splitPane !== pane) return;
+                schedulePartialMagnify();
                 if (pane.followBottom) pane.container.scrollTop = pane.container.scrollHeight;
                 sendOtherViews();
                 refitPictures();
@@ -13750,14 +13761,17 @@
             const oldScrollHeight = container.scrollHeight;
             const oldScrollTop = container.scrollTop;
             elements.output.innerHTML = sanitizeHtml(htmlParts.join(''));
+            partialMagnifyWalk(elements.output, container);
             if (!restoreViewAnchor(anchor)) {
                 container.scrollTop = oldScrollTop + (container.scrollHeight - oldScrollHeight);
             }
         } else if (keepView) {
             elements.output.innerHTML = sanitizeHtml(htmlParts.join(''));
+            partialMagnifyWalk(elements.output, elements.outputContainer);
             restoreViewAnchor(anchor);
         } else {
             elements.output.innerHTML = sanitizeHtml(htmlParts.join(''));
+            partialMagnifyWalk(elements.output, elements.outputContainer);
             scrollToBottom();
         }
         lastRenderedWorld = world;
@@ -13892,6 +13906,7 @@
         if (track) revealTrack(elements.output.lastElementChild, cleanText, lineObj, o);
         if (announce) announceLine(cleanText);
         trimOutputDom(elements.output);
+        schedulePartialMagnify();
         scheduleScrollToBottom();
     }
 
@@ -13918,6 +13933,7 @@
             if (it.announce) announceLine(it.cleanText);
         });
         trimOutputDom(out);
+        schedulePartialMagnify();
         scheduleScrollToBottom();
     }
 
@@ -13942,6 +13958,119 @@
             const obj = world.output_lines.find(l => lineIds.get(l) === lid);
             if (obj) world._renderStartObj = obj;
         }
+    }
+
+    // ===== Partial Magnify (Settings::partial_magnify; the Android app's) =====
+    // User request 2026-12-18: the newest lines, from the output's foot up to
+    // PARTIAL_MAGNIFY_FULL of its height, at the text size; from there to
+    // PARTIAL_MAGNIFY_SMALL_AT they shrink line by line to PARTIAL_MAGNIFY_MIN_PX, and every
+    // line above is that size, so the screen holds more. A line keeps one size for all its
+    // rows, and the browser wraps it at that size. Its size comes from the height of the lines
+    // below it (where its foot is with the view at the bottom), never from the scroll
+    // position, so scrolling back resizes nothing: history is the small size. The view's
+    // rows and columns (more-mode's page, NAWS, PgUp) stay the text size's.
+    const PARTIAL_MAGNIFY_FULL = 0.4;
+    const PARTIAL_MAGNIFY_SMALL_AT = 0.6;
+    const PARTIAL_MAGNIFY_MIN_PX = 8;
+    function partialMagnifyOn() {
+        return partialMagnify === true && !!window.Android;
+    }
+    // The size in px of a line whose foot is `fromFoot` px above the foot of an output
+    // `height` px tall, for text `big` px.
+    function partialMagnifySize(fromFoot, height, big) {
+        const small = Math.min(PARTIAL_MAGNIFY_MIN_PX, big);
+        const f = height > 0 ? fromFoot / height : 0;
+        if (f < PARTIAL_MAGNIFY_FULL) return big;
+        if (f >= PARTIAL_MAGNIFY_SMALL_AT) return small;
+        const t = (f - PARTIAL_MAGNIFY_FULL) / (PARTIAL_MAGNIFY_SMALL_AT - PARTIAL_MAGNIFY_FULL);
+        return Math.round((big - (big - small) * t) * 2) / 2;
+    }
+    // Size one pane's lines (`out` in its scrolling `container`), newest first. A line
+    // without a size of its own is the small size (style.css .partial-magnify > .line): the
+    // walk gives one to each line up to where the shrinking ends and takes it back from a
+    // line that has moved past there. Each line's height is read after its own size is set,
+    // so its wrap at that size counts for the lines above it; a line whose size is unchanged
+    // costs no layout.
+    function partialMagnifyWalk(out, container) {
+        if (!out || !container) return;
+        const on = partialMagnifyOn();
+        const sized = out._pmSized || [];
+        out.classList.toggle('partial-magnify', on);
+        if (!on) {
+            for (const el of sized) el.style.fontSize = '';
+            out._pmSized = [];
+            out._pmZone = null;
+            return;
+        }
+        const cs = getComputedStyle(container);
+        const height = container.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
+        if (!(height > 0)) return;  // hidden: sized when it shows (the ResizeObserver)
+        const big = shownFontPx();
+        const small = Math.min(PARTIAL_MAGNIFY_MIN_PX, big);
+        out.style.setProperty('--pm-small', small + 'px');
+        const rowPx = lineHeightPx();  // a row of the text size; a line's is in proportion
+        const now = [];
+        let fromFoot = 0, rows = 0;
+        for (let el = out.lastElementChild; el && fromFoot < height * PARTIAL_MAGNIFY_SMALL_AT; el = el.previousElementSibling) {
+            let size = big;
+            if (el.classList.contains('line')) {
+                size = partialMagnifySize(fromFoot, height, big);
+                const px = size + 'px';
+                if (el.style.fontSize !== px) el.style.fontSize = px;
+                now.push(el);
+            }
+            const h = el.getBoundingClientRect().height;
+            fromFoot += h;
+            rows += h / (rowPx * size / big);
+        }
+        const keep = new Set(now);
+        for (const el of sized) {
+            if (!keep.has(el) && el.style.fontSize) el.style.fontSize = '';
+        }
+        out._pmSized = now;
+        // What the History count reads (rowsInBottomPx): the walked lines' height and rows.
+        out._pmZone = { px: fromFoot, rows: rows, smallRowPx: rowPx * small / big };
+    }
+    // How many rows the bottom `px` px of a pane's lines hold (the History count): rows of
+    // the text size, or under Partial Magnify the walked lines' own and the small size's
+    // above them.
+    function rowsInBottomPx(out, px) {
+        const z = out && out._pmZone;
+        if (!z || !(z.px > 0) || !out.classList.contains('partial-magnify')) return Math.floor(px / lineHeightPx());
+        if (px <= z.px) return Math.floor(px * z.rows / z.px);
+        return Math.floor(z.rows + (px - z.px) / z.smallRowPx);
+    }
+    // Both panes, now.
+    function partialMagnifyPanes() {
+        partialMagnifyWalk(elements.output, elements.outputContainer);
+        if (splitPane) partialMagnifyWalk(splitPane.output, splitPane.container);
+    }
+    // In the next frame, before it is drawn (lines appended, the font or the setting
+    // changed, a pane resized). Nothing to do while it is off and no pane has it.
+    let partialMagnifyFramePending = false;
+    function schedulePartialMagnify() {
+        if (partialMagnifyFramePending) return;
+        if (!partialMagnifyOn() && !elements.output.classList.contains('partial-magnify')
+            && !(splitPane && splitPane.output.classList.contains('partial-magnify'))) return;
+        partialMagnifyFramePending = true;
+        requestAnimationFrame(function() {
+            partialMagnifyFramePending = false;
+            partialMagnifyPanes();
+        });
+    }
+    // A server from before Partial Magnify sends none: the app keeps it on the phone then
+    // (released with an APK ahead of the servers, 2026-12-18), so it works against any Clay.
+    const PARTIAL_MAGNIFY_KEPT_KEY = 'clay_partial_magnify';
+    function partialMagnifyKeptHere() {
+        try { return localStorage.getItem(PARTIAL_MAGNIFY_KEPT_KEY) === 'true'; } catch (e) { return false; }
+    }
+    function receivePartialMagnify(settings) {
+        partialMagnifyOnServer = settings.partial_magnify !== undefined && settings.partial_magnify !== null;
+        const v = partialMagnifyOnServer ? !!settings.partial_magnify
+            : (window.Android ? partialMagnifyKeptHere() : null);
+        if (v === partialMagnify) return;
+        partialMagnify = v;
+        schedulePartialMagnify();
     }
 
     // ===== Link marks (src/linkmark.rs; a test pins these to it) =====
@@ -18844,6 +18973,7 @@
         setupAnnounceScreenReader = announceScreenReader;
         setupStatusPanel = statusPanelSetting !== false;
         setupTaskbarAlert = taskbarAlert;
+        setupPartialMagnify = partialMagnify === true;
         setupTtsVoice = normalizeKokoroVoice(ttsVoice);
         setupTtsEngine = ttsEngineValue(ttsMode, ttsVoice);
         // Where only Local is offered, any engine reads as Local (the device's voice spoke).
@@ -18962,6 +19092,9 @@
         if (elements.setupTaskbarAlertToggle) {
             elements.setupTaskbarAlertToggle.classList.toggle('active', setupTaskbarAlert);
         }
+        if (elements.setupPartialMagnifyToggle) {
+            elements.setupPartialMagnifyToggle.classList.toggle('active', setupPartialMagnify);
+        }
         showTtsEngineChoice(elements.setupTtsSelect, setupTtsEngine, setupTtsVoice);
         if (elements.setupTtsSpeakModeSelect) {
             elements.setupTtsSpeakModeSelect.value = ttsSpeakMode;
@@ -19056,7 +19189,8 @@
     // as it was given them): ZWJ Sequence is the console's; Keyboard Visible acts only on a
     // phone/tablet layout, which is also where Clear Input on Send can't (phones always
     // clear); the WebView GUI is a desktop, so its Font tab has no Phone or Tablet size, and
-    // only it reaches a taskbar (Taskbar Alert).
+    // only it reaches a taskbar (Taskbar Alert); Partial Magnify is the Android app's (user
+    // ruling 2026-12-18; kept on the phone under a server before it).
     // Asked again at every opening, since the device mode can change.
     function showOnlyThisInterfacesSettings() {
         const touch = deviceMode === 'phone' || deviceMode === 'tablet';
@@ -19073,6 +19207,7 @@
             // "/update to newest": none from a server before it, or one this login may
             // not update.
             ['setup-taskbar-alert-toggle', !!window.WEBVIEW_MODE],
+            ['setup-partial-magnify-toggle', !!window.Android],
             ['font-phone-minus', !window.WEBVIEW_MODE],
             ['font-tablet-minus', !window.WEBVIEW_MODE],
         ];
@@ -19140,6 +19275,9 @@
             zwj_enabled: zwjEnabled,
             clear_input_on_send: clearInputOnSend,
             taskbar_alert: taskbarAlert,
+            // Only the Android app changes it; every other page leaves it as it is (null),
+            // and so does the app under a server that doesn't keep it.
+            partial_magnify: window.Android && partialMagnifyOnServer ? partialMagnify : null,
             // The console's own for an older server (the one shared setting then); a
             // server that keeps them per interface ignores these from this page and takes
             // tts_profile.
@@ -19350,6 +19488,13 @@
             updateStatsPanel();
         }
         taskbarAlert = setupTaskbarAlert;
+        if (window.Android && partialMagnify !== setupPartialMagnify) {
+            partialMagnify = setupPartialMagnify;
+            if (!partialMagnifyOnServer) {
+                try { localStorage.setItem(PARTIAL_MAGNIFY_KEPT_KEY, String(partialMagnify)); } catch (e) { /* not kept */ }
+            }
+            schedulePartialMagnify();
+        }
         // TTS Engine: the mode, and the chosen entry's voice or the one the Custom entry
         // carries (so a chosen voice outlives a switch to another engine).
         const engine = parseTtsEngine(setupTtsEngine);
@@ -22973,6 +23118,7 @@
         document.body.style.setProperty('--text-zoom-px', shownFontPx() + 'px');
         invalidateViewMetrics();
         wrapEmojiFont = null;
+        schedulePartialMagnify();
 
         // Sync both range sliders
         if (elements.fontSliderInput) {
@@ -23495,6 +23641,9 @@
         // following view thousands of lines up after a reflow.
         if (window.ResizeObserver) {
             repinObserver = new ResizeObserver(function(entries) {
+                // Partial Magnify sizes lines by the pane's height and the lines' own (a
+                // picture loading, the keyboard opening): the next frame sizes them again.
+                schedulePartialMagnify();
                 // A split's other pane (splitBuild adds its #split-output): following, it
                 // stays at its bottom when a line in it changes height (a picture loading).
                 if (splitPane && entries.some(function(e) { return e.target === splitPane.output; })) {
@@ -24966,6 +25115,12 @@
         if (elements.setupTaskbarAlertToggle) {
             elements.setupTaskbarAlertToggle.onclick = function() {
                 setupTaskbarAlert = !setupTaskbarAlert;
+                updateSetupPopupUI();
+            };
+        }
+        if (elements.setupPartialMagnifyToggle) {
+            elements.setupPartialMagnifyToggle.onclick = function() {
+                setupPartialMagnify = !setupPartialMagnify;
                 updateSetupPopupUI();
             };
         }

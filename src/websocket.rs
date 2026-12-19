@@ -1152,6 +1152,10 @@ pub enum WsMessage {
         /// was never sent it) = unchanged.
         #[serde(default)]
         taskbar_alert: Option<bool>,
+        /// `Settings::partial_magnify`, the Android app's. `None` (every other client, an
+        /// older app) = unchanged.
+        #[serde(default)]
+        partial_magnify: Option<bool>,
         #[serde(default = "default_keyboard_always_visible")]
         keyboard_always_visible: bool,
         #[serde(default)]
@@ -2383,6 +2387,8 @@ pub struct SettingsAdditions {
     pub ssh_pipe: Option<bool>,
     /// Show Clock by name (`interface_settings::ShowClock`).
     pub show_clock: Option<String>,
+    /// The Android app's Partial Magnify (`Settings::partial_magnify`).
+    pub partial_magnify: Option<bool>,
     /// `UpdateGlobalSettings.apply_all`: the settings the sender marked " [All]".
     pub apply_all: Vec<String>,
 }
@@ -2682,6 +2688,10 @@ pub struct GlobalSettingsMsg {
     /// `Settings::taskbar_alert`; false (off) from a server before it existed.
     #[serde(default)]
     pub taskbar_alert: bool,
+    /// `Settings::partial_magnify` (the Android app's Partial Magnify). `None` from a server
+    /// before it: the app shows no row for it.
+    #[serde(default)]
+    pub partial_magnify: Option<bool>,
     /// Force the on-screen keyboard visible on phone/tablet web clients (Android
     /// app included); ignored when a hardware keyboard is attached.
     #[serde(default = "default_keyboard_always_visible")]

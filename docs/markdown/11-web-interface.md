@@ -290,6 +290,20 @@ The web interface is optimized for mobile devices:
 - Swipe to scroll output
 - Long-press for text selection
 
+### Partial Magnify (Android app)
+
+Settings > General > **Partial Magnify** makes the output show more on a phone's screen. The
+newest lines, from the input up to 40% of the output's height, are at your font size. Higher up
+each line is a little smaller, until 60% of the way up, and everything above that is 8 px:
+
+- Each line has one size for all of its rows, and it wraps at that size, so a long line
+  takes fewer rows as it gets smaller.
+- A line shrinks as newer lines push it up.
+- History you scroll back to is 8 px. Scrolling never changes a line's size.
+- When the keyboard opens and the output gets shorter, the sizes follow the new height.
+- More-mode's pages, Page Up and Page Down still count rows at your font size. The History
+  number on the status bar counts the rows as they are drawn.
+
 ### Visibility Handling
 
 - Auto-resync when tab becomes visible

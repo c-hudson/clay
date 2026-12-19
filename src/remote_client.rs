@@ -2897,6 +2897,8 @@ pub(crate) fn handle_remote_client_key(
                     clear_input_on_send: Some(app.settings.clear_input_on_send),
                     // The console has no Taskbar Alert; its save leaves the GUIs' alone.
                     taskbar_alert: None,
+                    // Nor Partial Magnify, the Android app's.
+                    partial_magnify: None,
                     keyboard_always_visible: app.settings.keyboard_always_visible,
                     tabs: app.settings.tabs.name().to_string(),
                     icon_bar: app.settings.icon_bar.name().to_string(),
@@ -4281,6 +4283,7 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         log_input_enabled: app.settings.log_input_enabled,  // unchanged — this function only touches web settings
         clear_input_on_send: None,
         taskbar_alert: None,
+        partial_magnify: None,
         keyboard_always_visible: app.settings.keyboard_always_visible,
         tabs: app.settings.tabs.name().to_string(),  // unchanged — this function only touches web settings
         icon_bar: app.settings.icon_bar.name().to_string(),  // unchanged — this function only touches web settings
