@@ -545,7 +545,7 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     writeln!(file, "log_input_enabled={}", app.settings.log_input_enabled)?;
     writeln!(file, "clear_input_on_send={}", app.settings.clear_input_on_send)?;
     writeln!(file, "taskbar_alert={}", app.settings.taskbar_alert)?;
-    writeln!(file, "partial_magnify={}", app.settings.partial_magnify)?;
+    writeln!(file, "partial_magnify={}", app.settings.partial_magnify.name())?;
     writeln!(file, "tabs={}", app.settings.tabs.name())?;
     for (key, mode) in &app.settings.tabs_profiles {
         writeln!(file, "tabs.{key}={}", mode.name())?;
@@ -1358,7 +1358,10 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         app.settings.taskbar_alert = value == "true";
                     }
                     "partial_magnify" => {
-                        app.settings.partial_magnify = value == "true";
+                        // A name, or true/false from before the choice.
+                        if let Some(m) = crate::interface_settings::PartialMagnify::parse(value) {
+                            app.settings.partial_magnify = m;
+                        }
                     }
                     "tabs" => {
                         app.settings.tabs = crate::TabsMode::from_name(value);
@@ -1865,7 +1868,7 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     writeln!(file, "log_input_enabled={}", app.settings.log_input_enabled)?;
     writeln!(file, "clear_input_on_send={}", app.settings.clear_input_on_send)?;
     writeln!(file, "taskbar_alert={}", app.settings.taskbar_alert)?;
-    writeln!(file, "partial_magnify={}", app.settings.partial_magnify)?;
+    writeln!(file, "partial_magnify={}", app.settings.partial_magnify.name())?;
     writeln!(file, "tabs={}", app.settings.tabs.name())?;
     for (key, mode) in &app.settings.tabs_profiles {
         writeln!(file, "tabs.{key}={}", mode.name())?;
@@ -3015,7 +3018,10 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                         app.settings.taskbar_alert = value == "true";
                     }
                     "partial_magnify" => {
-                        app.settings.partial_magnify = value == "true";
+                        // A name, or true/false from before the choice.
+                        if let Some(m) = crate::interface_settings::PartialMagnify::parse(value) {
+                            app.settings.partial_magnify = m;
+                        }
                     }
                     "tabs" => {
                         app.settings.tabs = crate::TabsMode::from_name(value);
@@ -3689,7 +3695,7 @@ mod tests {
             log_input_enabled: true,           // default: false
             clear_input_on_send: true,         // default: false
             taskbar_alert: true,               // default: false
-            partial_magnify: true,             // default: false
+            partial_magnify: crate::interface_settings::PartialMagnify::Landscape, // default: Off
             keyboard_always_visible: false,    // default: true
             tabs: TabsMode::Top,               // default: None
             tabs_profiles: [

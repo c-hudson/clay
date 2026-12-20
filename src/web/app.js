@@ -751,7 +751,7 @@
         setupScreenReaderSelect: document.getElementById('setup-screen-reader-select'),
         setupStatusPanelToggle: document.getElementById('setup-status-panel-toggle'),
         setupTaskbarAlertToggle: document.getElementById('setup-taskbar-alert-toggle'),
-        setupPartialMagnifyToggle: document.getElementById('setup-partial-magnify-toggle'),
+        setupPartialMagnifySelect: document.getElementById('setup-partial-magnify-select'),
         setupTtsSelect: document.getElementById('setup-tts-select'),
         setupTtsSpeakModeSelect: document.getElementById('setup-tts-speak-mode-select'),
         setupTabsSelect: document.getElementById('setup-tabs-select'),
@@ -1733,7 +1733,7 @@
     let setupAnnounceScreenReader = false;
     let setupStatusPanel = true;
     let setupTaskbarAlert = false;
-    let setupPartialMagnify = false;
+    let setupPartialMagnify = 'off';
     // TTS Engine's value (tts::engine: 'off', 'local', 'edge', 'kokoro:<voice>') and the
     // voice its Custom entry carries.
     let setupTtsEngine = 'off';
@@ -2331,10 +2331,11 @@
     // the MUD sends text while no Clay window has focus (desktopHostSend 'alert').
     let taskbarAlert = false;
     // Partial Magnify (Settings::partial_magnify, the Android app's; partialMagnifyWalk):
-    // null until settings arrive, and off the Android app under a server before it.
+    // 'on', 'off', 'landscape' or 'portrait' (interface_settings::PartialMagnify); null until
+    // settings arrive, and off the Android app.
     let partialMagnify = null;
-    // The server keeps it; a server before it doesn't, and the app keeps it on the phone
-    // (PARTIAL_MAGNIFY_KEPT_KEY).
+    // The server keeps the choice; a server before it doesn't, and the app keeps it on the
+    // phone (PARTIAL_MAGNIFY_KEPT_KEY).
     let partialMagnifyOnServer = false;
     // This interface's own text-to-speech (user request 2026-10-28: each interface keeps
     // its own, set only there), under fontProfileKey - which every AuthRequest names, so
@@ -3249,6 +3250,31 @@
     window.onHardwareKeyboardChanged = function(present) {
         hardwareKeyboardPresent = !!present;
         setupToolbars(deviceMode);  // applies the keyboard force, and desktopInputAttached()
+    };
+
+    // The Android app's screen turning (MainActivity.onScreenTurned; user report 2026-12-19:
+    // with a Bluetooth keyboard the input lost the focus at a turn, and keys went nowhere
+    // until a tap on it). Java says when a turn begins and again once it has settled: an
+    // input that had the focus at the start and was left with it nowhere (the page's body)
+    // gets it back; one the user has moved on from (a dialog, a field) keeps where it went.
+    // What was found goes to the server's remote.log (CLIENT-LIFECYCLE screenTurned).
+    let screenTurnInputFocused = null;
+    window.onScreenTurning = function() {
+        screenTurnInputFocused = document.activeElement === elements.input;
+    };
+    window.onScreenTurned = function(javaDetail) {
+        const had = screenTurnInputFocused === true;
+        screenTurnInputFocused = null;
+        const a = document.activeElement;
+        const left = !a || a === document.body;
+        if (had && left) elements.input.focus();
+        recordClientEvent('screenTurned', String(javaDetail || '')
+            + '; page: input ' + (had ? 'had' : 'had not') + ' the focus, now '
+            + (a === elements.input ? 'has' : (a ? (a.id || a.tagName) : 'none'))
+            + (had && left ? ', given back' : '')
+            + ', document focus ' + document.hasFocus());
+        // Sent now if it can be; else kept for the next flush (a drained event is gone).
+        if (ws && ws.readyState === WebSocket.OPEN && authenticated) flushAndroidLifecycleEvents();
     };
 
     // Called by native Android code whenever a mouse is connected or disconnected.
@@ -13972,8 +13998,19 @@
     const PARTIAL_MAGNIFY_FULL = 0.4;
     const PARTIAL_MAGNIFY_SMALL_AT = 0.6;
     const PARTIAL_MAGNIFY_MIN_PX = 8;
+    // On, or Landscape Only / Portrait Only while the screen is turned that way (user
+    // request 2026-12-19).
     function partialMagnifyOn() {
-        return partialMagnify === true && !!window.Android;
+        if (!window.Android) return false;
+        if (partialMagnify === 'landscape' || partialMagnify === 'portrait') return screenTurned() === partialMagnify;
+        return partialMagnify === 'on';
+    }
+    // How the screen is turned: the device's, not the page's shape, which the keyboard
+    // changes (a tablet's page is wider than tall with the keyboard up).
+    function screenTurned() {
+        const type = window.screen && screen.orientation && screen.orientation.type;
+        if (type) return type.indexOf('landscape') === 0 ? 'landscape' : 'portrait';
+        return window.matchMedia && window.matchMedia('(orientation: landscape)').matches ? 'landscape' : 'portrait';
     }
     // The size in px of a line whose foot is `fromFoot` px above the foot of an output
     // `height` px tall, for text `big` px.
@@ -14058,16 +14095,26 @@
             partialMagnifyPanes();
         });
     }
-    // A server from before Partial Magnify sends none: the app keeps it on the phone then
-    // (released with an APK ahead of the servers, 2026-12-18), so it works against any Clay.
+    // A server from before the choice sends none (partial_magnify_mode): the app keeps it on
+    // the phone then (the switch was released with an APK ahead of the servers, 2026-12-18),
+    // so it works against any Clay. What the phone keeps is a name, or 'true'/'false' from
+    // the switch; with nothing kept, a server's switch (1.8.20) says on or off.
     const PARTIAL_MAGNIFY_KEPT_KEY = 'clay_partial_magnify';
-    function partialMagnifyKeptHere() {
-        try { return localStorage.getItem(PARTIAL_MAGNIFY_KEPT_KEY) === 'true'; } catch (e) { return false; }
+    const PARTIAL_MAGNIFY_CHOICES = ['on', 'off', 'landscape', 'portrait'];
+    function partialMagnifyChoice(name) {
+        if (name === 'true' || name === true) return 'on';
+        return PARTIAL_MAGNIFY_CHOICES.indexOf(name) >= 0 ? name : 'off';
+    }
+    function partialMagnifyKeptHere(serverSwitch) {
+        let kept = null;
+        try { kept = localStorage.getItem(PARTIAL_MAGNIFY_KEPT_KEY); } catch (e) { /* none kept */ }
+        if (kept !== null) return partialMagnifyChoice(kept);
+        return partialMagnifyChoice(serverSwitch === true);
     }
     function receivePartialMagnify(settings) {
-        partialMagnifyOnServer = settings.partial_magnify !== undefined && settings.partial_magnify !== null;
-        const v = partialMagnifyOnServer ? !!settings.partial_magnify
-            : (window.Android ? partialMagnifyKeptHere() : null);
+        partialMagnifyOnServer = typeof settings.partial_magnify_mode === 'string';
+        const v = partialMagnifyOnServer ? partialMagnifyChoice(settings.partial_magnify_mode)
+            : (window.Android ? partialMagnifyKeptHere(settings.partial_magnify) : null);
         if (v === partialMagnify) return;
         partialMagnify = v;
         schedulePartialMagnify();
@@ -18973,7 +19020,7 @@
         setupAnnounceScreenReader = announceScreenReader;
         setupStatusPanel = statusPanelSetting !== false;
         setupTaskbarAlert = taskbarAlert;
-        setupPartialMagnify = partialMagnify === true;
+        setupPartialMagnify = partialMagnify || 'off';
         setupTtsVoice = normalizeKokoroVoice(ttsVoice);
         setupTtsEngine = ttsEngineValue(ttsMode, ttsVoice);
         // Where only Local is offered, any engine reads as Local (the device's voice spoke).
@@ -19092,8 +19139,9 @@
         if (elements.setupTaskbarAlertToggle) {
             elements.setupTaskbarAlertToggle.classList.toggle('active', setupTaskbarAlert);
         }
-        if (elements.setupPartialMagnifyToggle) {
-            elements.setupPartialMagnifyToggle.classList.toggle('active', setupPartialMagnify);
+        if (elements.setupPartialMagnifySelect) {
+            elements.setupPartialMagnifySelect.value = setupPartialMagnify;
+            updateCustomDropdown(elements.setupPartialMagnifySelect);
         }
         showTtsEngineChoice(elements.setupTtsSelect, setupTtsEngine, setupTtsVoice);
         if (elements.setupTtsSpeakModeSelect) {
@@ -19207,7 +19255,7 @@
             // "/update to newest": none from a server before it, or one this login may
             // not update.
             ['setup-taskbar-alert-toggle', !!window.WEBVIEW_MODE],
-            ['setup-partial-magnify-toggle', !!window.Android],
+            ['setup-partial-magnify-select', !!window.Android],
             ['font-phone-minus', !window.WEBVIEW_MODE],
             ['font-tablet-minus', !window.WEBVIEW_MODE],
         ];
@@ -19275,9 +19323,11 @@
             zwj_enabled: zwjEnabled,
             clear_input_on_send: clearInputOnSend,
             taskbar_alert: taskbarAlert,
-            // Only the Android app changes it; every other page leaves it as it is (null),
-            // and so does the app under a server that doesn't keep it.
-            partial_magnify: window.Android && partialMagnifyOnServer ? partialMagnify : null,
+            // Only the Android app changes it, by name; every other page leaves it as it is
+            // (null), and so does the app under a server that doesn't keep the choice. The
+            // switch is an older app's.
+            partial_magnify: null,
+            partial_magnify_mode: window.Android && partialMagnifyOnServer ? partialMagnify : null,
             // The console's own for an older server (the one shared setting then); a
             // server that keeps them per interface ignores these from this page and takes
             // tts_profile.
@@ -23803,6 +23853,14 @@
             noteWindowResize();
         });
 
+        // Partial Magnify's Landscape Only / Portrait Only follow the screen's turning, which
+        // may be told after the resize it causes.
+        if (window.screen && screen.orientation && screen.orientation.addEventListener) {
+            screen.orientation.addEventListener('change', schedulePartialMagnify);
+        } else {
+            window.addEventListener('orientationchange', schedulePartialMagnify);
+        }
+
         // Handle mobile keyboard visibility
         if (window.visualViewport) {
             window.visualViewport.addEventListener('resize', function() {
@@ -25118,10 +25176,9 @@
                 updateSetupPopupUI();
             };
         }
-        if (elements.setupPartialMagnifyToggle) {
-            elements.setupPartialMagnifyToggle.onclick = function() {
-                setupPartialMagnify = !setupPartialMagnify;
-                updateSetupPopupUI();
+        if (elements.setupPartialMagnifySelect) {
+            elements.setupPartialMagnifySelect.onchange = function() {
+                setupPartialMagnify = this.value;
             };
         }
         // TTS Engine: picking the Custom entry opens the voice window (a key stepping

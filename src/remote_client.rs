@@ -2899,6 +2899,7 @@ pub(crate) fn handle_remote_client_key(
                     taskbar_alert: None,
                     // Nor Partial Magnify, the Android app's.
                     partial_magnify: None,
+                    partial_magnify_mode: None,
                     keyboard_always_visible: app.settings.keyboard_always_visible,
                     tabs: app.settings.tabs.name().to_string(),
                     icon_bar: app.settings.icon_bar.name().to_string(),
@@ -4284,6 +4285,7 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         clear_input_on_send: None,
         taskbar_alert: None,
         partial_magnify: None,
+        partial_magnify_mode: None,
         keyboard_always_visible: app.settings.keyboard_always_visible,
         tabs: app.settings.tabs.name().to_string(),  // unchanged — this function only touches web settings
         icon_bar: app.settings.icon_bar.name().to_string(),  // unchanged — this function only touches web settings

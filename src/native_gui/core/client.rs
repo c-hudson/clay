@@ -2810,6 +2810,7 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         taskbar_alert: Some(s.taskbar_alert),
         // The Android app's Partial Magnify: this GUI's save leaves it as it is.
         partial_magnify: None,
+        partial_magnify_mode: None,
         keyboard_always_visible: s.keyboard_always_visible,
         tabs: s.tabs.clone(),
         icon_bar: s.icon_bar.clone(),

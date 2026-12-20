@@ -2383,9 +2383,10 @@ pub struct Settings {
     /// only in the native and WebView GUIs' Settings, the only places it acts.
     pub taskbar_alert: bool,
     /// The Android app's Partial Magnify (user request 2026-12-18): the newest lines at the
-    /// text size, older ones above shrinking to 8 px (app.js `partialMagnifyWalk`). Shown only
-    /// in the Android app's Settings, the only place it acts. Default off.
-    pub partial_magnify: bool,
+    /// text size, older ones above shrinking to 8 px (app.js `partialMagnifyWalk`); On, Off,
+    /// Landscape Only or Portrait Only since 2026-12-19 (`interface_settings::PartialMagnify`).
+    /// Shown only in the Android app's Settings, the only place it acts. Default Off.
+    pub partial_magnify: interface_settings::PartialMagnify,
     // Number of visible (non-gagged) lines of scrollback sent to a remote/web/GUI
     // client per world on initial connect. Older history is backfilled on demand
     // via RequestScrollback. See build_initial_state().
@@ -2556,7 +2557,7 @@ impl Default for Settings {
             log_input_enabled: false,
             clear_input_on_send: false,
             taskbar_alert: false,
-            partial_magnify: false,
+            partial_magnify: interface_settings::PartialMagnify::Off,
             remote_initial_lines: 100,
             keyboard_always_visible: true,
             url_shorteners: encoding::UrlShortener::default_order(),
@@ -7524,7 +7525,8 @@ impl App {
             log_input_enabled: self.settings.log_input_enabled,
             clear_input_on_send: self.settings.clear_input_on_send,
             taskbar_alert: self.settings.taskbar_alert,
-            partial_magnify: Some(self.settings.partial_magnify),
+            partial_magnify: Some(self.settings.partial_magnify.any()),
+            partial_magnify_mode: Some(self.settings.partial_magnify.name().to_string()),
             keyboard_always_visible: self.settings.keyboard_always_visible,
             tabs: self.settings.tabs.name().to_string(),
             icon_bar: self.settings.icon_bar.name().to_string(),
@@ -7696,7 +7698,9 @@ impl App {
         self.settings.log_input_enabled = settings.log_input_enabled;
         self.settings.clear_input_on_send = settings.clear_input_on_send;
         self.settings.taskbar_alert = settings.taskbar_alert;
-        self.settings.partial_magnify = settings.partial_magnify.unwrap_or(false);
+        self.settings.partial_magnify = settings.partial_magnify_mode.as_deref()
+            .and_then(interface_settings::PartialMagnify::parse)
+            .unwrap_or(interface_settings::PartialMagnify::Off.from_switch(settings.partial_magnify == Some(true)));
         self.settings.keyboard_always_visible = settings.keyboard_always_visible;
         // Sync keybindings from master
         if !settings.keybindings_json.is_empty() {
@@ -13723,7 +13727,7 @@ impl App {
         taskbar_alert: Option<bool>,
         more: websocket::SettingsAdditions,
     ) {
-        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, apply_all } = more;
+        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all } = more;
         self.settings.more_mode_enabled = more_mode_enabled;
         self.settings.spell_check_enabled = spell_check_enabled;
         self.settings.temp_convert_enabled = temp_convert_enabled;
@@ -13929,8 +13933,11 @@ impl App {
         if let Some(alert) = taskbar_alert {
             self.settings.taskbar_alert = alert;
         }
-        if let Some(magnify) = partial_magnify {
+        // The choice by name (this app), else an older app's switch.
+        if let Some(magnify) = partial_magnify_mode.as_deref().and_then(interface_settings::PartialMagnify::parse) {
             self.settings.partial_magnify = magnify;
+        } else if let Some(on) = partial_magnify {
+            self.settings.partial_magnify = self.settings.partial_magnify.from_switch(on);
         }
         self.settings.keyboard_always_visible = keyboard_always_visible;
         // Settings' " [All]": what the sender marked takes its value in every interface. Only
@@ -21487,7 +21494,7 @@ impl App {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
             }
-            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, show_clock, partial_magnify, apply_all } => {
+            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all } => {
                 self.update_global_settings(
                     client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                     world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -21498,7 +21505,7 @@ impl App {
                     ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                     zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                     log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, apply_all },
+                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all },
                 );
             }
             WsMessage::UpdateActions { actions } => {

@@ -304,6 +304,15 @@ each line is a little smaller, until 60% of the way up, and everything above tha
 - More-mode's pages, Page Up and Page Down still count rows at your font size. The History
   number on the status bar counts the rows as they are drawn.
 
+It is a choice of four:
+
+- **On**: always.
+- **Off**: never (the default).
+- **Landscape Only**: only while the phone is turned sideways.
+- **Portrait Only**: only while the phone is held upright.
+
+When you turn the phone, the output changes to match.
+
 ### Visibility Handling
 
 - Auto-resync when tab becomes visible

@@ -56,6 +56,67 @@ impl ScreenReaderChoice {
     }
 }
 
+/// Partial Magnify, the Android app's (app.js `partialMagnifyWalk`; `.claude/rules/
+/// output-grid.md`): a switch at first (user request 2026-12-18), a choice since (user
+/// request 2026-12-19: "a pop up menu. The options should be On, Off, Landscape Only,
+/// Portrait Only ... only using the option when in Portrait (or landscape)"). Kept and sent
+/// by name. An app from before the choice reads and sends the switch
+/// (`GlobalSettingsMsg.partial_magnify`, [`PartialMagnify::any`] /
+/// [`PartialMagnify::from_switch`]), and settings.dat from before it holds `true`/`false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PartialMagnify {
+    On,
+    #[default]
+    Off,
+    Landscape,
+    Portrait,
+}
+
+impl PartialMagnify {
+    /// In the order the user listed them.
+    pub const OPTIONS: [(&'static str, &'static str); 4] =
+        [("on", "On"), ("off", "Off"), ("landscape", "Landscape Only"), ("portrait", "Portrait Only")];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PartialMagnify::On => "on",
+            PartialMagnify::Off => "off",
+            PartialMagnify::Landscape => "landscape",
+            PartialMagnify::Portrait => "portrait",
+        }
+    }
+
+    /// A name, or the switch's `true`/`false` (settings.dat and the reload state from
+    /// before the choice); anything else is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("true") {
+            return Some(PartialMagnify::On);
+        }
+        if s.eq_ignore_ascii_case("false") {
+            return Some(PartialMagnify::Off);
+        }
+        Self::OPTIONS.iter().position(|(v, _)| s.eq_ignore_ascii_case(v))
+            .map(|i| [PartialMagnify::On, PartialMagnify::Off, PartialMagnify::Landscape, PartialMagnify::Portrait][i])
+    }
+
+    /// The switch an app from before the choice reads: on in some orientation.
+    pub fn any(self) -> bool {
+        self != PartialMagnify::Off
+    }
+
+    /// An app from before the choice saving its switch: off is Off, and on keeps a choice
+    /// that is already on in some orientation (that app sends its switch back with every
+    /// Save, so taking `true` as On would undo Landscape Only).
+    pub fn from_switch(self, on: bool) -> Self {
+        match (on, self) {
+            (false, _) => PartialMagnify::Off,
+            (true, PartialMagnify::Off) => PartialMagnify::On,
+            (true, kept) => kept,
+        }
+    }
+}
+
 /// Archiver (user request 2026-12-04): "Archive Input/Output" (`Settings::
 /// scrollback_enabled`, the archive in scrollback.db) and "Log Input" (`Settings::
 /// log_input_enabled`, typed lines also written to the per-world log) as one choice. Stored
@@ -427,6 +488,27 @@ mod tests {
         assert_eq!(ScreenReaderChoice::from_name("nonsense"), ScreenReaderChoice::Off);
         let labels: Vec<&str> = ScreenReaderChoice::OPTIONS.iter().map(|(_, l)| *l).collect();
         assert_eq!(labels, ["Enable Locally", "Broadcast to MUD", "Both", "Off"]);
+    }
+
+    #[test]
+    fn partial_magnify_is_a_choice_an_older_app_reads_as_a_switch() {
+        assert_eq!(PartialMagnify::default(), PartialMagnify::Off);
+        let labels: Vec<&str> = PartialMagnify::OPTIONS.iter().map(|(_, l)| *l).collect();
+        assert_eq!(labels, ["On", "Off", "Landscape Only", "Portrait Only"], "in the order the user listed them");
+        for (name, _) in PartialMagnify::OPTIONS {
+            let c = PartialMagnify::parse(name).unwrap();
+            assert_eq!(c.name(), name);
+            assert_eq!(c.any(), c != PartialMagnify::Off);
+        }
+        assert_eq!(PartialMagnify::parse("true"), Some(PartialMagnify::On), "settings.dat from before the choice");
+        assert_eq!(PartialMagnify::parse("false"), Some(PartialMagnify::Off));
+        assert_eq!(PartialMagnify::parse(" Landscape "), Some(PartialMagnify::Landscape));
+        assert_eq!(PartialMagnify::parse("sideways"), None);
+        // An older app's Save sends its switch back: on keeps the orientation.
+        assert_eq!(PartialMagnify::Landscape.from_switch(true), PartialMagnify::Landscape);
+        assert_eq!(PartialMagnify::Portrait.from_switch(true), PartialMagnify::Portrait);
+        assert_eq!(PartialMagnify::Off.from_switch(true), PartialMagnify::On);
+        assert_eq!(PartialMagnify::Portrait.from_switch(false), PartialMagnify::Off);
     }
 
     #[test]

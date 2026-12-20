@@ -12911,27 +12911,43 @@ third
         assert!(!app.settings.taskbar_alert);
     }
 
-    /// Partial Magnify is the Android app's (user request 2026-12-18): set only by its save;
-    /// every other save sends `None` and leaves it, and an older server's absence of it is
-    /// `None` on the wire (the app shows no row then).
+    /// Partial Magnify is the Android app's (user request 2026-12-18; a choice since
+    /// 2026-12-19): set only by its save, by name; every other save sends `None` and leaves
+    /// it; an app from before the choice sends its switch, whose on keeps an orientation; an
+    /// older server's absence of it is `None` on the wire.
     #[test]
     fn test_update_global_settings_partial_magnify_none_is_unchanged() {
+        use crate::interface_settings::PartialMagnify;
+        use crate::websocket::SettingsAdditions;
         let mut app = App::new();
-        assert!(!app.settings.partial_magnify, "off by default");
-        assert_eq!(app.build_global_settings_msg().partial_magnify, Some(false));
-        call_update_global_settings_additions(&mut app, 0, crate::websocket::SettingsAdditions { partial_magnify: Some(true), ..Default::default() });
-        assert!(app.settings.partial_magnify);
-        assert_eq!(app.build_global_settings_msg().partial_magnify, Some(true));
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Off, "off by default");
+        let msg = app.build_global_settings_msg();
+        assert_eq!((msg.partial_magnify, msg.partial_magnify_mode.as_deref()), (Some(false), Some("off")));
+        call_update_global_settings_additions(&mut app, 0, SettingsAdditions { partial_magnify_mode: Some("landscape".into()), ..Default::default() });
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Landscape);
+        let msg = app.build_global_settings_msg();
+        assert_eq!((msg.partial_magnify, msg.partial_magnify_mode.as_deref()), (Some(true), Some("landscape")), "an older app reads on");
         call_update_global_settings(&mut app, 1.0, 0, 5, 14.0, "");
-        assert!(app.settings.partial_magnify, "a save without it must not reset it");
-        call_update_global_settings_additions(&mut app, 0, crate::websocket::SettingsAdditions { partial_magnify: Some(false), ..Default::default() });
-        assert!(!app.settings.partial_magnify);
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Landscape, "a save without it must not reset it");
+        // An app from before the choice sends its switch back with every Save.
+        call_update_global_settings_additions(&mut app, 0, SettingsAdditions { partial_magnify: Some(true), ..Default::default() });
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Landscape, "an older app's on keeps the orientation");
+        call_update_global_settings_additions(&mut app, 0, SettingsAdditions { partial_magnify: Some(false), ..Default::default() });
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Off);
+        call_update_global_settings_additions(&mut app, 0, SettingsAdditions { partial_magnify: Some(true), ..Default::default() });
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::On);
+        // The name wins over the switch; a name the server doesn't know changes nothing.
+        call_update_global_settings_additions(&mut app, 0, SettingsAdditions { partial_magnify: Some(false), partial_magnify_mode: Some("portrait".into()), ..Default::default() });
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Portrait);
+        call_update_global_settings_additions(&mut app, 0, SettingsAdditions { partial_magnify_mode: Some("sideways".into()), ..Default::default() });
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Portrait);
         let older: crate::websocket::GlobalSettingsMsg = serde_json::from_value({
             let mut v = serde_json::to_value(app.build_global_settings_msg()).unwrap();
             v.as_object_mut().unwrap().remove("partial_magnify");
+            v.as_object_mut().unwrap().remove("partial_magnify_mode");
             v
         }).unwrap();
-        assert_eq!(older.partial_magnify, None, "a server before it");
+        assert_eq!((older.partial_magnify, older.partial_magnify_mode), (None, None), "a server before it");
     }
 
     #[test]
@@ -27140,27 +27156,33 @@ async fn going_back_to_web_resets_tfs_status_line_in_both_handlers() {
 }
 
 /// Partial Magnify reaches the setting through both server handlers, from the Android app's
-/// save; the console's save (`send_global_settings`) carries none and leaves it.
+/// save by name and from an older app's switch; the console's save (`send_global_settings`)
+/// carries neither and leaves it.
 #[tokio::test]
 async fn partial_magnify_is_saved_through_both_handlers() {
+    use crate::interface_settings::PartialMagnify;
     for handler_b in [false, true] {
         let mut app = App::new();
         let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
         let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
         crate::remote_client::send_global_settings(&mut app, String::new(), &ws_tx);
         let mut msg = ws_rx.try_recv().expect("an UpdateGlobalSettings");
-        assert!(matches!(msg, WsMessage::UpdateGlobalSettings { partial_magnify: None, .. }), "the console's save leaves it alone");
-        app.settings.partial_magnify = true;
+        assert!(matches!(msg, WsMessage::UpdateGlobalSettings { partial_magnify: None, partial_magnify_mode: None, .. }), "the console's save leaves it alone");
+        app.settings.partial_magnify = PartialMagnify::Landscape;
         send_to_handler(&mut app, handler_b, msg.clone(), &event_tx).await;
-        assert!(app.settings.partial_magnify, "handler_b={handler_b}: None = unchanged");
-        if let WsMessage::UpdateGlobalSettings { ref mut partial_magnify, .. } = msg {
-            *partial_magnify = Some(false);
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Landscape, "handler_b={handler_b}: None = unchanged");
+        if let WsMessage::UpdateGlobalSettings { ref mut partial_magnify_mode, .. } = msg {
+            *partial_magnify_mode = Some("portrait".to_string());
         }
         // As the app sends it: JSON, the field by name.
         let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("\"partial_magnify\":false"), "{json}");
+        assert!(json.contains("\"partial_magnify_mode\":\"portrait\""), "{json}");
         send_to_handler(&mut app, handler_b, serde_json::from_str(&json).unwrap(), &event_tx).await;
-        assert!(!app.settings.partial_magnify, "handler_b={handler_b}");
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Portrait, "handler_b={handler_b}");
+        // An app from before the choice: its switch.
+        let older = json.replace("\"partial_magnify_mode\":\"portrait\"", "\"partial_magnify\":false").replace("\"partial_magnify\":null,", "");
+        send_to_handler(&mut app, handler_b, serde_json::from_str(&older).unwrap(), &event_tx).await;
+        assert_eq!(app.settings.partial_magnify, PartialMagnify::Off, "handler_b={handler_b}: {older}");
     }
 }
 
@@ -28619,7 +28641,8 @@ fn app_js_zooms_the_android_apps_text() {
 /// position) whenever lines are drawn, a pane resizes or the font changes. Checked end to end
 /// in headless Firefox against a real server: every line's size, live arrivals, more-mode
 /// pages, a resize, a font change, the History count. Under a server from before it (released
-/// with an APK ahead of the servers) the app keeps it on the phone.
+/// with an APK ahead of the servers) the app keeps it on the phone. A choice since 2026-12-19:
+/// On, Off, Landscape Only, Portrait Only, the last two by how the screen is turned.
 #[test]
 fn app_js_partial_magnify_is_the_android_apps() {
     let js = include_str!("web/app.js");
@@ -28629,13 +28652,18 @@ fn app_js_partial_magnify_is_the_android_apps() {
         "const PARTIAL_MAGNIFY_FULL = 0.4;",
         "const PARTIAL_MAGNIFY_SMALL_AT = 0.6;",
         "const PARTIAL_MAGNIFY_MIN_PX = 8;",
-        "function partialMagnifyOn() {\n        return partialMagnify === true && !!window.Android;\n    }",
+        "if (partialMagnify === 'landscape' || partialMagnify === 'portrait') return screenTurned() === partialMagnify;\n        return partialMagnify === 'on';",
+        // The screen's turning, not the page's shape (the keyboard changes that).
+        "const type = window.screen && screen.orientation && screen.orientation.type;",
+        "screen.orientation.addEventListener('change', schedulePartialMagnify);",
         // Shown only in the app.
-        "['setup-partial-magnify-toggle', !!window.Android],",
-        // Only the app's save changes it, and only on a server that keeps it.
-        "partial_magnify: window.Android && partialMagnifyOnServer ? partialMagnify : null,",
-        // A server before it: the app keeps it on the phone.
-        ": (window.Android ? partialMagnifyKeptHere() : null);",
+        "['setup-partial-magnify-select', !!window.Android],",
+        // Only the app's save changes it, by name, and only on a server that keeps the choice.
+        "partial_magnify: null,\n            partial_magnify_mode: window.Android && partialMagnifyOnServer ? partialMagnify : null,",
+        "partialMagnifyOnServer = typeof settings.partial_magnify_mode === 'string';",
+        // A server before the choice: the app keeps it on the phone.
+        ": (window.Android ? partialMagnifyKeptHere(settings.partial_magnify) : null);",
+        "const PARTIAL_MAGNIFY_CHOICES = ['on', 'off', 'landscape', 'portrait'];",
         "if (!partialMagnifyOnServer) {\n                try { localStorage.setItem(PARTIAL_MAGNIFY_KEPT_KEY, String(partialMagnify)); }",
         // A line's size is from the height of the lines below it, its own read after it is set.
         "for (let el = out.lastElementChild; el && fromFoot < height * PARTIAL_MAGNIFY_SMALL_AT; el = el.previousElementSibling) {",
@@ -28652,7 +28680,52 @@ fn app_js_partial_magnify_is_the_android_apps() {
     }
     assert_eq!(js.matches("partialMagnifyWalk(elements.output, ").count(), 4, "renderOutput's three ways of putting the lines in, and both panes");
     assert!(css.contains("#output.partial-magnify > .line, #split-output.partial-magnify > .line {\n    font-size: var(--pm-small, 8px);\n}"));
-    assert!(html.contains(r#"<span class="setting-label">Partial Magnify</span>"#) && html.contains(r#"id="setup-partial-magnify-toggle""#));
+    assert!(html.contains(r#"<span class="setting-label">Partial Magnify</span>"#));
+    // The select's choices are interface_settings::PartialMagnify's, in its order.
+    let select = &html[html.find(r#"<select id="setup-partial-magnify-select""#).expect("the select")..];
+    let select = &select[..select.find("</select>").unwrap()];
+    let options: Vec<String> = crate::interface_settings::PartialMagnify::OPTIONS.iter()
+        .map(|(v, l)| format!(r#"<option value="{v}">{l}</option>"#)).collect();
+    let mut at = 0;
+    for o in &options {
+        let i = select[at..].find(o.as_str()).unwrap_or_else(|| panic!("{o} missing or out of order"));
+        at += i + o.len();
+    }
+    assert_eq!(select.matches("<option").count(), options.len());
+}
+
+/// A turn of the Android app's screen gives the input its focus back (user report
+/// 2026-12-19: on an S20 FE with a Bluetooth keyboard the input lost it at a turn and keys
+/// went nowhere until a tap). Not reproduced on the emulator, where the focus stays; checked
+/// there with the input blurred during a real turn: a Bluetooth keyboard's keys (a uinput
+/// device) reached the input again within the settle time, and without a turn they went
+/// nowhere. The page notes the focus when the turn begins, and once it has settled the
+/// WebView and the input get back what the turn took, and the screenTurned record goes to
+/// remote.log.
+#[test]
+fn a_screen_turn_gives_the_input_its_focus_back() {
+    let java = include_str!("../android/app/src/main/java/com/clay/mudclient/MainActivity.java");
+    let js = include_str!("web/app.js");
+    for part in [
+        "if (newConfig.orientation != screenOrientation) {\n            screenOrientation = newConfig.orientation;\n            onScreenTurned();\n        }",
+        "window.onScreenTurning();",
+        "webView.postDelayed(screenTurnSettled, SCREEN_TURN_SETTLE_MS);",
+        "boolean refocus = screenTurnViewFocused && !focused && !overlay;\n            if (refocus) webView.requestFocus();",
+        "window.onScreenTurned(\" + jsStr(detail) + \");",
+    ] {
+        assert!(java.contains(part), "MainActivity.java no longer has {part:?}");
+    }
+    // Before the keyboard's early return, so a turn is never missed.
+    let turn = java.find("onScreenTurned();\n        }").unwrap();
+    let early = java.find("if (attached == hardwareKeyboardAttached) return;").unwrap();
+    assert!(turn < early);
+    for part in [
+        "screenTurnInputFocused = document.activeElement === elements.input;",
+        "const left = !a || a === document.body;\n        if (had && left) elements.input.focus();",
+        "recordClientEvent('screenTurned', ",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
 }
 
 /// The page's General tab (user request 2026-12-04): Archiver is one select of

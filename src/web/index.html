@@ -1105,12 +1105,6 @@
                                                 <div id="setup-keyboard-visible-toggle" class="toggle"></div>
                                             </div>
                                         </div>
-                                        <div class="setting-row" title="The newest lines at your font size, older ones above them smaller and smaller down to 8 px, so the screen holds more.">
-                                            <span class="setting-label">Partial Magnify</span>
-                                            <div class="setting-value">
-                                                <div id="setup-partial-magnify-toggle" class="toggle"></div>
-                                            </div>
-                                        </div>
                                         <div class="setting-row">
                                             <span class="setting-label">Debug Mode</span>
                                             <div class="setting-value">
@@ -1246,6 +1240,17 @@
                                                     <option value="superfast">Super Fast</option>
                                                     <option value="custom">Custom</option>
                                                     <option value="new">New Only</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div class="setting-row" title="The newest lines at your font size, older ones above them smaller and smaller down to 8 px, so the screen holds more. Landscape Only and Portrait Only do it only while the phone is turned that way.">
+                                            <span class="setting-label">Partial Magnify</span>
+                                            <div class="setting-value">
+                                                <select id="setup-partial-magnify-select" class="form-select">
+                                                    <option value="on">On</option>
+                                                    <option value="off">Off</option>
+                                                    <option value="landscape">Landscape Only</option>
+                                                    <option value="portrait">Portrait Only</option>
                                                 </select>
                                             </div>
                                         </div>

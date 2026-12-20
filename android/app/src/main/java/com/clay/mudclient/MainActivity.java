@@ -258,6 +258,14 @@ public class MainActivity extends AppCompatActivity {
     // changes. With a keyboard AND a mouse the page draws the desktop GUI's chrome (app.js
     // desktopInputAttached).
     private boolean mouseAttached = false;
+
+    // The screen's turning (onScreenTurned): the orientation last seen, whether a turn is
+    // still settling, and whether the WebView had the focus when it began.
+    private int screenOrientation = android.content.res.Configuration.ORIENTATION_UNDEFINED;
+    private boolean screenTurnSettling = false;
+    private boolean screenTurnViewFocused = false;
+    /** How long after a turn its relayout, and the keyboard's show and hide, have settled. */
+    private static final int SCREEN_TURN_SETTLE_MS = 600;
     private android.hardware.input.InputManager inputManager;
     private final android.hardware.input.InputManager.InputDeviceListener inputDeviceListener =
         new android.hardware.input.InputManager.InputDeviceListener() {
@@ -1310,6 +1318,7 @@ public class MainActivity extends AppCompatActivity {
         // setKeyboardForceActive() call), but hardware-keyboard presence is knowable right
         // now from the current Configuration, so it's not left defaulting to "absent".
         hardwareKeyboardAttached = isHardwareKeyboardAttached(getResources().getConfiguration());
+        screenOrientation = getResources().getConfiguration().orientation;
         // A screen reader moves the focus itself: never pull it back to the input for one.
         keyboardForceActive = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_KEYBOARD_ALWAYS_VISIBLE, true) && !hardwareKeyboardAttached && !isScreenReaderRunning();
         applyKeyboardForce(keyboardForceActive);
@@ -2918,9 +2927,57 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** The screen turned (user report 2026-12-19: on an S20 FE with a Bluetooth keyboard,
+     *  turning it from portrait to landscape lost the input's focus - the on-screen keyboard
+     *  came up and went down, and keys went nowhere until a tap on the input). The emulator
+     *  keeps the focus through a turn, with a hardware keyboard or without, so what takes it
+     *  there is not known; the turn is made harmless whichever it is. The page is told the
+     *  turn began (it notes whether its input had the focus), and once the turn has settled
+     *  the WebView takes the focus back if the turn took it, and the page puts it back in the
+     *  input if the turn left it nowhere - what a tap on the input did. What was found goes to
+     *  the server's remote.log as CLIENT-LIFECYCLE screenTurned. */
+    private void onScreenTurned() {
+        if (webView == null) return;
+        if (!screenTurnSettling) {
+            screenTurnSettling = true;
+            screenTurnViewFocused = webView.hasFocus();
+            webView.evaluateJavascript(
+                "if (typeof window.onScreenTurning === 'function') window.onScreenTurning();", null);
+        }
+        webView.removeCallbacks(screenTurnSettled);
+        webView.postDelayed(screenTurnSettled, SCREEN_TURN_SETTLE_MS);
+    }
+
+    private final Runnable screenTurnSettled = new Runnable() {
+        @Override public void run() {
+            screenTurnSettling = false;
+            if (webView == null || isFinishing()) return;
+            boolean overlay = connectingOverlay != null
+                && connectingOverlay.getVisibility() == android.view.View.VISIBLE;
+            boolean focused = webView.hasFocus();
+            android.view.View now = getCurrentFocus();
+            boolean refocus = screenTurnViewFocused && !focused && !overlay;
+            if (refocus) webView.requestFocus();
+            androidx.core.view.WindowInsetsCompat insets = androidx.core.view.ViewCompat.getRootWindowInsets(webView);
+            boolean imeShown = insets != null && insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime());
+            String detail = (screenOrientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE ? "landscape" : "portrait")
+                + " view focus " + (screenTurnViewFocused ? "had" : "had not") + ", now "
+                + (focused ? "has" : (now == null ? "none" : now.getClass().getSimpleName()))
+                + (refocus ? ", given back" : "")
+                + "; hardware keyboard " + hardwareKeyboardAttached
+                + "; on-screen keyboard " + (imeShown ? "shown" : "hidden");
+            webView.evaluateJavascript(
+                "if (typeof window.onScreenTurned === 'function') window.onScreenTurned(" + jsStr(detail) + ");", null);
+        }
+    };
+
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (newConfig.orientation != screenOrientation) {
+            screenOrientation = newConfig.orientation;
+            onScreenTurned();
+        }
         // The manifest already declares configChanges="...|keyboard|keyboardHidden", which is
         // what routes hardware keyboard attach/detach here instead of recreating the activity.
         boolean attached = isHardwareKeyboardAttached(newConfig);

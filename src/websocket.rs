@@ -1152,10 +1152,15 @@ pub enum WsMessage {
         /// was never sent it) = unchanged.
         #[serde(default)]
         taskbar_alert: Option<bool>,
-        /// `Settings::partial_magnify`, the Android app's. `None` (every other client, an
-        /// older app) = unchanged.
+        /// `Settings::partial_magnify` as the switch an app from before the choice sends
+        /// (`PartialMagnify::from_switch`). `None` (every other client, this app) = unchanged.
         #[serde(default)]
         partial_magnify: Option<bool>,
+        /// `Settings::partial_magnify` by name (`interface_settings::PartialMagnify`), the
+        /// Android app's; it wins over `partial_magnify`. `None` (every other client, an
+        /// older app) = unchanged; an older server ignores it.
+        #[serde(default)]
+        partial_magnify_mode: Option<String>,
         #[serde(default = "default_keyboard_always_visible")]
         keyboard_always_visible: bool,
         #[serde(default)]
@@ -2387,8 +2392,10 @@ pub struct SettingsAdditions {
     pub ssh_pipe: Option<bool>,
     /// Show Clock by name (`interface_settings::ShowClock`).
     pub show_clock: Option<String>,
-    /// The Android app's Partial Magnify (`Settings::partial_magnify`).
+    /// The Android app's Partial Magnify (`Settings::partial_magnify`): an older app's switch,
+    /// and the choice by name, which wins.
     pub partial_magnify: Option<bool>,
+    pub partial_magnify_mode: Option<String>,
     /// `UpdateGlobalSettings.apply_all`: the settings the sender marked " [All]".
     pub apply_all: Vec<String>,
 }
@@ -2688,10 +2695,15 @@ pub struct GlobalSettingsMsg {
     /// `Settings::taskbar_alert`; false (off) from a server before it existed.
     #[serde(default)]
     pub taskbar_alert: bool,
-    /// `Settings::partial_magnify` (the Android app's Partial Magnify). `None` from a server
-    /// before it: the app shows no row for it.
+    /// `Settings::partial_magnify` (the Android app's Partial Magnify) as a switch: on in
+    /// some orientation (`PartialMagnify::any`), what an app from before the choice reads.
+    /// `None` from a server before it.
     #[serde(default)]
     pub partial_magnify: Option<bool>,
+    /// `Settings::partial_magnify` by name (`interface_settings::PartialMagnify`). `None` from
+    /// a server before the choice: the app keeps the choice on the phone then.
+    #[serde(default)]
+    pub partial_magnify_mode: Option<String>,
     /// Force the on-screen keyboard visible on phone/tablet web clients (Android
     /// app included); ignored when a hardware keyboard is attached.
     #[serde(default = "default_keyboard_always_visible")]

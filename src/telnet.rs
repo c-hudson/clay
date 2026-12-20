@@ -2879,6 +2879,19 @@ impl TelnetSession {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // A UTF-8 character cut in two by the read boundary is held whole for the same
+        // reason (user report 2026-12-19: a picture's `▀` shown as `���` - its lead byte
+        // decoded alone at the end of one read, its two continuation bytes at the start of
+        // the next). A row of `▀` cells with 24-bit colours runs to thousands of bytes, far
+        // past the newline-tail cap. The idle flush holds it too (`idle_release_len`), and
+        // lets it go a second idle period later if nothing completes it
+        // (`take_idle_utf8_tail`), so a world in a one-byte encoding, whose high bytes are
+        // whole characters, never has one stuck.
+        let utf8_cut = incomplete_utf8_tail_len(&text);
+        let hold_from = match (hold_from, (utf8_cut > 0).then(|| text.len() - utf8_cut)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if let Some(split_at) = hold_from {
             self.pending_text = text.split_off(split_at);
         }
@@ -2943,6 +2956,27 @@ impl TelnetSession {
     pub fn take_idle_flushable_text(&mut self) -> Vec<u8> {
         let release_len = idle_release_len(&self.pending_text);
         let released: Vec<u8> = self.pending_text.drain(..release_len).collect();
+        self.note_released(&released);
+        released
+    }
+
+    /// Whether all that an idle flush left held is the start of a UTF-8 character - what
+    /// `take_idle_utf8_tail` lets go of after a second idle period.
+    pub fn holds_only_a_utf8_start(&self) -> bool {
+        let n = self.pending_text.len();
+        n > 0 && incomplete_utf8_tail_len(&self.pending_text) == n
+    }
+
+    /// A second idle period after `take_idle_flushable_text`, with no text read since: the
+    /// bytes it held as the start of a UTF-8 character go out as they are. In a world with a
+    /// one-byte encoding (Latin-1, FANSI) they are whole characters (`é`, CP437's `█`), and
+    /// a UTF-8 server that sent a broken character will not finish it: either way more
+    /// waiting would only keep them off the screen. Anything else held stays.
+    pub fn take_idle_utf8_tail(&mut self) -> Vec<u8> {
+        if !self.holds_only_a_utf8_start() {
+            return Vec::new();
+        }
+        let released = std::mem::take(&mut self.pending_text);
         self.note_released(&released);
         released
     }
@@ -5698,6 +5732,32 @@ mod tests {
                 String::from_utf8_lossy(&whole),
                 "split at byte {split} changed the emitted text"
             );
+        }
+    }
+
+    /// A UTF-8 character cut in two by a read boundary must reach the App whole (user report
+    /// 2026-12-19: one `▀` in a picture showed as three `�`). The App decodes each read on its
+    /// own (`Encoding::decode`, no carry-over), so `E2` at the end of one read and `96 80` at
+    /// the start of the next decoded as one `�` and two more. The newline-tail rule holds a
+    /// short tail, but a picture's row of `▀` cells, each with its two 24-bit colours, runs
+    /// to thousands of bytes, so a read boundary almost always fell past MAX_TEXT_HOLDBACK
+    /// and the cut character went out in halves. A row of the reported picture, split at
+    /// every offset and decoded read by read, must decode to the row whole.
+    #[test]
+    fn feed_never_cuts_a_utf8_character_in_two() {
+        let row: &[u8] = "\x1b[38;2;47;58;77;48;2;44;56;75m▀\x1b[38;2;36;48;69;48;2;37;50;71m▀\
+            \x1b[38;2;36;49;71;48;2;32;46;68m▀\x1b[48;2;35;52;75m▀\x1b[0m\x1b[48;2;35;52;75m \
+            \x1b[38;2;39;53;72;48;2;29;45;68m▀\x1b[38;2;34;50;72;48;2;30;48;70m▀é€𝄞▀\x1b[0m\n"
+            .as_bytes();
+        let whole = String::from_utf8(row.to_vec()).unwrap();
+        for split in 1..row.len() {
+            let mut s = TelnetSession::new(TelnetConfig::default());
+            let utf8 = crate::encoding::Encoding::Utf8;
+            let mut got = utf8.decode(&s.feed(&row[..split]).text);
+            got.push_str(&utf8.decode(&s.feed(&row[split..]).text));
+            got.push_str(&utf8.decode(&s.flush_eof().text));
+            assert!(!got.contains('\u{FFFD}'), "split at byte {split} broke a character: {got:?}");
+            assert_eq!(got, whole, "split at byte {split} changed the text");
         }
     }
 

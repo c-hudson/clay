@@ -326,6 +326,9 @@ pub fn spawn_telnet_reader(
 
         let idle_timer = tokio::time::sleep(FAR_FUTURE);
         tokio::pin!(idle_timer);
+        // The idle flush held only the start of a UTF-8 character, and its next firing lets
+        // it go if no text has come (`TelnetSession::take_idle_utf8_tail`).
+        let mut idle_utf8_wait = false;
 
         loop {
             tokio::select! {
@@ -439,6 +442,7 @@ pub fn spawn_telnet_reader(
                             // Protocol-only reads leave any already-armed timer running, so
                             // the window still measures silence-since-the-last-text.
                             if text_moved {
+                                idle_utf8_wait = false;
                                 idle_timer.as_mut().reset(tokio::time::Instant::now() + IDLE_FLUSH_INTERVAL);
                             }
                         }
@@ -469,7 +473,11 @@ pub fn spawn_telnet_reader(
                     return;
                 }
                 _ = &mut idle_timer => {
-                    let text = session.take_idle_flushable_text();
+                    let text = if idle_utf8_wait {
+                        session.take_idle_utf8_tail()
+                    } else {
+                        session.take_idle_flushable_text()
+                    };
                     if !text.is_empty() {
                         // Display-only: a trailing partial line the server stopped
                         // mid-way through (no GA/EOR/WONT-ECHO, see IDLE_FLUSH_INTERVAL's
@@ -482,8 +490,11 @@ pub fn spawn_telnet_reader(
                         // investigate-differences-between-tinyfugu-fluffy-stallman.md.
                         let _ = event_tx.send(make_server_data_event(&target, text)).await;
                     }
-                    // Nothing more to flush until the next read arms it again.
-                    idle_timer.as_mut().reset(tokio::time::Instant::now() + FAR_FUTURE);
+                    // A character's start held alone gets one more idle period to be
+                    // finished; otherwise nothing more to flush until the next read arms it.
+                    idle_utf8_wait = !idle_utf8_wait && session.holds_only_a_utf8_start();
+                    let wait = if idle_utf8_wait { IDLE_FLUSH_INTERVAL } else { FAR_FUTURE };
+                    idle_timer.as_mut().reset(tokio::time::Instant::now() + wait);
                 }
             }
         }
@@ -987,6 +998,47 @@ mod tests {
             h.next_event().await,
             AppEvent::ServerData(n, b) if n == "w" && b == b"\xc3\xa9".to_vec()
         ), "the completed code point must come out as one whole unit");
+    }
+
+    /// What looks like the start of a UTF-8 character and is never finished goes out at the
+    /// next idle period: a Latin-1 or FANSI world's last character (`é` is 0xE9, CP437's `█`
+    /// 0xDB, both UTF-8 lead bytes) used to stay held until the game sent more, with the
+    /// prompt it ended shown without it. An escape still held is not let go this way.
+    #[tokio::test(start_paused = true)]
+    async fn idle_flush_lets_an_unfinished_utf8_start_go_one_period_later() {
+        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+
+        h.send(b"Votre nom, monsieur l'\xe9t\xe9").await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
+        assert!(matches!(
+            h.next_event().await,
+            AppEvent::ServerData(n, b) if n == "w" && b == b"Votre nom, monsieur l'\xe9t".to_vec()
+        ), "the first idle period holds what may be a cut UTF-8 character");
+        tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
+        assert!(matches!(
+            h.next_event().await,
+            AppEvent::ServerData(n, b) if n == "w" && b == b"\xe9".to_vec()
+        ), "nothing finished it: the second lets it go");
+
+        // An unfinished escape is not a character's start: it stays.
+        h.send(b"prompt> \x1b[3").await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
+        assert!(matches!(
+            h.next_event().await,
+            AppEvent::ServerData(n, b) if n == "w" && b == b"prompt> ".to_vec()
+        ));
+        tokio::time::advance(IDLE_FLUSH_INTERVAL * 4).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(h.event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the held escape is never let go by the second idle period");
     }
 
     #[tokio::test(start_paused = true)]
