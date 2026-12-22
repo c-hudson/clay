@@ -438,3 +438,35 @@ and wants `0xC5` + its 32 bytes (made per start by `SshProxyManager.java`) befor
 
 **Setting:** Web Settings' SSH Pipe, an On/Off switch, off by default (user ruling), every
 interface.
+
+### D10. Review of the open port and SSH (2026-12-21)
+
+A review of everything that reaches Clay from outside (user request), and one change the
+user asked for (rule 7). Nothing let anyone in without a credential except rule 3. The SSH
+side needed nothing. Tests: `src/session_tests.rs`, `http::remote_log_tests`,
+`conn_rate_tests`, `websocket::reverse_dns_tests`; all but the DNS, timeout and rate-map
+fixes were also run against the build before them, over the LAN address.
+
+1. **A ban ends guessing on open connections.** Only the accept loop asked the ban list, so
+   a connection kept guessing for its 30 s, twenty connections an address. The login asks
+   it too now, a connection gets ten logins (wrong keys never strike), and a wrong password
+   from loopback, never banned, waits a second.
+2. **`remote.log` entries are one line** (`remote_log_entry`). A newline in an unparseable
+   message's `type` wrote a `BANNED <any address>` line, which fail2ban obeys.
+3. **`Origin` is read** (`page_origin`). The whitelisted host skips the login, and any site
+   open in a browser there could ride that; a page of another site could guess on loopback,
+   where nothing is banned. The whitelist now wants no `Origin` or Clay's own; on loopback
+   another site is refused. `file://`, `clay://` and `null` (the apps' pages) still reach
+   the login, never the whitelist. Cost: a reverse proxy on the same machine must pass `Host`.
+4. **A failed accept no longer ends the web server** (`Err(_) => break`): wait and go on.
+5. **A reverse-DNS name must lead back to its address**: whoever owns an address writes its
+   PTR record, so any host could match a hostname entry. Cost: a host without matching
+   forward DNS stops matching.
+6. **One connection holds one Clay of a server of many**: repeated logins left visitors'
+   Clays running for good.
+7. **A changed password or key ends the other sessions** (`App::end_other_sessions` →
+   `WebSocketServer::end_sessions`), and a cleared password reaches the running server.
+   Ruled: whichever credential a session used; not the changer's, nor a peer login's.
+
+**Left as it is:** everyone behind the whitelisted host's address (one NAT) skips the
+login; `clay` is a publicly known default Web Path.

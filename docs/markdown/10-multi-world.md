@@ -133,7 +133,7 @@ take the name.
 
 ### Listing Connections
 
-Use `/connections` or `/l` to see all connected worlds:
+Use `/connections` or `/l` to see all connected worlds, and those still connecting:
 
 ```
 /connections
@@ -142,14 +142,16 @@ Use `/connections` or `/l` to see all connected worlds:
 Output:
 ```
   SSH  World     Unseen    Last     KA  Buffer
-* SSH  MyMUD          —   5s/1m  4m/30s    1520
-       OtherMUD      15  30s/10m  5m/—     310
+* SSH  MyMUD                —   5s/1m  4m/30s    1520
+       OtherMUD            15  30s/10m  5m/—     310
+       DownMUD    [ Pending ]    —/—    —/—       2
 ```
 
 Columns:
 - `*` marks the current world
 - SSH: `SSH` when the connection uses TLS, `PRX` when it goes through the reload proxy
-- Unseen: Count of unseen lines (`—` if none)
+- Unseen: Count of unseen lines (`—` if none), or `[ Pending ]` in red while the world is
+  still connecting (its server may be down: a connect can take a minute to time out)
 - Last: Time since the last data received / the last command you sent
 - KA: Time since the last keepalive / until the next
 - Buffer: Lines held for the world
@@ -160,6 +162,12 @@ Columns:
 /worlds MyMUD       # Switch to and connect
 /worlds -l MyMUD    # Connect without auto-login
 ```
+
+A world is connected one attempt at a time. While an attempt is still trying (a server
+that is down can take a minute to answer "Connection timed out"), `/worlds MyMUD` only
+switches to the world, a Connect button does nothing and `/connect` says it is already
+connecting; the separator bar shows **Pending** in red while you look at the world, and
+`/l` lists it as `[ Pending ]`. `/dc` stops the attempt.
 
 Or use the World Selector (`/worlds`) and press Enter.
 

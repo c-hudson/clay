@@ -204,7 +204,8 @@ impl App {
                         .ok_or_else(|| "CONNECT: default world: no such world".to_string())?,
                 };
                 let idx = self.find_world_index(&name).ok_or_else(|| format!("CONNECT: {}: no such world", name))?;
-                if self.worlds[idx].connected {
+                // tf's answer for an open or a pending socket alike (World::connecting).
+                if self.worlds[idx].connected_or_pending() {
                     return Err(format!("CONNECT: socket to {} already exists", self.worlds[idx].name));
                 }
                 if !self.worlds[idx].settings.has_connection_settings() {
@@ -926,6 +927,10 @@ impl App {
             return;
         }
         self.tf_engine.processes.retain(|p| !(p.id == pid && p.kind == crate::tf::ProcessKind::Quote && p.lines.is_empty()));
+        // The rest of its lines are all here now: /ps counts them.
+        if let Some(p) = self.tf_engine.processes.iter_mut().find(|p| p.id == pid) {
+            p.source_open = false;
+        }
     }
 
     /// Stop the command of every background quote that is gone (`/kill`), as TF's closed
@@ -1267,6 +1272,7 @@ mod tests {
             disposition: Default::default(),
             name: None,
             quiet: false,
+            source_open: false,
         };
         app.register_repeat_process(make(1, "/echo a%; /echo b", now));
         app.register_repeat_process(make(2, "/echo later", now + std::time::Duration::from_secs(60)));
@@ -1312,6 +1318,7 @@ mod tests {
             disposition: Default::default(),
             name: None,
             quiet: false,
+            source_open: false,
         };
         app.register_repeat_process(make(1, "/echo one"));
         app.register_repeat_process(make(2, "/echo two"));
@@ -1326,6 +1333,58 @@ mod tests {
         }).collect();
         assert_eq!(outputs, vec!["one"]);
         assert!(app.tf_engine.processes.is_empty(), "its last run ended it");
+    }
+
+    /// `/ps -<time>` (user request 2026-12-21) on a live /quote from a file: the process
+    /// loop sends its next line at the new pace - none before it is due, one when it is, the
+    /// next a new interval later - and /ps counts the lines left (9 of 10, then 8).
+    #[test]
+    fn test_ps_time_is_what_the_process_loop_runs() {
+        let mut app = app_with_world();
+        let file = std::env::temp_dir().join(format!("clay-ps-time-{}.txt", std::process::id()));
+        std::fs::write(&file, (1..=10).map(|i| format!("/echo line {i}\n")).collect::<String>()).unwrap();
+        let effects = app.run_typed_tf_in_world(0, &format!("/quote -30 -dexec '{}", file.display()));
+        app.apply_tf_effects_now(effects, TfEffectCtx::typed(0));
+        let _ = std::fs::remove_file(&file);
+        let pid = app.tf_engine.processes[0].id;
+        let lines_out = |runs: Vec<(TfEffectCtx, Vec<TfEffect>)>| runs.into_iter().flat_map(|(_, e)| e).filter(|e| matches!(e, TfEffect::Quote(_))).count();
+        let count = |app: &mut App| match app.tf_engine.execute(&format!("/ps {pid}")) {
+            crate::tf::TfCommandResult::Success(Some(table)) => table.lines().nth(1).unwrap()[37..42].trim().to_string(),
+            other => panic!("expected the quote's row, got {other:?}"),
+        };
+        assert_eq!(count(&mut app), "10", "all its lines are left");
+
+        // From every 30 s to every 2 s: the first line, due 2 s after the start, not 30.
+        assert!(matches!(app.tf_engine.execute(&format!("/ps -2 {pid}")), crate::tf::TfCommandResult::Success(None)));
+        let now = std::time::Instant::now();
+        assert_eq!(lines_out(app.tick_tf_processes(now, false)), 0, "not due yet");
+        let due = now + std::time::Duration::from_millis(2100);
+        assert_eq!(lines_out(app.tick_tf_processes(due, false)), 1, "due at the new time");
+        assert_eq!(count(&mut app), "9");
+        assert_eq!(lines_out(app.tick_tf_processes(due + std::time::Duration::from_millis(1000), false)), 0, "the next 2 s later, not at once");
+        assert_eq!(lines_out(app.tick_tf_processes(due + std::time::Duration::from_millis(2000), false)), 1);
+        assert_eq!(count(&mut app), "8");
+    }
+
+    /// /ps's COUNT for a `!command` quote: blank while the command may print more, its lines
+    /// left once the command has ended (`TfProcess::source_open`).
+    #[tokio::test]
+    async fn ps_counts_a_command_quotes_lines_once_its_command_has_ended() {
+        let mut app = app_with_world();
+        let (event_tx, mut event_rx) = mpsc::channel::<AppEvent>(16);
+        app.tf_event_tx = Some(event_tx);
+        let effects = app.tf_engine.run_typed("/quote -60 -decho !sleep 1; printf 'x\\ny\\nz\\n'");
+        app.apply_tf_effects_now(effects, TfEffectCtx::typed(0));
+        let pid = app.tf_engine.processes[0].id;
+        let count = |app: &mut App| match app.tf_engine.execute(&format!("/ps {pid}")) {
+            crate::tf::TfCommandResult::Success(Some(table)) => table.lines().nth(1).unwrap()[37..42].trim().to_string(),
+            other => panic!("expected the quote's row, got {other:?}"),
+        };
+        assert!(app.tf_engine.processes[0].source_open);
+        assert_eq!(count(&mut app), "", "not known while the command runs");
+        follow_quote_source(&mut app, &mut event_rx, std::time::Duration::from_secs(20)).await;
+        assert!(!app.tf_engine.processes[0].source_open);
+        assert_eq!(count(&mut app), "3", "all its lines are here");
     }
 
     /// A typed `/repeat` says it started; `/repeat -q` (Clay's own, user request 2026-12-16)

@@ -50,7 +50,8 @@ That line is all fail2ban needs.
 
 - **It isn't faster.** Clay bans the moment it decides to; fail2ban acts after it reads the
   log line.
-- **It doesn't stop more guesses.** Clay already stops an address after five wrong passwords.
+- **It doesn't stop more guesses.** Clay already stops an address after five wrong passwords,
+  on the connections it has open too.
 - **It doesn't help against many addresses at once.** Neither one stops an attack spread
   across many addresses.
 

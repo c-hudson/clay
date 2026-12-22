@@ -833,8 +833,8 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                     AppEvent::WsKeyRequest(client_id) => {
                         app.handle_ws_key_request(client_id);
                     }
-                    AppEvent::WsKeyRevoke(_client_id, key) => {
-                        app.handle_ws_key_revoke(&key);
+                    AppEvent::WsKeyRevoke(client_id, _key) => {
+                        app.handle_ws_key_revoke(client_id);
                     }
                     AppEvent::TfShellDone(world_idx, output, status) => {
                         app.finish_tf_shell(world_idx, &output, status, true);
@@ -898,8 +898,8 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                             }
                         }
                     }
-                    AppEvent::ConnectionSuccess(world_name, cmd_tx, socket_fd, is_tls) => {
-                        app.handle_connection_success(&world_name, cmd_tx, socket_fd, is_tls);
+                    AppEvent::ConnectionSuccess(world_name, conn_id, cmd_tx, socket_fd, is_tls) => {
+                        app.handle_console_connect_success(&world_name, conn_id, cmd_tx, socket_fd, is_tls);
                     }
                     AppEvent::ConnectionFailed(world_name, conn_id, failure) => {
                         // CONFAIL (and ICONFAIL) hooks, the message and the reconnect; a

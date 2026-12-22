@@ -342,6 +342,7 @@ impl TfStateSnapshot {
             },
             name: p.name,
             quiet: false,
+            source_open: false,
         }).collect();
         // Never hand out an id or sequence number already in use.
         let max_pid = engine.processes.iter().map(|p| p.id + 1).max().unwrap_or(0);

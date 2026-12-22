@@ -1269,6 +1269,25 @@ html.note-window #app > :not(#note-editor-view):not(.modal) {
     border-radius: 0 3px 3px 0;
 }
 
+/* A connect attempt in flight (main.rs World::connecting), on More's red. */
+.status-pending {
+    display: flex;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+.status-pending .pending-label {
+    color: #fff;
+    background: #cc1a0e;
+    padding: 2px 7px;
+    border-radius: 3px;
+    letter-spacing: 0.4px;
+}
+
 .status-session-paused {
     display: flex;
     align-items: center;

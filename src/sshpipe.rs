@@ -155,7 +155,7 @@ where
     let Ok((origin, head)) = tokio::time::timeout(ORIGIN_WAIT, read_origin(&mut stream)).await else { return };
     let stream = crate::http::PrefixedStream::new(head, stream);
     let client_id = state.next_client_id();
-    let pw_hash = state.password_hash.read().unwrap().clone();
+    let pw_hash = state.password_hash.clone();
     let pw_enabled = *state.password_enabled.read().unwrap();
     // Every rule about addresses sees this machine's own: the origin is only shown.
     let local = std::net::SocketAddr::from(([127, 0, 0, 1], 0));

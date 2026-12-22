@@ -1884,9 +1884,10 @@ fn cmd_connections(engine: &mut TfEngine, name: &str, args: &str) -> TfCommandRe
         name_pattern = Some(pattern.to_string());
     }
 
-    // A hidden shell world isn't one of the connected worlds listed.
+    // A hidden shell world isn't one of the connected worlds listed; a world still
+    // connecting is, as real tf lists a pending socket (`-s` too).
     let mut worlds: Vec<&super::WorldInfoCache> = engine.world_info_cache.iter()
-        .filter(|w| w.is_connected && !w.hidden)
+        .filter(|w| (w.is_connected || w.is_connecting) && !w.hidden)
         .collect();
 
     if let Some(ref pattern) = name_pattern {
@@ -1920,6 +1921,7 @@ fn cmd_connections(engine: &mut TfEngine, name: &str, args: &str) -> TfCommandRe
             name: w.name.clone(),
             hidden: w.hidden,
             connected: w.is_connected,
+            pending: w.is_connecting,
             is_current: engine.current_world.as_deref() == Some(w.name.as_str()),
             is_ssl: w.use_ssl,
             is_proxy: w.is_proxy,
@@ -2207,7 +2209,7 @@ Examples:
   /repeat -i hp -60 i hp        - every minute; a second one is refused"#.to_string()
             )),
             "ps" => TfCommandResult::Success(Some(
-                "/ps [-srq] [-w[<world>]] [<pid>]\n/ps -c[+|-]<count> <pid>\n\nList background /repeat and /quote processes, or one specific <pid>,\nas TF does: PID, NEXT (time to the next run, or P for on-prompt), T (q or r),\nD (a quote's disposition: s, e or x), WORLD, PTIME (the interval, when one\nwas given), COUNT (runs a /repeat has left) and COMMAND. When a process\nhas a name (/repeat -i), a NAME column comes before COMMAND, and the name\nworks wherever a <pid> does.\n\nOptions:\n  -s           Short form: the PIDs only, one a line\n  -r           List /repeats only\n  -q           List /quotes only\n  -w[<world>]  List only processes for <world> (bare -w: current world)\n  -c<count>    Set the runs /repeat <pid> has left; -c+<n> adds n, -c-<n>\n               takes n away. At 0 the repeat ends. Clay's own option.".to_string()
+                "/ps [-srq] [-w[<world>]] [<pid>]\n/ps -<time> <pid>\n/ps -c[+|-]<count> <pid>\n\nList background /repeat and /quote processes, or one specific <pid>,\nas TF does: PID, NEXT (time to the next run, or P for on-prompt), T (q or r),\nD (a quote's disposition: s, e or x), WORLD, PTIME (the interval, when one\nwas given), COUNT (runs a /repeat has left; for a /quote, the lines it has\nleft, blank while a !command may still print more) and COMMAND. When a\nprocess has a name (/repeat -i), a NAME column comes before COMMAND, and\nthe name works wherever a <pid> does.\n\nOptions:\n  -s           Short form: the PIDs only, one a line\n  -r           List /repeats only\n  -q           List /quotes only\n  -w[<world>]  List only processes for <world> (bare -w: current world)\n  -<time>      Set the time between <pid>'s runs (a /quote's lines), as\n               /quote's -<time>: seconds (-10, -2.5), hours:minutes\n               (-0:30 is 30 minutes) or hours:minutes:seconds (-0:00:30).\n               The next run comes that long after the last one. Clay's\n               own option.\n  -c<count>    Set the runs /repeat <pid> has left; -c+<n> adds n, -c-<n>\n               takes n away. At 0 the repeat ends. Clay's own option.\n\nExamples:\n  /ps -10 3        - pid 3 runs every 10 seconds from now on\n  /ps -0:00:30 hp  - the /repeat named hp, every 30 seconds".to_string()
             )),
             "kill" => TfCommandResult::Success(Some(
                 "/kill <pid>...\n\nKill each background process named by <pid> (or by its /repeat -i name).\nEach pid is processed\nindependently - a bad pid doesn't stop the rest. Silent on success.\nUse /ps to see running processes.".to_string()

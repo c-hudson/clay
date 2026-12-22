@@ -683,7 +683,10 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 },
                 // Connect command - use daemon connection logic
                 Command::Connect { .. } => {
-                    if world_index < app.worlds.len() && !app.worlds[world_index].connected {
+                    if world_index < app.worlds.len() && app.worlds[world_index].connecting {
+                        // One attempt at a time (World::connecting), to the client that asked.
+                        app.ws_tell(client_id, world_index, crate::commands::ALREADY_CONNECTING);
+                    } else if world_index < app.worlds.len() && !app.worlds[world_index].connected {
                         if start_non_mud_world(app, world_index, event_tx) {
                             return;
                         }
@@ -752,8 +755,9 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                         // view: as `/world <name>`, the one form every client reads (TF's
                         // flags, `/world -q foo`, made them look for a world named "-q foo").
                         app.ws_send_to_client(client_id, WsMessage::ExecuteLocalCommand { command: format!("/world {}", app.worlds[idx].name) });
-                        // Connect if not connected and has settings
-                        if !app.worlds[idx].connected
+                        // Connect if not connected (or connecting: then it only switches)
+                        // and has settings
+                        if !app.worlds[idx].connected_or_pending()
                             && app.worlds[idx].settings.has_connection_settings()
                             && !start_non_mud_world(app, idx, event_tx)
                         {
@@ -776,7 +780,8 @@ pub(crate) async fn handle_daemon_ws_message_impl(
             }
         }
         WsMessage::ConnectWorld { world_index } => {
-            if world_index < app.worlds.len() && !app.worlds[world_index].connected {
+            // Never a second attempt while one is in flight (World::connecting).
+            if world_index < app.worlds.len() && !app.worlds[world_index].connected_or_pending() {
                 if start_non_mud_world(app, world_index, event_tx) {
                     return;
                 }
@@ -816,7 +821,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::DisconnectWorld { world_index } => {
             // The same disconnect as /dc: this used to drop only our sender, leaving the
             // socket open and the server's text still arriving.
-            if world_index < app.worlds.len() && app.worlds[world_index].connected {
+            if world_index < app.worlds.len() && app.worlds[world_index].connected_or_pending() {
                 crate::commands::disconnect_world(app, world_index, true);
             }
         }
@@ -858,7 +863,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                     seq: 0, end_seq: None,
                     flush: false, gagged: false, highlight_colors: Vec::new(), originals: Vec::new(),
                 });
-                if !app.worlds[world_index].connected {
+                if !app.worlds[world_index].connected_or_pending() {
                     // In the background: awaiting the connect here froze this whole loop (and
                     // every client) until it finished - see App::spawn_world_connect.
                     app.spawn_world_connect(world_index, crate::ConnectOrigin::Client { report_failure: true, client_id }, event_tx);
@@ -1122,32 +1127,8 @@ pub(crate) async fn handle_daemon_ws_message_impl(
             app.ws_send_to_client(client_id, reply);
         }
         WsMessage::RequestConnectionsList => {
-            let current_idx = app.current_world_index;
-            const KEEPALIVE_SECS: u64 = 5 * 60;
-            let worlds_info: Vec<util::WorldListInfo> = app.worlds.iter().enumerate().map(|(idx, world)| {
-                let now = std::time::Instant::now();
-                let next_nop = if world.connected {
-                    world.last_send_time.map(|t| KEEPALIVE_SECS.saturating_sub(t.elapsed().as_secs()))
-                } else {
-                    None
-                };
-                util::WorldListInfo {
-                    name: world.name.clone(),
-                    hidden: world.is_hidden(),
-                    connected: world.connected,
-                    is_current: idx == current_idx,
-                    is_ssl: world.is_tls,
-                    is_proxy: world.proxy_pid.is_some(),
-                    unseen_lines: world.unseen_lines,
-                    last_send_secs: world.last_user_command_time.map(|t| now.duration_since(t).as_secs()),
-                    last_recv_secs: world.last_receive_time.map(|t| now.duration_since(t).as_secs()),
-                    last_nop_secs: world.last_nop_time.map(|t| now.duration_since(t).as_secs()),
-                    next_nop_secs: next_nop,
-                    buffer_size: world.output_lines.len() + world.pending_lines.len(),
-                }
-            }).collect();
-            let output = util::format_worlds_list(&worlds_info);
-            let lines: Vec<String> = output.lines().map(|s| s.to_string()).collect();
+            // The same list the console's /l shows.
+            let lines: Vec<String> = app.worlds_list_text().lines().map(|s| s.to_string()).collect();
             app.ws_send_to_client(client_id, WsMessage::ConnectionsListResponse { lines });
         }
         // Were entirely absent from this handler (T40) - a daemon-attached client could
@@ -1712,10 +1693,7 @@ pub async fn connect_daemon_world(
                     let mut root_store = RootCertStore::empty();
                     root_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
 
-                    let config = rustls::ClientConfig::builder()
-                        .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(crate::platform::danger_rustls::TofuVerifier::new(format!("{}:{}", host_name, port))))
-                        .with_no_client_auth();
+                    let config = crate::platform::danger_rustls::client_config(format!("{}:{}", host_name, port));
 
                     let connector = TlsConnector::from(Arc::new(config));
                     let server_name = match ServerName::try_from(host_name.clone()) {
@@ -2073,6 +2051,77 @@ mod client_parity_tests {
 
     async fn typed(app: &mut App, tx: &mpsc::Sender<AppEvent>, line: &str) {
         handle_daemon_ws_message(app, 0, WsMessage::SendCommand { world_index: 0, command: line.into() }, tx).await;
+    }
+
+    /// A world whose connect attempt is still in flight (`World::connecting`) is only
+    /// switched to (user report 2026-12-20: each `/world <world>` to a down host said
+    /// "Connecting to..." again and started over): no second attempt from `/worlds`, a
+    /// Connect button or `/connect`; every client is told it is pending; `/l` lists it so;
+    /// `/dc` stops it, and its late result then connects nothing.
+    #[tokio::test]
+    async fn a_world_still_connecting_is_only_switched_to() {
+        let (mut app, mut rx, tx) = app_with_gui();
+        let mut down = World::new("Down");
+        down.settings.hostname = "127.0.0.1".into();
+        down.settings.port = crate::testserver::free_port().to_string();
+        app.worlds.push(down);
+        let tries = |app: &App| app.worlds[1].output_lines.iter().filter(|l| l.text.contains("Connecting to")).count();
+        let says = |msgs: &[WsMessage], text: &str| msgs.iter()
+            .any(|m| matches!(m, WsMessage::ServerData { data, .. } if data.contains(text)));
+        let in_world = |app: &App, text: &str| app.worlds[1].output_lines.iter().any(|l| l.text.contains(text));
+
+        typed(&mut app, &tx, "/worlds Down").await;
+        assert!(app.worlds[1].connecting, "the attempt is pending");
+        let id = app.worlds[1].connection_id;
+        assert_eq!(tries(&app), 1);
+        let msgs = sent(&mut rx);
+        assert!(msgs.iter().any(|m| matches!(m, WsMessage::WorldSettingsUpdated { world_index: 1, settings, .. } if settings.connecting)),
+            "every client is told: {msgs:?}");
+
+        // Away and back, and again: a switch each time, nothing more.
+        typed(&mut app, &tx, "/worlds w").await;
+        typed(&mut app, &tx, "/worlds Down").await;
+        typed(&mut app, &tx, "/world Down").await;
+        let msgs = sent(&mut rx);
+        assert!(msgs.iter().any(|m| matches!(m, WsMessage::WorldSwitched { new_index: 1 })), "{msgs:?}");
+        assert_eq!(app.worlds[1].connection_id, id, "no second attempt");
+        assert_eq!(tries(&app), 1, "one \"Connecting to\" for the one attempt");
+
+        // A Connect button starts nothing; a /__connect (the console's Connect) says why.
+        handle_daemon_ws_message(&mut app, 0, WsMessage::ConnectWorld { world_index: 1 }, &tx).await;
+        handle_daemon_ws_message(&mut app, 0, WsMessage::SendCommand { world_index: 1, command: "/__connect".into() }, &tx).await;
+        assert_eq!(app.worlds[1].connection_id, id, "no second attempt");
+        assert_eq!(tries(&app), 1);
+        assert!(says(&sent(&mut rx), crate::commands::ALREADY_CONNECTING));
+
+        // /l: listed, pending.
+        handle_daemon_ws_message(&mut app, 0, WsMessage::RequestConnectionsList, &tx).await;
+        let msgs = sent(&mut rx);
+        let lines = msgs.iter().find_map(|m| match m { WsMessage::ConnectionsListResponse { lines } => Some(lines.clone()), _ => None })
+            .expect("a list");
+        let row = lines.iter().map(|l| crate::util::strip_ansi_codes(l)).find(|l| l.contains("Down")).expect("Down is listed");
+        assert!(row.contains(crate::util::WORLDS_LIST_PENDING), "{lines:?}");
+
+        // /dc stops it; the attempt's late success connects nothing and closes its socket.
+        handle_daemon_ws_message(&mut app, 0, WsMessage::SendCommand { world_index: 1, command: "/dc".into() }, &tx).await;
+        assert!(!app.worlds[1].connecting && !app.worlds[1].connected);
+        assert!(in_world(&app, crate::commands::CONNECT_STOPPED));
+        let msgs = sent(&mut rx);
+        assert!(msgs.iter().any(|m| matches!(m, WsMessage::WorldSettingsUpdated { world_index: 1, settings, .. } if !settings.connecting)), "{msgs:?}");
+        let (wtx, mut wrx) = mpsc::channel::<WriteCommand>(4);
+        app.handle_world_connect_result("Down", id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Ok((wtx, None, false, None, None)));
+        assert!(!app.worlds[1].connected, "a stopped attempt connects nothing");
+        assert!(matches!(wrx.try_recv(), Ok(WriteCommand::Shutdown)), "its socket is closed");
+
+        // A new /worlds starts a new attempt, which a failure ends.
+        typed(&mut app, &tx, "/worlds Down").await;
+        assert!(app.worlds[1].connecting);
+        assert_eq!(tries(&app), 2);
+        let id = app.worlds[1].connection_id;
+        let failure = ConnectFailure { attempts: vec![AddrFailure::new("127.0.0.1", "1", "Connection timed out")] };
+        app.handle_world_connect_result("Down", id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Err(failure));
+        assert!(!app.worlds[1].connecting, "the attempt is over");
+        assert!(in_world(&app, "Connection failed: Connection timed out"));
     }
 
     /// A command given an argument it doesn't take is answered with its usage line, to the

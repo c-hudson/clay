@@ -939,7 +939,7 @@ mod tests {
                     .unwrap();
                 let buffer = terminal.backend().buffer();
                 let rows: Vec<String> = (0..height)
-                    .map(|y| (0..80).map(|x| buffer.get(x, y).symbol().to_string()).collect())
+                    .map(|y| (0..80).map(|x| buffer[(x, y)].symbol().to_string()).collect())
                     .collect();
                 let row = rows.iter().find(|r| r.contains("Picture Host:")).expect("the Picture Host row");
                 assert!(row.contains(&format!("[ {} ]", label)), "{label:?} cut off at height {height}: {row:?}");

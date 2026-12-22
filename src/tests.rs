@@ -3157,7 +3157,7 @@
         let area = Rect::new(0, 0, 40, 3);
         terminal.draw(|f| { rendering::render_input_area(f, &mut app, area); }).unwrap();
 
-        let (cx, cy) = terminal.get_cursor().unwrap();
+        let (cx, cy) = terminal.get_cursor_position().unwrap().into();
         assert_eq!(cy, 0);
         assert_eq!(cx, 3, "masked cursor column must count each character as the mask \
             glyph's width (1), not the real character's display width (中 is 2 columns \
@@ -3187,7 +3187,7 @@
         let area = Rect::new(0, 0, 40, 3);
         terminal.draw(|f| { rendering::render_input_area(f, &mut app, area); }).unwrap();
 
-        let (cx, cy) = terminal.get_cursor().unwrap();
+        let (cx, cy) = terminal.get_cursor_position().unwrap().into();
         assert_eq!(cy, 0);
         assert_eq!(cx, 4, "unmasked cursor column must count 中's real display width (2)");
     }
@@ -3219,7 +3219,7 @@
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| { rendering::render_input_area(f, app, Rect::new(0, 0, width, height)); }).unwrap();
         let rows = (0..height).map(|y| render_row_text(terminal.backend().buffer(), y, width).trim_end().to_string()).collect();
-        (rows, terminal.get_cursor().unwrap())
+        (rows, terminal.get_cursor_position().unwrap().into())
     }
 
     /// TF's input window with %cleardone off (checked against real tf in a pty): each sent
@@ -3368,7 +3368,7 @@
     /// (concatenated cell symbols), for asserting on rendered content in the tests
     /// below.
     fn render_row_text(buffer: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
-        (0..width).map(|x| buffer.get(x, y).symbol().to_string()).collect()
+        (0..width).map(|x| buffer[(x, y)].symbol().to_string()).collect()
     }
 
     /// A row as the terminal shows it: a cell under the second column of a wide symbol is
@@ -3377,7 +3377,7 @@
         let mut row = String::new();
         let mut covered = 0;
         for x in 0..width {
-            let symbol = buffer.get(x, y).symbol();
+            let symbol = buffer[(x, y)].symbol();
             if covered > 0 {
                 covered -= 1;
                 continue;
@@ -7323,7 +7323,7 @@
             let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
             terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, 60, 1))).unwrap();
             let buf = terminal.backend().buffer().clone();
-            (0..60u16).map(|x| buf.get(x, 0).symbol().to_string()).collect()
+            (0..60u16).map(|x| buf[(x, 0)].symbol().to_string()).collect()
         };
         let fill = app.settings.separator_style.fill_char().to_string();
         assert!(bar(&app).ends_with(&fill.repeat(5)), "Off: no clock: {:?}", bar(&app));
@@ -8584,7 +8584,7 @@ if you're more curious.\"";
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true, tx, current_world: None, username: None,
+                authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
                 received_initial_state: true, client_type: RemoteClientType::Web,
                 viewport_height: 24, ip_address: "127.0.0.1".to_string(),
                 connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -8659,7 +8659,7 @@ if you're more curious.\"";
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
         let client_id = 1u64;
         server.clients.write().unwrap().insert(client_id, WsClientInfo {
-            authenticated: true, tx, current_world: None, username: None,
+            authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
             received_initial_state: true, client_type: RemoteClientType::Web,
             viewport_height: 24, ip_address: "127.0.0.1".to_string(),
             connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -9251,7 +9251,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true, tx, current_world: None, username: None,
+                authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
                 received_initial_state: true, client_type: RemoteClientType::Web,
                 viewport_height: 24, ip_address: "127.0.0.1".to_string(),
                 connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -9303,7 +9303,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true, tx, current_world: None, username: None,
+                authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
                 received_initial_state: true, client_type: RemoteClientType::Web,
                 viewport_height: 24, ip_address: "127.0.0.1".to_string(),
                 connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -9765,7 +9765,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx,
                 current_world: None,
                 username: None,
@@ -9837,7 +9837,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx,
                 current_world: None,
                 username: None,
@@ -10190,7 +10190,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx,
                 current_world: None,
                 username: None,
@@ -10251,7 +10251,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx,
                 current_world: None,
                 username: None,
@@ -10315,7 +10315,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx,
                 current_world: None,
                 username: None,
@@ -10369,7 +10369,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx,
                 current_world: Some(0),
                 username: None,
@@ -10947,6 +10947,7 @@ third
             hidden: Some(false),
             hide_input: Some(false),
             activity_paused: false,
+            connecting: false,
             world_type: "mud_timed_prompt".to_string(),
             prompt_wait_ms: 2500,
             tf_type: String::new(),
@@ -11356,7 +11357,7 @@ third
             let mut terminal = Terminal::new(TestBackend::new(WIDTH, 1)).unwrap();
             terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, WIDTH, 1))).unwrap();
             let buffer = terminal.backend().buffer();
-            (WIDTH - 8..WIDTH).map(|x| buffer.get(x, 0).symbol().to_string()).collect()
+            (WIDTH - 8..WIDTH).map(|x| buffer[(x, 0)].symbol().to_string()).collect()
         };
         let mut app = App::new();
         app.worlds = vec![World::new("alpha")];
@@ -12089,7 +12090,7 @@ third
     fn tts_test_client(server: &WebSocketServer, client_id: u64) -> tokio::sync::mpsc::Receiver<crate::websocket::Outbound> {
         let (tx, rx) = tokio::sync::mpsc::channel::<crate::websocket::Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
         server.clients.write().unwrap().insert(client_id, WsClientInfo {
-            authenticated: true, tx, current_world: None, username: None,
+            authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
             received_initial_state: true, client_type: crate::websocket::RemoteClientType::Web,
             viewport_height: 24, ip_address: "192.168.1.20".to_string(),
             connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -12274,7 +12275,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(1, WsClientInfo {
-                authenticated: true, tx, current_world: None, username: None,
+                authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
                 received_initial_state: true, client_type: RemoteClientType::Web,
                 viewport_height: 24, ip_address: "127.0.0.1".to_string(),
                 connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -16500,7 +16501,7 @@ third
             let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
             terminal.draw(|f| rendering::render_pane_bar(f, app, Rect::new(0, 0, 40, 1), 1, false)).unwrap();
             let buf = terminal.backend().buffer().clone();
-            (0..40u16).map(|x| buf.get(x, 0).symbol().to_string()).collect()
+            (0..40u16).map(|x| buf[(x, 0)].symbol().to_string()).collect()
         };
         assert!(!bar(&app).starts_with("More") && !bar(&app).starts_with("Hist"), "nothing held: the fill");
 
@@ -16535,7 +16536,7 @@ third
             let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
             terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, 60, 1))).unwrap();
             let buf = terminal.backend().buffer().clone();
-            (0..60u16).map(|x| buf.get(x, 0).symbol().to_string()).collect()
+            (0..60u16).map(|x| buf[(x, 0)].symbol().to_string()).collect()
         };
         let clock = crate::util::get_current_time_12hr();
         assert!(bar(&app).contains(&clock), "the clock, normally: {:?}", bar(&app));
@@ -16878,7 +16879,7 @@ third
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
         let client_id = 5u64;
         server.clients.write().unwrap().insert(client_id, WsClientInfo {
-            authenticated: false,
+            authenticated: false, peer_login: false, end: Default::default(),
             tx,
             current_world: None,
             username: None,
@@ -17180,7 +17181,7 @@ third
         {
             let mut clients = server.clients.write().unwrap();
             clients.insert(client_id, WsClientInfo {
-                authenticated: true, tx, current_world: None, username: None,
+                authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
                 received_initial_state: true, client_type: RemoteClientType::Web,
                 viewport_height: 24, ip_address: "127.0.0.1".to_string(),
                 connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -17601,7 +17602,7 @@ third
         let (tx, rx) = tokio::sync::mpsc::channel::<crate::websocket::Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
         let server = app.ws_server.as_ref().expect("phase_c_register_client first");
         server.clients.write().unwrap().insert(client_id, WsClientInfo {
-            authenticated: true,
+            authenticated: true, peer_login: false, end: Default::default(),
             tx,
             current_world: None,
             username: None,
@@ -17848,7 +17849,7 @@ third
             let mut clients = server.clients.write().unwrap();
             let viewport = clients.get(&client_a).unwrap().viewport_height;
             clients.insert(client_b, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx: tx_b,
                 current_world: Some(0),
                 username: None,
@@ -19116,6 +19117,113 @@ third
         assert!(hits.is_empty() && error.is_some_and(|e| e.contains("Archiver")));
     }
 
+    /// The lines `clay --grep=host -D` prints for `world`: both halves, archive first.
+    fn grep_both_halves(app: &mut App, client_id: u64, rx: &mut tokio::sync::mpsc::Receiver<crate::websocket::Outbound>, world: &str) -> Vec<String> {
+        while rx.try_recv().is_ok() {}
+        let regex = crate::remote_client::grep_regex("*", false);
+        app.handle_grep_archive(client_id, 1, Some(world.to_string()), regex.clone(), false);
+        let (mut hits, _) = grep_archive_reply(rx);
+        app.handle_grep_live(client_id, 2, Some(world.to_string()), regex, false);
+        hits.extend(grep_archive_reply(rx).0);
+        hits.into_iter().map(|h| h.text).collect()
+    }
+
+    /// A line `clay --grep=host -D` could find in neither half (found 2026-12-22, when it
+    /// answered 22 of 400): what more-mode holds back, and what Page Up paged in from the
+    /// archive - its rows moved the archive's cut down while the live half skips them. Each
+    /// line comes back once, wherever the split between shown and held falls.
+    #[test]
+    fn grep_finds_held_lines_and_lines_paged_in_once_each() {
+        let name = "GrepHeldAndPaged";
+        let wseqs = seed_history_archive(name, 30, |_| false);
+        let all: Vec<String> = (0..30).map(|i| format!("archived {i}")).collect();
+        let line = |i: usize| {
+            let mut l = OutputLine::new(format!("archived {i}"), i as u64);
+            l.archive_seq = Some(wseqs[i]);
+            l
+        };
+        // (first paged in, first live, first held)
+        for (paged, live, held) in [(20, 20, 30), (20, 20, 24), (10, 20, 24), (20, 20, 20)] {
+            let mut app = App::new();
+            app.settings.scrollback_enabled = true;
+            app.worlds = vec![World::new(name)];
+            let world = &mut app.worlds[0];
+            world.world_id = format!("uuid-{name}");
+            world.output_lines = (paged..held).map(|i| {
+                let mut l = line(i);
+                l.from_archive = i < live;
+                l
+            }).collect();
+            world.pending_lines = (held..30).map(line).collect();
+            world.paused = held < 30;
+            let (client_id, mut rx) = phase_c_register_client(&mut app);
+            assert_eq!(grep_both_halves(&mut app, client_id, &mut rx, name), all, "paged from {paged}, live from {live}, held from {held}");
+
+            // A line still arriving behind the held ones is no line yet.
+            if held < 30 {
+                let world = &mut app.worlds[0];
+                world.pending_lines.push(OutputLine::new("a promp".to_string(), 30));
+                world.partial_line = "a promp".to_string();
+                world.partial_in_pending = true;
+                assert_eq!(grep_both_halves(&mut app, client_id, &mut rx, name), all);
+            }
+        }
+    }
+
+    /// Every world counts its archive rows from its own first (`wseq` is per world id), so the
+    /// cut taken from a world's live lines says nothing of an earlier world of its name - one
+    /// removed and made again, or settings.dat put back without its ids (found 2026-12-22:
+    /// `clay --grep=host -D` and `/recall -D` lost all of the earlier world's lines, and Page
+    /// Up read them in place of the world's own).
+    #[test]
+    fn an_earlier_world_of_the_same_name_is_searched_whole() {
+        let name = "SameNameTwice";
+        let path = clay_config_path("scrollback.db");
+        let mut sdb = crate::scrollback::ScrollbackDb::open(&path).expect("open archive");
+        let tx = sdb.sender();
+        let mut wseqs = Vec::new();
+        for (id, from) in [("same-name-first", 0), ("same-name-second", 10)] {
+            for i in from..from + 10 {
+                let (wid, wseq) = tx.alloc_wseq(id, name).expect("alloc");
+                let mut e = crate::scrollback::ArchiveEntry::new(name.into(), 1_000_000 + i, format!("line {i}"), false);
+                e.wid = Some(wid);
+                e.wseq = Some(wseq);
+                assert!(tx.send(e));
+                wseqs.push(wseq);
+            }
+        }
+        sdb.flush_and_close();
+        assert_eq!(wseqs[0], wseqs[10], "the two count alike, or this tests nothing");
+        let text = |r: std::ops::Range<i64>| r.map(|i| format!("line {i}")).collect::<Vec<_>>();
+
+        // The second world is here; its last five lines are live.
+        let mut app = App::new();
+        app.settings.scrollback_enabled = true;
+        app.worlds = vec![World::new(name)];
+        app.worlds[0].world_id = "same-name-second".to_string();
+        for i in 15..20 {
+            let mut l = OutputLine::new_with_timestamp(format!("line {i}"), std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_000_000 + i), i as u64);
+            l.archive_seq = Some(wseqs[i as usize]);
+            app.worlds[0].output_lines.push(l);
+        }
+        let (client_id, mut rx) = phase_c_register_client(&mut app);
+        assert_eq!(grep_both_halves(&mut app, client_id, &mut rx, name), text(0..20));
+
+        let opts = crate::tf::RecallOptions { archive: true, ..Default::default() };
+        let rows = app.archive_recall(&opts, 0, true).expect("an archive").lines();
+        assert_eq!(rows.iter().map(|l| l.text.clone()).collect::<Vec<_>>(), text(0..15), "/recall -D's archive half");
+
+        // Page Up: the world's own rows, then the earlier world's, nothing twice.
+        let page = |wseq, ts, n| App::archive_page(name, "same-name-second", wseq, ts, n);
+        let texts = |rows: &[crate::scrollback::ScrollbackLine]| rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+        let first = page(Some(wseqs[15]), 1_000_015, 3);
+        assert_eq!(texts(&first), text(12..15));
+        let second = page(first[0].wseq, first[0].ts_ms, 6);
+        assert_eq!(texts(&second), text(6..12), "on into the earlier world's");
+        let third = page(second[0].wseq, second[0].ts_ms, 50);
+        assert_eq!(texts(&third), text(0..6));
+    }
+
     // -- Searching (user request 2026-11-30) ---------------------------------------------
 
     fn initial_grep_live(app: &App) -> bool {
@@ -19447,7 +19555,7 @@ third
         for client_id in 1..=n {
             let (tx, rx) = tokio::sync::mpsc::channel::<crate::websocket::Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
             server.clients.write().unwrap().insert(client_id, WsClientInfo {
-                authenticated: true,
+                authenticated: true, peer_login: false, end: Default::default(),
                 tx,
                 current_world: None,
                 username: None,
@@ -25438,7 +25546,7 @@ third
         let server = WebSocketServer::new("", 0, "*", None, false, BanList::new());
         let (tx, _rx) = tokio::sync::mpsc::channel::<crate::websocket::Outbound>(crate::websocket::WS_CLIENT_CHANNEL_CAPACITY);
         server.clients.write().unwrap().insert(7, WsClientInfo {
-            authenticated: true, tx, current_world: None, username: None,
+            authenticated: true, peer_login: false, end: Default::default(), tx, current_world: None, username: None,
             received_initial_state: true, client_type: crate::websocket::RemoteClientType::Web,
             viewport_height: 24, ip_address: "::ffff:192.168.2.6".to_string(),
             connected_at: std::time::Instant::now(), last_activity: std::time::Instant::now(),
@@ -27047,8 +27155,8 @@ fn test_tf_status_line_is_drawn_in_the_separator_styles_look() {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, 1)).unwrap();
         terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, WIDTH, 1))).unwrap();
         let buffer = terminal.backend().buffer();
-        let row: String = (0..WIDTH).map(|x| buffer.get(x, 0).symbol().to_string()).collect();
-        (row, (0..WIDTH).map(|x| buffer.get(x, 0).style()).collect())
+        let row: String = (0..WIDTH).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        (row, (0..WIDTH).map(|x| buffer[(x, 0)].style()).collect())
     };
     let mut app = App::new();
     app.worlds = vec![World::new("alpha")];
@@ -30196,5 +30304,181 @@ mod login_types {
         let native = include_str!("native_gui/ui/windows/worlds.rs");
         assert!(native.contains("crate::telnet::AutoConnectType::ALL.iter().map(|t| (t.name(), t.label()))"));
         assert!(native.contains("if ed.auto_login.value(cx) == crate::telnet::AutoConnectType::Custom.name() {"));
+    }
+}
+
+/// A connect attempt in flight (`World::connecting`; user report 2026-12-20: with a world's
+/// server down, each `/world <world>` said "Connecting to..." again and started over, and
+/// `/l` didn't list it). One attempt at a time, wherever a connect can start; `/l` and the
+/// separator bar say it is pending; `/dc` stops it.
+mod connect_pending {
+    use super::*;
+
+    /// "Here", the console's world, and "Down", a MUD world nothing answers on.
+    fn app_with_down_world() -> App {
+        let mut app = App::new();
+        app.worlds.clear();
+        app.worlds.push(World::new("Here"));
+        let mut down = World::new("Down");
+        down.settings.hostname = "127.0.0.1".to_string();
+        down.settings.port = crate::testserver::free_port().to_string();
+        app.worlds.push(down);
+        app.current_world_index = 0;
+        app
+    }
+
+    fn lines_with(app: &App, idx: usize, text: &str) -> usize {
+        let w = &app.worlds[idx];
+        w.output_lines.iter().chain(w.pending_lines.iter()).filter(|l| l.text.contains(text)).count()
+    }
+
+    /// The console's separator bar, `width` columns: its text and the colour of `word`.
+    fn separator_bar(app: &App, width: u16, word: &str) -> (String, Option<ratatui::style::Color>) {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, width, 1))).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..width).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        let colour = text.find(word).map(|at| {
+            let col = crate::display_width(&text[..at]) as u16;
+            buffer[(col, 0)].fg
+        });
+        (text, colour)
+    }
+
+    #[tokio::test]
+    async fn the_console_only_switches_to_a_world_still_connecting() {
+        let mut app = app_with_down_world();
+        let (event_tx, _event_rx) = mpsc::channel::<AppEvent>(100);
+        commands::handle_command("/worlds Down", &mut app, event_tx.clone()).await;
+        assert_eq!(app.current_world_index, 1);
+        assert!(app.worlds[1].connecting, "the attempt is pending");
+        let id = app.worlds[1].connection_id;
+        assert_eq!(lines_with(&app, 1, "Connecting to"), 1);
+
+        // Away and back, twice: a switch each time and nothing more.
+        for _ in 0..2 {
+            commands::handle_command("/worlds Here", &mut app, event_tx.clone()).await;
+            assert_eq!(app.current_world_index, 0);
+            commands::handle_command("/world Down", &mut app, event_tx.clone()).await;
+            assert_eq!(app.current_world_index, 1);
+        }
+        assert_eq!(app.worlds[1].connection_id, id, "no second attempt");
+        assert_eq!(lines_with(&app, 1, "Connecting to"), 1, "one \"Connecting to\" for the one attempt");
+
+        // Every other way to connect it: none starts a second attempt.
+        commands::handle_command("/worlds -l Down", &mut app, event_tx.clone()).await;
+        commands::handle_command("/worlds -b Down", &mut app, event_tx.clone()).await;
+        assert_eq!(lines_with(&app, 1, "World 'Down' is already connecting."), 1);
+        commands::handle_command("/__connect", &mut app, event_tx.clone()).await;
+        assert_eq!(lines_with(&app, 1, commands::ALREADY_CONNECTING), 1);
+        let tf = app.prepare_tf_connect(crate::tf::effects::ConnectRequest { world: Some("Down".into()), ..Default::default() });
+        assert_eq!(tf, Err("CONNECT: socket to Down already exists".to_string()), "tf's answer for a pending socket");
+        assert!(app.window_world_to_connect(Some("Down")).is_none(), "a /window doesn't connect it again");
+        assert_eq!(app.worlds[1].connection_id, id, "no second attempt");
+        assert_eq!(lines_with(&app, 1, "Connecting to"), 1);
+
+        // /l lists it, pending.
+        commands::handle_command("/l", &mut app, event_tx.clone()).await;
+        let listed = app.worlds[1].output_lines.iter().map(|l| crate::util::strip_ansi_codes(&l.text))
+            .any(|l| l.contains("Down") && l.contains(crate::util::WORLDS_LIST_PENDING));
+        assert!(listed, "{:?}", app.worlds[1].output_lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+
+        // The separator bar: the world's name (it has never connected) and "(Pending)", red.
+        let (bar, colour) = separator_bar(&app, 80, "(Pending)");
+        assert!(bar.contains(&format!("Down{}", rendering::PENDING_INDICATOR)), "{bar:?}");
+        assert_eq!(colour, Some(app.settings.theme.fg_error()), "{bar:?}");
+
+        // /dc stops it; the attempt's late success connects nothing and closes its socket.
+        commands::handle_command("/dc", &mut app, event_tx.clone()).await;
+        assert!(!app.worlds[1].connecting && !app.worlds[1].connected);
+        assert_eq!(lines_with(&app, 1, commands::CONNECT_STOPPED), 1);
+        let (bar, _) = separator_bar(&app, 80, "(Pending)");
+        assert!(!bar.contains("Pending") && !bar.contains("Down"), "no longer pending, never connected: {bar:?}");
+        let (wtx, mut wrx) = mpsc::channel::<WriteCommand>(4);
+        app.handle_console_connect_success("Down", id, wtx, None, false);
+        assert!(!app.worlds[1].connected, "a stopped attempt connects nothing");
+        assert!(matches!(wrx.try_recv(), Ok(WriteCommand::Shutdown)), "its socket is closed");
+
+        // A new attempt, and its failure ends it.
+        commands::handle_command("/worlds Down", &mut app, event_tx.clone()).await;
+        assert!(app.worlds[1].connecting);
+        assert_eq!(lines_with(&app, 1, "Connecting to"), 2);
+        let id = app.worlds[1].connection_id;
+        let failure = crate::daemon::ConnectFailure { attempts: vec![crate::daemon::AddrFailure::new("127.0.0.1", "1", "Connection timed out")] };
+        app.report_connect_failure(1, &failure, true, false);
+        assert!(!app.worlds[1].connecting, "the attempt is over");
+        assert_eq!(app.worlds[1].connection_id, id);
+
+        // A success ends it too.
+        commands::handle_command("/worlds Down", &mut app, event_tx.clone()).await;
+        let id = app.worlds[1].connection_id;
+        let (wtx, _wrx) = mpsc::channel::<WriteCommand>(4);
+        app.handle_console_connect_success("Down", id, wtx, None, false);
+        assert!(app.worlds[1].connected && !app.worlds[1].connecting);
+        let (bar, _) = separator_bar(&app, 80, "(Pending)");
+        assert!(!bar.contains("Pending") && bar.contains("Down"), "{bar:?}");
+    }
+
+    /// Handler A (the console master's clients): a client's `/worlds` to a world still
+    /// connecting only switches it, a Connect button or `/__connect` starts nothing, and
+    /// without the attempt the same `/worlds` connects as before.
+    #[test]
+    fn handler_a_only_switches_a_client_to_a_world_still_connecting() {
+        let mut app = app_with_down_world();
+        app.worlds[1].connecting = true;
+        let (event_tx, _event_rx) = mpsc::channel::<AppEvent>(100);
+        let action = app.handle_ws_client_msg(1, WsMessage::SendCommand { world_index: 0, command: "/worlds Down".into() }, &event_tx);
+        assert!(matches!(action, WsAsyncAction::Done), "a switch, no connect");
+        let action = app.handle_ws_client_msg(1, WsMessage::ConnectWorld { world_index: 1 }, &event_tx);
+        assert!(matches!(action, WsAsyncAction::Done), "a Connect button starts nothing");
+        let action = app.handle_ws_client_msg(1, WsMessage::SendCommand { world_index: 1, command: "/__connect".into() }, &event_tx);
+        assert!(matches!(action, WsAsyncAction::Done), "nor does /__connect");
+        let action = app.handle_ws_client_msg(1, WsMessage::SendCommand { world_index: 0, command: "/worlds -b Down".into() }, &event_tx);
+        assert!(matches!(action, WsAsyncAction::Done), "nor /worlds -b");
+
+        app.worlds[1].connecting = false;
+        let action = app.handle_ws_client_msg(1, WsMessage::SendCommand { world_index: 0, command: "/worlds Down".into() }, &event_tx);
+        assert!(matches!(action, WsAsyncAction::Connect { world_index: 1, .. }), "not pending: it connects");
+    }
+
+    /// An auto-reconnect that comes due while a connect the user started is still trying
+    /// starts no second one.
+    #[tokio::test]
+    async fn a_due_reconnect_waits_for_the_attempt_in_flight() {
+        let mut app = app_with_down_world();
+        let (event_tx, _event_rx) = mpsc::channel::<AppEvent>(100);
+        app.worlds[1].connecting = true;
+        app.worlds[1].reconnect_at = Some(std::time::Instant::now());
+        let id = app.worlds[1].connection_id;
+        app.start_due_reconnects(&event_tx);
+        assert_eq!(app.worlds[1].connection_id, id, "no second attempt");
+        assert_eq!(lines_with(&app, 1, "Connecting to"), 0);
+    }
+
+    /// The web page and the Android app (app.js) show the Pending tag by the server's
+    /// `WorldSettingsMsg.connecting`, drop it at `WorldConnected`/`WorldDisconnected`, and
+    /// show the world's name beside it; index.html has the tag.
+    #[test]
+    fn app_js_shows_a_world_still_connecting_as_pending() {
+        let js = include_str!("web/app.js");
+        for part in [
+            "return !!(w && !w.connected && w.settings && w.settings.connecting === true);",
+            "if (barWorld && barWorld.name && (barWorld.was_connected || barWorld.is_activity || barPending)) {",
+            "elements.statusPending.style.display = (barPending && barWorld.name) ? '' : 'none';",
+            "if (worlds[msg.world_index].settings) worlds[msg.world_index].settings.connecting = false;",
+        ] {
+            assert!(js.contains(part), "app.js no longer has {part:?}");
+        }
+        assert_eq!(js.matches("if (worlds[msg.world_index].settings) worlds[msg.world_index].settings.connecting = false;").count(), 2,
+            "WorldConnected and WorldDisconnected");
+        let html = include_str!("web/index.html");
+        assert!(html.contains(r#"<div class="status-pending" id="status-pending" style="display:none">"#));
+        assert!(html.contains(r#"<span class="pending-label">Pending</span>"#));
+        let mut app = App::new();
+        app.worlds = vec![World::new("Down")];
+        app.worlds[0].connecting = true;
+        let msg = serde_json::to_value(app.world_settings_msg(0, false)).expect("serializes");
+        assert_eq!(msg["connecting"], serde_json::json!(true), "the name app.js reads");
     }
 }

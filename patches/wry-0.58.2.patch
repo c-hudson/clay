@@ -1,8 +1,7 @@
-diff -ruN '--exclude=.cargo-checksum.json' original/build.rs patched/build.rs
---- original/build.rs	2026-04-24 22:35:07.301786239 -0500
-+++ patched/build.rs	2026-04-24 22:35:16.845940188 -0500
-@@ -8,7 +8,8 @@
-     println!("cargo:rustc-link-lib=framework=WebKit");
+--- original/build.rs
++++ patched/build.rs
+@@ -23,7 +23,8 @@
+     }
    }
  
 -  if target_os == "android" {
@@ -11,7 +10,7 @@ diff -ruN '--exclude=.cargo-checksum.json' original/build.rs patched/build.rs
      use std::{fs, path::PathBuf};
  
      fn env_var(var: &str) -> String {
-@@ -101,12 +102,15 @@
+@@ -116,12 +117,15 @@
  
    let target = std::env::var("TARGET").unwrap_or_default();
    let android = target.contains("android");
@@ -29,40 +28,29 @@ diff -ruN '--exclude=.cargo-checksum.json' original/build.rs patched/build.rs
    alias("linux", linux);
    alias("gtk", cfg!(feature = "os-webview") && linux);
  }
-diff -ruN '--exclude=.cargo-checksum.json' original/.cargo/config.toml patched/.cargo/config.toml
---- original/.cargo/config.toml	2026-04-24 22:35:07.299786207 -0500
-+++ patched/.cargo/config.toml	1969-12-31 18:00:00.000000000 -0600
-@@ -1,4 +0,0 @@
--# [build]
--# target = "aarch64-linux-android"
--[target.x86_64-apple-darwin]
--rustflags = ["-C", "link-arg=-mmacosx-version-min=10.12"]
-diff -ruN '--exclude=.cargo-checksum.json' original/.cargo-ok patched/.cargo-ok
---- original/.cargo-ok	2026-04-24 22:35:07.304786288 -0500
-+++ patched/.cargo-ok	1969-12-31 18:00:00.000000000 -0600
-@@ -1 +0,0 @@
--{"v":1}
-\ No newline at end of file
-diff -ruN '--exclude=.cargo-checksum.json' original/Cargo.toml patched/Cargo.toml
---- original/Cargo.toml	2026-04-24 22:35:07.300786223 -0500
-+++ patched/Cargo.toml	2026-04-24 22:35:16.845940188 -0500
-@@ -241,36 +241,36 @@
- [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.url]
- version = "2.5"
+--- original/Cargo.toml
++++ patched/Cargo.toml
+@@ -194,43 +194,43 @@
+ [dev-dependencies.winit]
+ version = "0.30"
+ 
+-[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.dirs]
++[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dependencies.dirs]
+ version = "7"
  
 -[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.gdkx11]
 +[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dependencies.gdkx11]
- version = "0.18"
+ version = "0.19.0"
  optional = true
  
 -[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.gtk]
 +[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dependencies.gtk]
- version = "0.18"
+ version = "0.19.0"
  optional = true
  
 -[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.javascriptcore-rs]
 +[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dependencies.javascriptcore-rs]
- version = "=1.1.2"
+ version = "2"
  features = ["v2_28"]
  optional = true
  
@@ -72,18 +60,18 @@ diff -ruN '--exclude=.cargo-checksum.json' original/Cargo.toml patched/Cargo.tom
  
 -[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.soup3]
 +[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dependencies.soup3]
- version = "0.5"
+ version = "0.9.0"
  optional = true
  
 -[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.webkit2gtk]
 +[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dependencies.webkit2gtk]
- version = "=2.0.1"
+ version = "3"
  features = ["v2_38"]
  optional = true
  
 -[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.webkit2gtk-sys]
 +[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dependencies.webkit2gtk-sys]
- version = "=2.0.1"
+ version = "3"
  optional = true
  
 -[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.x11-dl]
@@ -91,45 +79,26 @@ diff -ruN '--exclude=.cargo-checksum.json' original/Cargo.toml patched/Cargo.tom
  version = "2.21"
  optional = true
  
-diff -ruN '--exclude=.cargo-checksum.json' original/.cargo_vcs_info.json patched/.cargo_vcs_info.json
---- original/.cargo_vcs_info.json	2026-04-24 22:35:07.299786207 -0500
-+++ patched/.cargo_vcs_info.json	1969-12-31 18:00:00.000000000 -0600
-@@ -1,6 +0,0 @@
--{
--  "git": {
--    "sha1": "c528ecf0fcda0597a371f0e9f1b0e9acba3b25f0"
--  },
--  "path_in_vcs": ""
--}
-\ No newline at end of file
-diff -ruN '--exclude=.cargo-checksum.json' original/.gitignore patched/.gitignore
---- original/.gitignore	2026-04-24 22:35:07.299786207 -0500
-+++ patched/.gitignore	1969-12-31 18:00:00.000000000 -0600
-@@ -1,10 +0,0 @@
--# Copyright 2020-2023 Tauri Programme within The Commons Conservancy
--# SPDX-License-Identifier: Apache-2.0
--# SPDX-License-Identifier: MIT
--
--target
--Cargo.lock
--gh-pages
--.DS_Store
--examples/test_video.mp4
--.vscode/
-diff -ruN '--exclude=.cargo-checksum.json' original/.license_template patched/.license_template
---- original/.license_template	2026-04-24 22:35:07.299786207 -0500
-+++ patched/.license_template	1969-12-31 18:00:00.000000000 -0600
-@@ -1,3 +0,0 @@
--// Copyright {20\d{2}(-20\d{2})?} Tauri Programme within The Commons Conservancy
--// SPDX-License-Identifier: Apache-2.0
--// SPDX-License-Identifier: MIT
-\ No newline at end of file
-diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.rs
---- original/src/lib.rs	2026-04-24 22:35:07.303786271 -0500
-+++ patched/src/lib.rs	2026-04-24 22:53:02.558206232 -0500
-@@ -249,22 +249,22 @@
+-[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dev-dependencies.x11-dl]
++[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "android"))'.dev-dependencies.x11-dl]
+ version = "2.21"
  
+ [target.'cfg(target_os = "android")'.dependencies.base64]
+--- original/src/lib.rs
++++ patched/src/lib.rs
+@@ -342,30 +342,30 @@
+ // #[macro_use]
+ // extern crate objc;
+ 
+-#[cfg(any(target_os = "windows", target_os = "android", test))]
++#[cfg(any(target_os = "windows", all(target_os = "android", not(gtk)), test))]
+ #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+ mod custom_protocol_workaround;
  mod error;
+-#[cfg(any(target_os = "android", test))]
++#[cfg(any(all(target_os = "android", not(gtk)), test))]
+ mod inject_initialization_scripts;
+ mod permissions;
  mod proxy;
 -#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 +#[cfg(any(target_os = "macos", all(target_os = "android", not(gtk)), target_os = "ios"))]
@@ -145,7 +114,7 @@ diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.r
 -#[cfg(target_os = "android")]
 +#[cfg(all(target_os = "android", not(gtk)))]
  pub mod prelude {
-   pub use crate::android::{binding::*, dispatch, find_class, Context};
+   pub use crate::android::{Context, binding::*, dispatch, find_class};
    pub use tao_macros::{android_fn, generate_package_name};
  }
 -#[cfg(target_os = "android")]
@@ -156,23 +125,48 @@ diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.r
  use android::*;
  
  #[cfg(gtk)]
-@@ -843,6 +843,7 @@
-         target_os = "freebsd",
-         target_os = "netbsd",
-         target_os = "openbsd",
-+        target_os = "android",
-       ))]
-       if let Some(context) = &mut b.attrs.context {
-         context.register_custom_protocol(name.clone())?;
-@@ -895,6 +896,7 @@
-         target_os = "freebsd",
-         target_os = "netbsd",
-         target_os = "openbsd",
-+        target_os = "android",
-       ))]
-       if let Some(context) = &mut b.attrs.context {
-         context.register_custom_protocol(name.clone())?;
-@@ -1450,7 +1452,7 @@
+@@ -467,7 +467,7 @@
+   /// **Linux**: The webview must be related to the caller webview. See [`WebViewBuilderExtUnix::with_related_view`].
+   /// **Windows**: The webview must use the same environment as the caller webview. See [`WebViewBuilderExtWindows::with_environment`].
+   /// **macOS**: The webview must use the same configuration as the caller webview. See [`WebViewBuilderExtMacos::with_webview_configuration`].
+-  #[cfg(not(any(target_os = "android", target_os = "ios")))]
++  #[cfg(not(any(all(target_os = "android", not(gtk)), target_os = "ios")))]
+   Create {
+     #[cfg(any(
+       target_os = "linux",
+@@ -475,6 +475,7 @@
+       target_os = "freebsd",
+       target_os = "netbsd",
+       target_os = "openbsd",
++      target_os = "android",
+     ))]
+     webview: webkit2gtk::WebView,
+     #[cfg(windows)]
+@@ -498,6 +499,7 @@
+     target_os = "freebsd",
+     target_os = "netbsd",
+     target_os = "openbsd",
++    target_os = "android",
+   ))]
+   pub webview: webkit2gtk::WebView,
+   /// The instance of the webview that initiated the new window request.
+@@ -1084,6 +1086,7 @@
+       target_os = "freebsd",
+       target_os = "netbsd",
+       target_os = "openbsd",
++      target_os = "android",
+     ))]
+     if let Some(context) = &mut self.attrs.context {
+       if context.is_custom_protocol_registered(&name) {
+@@ -1148,6 +1151,7 @@
+       target_os = "freebsd",
+       target_os = "netbsd",
+       target_os = "openbsd",
++      target_os = "android",
+     ))]
+     if let Some(context) = &mut self.attrs.context {
+       if context.is_custom_protocol_registered(&name) {
+@@ -1935,7 +1939,7 @@
    }
  }
  
@@ -180,26 +174,26 @@ diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.r
 +#[cfg(all(target_os = "android", not(gtk)))]
  #[derive(Default)]
  pub(crate) struct PlatformSpecificWebViewAttributes {
-   on_webview_created:
-@@ -1460,7 +1462,7 @@
-   https_scheme: bool,
+   on_webview_created: Option<
+@@ -1951,7 +1955,7 @@
+   custom_protocol_hosts: Vec<(String, String)>,
  }
  
 -#[cfg(target_os = "android")]
 +#[cfg(all(target_os = "android", not(gtk)))]
  pub trait WebViewBuilderExtAndroid {
    fn on_webview_created<
-     F: Fn(prelude::Context<'_, '_>) -> std::result::Result<(), jni::errors::Error> + Send + 'static,
-@@ -1487,7 +1489,7 @@
-   fn with_https_scheme(self, enabled: bool) -> Self;
+     F: Fn(prelude::Context<'_, '_>) -> std::result::Result<(), jni::errors::Error>
+@@ -2000,7 +2004,7 @@
+   fn with_custom_protocol_host(self, protocol: String, host: String) -> Self;
  }
  
 -#[cfg(target_os = "android")]
 +#[cfg(all(target_os = "android", not(gtk)))]
  impl WebViewBuilderExtAndroid for WebViewBuilder<'_> {
    fn on_webview_created<
-     F: Fn(prelude::Context<'_, '_>) -> std::result::Result<(), jni::errors::Error> + Send + 'static,
-@@ -1533,6 +1535,7 @@
+     F: Fn(prelude::Context<'_, '_>) -> std::result::Result<(), jni::errors::Error>
+@@ -2049,6 +2053,7 @@
    target_os = "freebsd",
    target_os = "netbsd",
    target_os = "openbsd",
@@ -207,7 +201,7 @@ diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.r
  ))]
  #[derive(Default)]
  pub(crate) struct PlatformSpecificWebViewAttributes {
-@@ -1545,6 +1548,7 @@
+@@ -2062,6 +2067,7 @@
    target_os = "freebsd",
    target_os = "netbsd",
    target_os = "openbsd",
@@ -215,7 +209,7 @@ diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.r
  ))]
  pub trait WebViewBuilderExtUnix<'a> {
    /// Consume the builder and create the webview inside a GTK container widget, such as GTK window.
-@@ -1571,6 +1575,7 @@
+@@ -2092,6 +2098,7 @@
    target_os = "freebsd",
    target_os = "netbsd",
    target_os = "openbsd",
@@ -223,16 +217,7 @@ diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.r
  ))]
  impl<'a> WebViewBuilderExtUnix<'a> for WebViewBuilder<'a> {
    fn build_gtk<W>(self, widget: &'a W) -> Result<WebView>
-@@ -1651,7 +1656,7 @@
-   }
- 
-   /// Returns the id of this webview.
--  pub fn id(&self) -> WebViewId {
-+  pub fn id(&self) -> WebViewId<'_> {
-     self.webview.id()
-   }
- 
-@@ -2020,13 +2025,13 @@
+@@ -2614,13 +2621,13 @@
    }
  }
  
@@ -247,16 +232,14 @@ diff -ruN '--exclude=.cargo-checksum.json' original/src/lib.rs patched/src/lib.r
 +#[cfg(all(target_os = "android", not(gtk)))]
  impl WebViewExtAndroid for WebView {
    fn handle(&self) -> JniHandle {
-     JniHandle
-diff -ruN '--exclude=.cargo-checksum.json' original/src/webkitgtk/mod.rs patched/src/webkitgtk/mod.rs
---- original/src/webkitgtk/mod.rs	2026-04-24 22:35:07.303786271 -0500
-+++ patched/src/webkitgtk/mod.rs	2026-04-24 22:53:02.560206263 -0500
-@@ -565,7 +565,7 @@
-     is_inspector_open
-   }
- 
--  pub fn id(&self) -> crate::WebViewId {
-+  pub fn id(&self) -> crate::WebViewId<'_> {
-     &self.id
-   }
- 
+     JniHandle {
+--- original/src/web_context.rs
++++ patched/src/web_context.rs
+@@ -70,6 +70,7 @@
+     target_os = "freebsd",
+     target_os = "netbsd",
+     target_os = "openbsd",
++    target_os = "android",
+   ))]
+   pub(crate) fn register_custom_protocol(&mut self, name: String) -> Result<(), crate::Error> {
+     if self.is_custom_protocol_registered(&name) {

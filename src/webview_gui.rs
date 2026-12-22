@@ -993,12 +993,7 @@ async fn ws_proxy_bridge(
                 // The pin is kept under host:port, without the URL's path.
                 let host_port_key = wss_url.trim_start_matches("wss://").trim_start_matches("ws://")
                     .split('/').next().unwrap_or_default().to_string();
-                let tls_config = rustls::ClientConfig::builder()
-                    .dangerous()
-                    .with_custom_certificate_verifier(std::sync::Arc::new(
-                        crate::platform::danger_rustls::TofuVerifier::new(host_port_key.clone())
-                    ))
-                    .with_no_client_auth();
+                let tls_config = crate::platform::danger_rustls::client_config(host_port_key.clone());
                 let connector = tokio_tungstenite::Connector::Rustls(
                     std::sync::Arc::new(tls_config)
                 );
@@ -1623,14 +1618,13 @@ fn build_webview(
         })
         // Open external links in the system browser instead of navigating the WebView.
         // Links use target="_blank", which triggers new_window_req_handler.
-        .with_new_window_req_handler(|url| {
+        .with_new_window_req_handler(|url, _features| {
             // On Windows WebView2, custom protocol "clay" is served as http://clay.localhost/
-            if url.starts_with("clay://") || url.contains("://clay.localhost") {
-                false // our protocol — don't open in browser
-            } else {
+            // (our protocol — not one for the browser). Never a window of the WebView's own.
+            if !(url.starts_with("clay://") || url.contains("://clay.localhost")) {
                 open_url_in_browser(&url);
-                false
             }
+            wry::NewWindowResponse::Deny
         })
         // Block navigation away from our app (e.g. if a link doesn't use target="_blank")
         .with_navigation_handler(|url| {

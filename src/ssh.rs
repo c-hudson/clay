@@ -1322,6 +1322,10 @@ mod login_tests {
     use std::sync::OnceLock;
     use std::time::Duration;
 
+    /// Throwaway keys made for `every_common_ssh_algorithm_is_built_in`; they open nothing.
+    const TEST_ECDSA_KEY: &str = include_str!("../tests/ssh/ecdsa-test-key");
+    const TEST_LOCKED_KEY: &str = include_str!("../tests/ssh/ed25519-locked-test-key");
+
     /// A key made here and now (nothing secret is committed).
     fn fresh_key() -> PrivateKey {
         let mut seed = [0u8; 32];
@@ -1351,8 +1355,8 @@ mod login_tests {
             Ok(if Some(password) == self.password { Auth::Accept } else { Auth::reject() })
         }
 
-        async fn auth_publickey(&mut self, _user: &str, key: &keys::PublicKey) -> Result<Auth, Self::Error> {
-            Ok(if self.client_key.as_ref() == Some(key) { Auth::Accept } else { Auth::reject() })
+        async fn auth_publickey(&mut self, _user: &str, key: server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+            Ok(if self.client_key.as_ref() == Some(key.public_key) { Auth::Accept } else { Auth::reject() })
         }
 
         async fn auth_keyboard_interactive<'a>(
@@ -1404,6 +1408,51 @@ mod login_tests {
         tokio::time::timeout(Duration::from_secs(20), establish_session(target, creds, AuthContext::NonInteractive))
             .await
             .expect("the login finished")
+    }
+
+    /// russh's algorithms are features since 0.64, and a missing one is no build error, only a
+    /// server that can't be reached: every cipher and key exchange Clay offers, against an
+    /// ECDSA host, and a pasted key with a passphrase.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_common_ssh_algorithm_is_built_in() {
+        use russh::{cipher, kex, mac, Preferred};
+        let offered = Preferred::DEFAULT;
+        for want in [cipher::CHACHA20_POLY1305, cipher::AES_256_GCM, cipher::AES_256_CTR, cipher::AES_192_CTR, cipher::AES_128_CTR] {
+            assert!(offered.cipher.contains(&want), "{want:?}");
+        }
+        for want in [kex::MLKEM768X25519_SHA256, kex::CURVE25519, kex::DH_GEX_SHA256, kex::DH_G16_SHA512, kex::DH_G14_SHA256] {
+            assert!(offered.kex.contains(&want), "{want:?}");
+        }
+        for want in ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "rsa-sha2-512", "rsa-sha2-256"] {
+            assert!(offered.key.iter().any(|k| k.to_string() == want), "{want} in {:?}", offered.key);
+        }
+        let ecdsa = keys::decode_secret_key(TEST_ECDSA_KEY, None).expect("an ECDSA key");
+        for (cipher, kex) in [
+            (cipher::AES_256_GCM, kex::DH_G14_SHA256), (cipher::AES_256_CTR, kex::DH_G16_SHA512), (cipher::AES_128_CTR, kex::CURVE25519),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let config = Arc::new(server::Config {
+                methods: MethodSet::from(&[MethodKind::Password][..]),
+                auth_rejection_time: Duration::ZERO,
+                keys: vec![ecdsa.clone()],
+                preferred: Preferred { cipher: vec![cipher].into(), kex: vec![kex].into(), mac: vec![mac::HMAC_SHA256].into(), ..Preferred::DEFAULT },
+                ..Default::default()
+            });
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                if let Ok(session) = server::run_stream(config, socket, Fake { password: Some("right"), ..Default::default() }).await {
+                    let _ = session.await;
+                }
+            });
+            let target = SshTarget { user: "tester".into(), host: "127.0.0.1".into(), ssh_port: port };
+            crate::persistence::remove_pin(&host_key_pin_key(&target.host, port));
+            let answer = log_in(&target, &password("right")).await;
+            assert!(answer.is_ok(), "{cipher:?} with {kex:?}: {:?}", answer.err());
+        }
+        let locked = keys::decode_secret_key(TEST_LOCKED_KEY, Some("open sesame")).expect("a key with a passphrase");
+        assert_eq!(locked.algorithm().to_string(), "ssh-ed25519");
+        assert!(keys::decode_secret_key(TEST_LOCKED_KEY, Some("wrong")).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -46,7 +46,11 @@ strike toward a ban (see "Bans").
   Clay: until another address logs in or Clay restarts, it reconnects without the
   password. Only an entry that names the address (an exact address or a pattern) earns
   this; a bare `*` lets anyone reach the login but remembers nobody, and this machine's own
-  address is never remembered.
+  address is never remembered. A web page of another site, open in a browser there, always
+  has to log in.
+- **A host name counts only if it leads back to the address.** Clay looks up the address's
+  name, then checks that the name has that address (`DNS-MISMATCH` in the log when not).
+  A host whose provider doesn't set that up needs its address on the list instead.
 
 ### The auth key and the knock
 
@@ -115,6 +119,27 @@ web address:
 A MUD world's password is separate: it goes to the MUD the way the MUD's own connection
 does (unencrypted, unless the world uses SSL).
 
+### Changing the password or the auth key
+
+Changing or clearing the password, regenerating or deleting the auth key, or importing
+settings that change either **ends every other session at once**, whichever of the two it
+used, and forgets the remembered address:
+
+- **A device whose login is still good** comes back by itself; any other has to log in
+  again. After regenerating the key, give the new one to each device that used the old one.
+- **What stays:** the session that made the change, and those that need no password: the
+  SSH Pipe, a Clay attached on the same machine, and the desktop GUI's own windows.
+- **Saving Web Settings without changing them** ends nothing.
+- **On `clay_multi`,** a user's new key ends that user's other sessions. A password edited
+  in `password.dat` counts at the next login; restart the server to end the old sessions.
+
+### Other web sites
+
+A page of another web site can't use your browser to reach a Clay on the same machine:
+its connection is refused (`WS-ORIGIN-REJECT`). If you run a reverse proxy on Clay's
+machine, have it pass on the browser's own `Host` header, or Clay takes its own page for
+another site's.
+
 ## Bans
 
 Clay counts strikes against each address and bans it after:
@@ -127,7 +152,8 @@ Clay counts strikes against each address and bans it after:
   - more than 30 new connections in 10 seconds (`CONN-FLOOD`).
 - **Five wrong passwords.**
 
-A banned address is dropped the moment it connects. Who is never banned:
+A banned address is dropped the moment it connects, and can't log in on a connection it
+already had open. Any one connection gets ten logins at most. Who is never banned:
 
 - **This machine**, for anything.
 - **For probes only:** an address that a specific allow-list entry matches, or the one
@@ -300,6 +326,11 @@ in local time. The ones about security:
 | `KNOCK-HTTP-DENIED` | A knocked connection asked for a page |
 | `WS-PATH-DROP` | An app connection at the wrong path |
 | `WS-REJECT` | A login refused before it was checked (no password set, or not on the allow list) |
+| `WS-ORIGIN-REJECT` | A page of another web site tried to reach Clay through a browser on this machine |
+| `WS-SESSION-ENDED` | A session ended because the password or auth key changed |
+| `WS-HANDSHAKE-TIMEOUT` | A connection that never finished its first request |
+| `DNS-MISMATCH` | An address whose name doesn't lead back to it, so no host name on the allow list matches it |
+| `ACCEPT-ERROR` | Clay couldn't take new connections for a moment (too many open files) |
 | `CONN-FLOOD` | Too many new connections in 10 seconds (a strike) |
 | `BANNED` | An address was banned, with the reason |
 | `PEER-REJECT` | Another account tried to open the SSH Pipe |

@@ -406,6 +406,10 @@ pub struct TfProcess {
     pub name: Option<String>,
     /// `/repeat -q`: started without the "% Process N started" notice.
     pub quiet: bool,
+    /// A background `!command` quote whose command is still running: more lines may come,
+    /// so /ps's COUNT can't say how many are left. Set by `App::start_quote`, cleared by
+    /// `App::quote_source_ended`; a reload ends the command, so a restored one is false.
+    pub source_open: bool,
 }
 
 /// Disposition for /quote command output
@@ -1069,6 +1073,9 @@ pub struct WorldInfoCache {
     pub user: String,
     pub password: String,
     pub is_connected: bool,
+    /// A connect attempt in flight (`World::connecting`): `/listsockets` lists it, as
+    /// real tf lists a pending socket.
+    pub is_connecting: bool,
     pub use_ssl: bool,
     pub is_proxy: bool,
     pub unseen_lines: usize,

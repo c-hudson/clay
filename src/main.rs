@@ -4638,6 +4638,13 @@ pub struct World {
     pub output_lines: Vec<OutputLine>,
     pub scroll_offset: usize,
     pub connected: bool,
+    /// A connect attempt is in flight (a down host can take a minute to time out): set by
+    /// `App::set_world_connecting` where an attempt starts, cleared where it ends - success
+    /// (`handle_connection_success`), failure (`report_connect_failure`), a chat session
+    /// closing before it was ready, `/dc` (`commands::disconnect_world`). While set no
+    /// second attempt starts (`connected_or_pending`): `/world <name>` only switches. Not
+    /// kept by `/reload`, whose exec ends the attempt.
+    pub(crate) connecting: bool,
     pub command_tx: Option<mpsc::Sender<WriteCommand>>,
     /// Lines that found `command_tx` full, waiting their turn (`telnet_writer::queue_write`).
     pub(crate) send_backlog: Option<crate::telnet_writer::SendBacklog>,
@@ -5097,6 +5104,7 @@ impl World {
             output_lines,
             scroll_offset,
             connected: false,
+            connecting: false,
             command_tx: None,
             send_backlog: None,
             unseen_lines: 0,
@@ -6377,6 +6385,14 @@ impl World {
         !self.connected && self.was_connected && self.settings.auto_reconnect_secs > 0
     }
 
+    /// Connected, or a connect attempt in flight (`World::connecting`): either way no new
+    /// attempt may start. Every place that would connect a world asks this, never
+    /// `connected` alone - a second attempt to a down host printed its own "Connecting
+    /// to..." and dropped the first (user report 2026-12-20).
+    pub(crate) fn connected_or_pending(&self) -> bool {
+        self.connected || self.connecting
+    }
+
     /// Release pending lines, counting by VISUAL lines (wrapped line count) to fill
     /// approximately one screenful. Always releases at least one logical line.
     /// Releases up to `visual_budget` visual rows worth of pending lines into `output_lines`
@@ -6949,6 +6965,8 @@ pub struct App {
     /// so startup actions (and the TF rc) must not run again.
     pub tf_state_restored: bool,
     /// True if the output area needs to be redrawn (optimization to avoid unnecessary redraws)
+    /// Where the last frame's joined symbols (flags) ended (`rendering::redraw_beside_joined_symbols`).
+    pub joined_symbols: Vec<(u16, u16)>,
     pub needs_output_redraw: bool,
     /// True if terminal needs full clear (for Ctrl+L redraw in --console mode)
     pub needs_terminal_clear: bool,
@@ -7292,6 +7310,7 @@ impl App {
             session_ws_password: None,
             reload_ui: None,
             tf_state_restored: false, // Set by the reload-state loader
+            joined_symbols: Vec::new(),
             needs_output_redraw: true, // Start with true to ensure initial render
             needs_terminal_clear: false, // Set to true by Ctrl+L in --console mode
             mouse_capture_active: false, // Toggled dynamically when popups open/close
@@ -7816,6 +7835,37 @@ impl App {
     }
 
     /// Sync world info to TfEngine for TF functions (fg_world, world_info, nactive)
+    /// `/l` (`/connections`): the worlds connected or still connecting, as text - the
+    /// console's, and both server handlers' answer to a client's `RequestConnectionsList`.
+    /// TF's own `/listsockets` (parser.rs `cmd_connections`) formats the same rows.
+    pub(crate) fn worlds_list_text(&self) -> String {
+        const KEEPALIVE_SECS: u64 = 5 * 60;
+        let now = std::time::Instant::now();
+        let worlds_info: Vec<util::WorldListInfo> = self.worlds.iter().enumerate().map(|(idx, world)| {
+            let next_nop = if world.connected {
+                world.last_send_time.map(|t| KEEPALIVE_SECS.saturating_sub(t.elapsed().as_secs()))
+            } else {
+                None
+            };
+            util::WorldListInfo {
+                name: world.name.clone(),
+                hidden: world.is_hidden(),
+                connected: world.connected,
+                pending: world.connecting,
+                is_current: idx == self.current_world_index,
+                is_ssl: world.is_tls,
+                is_proxy: world.proxy_pid.is_some(),
+                unseen_lines: world.unseen_lines,
+                last_send_secs: world.last_user_command_time.map(|t| now.duration_since(t).as_secs()),
+                last_recv_secs: world.last_receive_time.map(|t| now.duration_since(t).as_secs()),
+                last_nop_secs: world.last_nop_time.map(|t| now.duration_since(t).as_secs()),
+                next_nop_secs: next_nop,
+                buffer_size: world.output_lines.len() + world.pending_lines.len(),
+            }
+        }).collect();
+        util::format_worlds_list(&worlds_info)
+    }
+
     fn sync_tf_world_info(&mut self) {
         // Set current world name
         self.tf_engine.current_world = if !self.worlds.is_empty() {
@@ -7843,6 +7893,7 @@ impl App {
                 user: world.settings.user.clone(),
                 password: world.settings.password.clone(),
                 is_connected: world.connected,
+                is_connecting: world.connecting,
                 use_ssl: world.settings.use_ssl,
                 is_proxy: world.proxy_pid.is_some(),
                 unseen_lines: world.unseen_lines,
@@ -8332,6 +8383,8 @@ impl App {
     pub(crate) fn background_connect_refusal(&self, idx: usize, name: &str) -> Option<String> {
         if self.worlds[idx].connected {
             Some(format!("World '{}' is already connected.", name))
+        } else if self.worlds[idx].connecting {
+            Some(format!("World '{}' is already connecting.", name))
         } else if !self.worlds[idx].settings.has_connection_settings() {
             Some(format!("World '{}' has no connection settings.", name))
         } else {
@@ -8674,7 +8727,7 @@ impl App {
     pub(crate) fn window_world_to_connect(&self, world: Option<&str>) -> Option<usize> {
         let name = world?;
         let idx = self.worlds.iter().position(|w| w.name.eq_ignore_ascii_case(name))?;
-        (!self.worlds[idx].connected && self.worlds[idx].settings.has_connection_settings()).then_some(idx)
+        (!self.worlds[idx].connected_or_pending() && self.worlds[idx].settings.has_connection_settings()).then_some(idx)
     }
 
     /// A client's `/note <file>` (both server handlers): the file is on this, the main
@@ -9390,12 +9443,15 @@ impl App {
                 if let Some(world) = self.worlds.get_mut(world_index) {
                     world.connected = true;
                     world.was_connected = true;
+                    // The attempt is over, whatever order the settings come in.
+                    world.connecting = false;
                     self.needs_output_redraw = true;
                 }
             }
             WsMessage::WorldDisconnected { world_index } => {
                 if let Some(world) = self.worlds.get_mut(world_index) {
                     world.connected = false;
+                    world.connecting = false;
                     // Plan Job 4 / D3: the master's own equivalent reset lives in
                     // `clear_connection_state`, called from its real disconnect path -
                     // this mirror never runs that (it never owns a real connection),
@@ -10129,6 +10185,8 @@ impl App {
                     w.settings.hidden = settings.hidden.unwrap_or(false);
                     // `/pause -w`: this mirror counts no unseen lines for it (no_activity).
                     w.activity_paused = settings.activity_paused;
+                    // A connect attempt in flight: the separator bar's "(Pending)".
+                    w.connecting = settings.connecting;
                     // Hide Input takes the console's input and status rows away.
                     let hide_input = settings.hide_input.unwrap_or(false);
                     if w.settings.hide_input != hide_input {
@@ -10463,6 +10521,8 @@ impl App {
         world.mirrored_has_notes = w.settings.has_notes;
         // `/pause -w` (World::no_activity): this mirror counts no unseen lines for it.
         world.activity_paused = w.settings.activity_paused;
+        // A connect attempt in flight: the separator bar's "(Pending)".
+        world.connecting = w.settings.connecting;
         // auto_reconnect_secs/on_web: without this, World::is_reconnecting() (and the
         // amber separator dot it drives) could never fire on the SSH remote console mirror
         // - auto_reconnect_secs would silently sit at WorldSettings::default()'s 0 until the
@@ -10716,12 +10776,12 @@ impl App {
     /// which is why nothing after needs to de-duplicate. The timestamp fallback is for the
     /// first run after an upgrade, a world whose buffer predates archiving, or a degraded
     /// allocator; it reproduces the old semantics exactly rather than returning nothing.
-    pub(crate) fn archive_cut(live: &[OutputLine]) -> (Option<i64>, Option<i64>) {
-        let before_wseq: Option<i64> = live.iter().filter_map(|l| l.archive_seq).min();
+    pub(crate) fn archive_cut<'a>(live: impl Iterator<Item = &'a OutputLine> + Clone) -> (Option<i64>, Option<i64>) {
+        let before_wseq: Option<i64> = live.clone().filter_map(|l| l.archive_seq).min();
         let until_ms = if before_wseq.is_some() {
             None
         } else {
-            live.iter()
+            live
                 .filter_map(|l| l.timestamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .min()
@@ -10763,10 +10823,11 @@ impl App {
             return None;
         }
         let world = self.worlds.get(idx)?;
-        let (before_wseq, until_ms) = Self::archive_cut(&world.output_lines);
+        let (before_wseq, until_ms) = Self::archive_cut(world.output_lines.iter());
         Some(ArchiveRecall {
             db_path,
             world: world.name.clone(),
+            world_id: world.world_id.clone(),
             pattern: opts.pattern.clone().unwrap_or_else(|| "*".to_string()),
             kind: match opts.match_style {
                 tf::RecallMatchStyle::Simple => scrollback::PatternKind::Simple,
@@ -11283,6 +11344,15 @@ impl App {
                 self.tf_engine.watchdog_overrides.insert(new.to_string(), config);
             }
         }
+        // A connect attempt in flight reports back under the old name, which finds no
+        // world: it is stopped here, or the world would stay pending (World::connecting)
+        // with nothing left to end it.
+        if let Some(idx) = self.find_world_index(new).filter(|&i| self.worlds[i].connecting && !self.worlds[i].connected) {
+            self.worlds[idx].connection_id += 1;
+            self.worlds[idx].chat = None;
+            self.set_world_connecting(idx, false);
+            self.add_output_to_world(idx, "Connection attempt stopped: the world was renamed.");
+        }
         actions_changed
     }
 
@@ -11780,6 +11850,7 @@ impl App {
         let count = count.clamp(1, HISTORY_MAX);
         let ts_ms = |l: &OutputLine| l.timestamp.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         let world_name = world.name.clone();
+        let world_id = world.world_id.clone();
         let mut lines = Vec::new();
         // Where to read the archive from, and how many rows.
         let (cut, wanted) = match archive_before {
@@ -11820,7 +11891,7 @@ impl App {
         };
         let (archive, done) = match cut {
             Some((wseq, ts)) if ts > 0 || wseq.is_some() => {
-                let rows = Self::archive_page(&world_name, wseq, ts, wanted);
+                let rows = Self::archive_page(&world_name, &world_id, wseq, ts, wanted);
                 let done = rows.len() < wanted;
                 let archive = rows.into_iter().map(|r| websocket::ArchiveLine {
                     text: r.text.replace('\r', ""),
@@ -11869,11 +11940,14 @@ impl App {
         };
         let wanted = |name: &str| world.as_deref().is_none_or(|w| w.eq_ignore_ascii_case(name));
         // The worlds Clay holds, each with its cut; the job adds every other name the archive has.
-        let held: Vec<(String, Option<i64>, Option<i64>)> = self.worlds.iter()
+        let held: Vec<ArchiveSearch> = self.worlds.iter()
             .filter(|w| !w.is_activity && wanted(&w.name))
             .map(|w| {
-                let (wseq, ms) = Self::archive_cut(&w.output_lines);
-                (w.name.clone(), wseq, ms)
+                // Exactly the lines `handle_grep_live` searches, so each is found once: those
+                // more-mode holds too, but none paged in from the archive.
+                let live = w.output_lines.iter().filter(|l| !l.from_archive).chain(w.pending_lines.iter());
+                let (wseq, ms) = Self::archive_cut(live);
+                ArchiveSearch { world: w.name.clone(), world_id: w.world_id.clone(), before_wseq: wseq, until_ms: ms }
             })
             .collect();
         let job = move || grep_archive_hits(&db_path, world.as_deref(), held, &re, &regex, original);
@@ -11894,8 +11968,8 @@ impl App {
     /// `WsMessage::GrepLive` handling, shared by both server handlers: `clay --grep=host`
     /// matching this Clay's live lines here, so only the matches cross the network (user
     /// request 2026-11-30; it used to download every line with `RequestScrollback`). The
-    /// lines are those InitialState and RequestScrollback give a client - each world's
-    /// `output_lines` but the Activity world's, none paged in from the archive, not a line
+    /// lines are each world's but the Activity world's, those more-mode holds back too (they
+    /// were in neither half of the search until 2026-12-22), none paged in from the archive, not a line
     /// still being received - from the MUD only (gagged ones too, as the client matched them), as the client is sent them
     /// (`wire_text`: no `\r`); matched as `GrepArchive` matches, the pattern compiled once and
     /// each line stripped into one buffer. Each world's matches in buffer order.
@@ -11911,7 +11985,9 @@ impl App {
             // A line still being received (a prompt) is left out, as InitialState leaves it.
             let partial = !w.partial_line.is_empty() && !w.partial_in_pending;
             let complete = &w.output_lines[..w.output_lines.len() - usize::from(partial && !w.output_lines.is_empty())];
-            for line in complete.iter().filter(|l| l.from_server && !l.from_archive && !l.is_input) {
+            let partial_held = !w.partial_line.is_empty() && w.partial_in_pending;
+            let held = &w.pending_lines[..w.pending_lines.len() - usize::from(partial_held && !w.pending_lines.is_empty())];
+            for line in complete.iter().chain(held).filter(|l| l.from_server && !l.from_archive && !l.is_input) {
                 let text = match &line.original {
                     Some(o) if original => o.as_str(),
                     _ => line.text.as_str(),
@@ -12897,6 +12973,7 @@ impl App {
             hidden: Some(world.settings.hidden),
             hide_input: Some(world.settings.hide_input),
             activity_paused: world.activity_paused,
+            connecting: world.connecting,
             world_type: world.settings.world_type.name().to_string(),
             prompt_wait_ms: world.settings.prompt_wait_ms,
             tf_type: world.settings.tf_type.clone(),
@@ -13583,6 +13660,7 @@ impl App {
             hidden: Some(self.worlds[world_index].settings.hidden),
             hide_input: Some(self.worlds[world_index].settings.hide_input),
             activity_paused: self.worlds[world_index].activity_paused,
+            connecting: self.worlds[world_index].connecting,
             // Read back from the world's own settings rather than the raw incoming
             // params: world_type and the Slack/Discord fields may have been left
             // unchanged above (empty incoming value), so the broadcast must reflect
@@ -13801,9 +13879,13 @@ impl App {
         // switch password auth off on every unrelated save. Clearing the password is
         // done from the server's own console.
         if !ws_password.is_empty() {
+            let changed = self.settings.websocket_password != ws_password;
             self.settings.websocket_password = ws_password.clone();
             if let Some(ref server) = self.ws_server {
                 server.update_password(&ws_password);
+            }
+            if changed {
+                self.end_other_sessions(client_id);
             }
         }
         // Update web settings — flag a restart if server-affecting settings changed
@@ -17631,7 +17713,8 @@ impl App {
             .collect();
         for idx in due {
             self.worlds[idx].reconnect_at = None;
-            if self.worlds[idx].connected || !self.worlds[idx].settings.has_connection_settings() {
+            // A connect the user started meanwhile is still trying: not a second one.
+            if self.worlds[idx].connected_or_pending() || !self.worlds[idx].settings.has_connection_settings() {
                 continue;
             }
             // A shell world never auto-reconnects (the editor hides Reconnect), and must
@@ -17661,6 +17744,8 @@ impl App {
         self.worlds[idx].chat = None;
         self.worlds[idx].connection_id += 1;
         let conn_id = self.worlds[idx].connection_id;
+        // Pending until the session says Ready (handle_connection_success) or closes.
+        self.set_world_connecting(idx, true);
         let (session_target, resume) = self.worlds[idx].chat_restore.take().unwrap_or_default();
         let cfg = chat::ChatConfig::from_settings(
             kind,
@@ -17992,6 +18077,7 @@ impl App {
                 } else {
                     // Never got as far as connected: a failed connect.
                     self.worlds[idx].chat = None;
+                    self.set_world_connecting(idx, false);
                     let secs = self.worlds[idx].settings.auto_reconnect_secs;
                     if !fatal && secs > 0 {
                         self.worlds[idx].reconnect_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(secs as u64));
@@ -18008,6 +18094,23 @@ impl App {
 
 
 
+    /// The one way `World::connecting` changes: a connect attempt for world `idx` started
+    /// (`true`) or ended (`false`). Every client is told by `WorldSettingsUpdated`
+    /// (`WorldSettingsMsg.connecting`), as `/pause -w` is - a field, never a new message,
+    /// which an older native client couldn't read. Nothing is sent when it didn't change.
+    pub(crate) fn set_world_connecting(&mut self, idx: usize, on: bool) {
+        let Some(world) = self.worlds.get_mut(idx) else { return };
+        if world.connecting == on {
+            return;
+        }
+        world.connecting = on;
+        // The separator bar's "(Pending)".
+        if self.console_shows(idx) {
+            self.needs_output_redraw = true;
+        }
+        self.broadcast_world_settings(idx);
+    }
+
     /// Connect world `idx` (a MUD world with connection settings) in a spawned task via
     /// `daemon::connect_daemon_world`; the outcome comes back as
     /// `AppEvent::WorldConnectResult` for `handle_world_connect_result`. Never await a
@@ -18020,6 +18123,11 @@ impl App {
     /// auto-login itself (honouring `World::skip_auto_login`, and deferring it for FANSI
     /// client detection), so `connect_daemon_world` is always told not to send one.
     pub(crate) fn spawn_world_connect(&mut self, idx: usize, origin: ConnectOrigin, event_tx: &mpsc::Sender<AppEvent>) {
+        if self.worlds[idx].connected_or_pending() {
+            // One attempt at a time: every caller checks first (it says "Connecting to..."
+            // before this), so this only guards a new caller that forgot.
+            return;
+        }
         self.worlds[idx].connect_ip = self.connect_origin_ip(idx, origin);
         let mut settings = self.worlds[idx].settings.clone();
         // TF's PENDING hook: a connection is being tried.
@@ -18032,6 +18140,7 @@ impl App {
         let world_name = self.worlds[idx].name.clone();
         self.worlds[idx].connection_id += 1;
         let connection_id = self.worlds[idx].connection_id;
+        self.set_world_connecting(idx, true);
         let diag = self.worlds[idx].protocol.new_diag();
         // TLS worlds always go through the proxy where this Clay may start processes (not a
         // clay_multi user or a clay_web visitor, whose server never hot reloads).
@@ -18084,7 +18193,7 @@ impl App {
     /// connect, so a First Command's `%host%` is the visitor's address. Nothing for any
     /// other Clay.
     pub(crate) fn after_client_login(&mut self, client_id: u64, event_tx: &mpsc::Sender<AppEvent>) {
-        if !self.policy.auto_connect_on_login || self.worlds.is_empty() || self.worlds[0].connected {
+        if !self.policy.auto_connect_on_login || self.worlds.is_empty() || self.worlds[0].connected_or_pending() {
             return;
         }
         let settings = self.worlds[0].settings.clone();
@@ -18162,6 +18271,8 @@ impl App {
         say: bool,
         reconnect: bool,
     ) -> Option<platform::danger::CertMismatch> {
+        // The attempt is over.
+        self.set_world_connecting(idx, false);
         let name = self.worlds[idx].name.clone();
         let (last, earlier) = failure.attempts.split_last().expect("a ConnectFailure is never empty");
         self.fire_iconfails(idx, earlier);
@@ -18202,7 +18313,7 @@ impl App {
         let mut triggered = false;
         for i in 0..self.worlds.len() {
             if self.worlds[i].settings.auto_reconnect_on_web
-                && !self.worlds[i].connected
+                && !self.worlds[i].connected_or_pending()
                 && self.worlds[i].settings.has_connection_settings()
                 && self.worlds[i].reconnect_at.is_none()
             {
@@ -19122,11 +19233,10 @@ impl App {
             // If challenge_response, client sent SHA256(auth_key + challenge)
             // We compute SHA256(stored_key + challenge) and compare
             let is_valid = if let Some(ref ak) = self.settings.websocket_auth_key {
+                // Both compared in constant time (B3).
                 if uses_challenge {
-                    hash_with_challenge(&ak.key, challenge) == key
+                    crate::util::constant_time_eq(hash_with_challenge(&ak.key, challenge).as_bytes(), key.as_bytes())
                 } else {
-                    // B3 (security remediation): constant-time compare — static stored-secret
-                    // vs. client-supplied-secret compare (no per-connection challenge salt).
                     crate::util::constant_time_eq(ak.key.as_bytes(), key.as_bytes())
                 }
             } else {
@@ -19174,7 +19284,8 @@ impl App {
     }
 
     /// Handle WsKeyRequest event — generate a new single auth key (replaces any existing).
-    fn handle_ws_key_request(&mut self, _client_id: u64) {
+    /// `client_id` asked (0: this console): its session stays, the others end.
+    fn handle_ws_key_request(&mut self, client_id: u64) {
         if !self.policy.auth_key {
             return;
         }
@@ -19191,19 +19302,36 @@ impl App {
         *self.ws_auth_key_shared.write().unwrap() = Some(key.clone());
         let _ = persistence::save_settings(self);
         self.publish_auth_key();
-        // Broadcast to ALL clients so every web UI updates its displayed key
+        // Before the new key goes out: an ended session must never be sent it.
+        self.end_other_sessions(client_id);
+        // Broadcast to every client left so their UIs update the displayed key
         self.ws_broadcast(WsMessage::KeyGenerated { auth_key: key });
     }
 
     /// Handle WsKeyRevoke event — clear the single auth key.
-    fn handle_ws_key_revoke(&mut self, _key: &str) {
+    fn handle_ws_key_revoke(&mut self, client_id: u64) {
         if !self.policy.auth_key {
             return;
         }
-        self.settings.websocket_auth_key = None;
+        let had_one = self.settings.websocket_auth_key.take().is_some();
         *self.ws_auth_key_shared.write().unwrap() = None;
         let _ = persistence::save_settings(self);
         self.publish_auth_key();
+        if had_one {
+            self.end_other_sessions(client_id);
+        }
+    }
+
+    /// The password or the auth key changed: end every session logged in over the network
+    /// but `keep`'s, the client that changed it (0: this console). `WebSocketServer::end_sessions`
+    /// has the rule. Call it after the new credential is in force and before anything about
+    /// it is broadcast.
+    pub(crate) fn end_other_sessions(&mut self, keep: u64) {
+        self.settings.websocket_whitelisted_host = None;
+        let ended = self.ws_server.as_ref().map_or(0, |server| server.end_sessions(keep));
+        if ended > 0 {
+            debug_log(is_debug_enabled(), &format!("SESSIONS: {ended} ended, the password or auth key changed"));
+        }
     }
 
     // ── Remote access / reachability (reach.rs) ─────────────────────────────
@@ -20385,6 +20513,20 @@ impl App {
         }
     }
 
+    /// The console's own direct connect (commands.rs's connect task) succeeded: its
+    /// `AppEvent::ConnectionSuccess`, in every loop's arm. An attempt the world has moved
+    /// on from - cancelled by `/dc` while it was pending, or replaced - connects nothing:
+    /// its socket is closed (the reader's events carry the old id and are ignored).
+    pub(crate) fn handle_console_connect_success(&mut self, world_name: &str, conn_id: u64, cmd_tx: mpsc::Sender<WriteCommand>, socket_fd: Option<SocketFd>, is_tls: bool) {
+        let current = self.find_world_index(world_name)
+            .is_some_and(|i| self.worlds[i].connection_id == conn_id && !self.worlds[i].connected);
+        if !current {
+            let _ = cmd_tx.try_send(WriteCommand::Shutdown);
+            return;
+        }
+        self.handle_connection_success(world_name, cmd_tx, socket_fd, is_tls);
+    }
+
     /// A world's connection is made: the one function every connect path ends in (the
     /// console's `ConnectionSuccess` event in both copies of its arm, the headless loop's,
     /// `handle_world_connect_result` for the auto-reconnect, the TLS proxy and a client's
@@ -20393,6 +20535,8 @@ impl App {
     /// belongs here, never in a caller.
     fn handle_connection_success(&mut self, world_name: &str, cmd_tx: mpsc::Sender<WriteCommand>, socket_fd: Option<SocketFd>, is_tls: bool) {
         if let Some(world_idx) = self.find_world_index(world_name) {
+            // The attempt is over (clients also drop it at WorldConnected).
+            self.set_world_connecting(world_idx, false);
             self.worlds[world_idx].connected = true;
             // Re-arm the login-capture guard for this fresh connection - see
             // World::login_capture_guard's doc comment.
@@ -21005,7 +21149,10 @@ impl App {
             },
             // Connect command - needs async follow-up
             Command::Connect { .. } => {
-                if world_index < self.worlds.len() && !self.worlds[world_index].connected {
+                if world_index < self.worlds.len() && self.worlds[world_index].connecting {
+                    // One attempt at a time (World::connecting), to the client that asked.
+                    self.ws_tell(client_id, world_index, commands::ALREADY_CONNECTING);
+                } else if world_index < self.worlds.len() && !self.worlds[world_index].connected {
                     if self.worlds[world_index].settings.has_connection_settings() {
                         let prev_index = self.current_world_index;
                         self.current_world_index = world_index;
@@ -21051,8 +21198,9 @@ impl App {
                     // as `/world <name>`, the one form every client reads (TF's flags,
                     // `/world -q foo`, made them look for a world named "-q foo").
                     self.ws_send_to_client(client_id, WsMessage::ExecuteLocalCommand { command: format!("/world {}", self.worlds[idx].name) });
-                    // Connect if not connected and has settings
-                    if !self.worlds[idx].connected
+                    // Connect if not connected (or connecting: then it only switches)
+                    // and has settings
+                    if !self.worlds[idx].connected_or_pending()
                         && self.worlds[idx].settings.has_connection_settings()
                     {
                         // For WorldConnectNoLogin, set skip flag
@@ -21170,6 +21318,8 @@ impl App {
         });
         // A shell command's lines come as it prints them, so it can take as long as it
         // likes without holding Clay up (with no loop to report back to, it runs now).
+        // While it runs, how many lines are left is not known (/ps's COUNT).
+        let mut source_open = false;
         if let Some(shell) = q.shell {
             if !self.policy.processes {
                 self.emit_tf_error(world_index, &format!("QUOTE: {}: Operation not permitted", shell.command), false);
@@ -21179,7 +21329,7 @@ impl App {
             let world = self.worlds.get(target_idx).map(|w| w.name.clone());
             match self.start_quote_source(id, *shell, world) {
                 Ok(Some(all)) => lines = all,
-                Ok(None) => {}
+                Ok(None) => source_open = true,
                 Err(e) => {
                     self.emit_tf_error(world_index, &e, false);
                     return None;
@@ -21203,6 +21353,7 @@ impl App {
             disposition: q.disposition,
             name: None,
             quiet: false,
+            source_open,
         });
         None
     }
@@ -21357,8 +21508,9 @@ impl App {
                 }
             }
             WsMessage::ConnectWorld { world_index } => {
-                // Trigger connection for specified world
-                if world_index < self.worlds.len() && !self.worlds[world_index].connected {
+                // Trigger connection for specified world (never a second attempt while
+                // one is in flight: World::connecting)
+                if world_index < self.worlds.len() && !self.worlds[world_index].connected_or_pending() {
                     // Check if world has connection settings
                     if !self.worlds[world_index].settings.has_connection_settings() {
                         self.ws_broadcast(WsMessage::ServerData { archive_sourced: false,
@@ -21405,7 +21557,7 @@ impl App {
                 if world_index < self.worlds.len() && self.can_trust_certificate(client_id, world_index) {
                     persistence::replace_pin(&host, &new_fingerprint);
                     self.add_output_to_world(world_index, &format!("Trusting new certificate for {}, reconnecting...", host));
-                    if !self.worlds[world_index].connected {
+                    if !self.worlds[world_index].connected_or_pending() {
                         let prev_index = self.current_world_index;
                         self.current_world_index = world_index;
                         return WsAsyncAction::Connect { world_index, prev_index, broadcast: true };
@@ -21413,8 +21565,8 @@ impl App {
                 }
             }
             WsMessage::DisconnectWorld { world_index } => {
-                // Disconnect specified world
-                if world_index < self.worlds.len() && self.worlds[world_index].connected {
+                // Disconnect specified world (or stop its connect attempt)
+                if world_index < self.worlds.len() && self.worlds[world_index].connected_or_pending() {
                     let prev_index = self.current_world_index;
                     self.current_world_index = world_index;
                     return WsAsyncAction::Disconnect { world_index, prev_index };
@@ -21733,33 +21885,8 @@ impl App {
                 self.ws_send_to_client(client_id, reply);
             }
             WsMessage::RequestConnectionsList => {
-                // Generate connections list using same format as master console
-                let current_idx = self.current_world_index;
-                const KEEPALIVE_SECS: u64 = 5 * 60;
-                let worlds_info: Vec<util::WorldListInfo> = self.worlds.iter().enumerate().map(|(idx, world)| {
-                    let now = std::time::Instant::now();
-                    let next_nop = if world.connected {
-                        world.last_send_time.map(|t| KEEPALIVE_SECS.saturating_sub(t.elapsed().as_secs()))
-                    } else {
-                        None
-                    };
-                    util::WorldListInfo {
-                        name: world.name.clone(),
-                        hidden: world.is_hidden(),
-                        connected: world.connected,
-                        is_current: idx == current_idx,
-                        is_ssl: world.is_tls,
-                        is_proxy: world.proxy_pid.is_some(),
-                        unseen_lines: world.unseen_lines,
-                        last_send_secs: world.last_user_command_time.map(|t| now.duration_since(t).as_secs()),
-                        last_recv_secs: world.last_receive_time.map(|t| now.duration_since(t).as_secs()),
-                        last_nop_secs: world.last_nop_time.map(|t| now.duration_since(t).as_secs()),
-                        next_nop_secs: next_nop,
-                        buffer_size: world.output_lines.len() + world.pending_lines.len(),
-                    }
-                }).collect();
-                let output = util::format_worlds_list(&worlds_info);
-                let lines: Vec<String> = output.lines().map(|s| s.to_string()).collect();
+                // The same list the master console's /l shows.
+                let lines: Vec<String> = self.worlds_list_text().lines().map(|s| s.to_string()).collect();
                 self.ws_send_to_client(client_id, WsMessage::ConnectionsListResponse { lines });
             }
             WsMessage::ReportSeqMismatch { world_index, expected_seq_gt, actual_seq, line_text, source } => {
@@ -21900,7 +22027,21 @@ impl App {
         let is_console = client_id == 0;
         match result {
             Ok((settings_dat, theme_dat, keybindings_dat)) => {
+                let login = |app: &App| (app.settings.websocket_password.clone(), app.settings.websocket_auth_key.as_ref().map(|k| k.key.clone()));
+                let login_before = login(self);
                 persistence::merge_settings_dat(self, &settings_dat);
+                // An imported password, key or allow list is the running server's at once,
+                // as one typed in Settings is.
+                let login_now = login(self);
+                *self.ws_auth_key_shared.write().unwrap() = login_now.1.clone();
+                self.publish_auth_key();
+                if let Some(ref server) = self.ws_server {
+                    server.update_password(&login_now.0);
+                    server.update_allow_list(&self.settings.websocket_allow_list);
+                }
+                if login_now != login_before {
+                    self.end_other_sessions(client_id);
+                }
                 persistence::merge_theme_dat(self, &theme_dat);
                 persistence::merge_keybindings_dat(self, &keybindings_dat);
 
@@ -22228,6 +22369,7 @@ impl App {
                     hidden: Some(world.settings.hidden),
                     hide_input: Some(world.settings.hide_input),
                     activity_paused: world.activity_paused,
+                    connecting: world.connecting,
                     world_type: world.settings.world_type.name().to_string(),
                     prompt_wait_ms: world.settings.prompt_wait_ms,
                     tf_type: world.settings.tf_type.clone(),
@@ -22851,16 +22993,23 @@ impl App {
     /// twice or skipped on a timestamp tie), else by time. The time is the fallback for a
     /// boundary line that predates archiving or carries no sequence (the allocator was
     /// unreachable when it arrived). The console's Page Up and a client's `RequestHistory` both read through
-    /// this. Empty when there is no archive file.
-    pub(crate) fn archive_page(world_name: &str, wseq: Option<i64>, ts_ms: i64, count: usize) -> Vec<scrollback::ScrollbackLine> {
+    /// this. When the world's own rows run out, an earlier world's of the same name go on by
+    /// time (`load_before_path`: no sequence of theirs, which would be mistaken for one of
+    /// this world's). Empty when there is no archive file.
+    pub(crate) fn archive_page(world_name: &str, world_id: &str, wseq: Option<i64>, ts_ms: i64, count: usize) -> Vec<scrollback::ScrollbackLine> {
         let db_path = clay_config_path("scrollback.db");
         if count == 0 || !db_path.exists() {
             return Vec::new();
         }
         if let Some(w) = wseq {
-            let by_seq = scrollback::load_before_wseq(&db_path, world_name, w, count);
-            if !by_seq.is_empty() {
+            let by_seq = scrollback::load_before_wseq(&db_path, world_name, world_id, w, count);
+            if by_seq.len() >= count {
                 return by_seq;
+            }
+            if let Some(oldest) = by_seq.first() {
+                let mut rows = scrollback::load_before_path(&db_path, world_name, oldest.ts_ms, count - by_seq.len());
+                rows.extend(by_seq);
+                return rows;
             }
         }
         scrollback::load_before_path(&db_path, world_name, ts_ms, count)
@@ -22889,7 +23038,7 @@ impl App {
             (world.name.clone(), ts, wseq)
         };
 
-        let archive_lines = Self::archive_page(&world_name, oldest_wseq, oldest_ts_ms, 500);
+        let archive_lines = Self::archive_page(&world_name, &self.worlds[world_idx].world_id, oldest_wseq, oldest_ts_ms, 500);
         if archive_lines.is_empty() {
             return 0;
         }
@@ -23119,6 +23268,15 @@ impl App {
     }
 }
 
+/// One world of a `GrepArchive`: its name, its id (whose rows the cut is about) and its cut
+/// (`App::archive_cut`).
+struct ArchiveSearch {
+    world: String,
+    world_id: String,
+    before_wseq: Option<i64>,
+    until_ms: Option<i64>,
+}
+
 /// `GrepArchive`'s search (`App::handle_grep_archive`), a blocking read of scrollback.db:
 /// each world in `held` from its cut, then every other world the archive has that `world`
 /// names (all of them when `None`) whole; the newest 10,000 matches of each, oldest first.
@@ -23126,7 +23284,7 @@ impl App {
 fn grep_archive_hits(
     db_path: &std::path::Path,
     world: Option<&str>,
-    mut searches: Vec<(String, Option<i64>, Option<i64>)>,
+    mut searches: Vec<ArchiveSearch>,
     re: &regex::Regex,
     pattern: &str,
     original: bool,
@@ -23135,18 +23293,18 @@ fn grep_archive_hits(
     let Some(conn) = scrollback::open_for_query(db_path) else { return Vec::new() };
     for name in scrollback::world_names_with(&conn) {
         let wanted = world.is_none_or(|w| w.eq_ignore_ascii_case(&name));
-        if wanted && !searches.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
-            searches.push((name, None, None));
+        if wanted && !searches.iter().any(|s| s.world.eq_ignore_ascii_case(&name)) {
+            searches.push(ArchiveSearch { world: name, world_id: String::new(), before_wseq: None, until_ms: None });
         }
     }
     let mut hits = Vec::new();
-    for (name, before_wseq, until_ms) in &searches {
+    for ArchiveSearch { world: name, world_id, before_wseq, until_ms } in &searches {
         // The newest PER_WORLD, given back oldest first.
         let rows = scrollback::query_with(&conn, &scrollback::ArchiveQuery {
             world: Some(name),
             pattern,
             kind: scrollback::PatternKind::Regex,
-            before_wseq: *before_wseq,
+            before_wseq: before_wseq.map(|wseq| scrollback::WseqCut { world_id, wseq }),
             since_ms: None,
             until_ms: *until_ms,
             limit: PER_WORLD,
@@ -23174,6 +23332,7 @@ fn grep_archive_hits(
 pub(crate) struct ArchiveRecall {
     db_path: PathBuf,
     world: String,
+    world_id: String,
     pattern: String,
     kind: scrollback::PatternKind,
     before_wseq: Option<i64>,
@@ -23192,7 +23351,7 @@ impl ArchiveRecall {
             world: Some(&self.world),
             pattern: &self.pattern,
             kind: self.kind,
-            before_wseq: self.before_wseq,
+            before_wseq: self.before_wseq.map(|wseq| scrollback::WseqCut { world_id: &self.world_id, wseq }),
             since_ms: None,
             until_ms: self.until_ms,
             limit: 10_000,
@@ -23333,7 +23492,7 @@ pub enum AppEvent {
     /// That command ended (its process id); the quote ends once its lines are done.
     TfQuoteEnded(u32),
     // Background connection events
-    ConnectionSuccess(String, mpsc::Sender<WriteCommand>, Option<SocketFd>, bool),  // world_name, cmd_tx, socket_fd, is_tls
+    ConnectionSuccess(String, u64, mpsc::Sender<WriteCommand>, Option<SocketFd>, bool),  // world_name, connection_id, cmd_tx, socket_fd, is_tls
     /// A connect attempt failed: world_name, connection_id, every address tried.
     ConnectionFailed(String, u64, daemon::ConnectFailure),
     /// The cipher a world's TLS connection settled on (TF's CONNECT hook names it):
@@ -23650,6 +23809,7 @@ pub(crate) fn apply_web_settings(app: &mut App, settings: &WebSettings) {
         app.web_port_override = None;
     }
     app.settings.web_path = sanitized_web_path;
+    let password_changed = app.settings.websocket_password != settings.ws_password;
     app.settings.websocket_password = settings.ws_password.clone();
     app.settings.websocket_allow_list = settings.ws_allow_list.clone();
     app.settings.websocket_cert_file = new_cert_file;
@@ -23663,9 +23823,12 @@ pub(crate) fn apply_web_settings(app: &mut App, settings: &WebSettings) {
     // Update the running server's allow list and password immediately (no reload needed)
     if let Some(ref server) = app.ws_server {
         server.update_allow_list(&settings.ws_allow_list);
-        if !settings.ws_password.is_empty() {
-            server.update_password(&settings.ws_password);
-        }
+        // An empty one too: the console is where the password is cleared, and the running
+        // server went on taking the old one until a restart.
+        server.update_password(&settings.ws_password);
+    }
+    if password_changed {
+        app.end_other_sessions(0);
     }
 
     let _ = persistence::save_settings(app);
@@ -24928,7 +25091,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     }
                 }
                 ModifyKeyAction::Delete => {
-                    app.handle_ws_key_revoke("");
+                    app.handle_ws_key_revoke(0);
                     if let Some(state) = app.popup_manager.current_mut() {
                         set_displayed_key(state, "");
                     }
@@ -27994,7 +28157,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
     // because the terminal state may be inconsistent
     terminal.clear()?;
     // Force ratatui to redraw everything by resizing (clears internal buffer cache)
-    terminal.resize(terminal.size()?)?;
+    let size = terminal.size()?;
+    terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
     terminal.draw(|f| ui(f, &mut app))?;
     // Render output with crossterm (needed after reload when ratatui early-returns).
     // A line still revealing (after a reload: "Reload successful" itself) needs its
@@ -28269,7 +28433,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             perform_terminal_redraw(&mut app, &mut *terminal)?;
                         }
                         KeyAction::Connect => {
-                            if !app.current_world().connected
+                            if !app.current_world().connected_or_pending()
                                 && handle_command("/__connect", &mut app, event_tx.clone()).await
                             {
                                 return Ok(());
@@ -28308,7 +28472,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                                 world.output_lines.clear();
                                 world.scroll_offset = 0;
                                 terminal.clear()?;
-                                terminal.resize(terminal.size()?)?;
+                                let size = terminal.size()?;
+                                terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
                             }
                             // Clear crash count after first successful user input
                             // This indicates the client is stable and running normally
@@ -28653,7 +28818,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     // synchronous return value so a single action can connect many worlds.
                     AppEvent::ConnectWorldRequest(world_index, _username) => {
                         if world_index < app.worlds.len()
-                            && !app.worlds[world_index].connected
+                            && !app.worlds[world_index].connected_or_pending()
                             && app.worlds[world_index].settings.has_connection_settings()
                         {
                             let prev_index = app.current_world_index;
@@ -28688,8 +28853,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     AppEvent::WsKeyRequest(client_id) => {
                         app.handle_ws_key_request(client_id);
                     }
-                    AppEvent::WsKeyRevoke(_client_id, key) => {
-                        app.handle_ws_key_revoke(&key);
+                    AppEvent::WsKeyRevoke(client_id, _key) => {
+                        app.handle_ws_key_revoke(client_id);
                     }
                     AppEvent::WsClientMessage(client_id, msg) => {
                         let op = app.handle_ws_client_msg(client_id, *msg, &event_tx);
@@ -28751,8 +28916,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             WsAsyncAction::Done => {}
                         }
                     }
-                    AppEvent::ConnectionSuccess(world_name, cmd_tx, socket_fd, is_tls) => {
-                        app.handle_connection_success(&world_name, cmd_tx, socket_fd, is_tls);
+                    AppEvent::ConnectionSuccess(world_name, conn_id, cmd_tx, socket_fd, is_tls) => {
+                        app.handle_console_connect_success(&world_name, conn_id, cmd_tx, socket_fd, is_tls);
                     }
                     AppEvent::ConnectionFailed(world_name, conn_id, failure) => {
                         if let Some(world_idx) = app.find_world_index(&world_name) {
@@ -29187,7 +29352,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 // synchronous return value so a single action can connect many worlds.
                 AppEvent::ConnectWorldRequest(world_index, _username) => {
                     if world_index < app.worlds.len()
-                        && !app.worlds[world_index].connected
+                        && !app.worlds[world_index].connected_or_pending()
                         && app.worlds[world_index].settings.has_connection_settings()
                     {
                         let prev_index = app.current_world_index;
@@ -29256,8 +29421,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 AppEvent::WsKeyRequest(client_id) => {
                     app.handle_ws_key_request(client_id);
                 }
-                AppEvent::WsKeyRevoke(_client_id, key) => {
-                    app.handle_ws_key_revoke(&key);
+                AppEvent::WsKeyRevoke(client_id, _key) => {
+                    app.handle_ws_key_revoke(client_id);
                 }
                 AppEvent::WsClientMessage(client_id, msg) => {
                     let op = app.handle_ws_client_msg(client_id, *msg, &event_tx);
@@ -29304,8 +29469,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                         WsAsyncAction::Done => {}
                     }
                 }
-                AppEvent::ConnectionSuccess(world_name, cmd_tx, socket_fd, is_tls) => {
-                    app.handle_connection_success(&world_name, cmd_tx, socket_fd, is_tls);
+                AppEvent::ConnectionSuccess(world_name, conn_id, cmd_tx, socket_fd, is_tls) => {
+                    app.handle_console_connect_success(&world_name, conn_id, cmd_tx, socket_fd, is_tls);
                 }
                 // Background connection failed
                 AppEvent::ConnectionFailed(world_name, conn_id, failure) => {
@@ -29542,3 +29707,5 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+mod session_tests;

@@ -2524,6 +2524,14 @@ feature = "/pause -w <world>: a world More never holds (its held lines let go wh
 note = "core World::activity_paused; ui/mod.rs follow_world (arrivals' enabled, release_all), actions.rs pause_output/note_user_scroll; client.rs live_text; app.js worldActivityPaused"
 
 [[item]]
+id = "ui:status.pending"
+section = "status"
+phase = 0
+status = "done"
+feature = "a world whose connect attempt is in flight: a red Pending tag after its name (shown while it connects, connected before or not), from WorldSettingsMsg.connecting, dropped at WorldConnected/WorldDisconnected"
+note = "core World::connecting; chrome.rs status_bar (PENDING_LABEL); app.js worldConnecting, #status-pending"
+
+[[item]]
 id = "ui:output.scroll"
 section = "output"
 phase = 2

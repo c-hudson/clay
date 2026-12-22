@@ -83,7 +83,7 @@ pub(crate) const WRITE_CHANNEL_CAPACITY: usize = 100;
 ///
 /// The thread holds only a `WeakSender` of the writer, upgraded for one line at a
 /// time: an idle backlog never keeps a connection's writer alive (the reader's own
-/// clone already ended `/dc` leaving sockets open once; `.claude/rules/worlds.md`).
+/// clone already ended `/dc` leaving sockets open once; `.claude/rules/connections.md`).
 pub(crate) struct SendBacklog {
     writer: mpsc::WeakSender<WriteCommand>,
     queue: mpsc::UnboundedSender<WriteCommand>,

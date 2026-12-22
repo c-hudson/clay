@@ -149,7 +149,8 @@ Open the World Selector popup or manage worlds.
 
 ```
 /worlds                 # Open world selector popup
-/worlds <name>          # Switch to a world, connecting it (an unknown name: "not found")
+/worlds <name>          # Switch to a world, connecting it (an unknown name: "not found";
+                        # one still connecting is only switched to)
 /worlds act             # The Activity world: other worlds' new lines (or /worlds activity)
 /worlds -e [name]       # Edit world settings (current if no name; a new name makes a world)
 /worlds -l <name>       # Connect without auto-login
@@ -180,7 +181,7 @@ a bare `/sh` is TinyFugue's interactive shell on the console. See
 [Shell Worlds](23-shell-worlds.md).
 
 ### /connections (or /l)
-List all connected worlds in a table format.
+List the connected worlds, and those still connecting, in a table format.
 
 ```
 /connections
@@ -193,13 +194,14 @@ List all connected worlds in a table format.
 |--------|-------------|
 | SSH | `SSH` when the connection uses TLS, `PRX` when it goes through the reload proxy |
 | World | World name (* = current) |
-| Unseen | Count of unseen lines |
+| Unseen | Count of unseen lines; `[ Pending ]` (red) while the world is still connecting |
 | Last | Time since the last data received / the last command sent |
 | KA | Time since the last keepalive / until the next |
 | Buffer | Lines held for the world (output and pending) |
 
 ### /disconnect (or /dc)
-Disconnect the current world and close its log file.
+Disconnect the current world and close its log file. For a world still connecting it stops
+the attempt ("Connection attempt stopped.").
 
 ```
 /disconnect

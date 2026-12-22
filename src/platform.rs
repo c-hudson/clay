@@ -115,15 +115,39 @@ pub mod danger_rustls {
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::crypto::CryptoProvider;
     use rustls::{DigitallySignedStruct, Error, SignatureScheme};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     use super::danger::{check_pin, sha256_hex};
 
     /// The default rustls crypto provider (ring), cached — used to perform *real*
     /// handshake signature verification (see `TofuVerifier` below) rather than
     /// rustls's `default_provider()` allocating a fresh one on every handshake.
-    fn crypto_provider() -> &'static CryptoProvider {
-        static PROVIDER: OnceLock<CryptoProvider> = OnceLock::new();
-        PROVIDER.get_or_init(rustls::crypto::ring::default_provider)
+    pub(super) fn crypto_provider() -> &'static Arc<CryptoProvider> {
+        static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+        // Deprecated since rustls 0.23.48 only for lacking post-quantum key exchange, which
+        // is aws-lc's, and that doesn't cross-compile to Android and armv7 (Cargo.toml).
+        #[allow(deprecated)]
+        PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+    }
+
+    /// The TLS settings of a connection Clay makes to `host_port`: ring, TLS 1.2 and 1.3,
+    /// the certificate pinned (`TofuVerifier`). Every outgoing TLS connection uses it.
+    pub fn client_config(host_port: String) -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(crypto_provider().clone())
+            .with_safe_default_protocol_versions()
+            .expect("ring has TLS 1.2 and 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TofuVerifier::new(host_port)))
+            .with_no_client_auth()
+    }
+
+    /// The TLS settings of Clay's own web server.
+    pub fn server_config(
+        certs: Vec<CertificateDer<'static>>, key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Result<rustls::ServerConfig, Error> {
+        rustls::ServerConfig::builder_with_provider(crypto_provider().clone())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
     }
 
     /// Trust-on-first-use rustls `ServerCertVerifier`. Pins the SHA-256 fingerprint
@@ -1415,10 +1439,7 @@ pub(crate) async fn run_tls_proxy_async(config: &TlsProxyConfig) {
         let mut root_store = RootCertStore::empty();
         root_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
 
-        let config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(danger_rustls::TofuVerifier::new(format!("{}:{}", host, port))))
-            .with_no_client_auth();
+        let config = danger_rustls::client_config(format!("{}:{}", host, port));
 
         let connector = TlsConnector::from(Arc::new(config));
         let server_name = match ServerName::try_from(host.to_string()) {
@@ -1709,10 +1730,7 @@ pub(crate) async fn run_tls_proxy_async(config: &TlsProxyConfig) {
         let mut root_store = RootCertStore::empty();
         root_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
 
-        let config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(danger_rustls::TofuVerifier::new(format!("{}:{}", host, port))))
-            .with_no_client_auth();
+        let config = danger_rustls::client_config(format!("{}:{}", host, port));
 
         let connector = TlsConnector::from(Arc::new(config));
         let server_name = match ServerName::try_from(host.to_string()) {
@@ -3529,13 +3547,15 @@ mod tests {
         }
 
         async fn run_one_shot_server(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>, listener: TcpListener) {
-            let provider = rustls::crypto::ring::default_provider();
+            let provider = danger_rustls::crypto_provider().clone();
             let signing_key = provider
                 .key_provider
                 .load_private_key(key)
                 .expect("load private key (test-generated PKCS8 key)");
             let certified_key = std::sync::Arc::new(rustls::sign::CertifiedKey::new(vec![cert], signing_key));
-            let config = rustls::ServerConfig::builder()
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_cert_resolver(std::sync::Arc::new(FixedResolver(certified_key)));
             let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
@@ -3546,10 +3566,7 @@ mod tests {
         }
 
         async fn try_client_connect(addr: std::net::SocketAddr, host_port_key: &str) -> Result<(), String> {
-            let config = rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(std::sync::Arc::new(danger_rustls::TofuVerifier::new(host_port_key.to_string())))
-                .with_no_client_auth();
+            let config = danger_rustls::client_config(host_port_key.to_string());
             let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
             let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
             let server_name = ServerName::try_from("127.0.0.1").unwrap();

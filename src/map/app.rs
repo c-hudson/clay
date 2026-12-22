@@ -911,7 +911,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(40, 30)).unwrap();
             terminal.draw(|f| crate::rendering::ui(f, app)).unwrap();
             let buf = terminal.backend().buffer().clone();
-            (0..30u16).map(|y| (0..40u16).map(|x| buf.get(x, y).symbol().to_string()).collect::<String>()).collect()
+            (0..30u16).map(|y| (0..40u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect()
         };
         screen(&mut app);
         let closed_height = app.output_height;

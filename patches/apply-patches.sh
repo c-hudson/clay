@@ -13,8 +13,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_DIR"
 
-CRATE_NAMES=("tao-0.34.5" "wry-0.48.1")
-PATCHED_DIRS=("tao-0.34.5-patched" "wry-0.48.1-patched")
+CRATE_NAMES=("tao-0.38.0" "wry-0.58.2")
+PATCHED_DIRS=("tao-0.38.0-patched" "wry-0.58.2-patched")
 
 # Check if all patched dirs are fully patched.
 # Uses a .patched marker file to avoid false positives when git pull
@@ -30,21 +30,21 @@ is_patched() {
 # section when there is one. Checking for the section header alone is what silently
 # skipped the entries (and built the unpatched registry tao/wry) once that section existed.
 ensure_patch_entries() {
-    if grep -q '^tao = { path = "tao-0.34.5-patched" }' Cargo.toml \
-        && grep -q '^wry = { path = "wry-0.48.1-patched" }' Cargo.toml; then
+    if grep -q '^tao = { path = "tao-0.38.0-patched" }' Cargo.toml \
+        && grep -q '^wry = { path = "wry-0.58.2-patched" }' Cargo.toml; then
         return 0
     fi
     echo "Adding tao/wry to [patch.crates-io] in Cargo.toml..."
-    sed -i '/^tao = { path = "tao-0.34.5-patched" }$/d; /^wry = { path = "wry-0.48.1-patched" }$/d' Cargo.toml
+    sed -i '/^tao = { path = "tao-0.38.0-patched" }$/d; /^wry = { path = "wry-0.58.2-patched" }$/d' Cargo.toml
     if grep -q '^\[patch\.crates-io\]' Cargo.toml; then
-        sed -i '/^\[patch\.crates-io\]/a wry = { path = "wry-0.48.1-patched" }' Cargo.toml
-        sed -i '/^\[patch\.crates-io\]/a tao = { path = "tao-0.34.5-patched" }' Cargo.toml
+        sed -i '/^\[patch\.crates-io\]/a wry = { path = "wry-0.58.2-patched" }' Cargo.toml
+        sed -i '/^\[patch\.crates-io\]/a tao = { path = "tao-0.38.0-patched" }' Cargo.toml
     else
         cat >> Cargo.toml <<'PATCH'
 
 [patch.crates-io]
-tao = { path = "tao-0.34.5-patched" }
-wry = { path = "wry-0.48.1-patched" }
+tao = { path = "tao-0.38.0-patched" }
+wry = { path = "wry-0.58.2-patched" }
 PATCH
     fi
 }

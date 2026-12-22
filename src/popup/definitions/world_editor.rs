@@ -1087,7 +1087,7 @@ mod tests {
         terminal.draw(|f| crate::popup::console_renderer::render_popup(f, &mut state, &crate::Theme::Dark)).unwrap();
         let buf = terminal.backend().buffer();
         let rows: Vec<String> = (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf.get(x, y).symbol().to_string()).collect::<String>())
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
             .collect();
         let find = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("no {needle:?} in\n{}", rows.join("\n")));
         let cmd = find("KA Command: ");

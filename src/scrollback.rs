@@ -84,11 +84,25 @@ pub enum PatternKind {
     Regex,
 }
 
+/// Where a search stops so as not to list what the caller holds in memory: rows of the world
+/// with this id from `wseq` on. `wseq` counts per world id, so the rows of an earlier world
+/// of the same name (removed and made again) are not cut by it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct WseqCut<'a> {
+    pub world_id: &'a str,
+    pub wseq: i64,
+}
+
+/// The `wid` of the world with this id, if the archive has one.
+fn wid_of(conn: &Connection, world_id: &str) -> Option<i64> {
+    conn.query_row("SELECT wid FROM worlds WHERE world_uuid = ?1", params![world_id], |r| r.get(0)).ok()
+}
+
 pub struct ArchiveQuery<'a> {
     pub world: Option<&'a str>,
     pub pattern: &'a str,
     pub kind: PatternKind,
-    pub before_wseq: Option<i64>,
+    pub before_wseq: Option<WseqCut<'a>>,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
     pub limit: usize,
@@ -376,6 +390,47 @@ pub struct ScrollbackDb {
 }
 
 impl ScrollbackDb {
+    /// The archive's schema, made or completed; safe to run again.
+    fn prepare(conn: &Connection, path: &Path) -> rusqlite::Result<ArchiveState> {
+        let state = archive_state(conn);
+        match state {
+            ArchiveState::TooNew => crate::debug_log(true, &format!(
+                "SCROLLBACK: {} was written by a newer Clay (user_version {}); \
+                 not reading or writing it",
+                path.display(), user_version(conn)
+            )),
+            ArchiveState::Old => crate::debug_log(true, &format!(
+                "SCROLLBACK: {} is an archive from before Clay 1.5.41; not reading or \
+                 writing it (move it aside to start a new one)",
+                path.display()
+            )),
+            ArchiveState::Empty => {
+                conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+                conn.execute_batch(SCHEMA_V2)?;
+                conn.execute_batch(OUTPUT_LOG_V2)?;
+                // Says the FTS index covers every row (see `query`); an archive whose
+                // index is incomplete lacks it and is searched without the index.
+                meta_set(conn, "migration_state", "done");
+                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            }
+            ArchiveState::Ready => {
+                // Put back any auxiliary object the file is missing.
+                conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+                conn.execute_batch(SCHEMA_V2)?;
+                conn.execute_batch(OUTPUT_LOG_V2)?;
+                // `original` (the MUD's text of a rewritten line) came after 1.7.38 as a
+                // nullable column, so the file stays v2: an older Clay reads and writes
+                // it as before, its rows simply having none.
+                if !has_column(conn, "output_log", "original") {
+                    conn.execute_batch("ALTER TABLE output_log ADD COLUMN original TEXT;")?;
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+impl ScrollbackDb {
     /// Return a cloneable sender that worlds can use to stream lines to the archive.
     pub fn sender(&self) -> ArchiveSender {
         self.tx.clone()
@@ -434,40 +489,17 @@ impl ScrollbackDb {
         let conn = Connection::open(path)?;
         tune_connection(&conn);
 
-        let state = archive_state(&conn);
-        match state {
-            ArchiveState::TooNew => crate::debug_log(true, &format!(
-                "SCROLLBACK: {} was written by a newer Clay (user_version {}); \
-                 not reading or writing it",
-                path.display(), user_version(&conn)
-            )),
-            ArchiveState::Old => crate::debug_log(true, &format!(
-                "SCROLLBACK: {} is an archive from before Clay 1.5.41; not reading or \
-                 writing it (move it aside to start a new one)",
-                path.display()
-            )),
-            ArchiveState::Empty => {
-                conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-                conn.execute_batch(SCHEMA_V2)?;
-                conn.execute_batch(OUTPUT_LOG_V2)?;
-                // Says the FTS index covers every row (see `query`); an archive whose
-                // index is incomplete lacks it and is searched without the index.
-                meta_set(&conn, "migration_state", "done");
-                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-            }
-            ArchiveState::Ready => {
-                // Put back any auxiliary object the file is missing.
-                conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-                conn.execute_batch(SCHEMA_V2)?;
-                conn.execute_batch(OUTPUT_LOG_V2)?;
-                // `original` (the MUD's text of a rewritten line) came after 1.7.38 as a
-                // nullable column, so the file stays v2: an older Clay reads and writes
-                // it as before, its rows simply having none.
-                if !has_column(&conn, "output_log", "original") {
-                    conn.execute_batch("ALTER TABLE output_log ADD COLUMN original TEXT;")?;
+        // SQLite's own wait doesn't cover the switch to WAL: two opening a new archive at once
+        // got "database is locked" at once, one of them left without an archive.
+        let give_up = Instant::now() + Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+        let state = loop {
+            match Self::prepare(&conn, path) {
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) && Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
+                done => break done?,
             }
-        }
+        };
         drop(conn);
         let writable = matches!(state, ArchiveState::Empty | ArchiveState::Ready);
 
@@ -861,7 +893,8 @@ pub fn query_with(conn: &Connection, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
     };
     let world_label = q.world.unwrap_or("").to_string();
 
-    let sql = query_sql(&original_column(conn, "o."), &wids, q, fts_expr.is_some());
+    let cut = q.before_wseq.map(|c| (wid_of(conn, c.world_id), c.wseq));
+    let sql = query_sql(&original_column(conn, "o."), &wids, cut, q, fts_expr.is_some());
 
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
@@ -942,8 +975,9 @@ pub fn query_with(conn: &Connection, q: &ArchiveQuery) -> Vec<ScrollbackLine> {
 /// a cut by time (a buffer from before archiving) the planner otherwise takes
 /// `idx_log_wid_ts` and sorts every row before the cut. More than one walks `id`, the order
 /// rows were written in (time order): no index gives `wseq` order across worlds. Either way
-/// rows come out in order and the scan stops at the limit.
-fn query_sql(original: &str, wids: &[i64], q: &ArchiveQuery, fts: bool) -> String {
+/// rows come out in order and the scan stops at the limit. `cut` is `before_wseq` with its
+/// world's `wid`, the only one it cuts; `None` there (an id the archive doesn't know) cuts all.
+fn query_sql(original: &str, wids: &[i64], cut: Option<(Option<i64>, i64)>, q: &ArchiveQuery, fts: bool) -> String {
     let mut conds: Vec<String> = Vec::new();
     match wids.len() {
         0 => {}
@@ -953,8 +987,11 @@ fn query_sql(original: &str, wids: &[i64], q: &ArchiveQuery, fts: bool) -> Strin
             wids.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(",")
         )),
     }
-    if let Some(b) = q.before_wseq {
-        conds.push(format!("o.wseq < {b}"));
+    match (cut, wids) {
+        (None, _) => {}
+        (Some((Some(wid), _)), [only]) if wid != *only => {}
+        (Some((None, b)), _) | (Some((Some(_), b)), [_]) => conds.push(format!("o.wseq < {b}")),
+        (Some((Some(wid), b)), _) => conds.push(format!("(o.wid <> {wid} OR o.wseq < {b})")),
     }
     if let Some(sm) = q.since_ms {
         conds.push(format!("o.ts_ms >= {sm}"));
@@ -1000,14 +1037,15 @@ pub fn world_names_with(conn: &Connection) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Load up to `count` archived lines immediately preceding `before_wseq` for a
-/// world, oldest-first.
+/// Load up to `count` archived lines immediately preceding `before_wseq` for the
+/// world with this id, oldest-first (an id the archive doesn't know: the first world
+/// of that name).
 ///
 /// The `wseq` counterpart of `load_before_path`. Preferred when the buffer's
 /// oldest line carries an archive sequence, because it cuts on an exact key
 /// rather than a timestamp — so Page Up cannot re-show a line the buffer already
 /// holds, nor skip one whose timestamp happens to tie.
-pub fn load_before_wseq(path: &Path, world: &str, before_wseq: i64, count: usize) -> Vec<ScrollbackLine> {
+pub fn load_before_wseq(path: &Path, world: &str, world_id: &str, before_wseq: i64, count: usize) -> Vec<ScrollbackLine> {
     let conn = match open_reader(path) {
         Some(c) => c,
         None => return Vec::new(),
@@ -1015,14 +1053,12 @@ pub fn load_before_wseq(path: &Path, world: &str, before_wseq: i64, count: usize
     if archive_state(&conn) != ArchiveState::Ready {
         return Vec::new();
     }
-    let wid: i64 = match conn.query_row(
+    let by_name = || conn.query_row(
         "SELECT wid FROM worlds WHERE name = ?1 COLLATE NOCASE ORDER BY wid LIMIT 1",
         params![world],
-        |r| r.get(0),
-    ) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
+        |r| r.get::<_, i64>(0),
+    ).ok();
+    let Some(wid) = wid_of(&conn, world_id).or_else(by_name) else { return Vec::new() };
     let mut stmt = match conn.prepare(&format!(
         "SELECT ts_ms, line_raw, wseq, gagged, {} FROM output_log
          WHERE wid = ?1 AND wseq < ?2 ORDER BY wseq DESC LIMIT ?3",
@@ -1690,7 +1726,7 @@ mod tests {
             before_wseq: None, since_ms: None, until_ms: None, limit: 10, newest_first: true, original: false, strip_tag: false, inverse: false,
         }).is_empty());
         assert!(load_before_path(db.path(), "Zmc", 9_999, 10).is_empty());
-        assert!(load_before_wseq(db.path(), "Zmc", 999, 10).is_empty());
+        assert!(load_before_wseq(db.path(), "Zmc", "", 999, 10).is_empty());
         let out = std::env::temp_dir().join(format!("clay_test_csv_pre_v2_{}.csv", std::process::id()));
         assert!(export_csv(db.path(), &out).is_err(), "an export says why it has nothing");
         let _ = std::fs::remove_file(&out);
@@ -1834,7 +1870,7 @@ mod tests {
         let got = query(db.path(), &ArchiveQuery {
             regex: None,
             world: Some("Zmc"), pattern: "*dragon*", kind: PatternKind::Glob,
-            before_wseq: Some(floor), since_ms: None, until_ms: None,
+            before_wseq: Some(WseqCut { world_id: "", wseq: floor }), since_ms: None, until_ms: None,
             limit: 10_000, newest_first: true, original: false, strip_tag: false, inverse: false,
         });
         let got_seqs: Vec<i64> = got.iter().filter_map(|l| l.wseq).collect();
@@ -2089,7 +2125,7 @@ mod tests {
     fn test_load_before_wseq_returns_the_rows_just_before_the_boundary() {
         let db = TempDb::new("pageup_wseq");
         let seqs = seed_v2(db.path(), "Zmc", 100);
-        let lines = load_before_wseq(db.path(), "Zmc", seqs[50], 10);
+        let lines = load_before_wseq(db.path(), "Zmc", "", seqs[50], 10);
         let got: Vec<i64> = lines.iter().filter_map(|l| l.wseq).collect();
         assert_eq!(got, seqs[40..50].to_vec(), "the 10 immediately older rows, oldest-first");
         assert!(
@@ -2097,10 +2133,10 @@ mod tests {
             "nothing at or past the boundary — a Page Up must not re-show what memory holds"
         );
         // Case-insensitive, matching in-memory world lookup.
-        assert_eq!(load_before_wseq(db.path(), "zMC", seqs[50], 10).len(), 10);
+        assert_eq!(load_before_wseq(db.path(), "zMC", "", seqs[50], 10).len(), 10);
         // Unknown world, and a boundary at the very start, both return nothing.
-        assert!(load_before_wseq(db.path(), "Nope", 50, 10).is_empty());
-        assert!(load_before_wseq(db.path(), "Zmc", 0, 10).is_empty());
+        assert!(load_before_wseq(db.path(), "Nope", "", 50, 10).is_empty());
+        assert!(load_before_wseq(db.path(), "Zmc", "", 0, 10).is_empty());
     }
 
     #[test]
@@ -2182,9 +2218,9 @@ mod tests {
         let plan = |wids: &[i64], before_wseq: Option<i64>, until_ms: Option<i64>, fts: bool| -> String {
             let q = ArchiveQuery {
                 regex: None, world: None, pattern: "*", kind: PatternKind::Glob,
-                before_wseq, since_ms: None, until_ms, limit: 10, newest_first: true, original: false, strip_tag: false, inverse: false,
+                before_wseq: None, since_ms: None, until_ms, limit: 10, newest_first: true, original: false, strip_tag: false, inverse: false,
             };
-            let sql = query_sql("o.original", wids, &q, fts);
+            let sql = query_sql("o.original", wids, before_wseq.map(|b| (Some(wids[0]), b)), &q, fts);
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let detail = |r: &rusqlite::Row| r.get::<_, String>(3);
             let rows: Vec<String> = if fts {

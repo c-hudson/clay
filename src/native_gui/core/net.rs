@@ -342,10 +342,7 @@ async fn handshake(target: &Target, stream: Box<dyn Duplex>, web_path: &str) -> 
 /// TLS that trusts the server's certificate on first sight and pins it, refusing a
 /// changed one (D7). The signatures are still verified for real.
 fn tls_config(pin_key: &str) -> rustls::ClientConfig {
-    rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(crate::platform::danger_rustls::TofuVerifier::new(pin_key.to_string())))
-        .with_no_client_auth()
+    crate::platform::danger_rustls::client_config(pin_key.to_string())
 }
 
 /// CLAY-KNOCK v1, the client side (the server's is `http::run_knock_handshake`; Android's

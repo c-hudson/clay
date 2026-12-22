@@ -4,7 +4,7 @@ use tokio::sync::RwLock;
 use tokio::sync::mpsc;
 use serde::{Deserialize, Serialize};
 use sha2::{Sha256, Digest};
-use tokio_tungstenite::{accept_async_with_config, tungstenite::Message as WsRawMessage, tungstenite::protocol::WebSocketConfig};
+use tokio_tungstenite::{accept_hdr_async_with_config, tungstenite::Message as WsRawMessage, tungstenite::protocol::WebSocketConfig};
 
 // Import AppEvent and Action from the main crate
 use crate::{AppEvent, Action, BanList, debug_log, is_debug_enabled};
@@ -13,6 +13,12 @@ use crate::http::log_ws_auth;
 
 /// Seconds an unauthenticated WebSocket client has to complete authentication before being dropped.
 const WS_AUTH_TIMEOUT_SECS: u64 = 30;
+/// Logins one connection may try before it is closed. Wrong passwords ban the address at
+/// five; this is for what the ban list never counts (a wrong auth key, anything from
+/// loopback).
+const WS_MAX_LOGIN_ATTEMPTS: u32 = 10;
+/// How long a wrong password from loopback, which is never banned, waits for its answer.
+const LOOPBACK_WRONG_PASSWORD_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Seconds of inactivity after which an authenticated client receives a keepalive Ping.
 const WS_KEEPALIVE_INTERVAL_SECS: u64 = 60;
 /// Seconds to wait for a Pong response before treating the connection as dead and dropping it.
@@ -2295,6 +2301,13 @@ pub struct WorldSettingsMsg {
     /// server before it.
     #[serde(default)]
     pub activity_paused: bool,
+    /// `World::connecting`: a connect attempt is in flight - every client's separator bar
+    /// says Pending while it shows the world, and drops it at `WorldConnected` or
+    /// `WorldDisconnected` too. Runtime state, not a setting, like `activity_paused`:
+    /// no editor shows it, `UpdateWorldSettings` has no such field. `false` from a server
+    /// before it.
+    #[serde(default)]
+    pub connecting: bool,
     /// Mirrors `WorldSettings::world_type` (`WorldType::name()`) so the web/GUI
     /// editor can show/select MUD, MUD - Timed Prompt, Slack, or Discord - closing
     /// the pre-existing three-interface-rule gap where world type was console-only.
@@ -2940,6 +2953,57 @@ impl RemoteClientType {
 }
 
 
+/// A connection's order to close, given from outside its own loop
+/// (`WebSocketServer::end_sessions`). `ended` is set and read with the client table locked,
+/// so a login being checked at that moment can't slip through.
+#[derive(Default)]
+pub(crate) struct SessionEnd {
+    ended: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl SessionEnd {
+    fn end(&self) {
+        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits for `end` (at once when it has been called).
+    async fn ended(&self) {
+        while !self.is_ended() {
+            self.wake.notified().await;
+        }
+    }
+}
+
+/// The hash a password login is checked against: a server's own, read at the moment of the
+/// check, so a password changed while a connection was being set up counts for it too.
+pub struct LoginHash(Arc<std::sync::RwLock<String>>);
+
+impl From<Arc<std::sync::RwLock<String>>> for LoginHash {
+    fn from(live: Arc<std::sync::RwLock<String>>) -> Self {
+        LoginHash(live)
+    }
+}
+
+impl From<String> for LoginHash {
+    fn from(fixed: String) -> Self {
+        LoginHash(Arc::new(std::sync::RwLock::new(fixed)))
+    }
+}
+
+impl LoginHash {
+    /// `None` when there is no password (the hash of an empty one lets nobody in).
+    fn current(&self) -> Option<String> {
+        let hash = self.0.read().unwrap_or_else(|e| e.into_inner()).clone();
+        (hash != hash_password("")).then_some(hash)
+    }
+}
+
 /// Information about a connected WebSocket client
 pub struct WsClientInfo {
     pub authenticated: bool,
@@ -2952,6 +3016,11 @@ pub struct WsClientInfo {
     /// serialize once and share the JSON (`Outbound::Shared`) across every recipient
     /// instead of each recipient's receive loop re-serializing its own clone.
     pub(crate) tx: mpsc::Sender<Outbound>,
+    /// Logged in by the peer login (the SSH Pipe, a Clay attached on this machine, a GUI's
+    /// own window): no password or key let it in, so a change of either doesn't end it.
+    pub peer_login: bool,
+    /// Tells this client's connection to close (`WebSocketServer::end_sessions`).
+    pub(crate) end: Arc<SessionEnd>,
     /// Which world this client is currently viewing (for activity indicator)
     pub current_world: Option<usize>,
     /// Username of the authenticated user (multiuser mode only)
@@ -3707,9 +3776,7 @@ impl WebSocketServer {
         let (certs, key) = load_pem_cert_and_key(cert_file, key_file)?;
 
         // Build TLS config
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
+        let config = crate::platform::danger_rustls::server_config(certs, key)
             .map_err(|e| format!("Failed to build TLS config: {}", e))?;
 
         self.tls_acceptor = Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(config))));
@@ -3738,6 +3805,33 @@ impl WebSocketServer {
     pub fn update_password(&self, password: &str) {
         *self.password_hash.write().unwrap() = hash_password(password);
         *self.password_enabled.write().unwrap() = !password.is_empty();
+    }
+
+    /// End every session but `keep`'s (the one that made the change) after the password or
+    /// the auth key changed: whoever still has a good credential comes back by itself, a lost
+    /// phone doesn't. Whichever credential each used, and connections still at the login too.
+    /// The peer logins stay - no credential let them in - and the whitelisted host loses its
+    /// place, or it would come straight back with no login. Nothing more is sent to an ended
+    /// session from this moment; its own loop closes the socket.
+    pub fn end_sessions(&self, keep: u64) -> usize {
+        let mut ended = Vec::new();
+        {
+            let mut clients = self.clients.write().unwrap();
+            *self.whitelisted_host.write().unwrap() = None;
+            for (&id, client) in clients.iter_mut() {
+                if id == keep || client.peer_login {
+                    continue;
+                }
+                client.authenticated = false;
+                client.received_initial_state = false;
+                client.end.end();
+                ended.push(client.ip_address.clone());
+            }
+        }
+        for ip in &ended {
+            crate::http::log_remote_event("WS-SESSION-ENDED", ip, "the password or auth key changed");
+        }
+        ended.len()
     }
 
     pub fn stop(&mut self) {
@@ -3889,14 +3983,70 @@ pub fn is_ip_in_allow_list(ip: &str, allow_list: &[String]) -> bool {
     is_in_allow_list(ip, None, allow_list)
 }
 
-/// Perform an async reverse DNS lookup on an IP address.
-/// Returns the resolved hostname, or None if lookup fails or no PTR record exists.
+/// What a WebSocket handshake's `Origin` says about who opened it. A browser always sends
+/// one, and a page can't choose it; every other client of Clay's sends none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageOrigin {
+    /// No `Origin`: not a web page.
+    NoPage,
+    /// The page came from the address it connects to: Clay's own.
+    Own,
+    /// A page of another web site.
+    OtherSite,
+    /// Not a web address: the Android app's `file://`, Termux's `clay://`, or `null`,
+    /// which any site can have too (a sandboxed frame).
+    Unnamed,
+}
+
+/// Compare a handshake's `Origin` with the `Host` it asked for. Names of this machine
+/// (`localhost`, `127.0.0.1`, `[::1]`) count as one host; the port must agree as well.
+pub fn page_origin(origin: Option<&str>, host: Option<&str>) -> PageOrigin {
+    let Some(origin) = origin.map(|o| o.trim().to_ascii_lowercase()) else { return PageOrigin::NoPage };
+    let (page, default_port) = if let Some(rest) = origin.strip_prefix("https://") {
+        (rest, "443")
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        (rest, "80")
+    } else {
+        return PageOrigin::Unnamed;
+    };
+    // "name", "name:port", "[v6]:port"
+    let split = |address: &str| -> (String, String) {
+        match address.rsplit_once(':') {
+            Some((name, port)) if !port.contains(']') => (name.to_string(), port.to_string()),
+            _ => (address.to_string(), default_port.to_string()),
+        }
+    };
+    let (page_name, page_port) = split(page);
+    let (host_name, host_port) = split(&host.unwrap_or("").trim().to_ascii_lowercase());
+    let same_name = page_name == host_name
+        || (crate::util::is_loopback_host(&page_name) && crate::util::is_loopback_host(&host_name));
+    if !page_name.is_empty() && same_name && page_port == host_port { PageOrigin::Own } else { PageOrigin::OtherSite }
+}
+
+/// Look up an address's name for the allow list's hostname patterns, and believe it only
+/// when the name leads back to the address. Whoever owns an address writes its reverse
+/// record and can put any name there (security review 2026-12-21), but only the name's own
+/// domain says which addresses it has. `None`: no name, or one that doesn't lead back.
 pub async fn reverse_dns_lookup(ip: &str) -> Option<String> {
     let ip_owned = ip.to_string();
-    tokio::task::spawn_blocking(move || reverse_dns_lookup_blocking(&ip_owned))
+    tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        let name = reverse_dns_lookup_blocking(&ip_owned)?;
+        let addresses: Vec<std::net::IpAddr> = (name.as_str(), 0).to_socket_addrs().ok()?.map(|a| a.ip()).collect();
+        if name_leads_back(&ip_owned, &addresses) {
+            return Some(name);
+        }
+        crate::http::log_remote_event("DNS-MISMATCH", &ip_owned, &format!("calls itself {name}, which doesn't lead back to it"));
+        None
+    })
         .await
         .ok()
         .flatten()
+}
+
+/// Whether the addresses a name resolves to include the one that claimed the name.
+fn name_leads_back(ip: &str, addresses: &[std::net::IpAddr]) -> bool {
+    ip.parse::<std::net::IpAddr>().is_ok_and(|ip| addresses.iter().any(|a| a.to_canonical() == ip.to_canonical()))
 }
 
 #[cfg(unix)]
@@ -3956,6 +4106,8 @@ pub(crate) fn new_client_info(tx: mpsc::Sender<Outbound>, client_ip: &str, authe
     WsClientInfo {
         authenticated,
         tx,
+        peer_login: false,
+        end: Default::default(),
         current_world: None,
         username,
         received_initial_state: false,
@@ -3991,7 +4143,7 @@ pub async fn handle_ws_client<S>(
     stream: S,
     client_id: u64,
     backend: crate::http::Backend,
-    password_hash: String,
+    password_hash: impl Into<LoginHash>,
     password_enabled: bool,
     allow_list: Arc<std::sync::RwLock<Vec<String>>>,
     whitelisted_host: Arc<std::sync::RwLock<Option<String>>>,
@@ -4019,7 +4171,7 @@ pub async fn handle_ws_client_shown<S>(
     stream: S,
     client_id: u64,
     backend: crate::http::Backend,
-    password_hash: String,
+    password_hash: impl Into<LoginHash>,
     password_enabled: bool,
     allow_list: Arc<std::sync::RwLock<Vec<String>>>,
     whitelisted_host: Arc<std::sync::RwLock<Option<String>>>,
@@ -4045,19 +4197,17 @@ where
     use futures::{SinkExt, StreamExt};
     use crate::http::{Backend, MultiLogin, Principal};
 
+    let password_hash: LoginHash = password_hash.into();
     let is_single = matches!(backend, Backend::Single { .. });
     // The client is asked for a username (ServerHello.multiuser_mode) when the login is a
     // user's; a visitor's page never is.
     let multiuser_mode = matches!(backend, Backend::Multi { login: MultiLogin::Users, .. });
 
-    // Check if client IP is whitelisted (previously authenticated from an allow-list host).
-    // A single Clay's rule only: a server of many has no one user to let in by address.
     let client_ip = client_addr.ip().to_string();
     // What the client table and `/remote` show: the address an SSH Pipe connection's
     // login came from when its bridge said one, else the address it connected from. Only
     // a connection the operating system vouched for is believed even that far.
     let shown_ip = shown_as.filter(|_| peer_verified).unwrap_or_else(|| client_ip.clone());
-    let is_whitelisted = is_single && whitelist_admits(&client_ip, whitelisted_host.read().unwrap().as_deref());
 
     // Localhost always allowed for password auth (embedded GUI connects via 127.0.0.1)
     let is_localhost = client_ip == "127.0.0.1" || client_ip == "::1";
@@ -4104,10 +4254,39 @@ where
         max_frame_size: Some(256 * 1024),
         ..Default::default()
     };
-    let ws_stream = match accept_async_with_config(stream, Some(ws_config)).await {
-        Ok(ws) => ws,
-        Err(e) => {
+    // The handshake: bounded, or half a request held its slot for good; and it says which
+    // page is asking (security review 2026-12-21). A login from loopback is never banned, so
+    // there a page of another site - any page open in a browser on this machine can reach
+    // ws://127.0.0.1 - is refused outright, not left to guess the password. The pipe and
+    // clay_web (no login to guess) are let be.
+    let anonymous = matches!(backend, Backend::Multi { login: MultiLogin::Anonymous, .. });
+    let mut page = PageOrigin::NoPage;
+    let handshake = accept_hdr_async_with_config(
+        stream,
+        |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+            let header = |name: &str| req.headers().get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+            let origin = header("origin");
+            page = page_origin(origin.as_deref(), header("host").as_deref());
+            if page == PageOrigin::OtherSite && is_loopback_ip(&client_addr.ip()) && !peer_verified && !anonymous {
+                crate::http::log_remote_event("WS-ORIGIN-REJECT", &client_ip,
+                    &format!("a page of {} asked for this Clay", origin.as_deref().unwrap_or("?")));
+                let mut refused = tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(None);
+                *refused.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                return Err(refused);
+            }
+            Ok(resp)
+        },
+        Some(ws_config),
+    );
+    let handshake_limit = std::time::Duration::from_secs(crate::http::READ_TIMEOUT_SECS);
+    let ws_stream = match tokio::time::timeout(handshake_limit, handshake).await {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(e)) => {
             return Err(e.into());
+        }
+        Err(_) => {
+            crate::http::log_remote_event("WS-HANDSHAKE-TIMEOUT", &client_ip, "the request was never finished");
+            return Err("WebSocket handshake timed out".into());
         }
     };
     let (mut ws_sink, mut ws_source) = ws_stream.split();
@@ -4139,10 +4318,20 @@ where
     let peer_login = peer_verified && is_single;
     try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::ServerHello { multiuser_mode, challenge: challenge.clone(), peer_login });
 
-    // Add client to clients map (auto-authenticated if whitelisted)
+    // Add client to clients map (auto-authenticated if whitelisted: a login from an
+    // address the allow list names lets its next ones in without). A single Clay's rule
+    // only, as a server of many has no one user to let in by address - and never a web page
+    // but Clay's own: any site open in a browser at that address could connect and be in.
+    // Asked with the table locked, so `end_sessions` either ends this one or came first.
+    let end: Arc<SessionEnd> = Default::default();
+    let is_whitelisted;
     {
         let mut clients_guard = clients.write().unwrap();
-        clients_guard.insert(client_id, new_client_info(tx.clone(), &shown_ip, is_whitelisted, None));
+        is_whitelisted = is_single
+            && matches!(page, PageOrigin::NoPage | PageOrigin::Own)
+            && whitelist_admits(&client_ip, whitelisted_host.read().unwrap().as_deref());
+        let info = new_client_info(tx.clone(), &shown_ip, is_whitelisted, None);
+        clients_guard.insert(client_id, WsClientInfo { peer_login, end: end.clone(), ..info });
     }
 
     // Log connection
@@ -4185,8 +4374,15 @@ where
     let auth_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(WS_AUTH_TIMEOUT_SECS);
     let mut keepalive_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(WS_KEEPALIVE_INTERVAL_SECS);
     let mut pong_deadline: Option<tokio::time::Instant> = None;
+    let mut login_attempts = 0u32;
 
     loop {
+        if end.is_ended() {
+            // The password or the key changed (`end_sessions`): a proper close, so the
+            // client knows at once and logs in again if it can.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws_sink.close()).await;
+            break;
+        }
         let authed = {
             let clients_guard = clients.read().unwrap();
             clients_guard.get(&client_id).map(|c| c.authenticated).unwrap_or(false)
@@ -4206,6 +4402,7 @@ where
         };
 
         tokio::select! {
+            _ = end.ended() => continue,
             Some(first) = rx.recv() => {
                 // Everything queued goes out in one write: each message is fed to the
                 // sink and the socket flushed once at the end - one TLS record and one
@@ -4219,6 +4416,10 @@ where
                     }
                 }
                 let mut failed = false;
+                // A client that stops reading blocks these writes. One not yet logged in
+                // may not hold its place past the login deadline that way, and an ended
+                // session goes at once; a logged-in one on a slow link takes its time.
+                let write = async {
                 for outbound in batch {
                     // docs/design/PROTOCOL-ROADMAP.md Step 8: `Outbound::Shared` carries JSON that was
                     // already successfully serialized once, up front, by whichever broadcast
@@ -4280,7 +4481,16 @@ where
                         failed = true;
                     }
                 }
-                if failed {
+                };
+                let cut_short = tokio::select! {
+                    _ = write => false,
+                    _ = end.ended() => true,
+                    _ = tokio::time::sleep_until(auth_deadline), if !authed => {
+                        crate::http::log_remote_event("WS-AUTH-TIMEOUT", &client_ip, "unauthenticated and not reading");
+                        true
+                    }
+                };
+                if failed || cut_short {
                     break;
                 }
                 // docs/design/PROTOCOL-ROADMAP.md Step 3: draining `outbound` out of `rx` just freed
@@ -4336,6 +4546,41 @@ where
                                 continue;
                             }
 
+                            // Already in, or still at the door? (The app's answer to a key
+                            // comes from outside this loop, so ask the table.)
+                            let logged_in = clients.read().unwrap().get(&client_id).is_some_and(|c| c.authenticated);
+                            if logged_in && !is_single {
+                                // Its Clay is running: another login would start a second one
+                                // for a visitor and leave the first running for good.
+                                continue;
+                            }
+                            if !logged_in {
+                                // The accept loop turns a banned address away, but this
+                                // connection is past it: without this, guessing went on at full
+                                // speed after the ban (security review 2026-12-21).
+                                if ban_list.is_banned(&client_ip) {
+                                    crate::http::log_remote_event("WS-REJECT", &client_ip, "banned while connected");
+                                    break;
+                                }
+                                login_attempts += 1;
+                                if login_attempts > WS_MAX_LOGIN_ATTEMPTS {
+                                    crate::http::log_remote_event("WS-REJECT", &client_ip, "too many logins on one connection");
+                                    break;
+                                }
+                                // A login that got a Clay but wasn't finished (a key its Clay
+                                // refused): give that one back before trying for another.
+                                if let (Backend::Multi { attacher, .. }, Some(held)) = (&backend, ticket.take()) {
+                                    clients.write().unwrap().remove(&client_id);
+                                    if let Some(etx) = event_tx.take() {
+                                        let _ = etx.send(AppEvent::WsClientDisconnected(client_id)).await;
+                                    }
+                                    clients = Arc::new(std::sync::RwLock::new(HashMap::new()));
+                                    clients.write().unwrap().insert(client_id, new_client_info(tx.clone(), &shown_ip, false, None));
+                                    let attacher = attacher.clone();
+                                    let _ = tokio::task::spawn_blocking(move || attacher.release(&held, client_id)).await;
+                                }
+                            }
+
                             // Without challenge-response the client sent the bare password
                             // hash or the raw auth key: replayable credentials, so anyone who
                             // ever captured one could log in with it. Only the local machine
@@ -4387,7 +4632,8 @@ where
                                                 clients = attached.clients;
                                                 event_tx = Some(attached.event_tx);
                                                 ticket = Some(attached.ticket);
-                                                clients.write().unwrap().insert(client_id, new_client_info(tx.clone(), &shown_ip, false, Some(user.clone())));
+                                                let info = new_client_info(tx.clone(), &shown_ip, false, Some(user.clone()));
+                                                clients.write().unwrap().insert(client_id, WsClientInfo { end: end.clone(), ..info });
                                                 crate::http::log_remote_event("INSTANCE-ATTACH", &client_ip, &format!("user={user} (key)"));
                                                 if let Some(etx) = &event_tx {
                                                     let _ = etx.send(AppEvent::WsClientConnected(client_id)).await;
@@ -4423,7 +4669,8 @@ where
                             // (the users map below), and never sets the global one - this
                             // check used to reject every multiuser login unless a stray
                             // global websocket_password happened to be in multiuser.dat.
-                            if is_single && !password_enabled {
+                            let stored_hash = password_hash.current();
+                            if is_single && (!password_enabled || stored_hash.is_none()) {
                                 crate::http::log_remote_event("WS-REJECT", &client_ip,
                                     "no password configured, auth key required");
                                 try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::AuthResponse {
@@ -4468,12 +4715,10 @@ where
                             let (auth_success, auth_error, auth_username) = match &backend {
                                 Backend::Single { .. } => {
                                     // Single-user mode: just validate password
-                                    let matches = if *uses_challenge {
-                                        hash_with_challenge(&password_hash, &challenge) == *client_hash
-                                    } else {
-                                        // B3 (security remediation): constant-time compare (see note above).
-                                        crate::util::constant_time_eq(client_hash.as_bytes(), password_hash.as_bytes())
-                                    };
+                                    // (B3: compared in constant time.)
+                                    let stored = stored_hash.unwrap_or_default();
+                                    let expected = if *uses_challenge { hash_with_challenge(&stored, &challenge) } else { stored };
+                                    let matches = crate::util::constant_time_eq(client_hash.as_bytes(), expected.as_bytes());
                                     if matches {
                                         (true, None, None)
                                     } else {
@@ -4505,7 +4750,8 @@ where
                                             clients = attached.clients;
                                             event_tx = Some(attached.event_tx);
                                             ticket = Some(attached.ticket);
-                                            clients.write().unwrap().insert(client_id, new_client_info(tx.clone(), &shown_ip, true, auth_username.clone()));
+                                            let info = new_client_info(tx.clone(), &shown_ip, true, auth_username.clone());
+                                            clients.write().unwrap().insert(client_id, WsClientInfo { end: end.clone(), ..info });
                                             crate::http::log_remote_event("INSTANCE-ATTACH", &client_ip,
                                                 &auth_username.as_deref().map(|u| format!("user={u}")).unwrap_or_else(|| "visitor".to_string()));
                                             if let Some(etx) = &event_tx {
@@ -4531,6 +4777,25 @@ where
                             }
 
                             if auth_success {
+                                // In, and marked so with the table locked: `end_sessions` (the
+                                // password changed this very moment) either ends the session
+                                // here or finds it logged in and ends it there.
+                                {
+                                    let mut clients_guard = clients.write().unwrap();
+                                    if end.is_ended() {
+                                        continue;
+                                    }
+                                    if let Some(client) = clients_guard.get_mut(&client_id) {
+                                        client.authenticated = true;
+                                        client.username = auth_username.clone();
+                                    }
+                                    // A host a specific allow-list entry names becomes the
+                                    // whitelisted one, replacing the last (single-user mode
+                                    // only; never loopback, never by a bare `*`: earns_whitelist)
+                                    if is_single && earns_whitelist(&client_ip, &allow_list.read().unwrap()) {
+                                        *whitelisted_host.write().unwrap() = Some(client_ip.clone());
+                                    }
+                                }
                                 // Log successful auth
                                 log_ws_auth(&client_ip, true, auth_username.as_deref());
                                 crate::http::log_remote_event("CLIENT-VERSION", &client_ip,
@@ -4538,27 +4803,6 @@ where
                                 // Clear any accumulated violations so transient reconnect
                                 // failures don't result in a ban after a successful login
                                 ban_list.clear_violations(&client_ip);
-
-                                // Mark as authenticated and set username
-                                let mut clients_guard = clients.write().unwrap();
-                                if let Some(client) = clients_guard.get_mut(&client_id) {
-                                    client.authenticated = true;
-                                    client.username = auth_username.clone();
-                                }
-
-                                // A host a specific allow-list entry names becomes the
-                                // whitelisted one, replacing the last (single-user mode
-                                // only; never loopback, never by a bare `*`: earns_whitelist)
-                                if is_single {
-                                    let earns = {
-                                        let allow_list_guard = allow_list.read().unwrap();
-                                        earns_whitelist(&client_ip, &allow_list_guard)
-                                    };
-                                    if earns {
-                                        let mut whitelist = whitelisted_host.write().unwrap();
-                                        *whitelist = Some(client_ip.clone());
-                                    }
-                                }
                             } else {
                                 // Log failed auth
                                 log_ws_auth(&client_ip, false, None);
@@ -4566,6 +4810,9 @@ where
                                 // (not 2) and applies to allow-listed IPs too — see
                                 // `BanList::record_auth_failure` (D6, docs/design/SECURITY-ROADMAP.md).
                                 ban_list.record_auth_failure(&client_ip, "WebSocket: failed auth");
+                                if is_localhost {
+                                    tokio::time::sleep(LOOPBACK_WRONG_PASSWORD_DELAY).await;
+                                }
                             }
                             // Send auth response
                             let response = WsMessage::AuthResponse {
@@ -4695,4 +4942,20 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod reverse_dns_tests {
+    use super::name_leads_back;
+
+    /// A name counts only if it resolves to the address that claims it.
+    #[test]
+    fn a_name_must_lead_back_to_its_address() {
+        let of = |list: &[&str]| -> Vec<std::net::IpAddr> { list.iter().map(|a| a.parse().unwrap()).collect() };
+        assert!(name_leads_back("203.0.113.5", &of(&["198.51.100.1", "203.0.113.5"])));
+        assert!(name_leads_back("203.0.113.5", &of(&["::ffff:203.0.113.5"])));
+        assert!(!name_leads_back("203.0.113.5", &of(&["198.51.100.1"])));
+        assert!(!name_leads_back("203.0.113.5", &[]));
+        assert!(!name_leads_back("not an address", &of(&["203.0.113.5"])));
+    }
 }

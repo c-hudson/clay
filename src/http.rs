@@ -80,7 +80,7 @@ pub fn log_remote_event(event_type: &str, ip: &str, details: &str) {
         timestamp.year, timestamp.month, timestamp.day,
         timestamp.hour, timestamp.minute, timestamp.second);
 
-    let log_line = format!("[{}] {} {} {}\n", time_str, event_type, ip, details);
+    let log_line = format!("[{}] {}", time_str, remote_log_entry(event_type, ip, details));
 
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -89,6 +89,26 @@ pub fn log_remote_event(event_type: &str, ip: &str, details: &str) {
     {
         let _ = file.write_all(log_line.as_bytes());
     }
+}
+
+/// The longest detail `remote.log` keeps of one event.
+const REMOTE_LOG_DETAIL_MAX: usize = 2000;
+
+/// Text from outside made safe to keep and show: one line, no control characters (a
+/// terminal's escape codes included), at most `max` characters.
+fn one_plain_line(text: &str, max: usize) -> String {
+    text.chars().take(max).map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// One `remote.log` entry after its date, always exactly one line whatever is in it
+/// (security review 2026-12-21). Much of a detail is the peer's own text, some of it sent
+/// before any login - a message's `type`, serde's quote of it - and a newline in it wrote a
+/// line of the peer's choosing: `[date] BANNED <any address>`, which the fail2ban jail in
+/// README.fail2ban.md turns into a firewall rule. Every event goes through here, so no
+/// call site has to remember to.
+#[cfg_attr(test, allow(dead_code))]
+fn remote_log_entry(event_type: &str, ip: &str, details: &str) -> String {
+    format!("{} {} {}\n", event_type, one_plain_line(ip, 200), one_plain_line(details, REMOTE_LOG_DETAIL_MAX))
 }
 
 /// Log an HTTP 404 error
@@ -159,7 +179,7 @@ pub(crate) const FONT_NUNITO: &[u8] = include_bytes!("web/fonts/nunito-latin-400
 const CLAY_LOGO_PNG: &[u8] = include_bytes!("../clay2.png");
 
 /// Seconds to wait for first bytes of an HTTP request before dropping the connection.
-const READ_TIMEOUT_SECS: u64 = 10;
+pub(crate) const READ_TIMEOUT_SECS: u64 = 10;
 /// Seconds to wait for a TLS handshake to complete before recording a violation and dropping.
 const TLS_TIMEOUT_SECS: u64 = 10;
 /// Maximum simultaneous HTTP/HTTPS connections allowed per IP address.
@@ -1005,7 +1025,7 @@ async fn route_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             // Release the HTTP slot — the WS session is tracked separately
             drop(http_guard);
             let client_id = ws_state.next_client_id();
-            let pw_hash = ws_state.password_hash.read().unwrap().clone();
+            let pw_hash = ws_state.password_hash.clone();
             let pw_enabled = *ws_state.password_enabled.read().unwrap();
             let prefixed = PrefixedStream::new(buf[..n].to_vec(), stream);
             let _ws_guard = ws_guard;
@@ -1325,9 +1345,7 @@ pub async fn start_https_server(
     let tls_acceptor = match tls {
         Some((cert_file, key_file)) => {
             let (certs, key) = crate::websocket::load_pem_cert_and_key(cert_file, key_file)?;
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
+            let config = crate::platform::danger_rustls::server_config(certs, key)
                 .map_err(|e| format!("Failed to build TLS config: {}", e))?;
             Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
         }
@@ -1347,12 +1365,19 @@ pub async fn start_https_server(
     let conn_counter = ConnectionCounter::new();
     let ws_counter = ConnectionCounter::new();
     let conn_rate = ConnRateLimiter::new(CONN_RATE_MAX, CONN_RATE_WINDOW);
+    let mut accept_error_logged: Option<std::time::Instant> = None;
+    let mut failed_accepts = 0u64;
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 result = listener.accept() => {
                     match result {
                         Ok((mut stream, addr)) => {
+                            if failed_accepts > 0 {
+                                // With no descriptor left the log couldn't be opened either.
+                                log_remote_event("ACCEPT-ERROR", "server", &format!("taking connections again after {failed_accepts} failed tries"));
+                                failed_accepts = 0;
+                            }
                             let client_ip = addr.ip().to_string();
                             if ban_list.is_banned(&client_ip) {
                                 continue;
@@ -1364,7 +1389,13 @@ pub async fn start_https_server(
                             if conn_rate.note(&client_ip) == RateVerdict::Flooding {
                                 log_remote_event("CONN-FLOOD", &client_ip,
                                     &format!("more than {CONN_RATE_MAX} connections in {} s", CONN_RATE_WINDOW.as_secs()));
-                                gate.strike(&client_ip, "connection flood").await;
+                                // In a task of its own: a strike may look the address's
+                                // name up (an allow list with hostnames), and whoever owns
+                                // the address decides how long that takes.
+                                let gate = gate.clone();
+                                tokio::spawn(async move {
+                                    gate.strike(&client_ip, "connection flood").await;
+                                });
                                 continue;
                             }
                             let guard = match conn_counter.try_acquire(&client_ip, MAX_HTTP_CONNECTIONS_PER_IP) {
@@ -1436,7 +1467,18 @@ pub async fn start_https_server(
                                 }
                             });
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                            // Out of file descriptors, a connection aborted before it was
+                            // taken: it passes. This used to end the loop, and with it the
+                            // web server until a restart, with nothing said (security
+                            // review 2026-12-21). Wait a little rather than spin.
+                            failed_accepts += 1;
+                            if accept_error_logged.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                                accept_error_logged = Some(std::time::Instant::now());
+                                log_remote_event("ACCEPT-ERROR", "server", &format!("couldn't take a connection, still listening: {e}"));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
                     }
                 }
                 _ = &mut shutdown_rx => {
@@ -1593,8 +1635,6 @@ impl BanList {
             return true;
         }
 
-        self.ban_reasons.write().unwrap().insert(ip.to_string(), reason.to_string());
-
         let count = {
             let mut violations = self.violations.write().unwrap();
             let entry = violations.entry(ip.to_string()).or_insert(0);
@@ -1604,6 +1644,8 @@ impl BanList {
 
         if count >= threshold {
             self.violations.write().unwrap().remove(ip);
+            // The reason can be a path a scanner asked for, and `/ban` shows it.
+            self.ban_reasons.write().unwrap().insert(ip.to_string(), one_plain_line(reason, BAN_REASON_MAX));
             // Only the strike that actually made the ban logs and keeps it: two at once
             // would both reach the threshold.
             if self.banned.write().unwrap().insert(ip.to_string()) {
@@ -1656,11 +1698,7 @@ const BANS_FILE_HEADER: &str = "# Clay's banned addresses. A ban lasts until /un
 /// `BAN_REASON_MAX` characters).
 fn ban_line(ip: &str, reason: &str) -> String {
     let t = crate::util::local_time_now();
-    let why: String = reason
-        .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .take(BAN_REASON_MAX)
-        .collect();
+    let why = one_plain_line(reason, BAN_REASON_MAX);
     format!(
         "{ip} {:04}-{:02}-{:02} {:02}:{:02}:{:02} {why}\n",
         t.year, t.month, t.day, t.hour, t.minute, t.second
@@ -1742,13 +1780,15 @@ pub enum RateVerdict {
 #[derive(Clone, Default)]
 pub struct ConnRateLimiter {
     hits: Arc<std::sync::Mutex<HashMap<String, std::collections::VecDeque<std::time::Instant>>>>,
+    /// When the addresses that have gone quiet were last dropped from `hits`.
+    swept: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     max: usize,
     window: std::time::Duration,
 }
 
 impl ConnRateLimiter {
     pub fn new(max: usize, window: std::time::Duration) -> Self {
-        Self { hits: Arc::new(std::sync::Mutex::new(HashMap::new())), max, window }
+        Self { hits: Default::default(), swept: Default::default(), max, window }
     }
 
     /// Count a new connection from `ip` now.
@@ -1762,6 +1802,15 @@ impl ConnRateLimiter {
             return RateVerdict::Ok;
         }
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        // Once a window, forget every address with nothing left in it: the map otherwise
+        // keeps one entry for each address that ever connected.
+        {
+            let mut swept = self.swept.lock().unwrap_or_else(|e| e.into_inner());
+            if swept.is_none_or(|t| now.duration_since(t) >= self.window) {
+                *swept = Some(now);
+                hits.retain(|_, times| times.back().is_some_and(|t| now.duration_since(*t) < self.window));
+            }
+        }
         let times = hits.entry(ip.to_string()).or_default();
         while times.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
             times.pop_front();
@@ -3042,6 +3091,20 @@ mod conn_rate_tests {
         assert_eq!(limiter.note_at("10.0.0.5", t0 + Duration::from_secs(16)), RateVerdict::Ok, "forgotten after the strike");
     }
 
+    /// The map holds the addresses of the last window, not every one there ever was.
+    #[test]
+    fn addresses_gone_quiet_are_forgotten() {
+        let limiter = ConnRateLimiter::new(3, Duration::from_secs(10));
+        let t0 = Instant::now();
+        for i in 0..500 {
+            limiter.note_at(&format!("10.0.{}.{}", i / 250, i % 250), t0);
+        }
+        limiter.note_at("10.9.9.9", t0 + Duration::from_secs(5));
+        limiter.note_at("10.9.9.8", t0 + Duration::from_secs(11));
+        let left = limiter.hits.lock().unwrap();
+        assert_eq!(left.len(), 2, "the two within the window");
+    }
+
     #[test]
     fn addresses_are_counted_apart_and_loopback_never() {
         let limiter = ConnRateLimiter::new(2, Duration::from_secs(10));
@@ -3056,5 +3119,31 @@ mod conn_rate_tests {
             }
         }
         assert_eq!(limiter.hits.lock().unwrap().len(), 1, "only 10.0.0.2 is remembered: loopback is never recorded, a flooder is forgotten");
+    }
+}
+
+#[cfg(test)]
+mod remote_log_tests {
+    use super::*;
+
+    /// Whatever a peer sends, an event is one line of `remote.log`: a newline in a
+    /// message's `type` wrote a `BANNED` line for any address, which fail2ban obeys.
+    #[test]
+    fn an_event_is_one_line_whatever_is_in_it() {
+        let entry = remote_log_entry("WS-BAD-MESSAGE", "203.0.113.5", "type=x\n[2026-12-21 10:00:00] BANNED 198.51.100.7 BANNED\r\x1b[2J\u{9b}");
+        assert_eq!(entry.matches('\n').count(), 1);
+        assert!(entry.ends_with('\n') && entry.starts_with("WS-BAD-MESSAGE 203.0.113.5 type=x?["));
+        assert!(!entry.trim_end().chars().any(char::is_control), "{entry:?}");
+        assert!(remote_log_entry("X", "ip", &"y".repeat(1 << 20)).len() < 2100);
+    }
+
+    /// `/ban` prints the reason, which can be the path a scanner asked for.
+    #[test]
+    fn a_kept_ban_reason_has_no_control_characters() {
+        let bans = BanList::new();
+        for _ in 0..2 {
+            bans.record_violation("203.0.113.5", "/\x1b]0;hello\x07");
+        }
+        assert_eq!(bans.get_ban_info()[0].2, "/?]0;hello?");
     }
 }

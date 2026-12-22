@@ -1138,10 +1138,7 @@ async fn connect_wss(ws_url: &str, host_port_key: &str) -> Result<
      tokio_tungstenite::tungstenite::handshake::client::Response),
     Box<tokio_tungstenite::tungstenite::Error>,
 > {
-    let tls_config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(platform::danger_rustls::TofuVerifier::new(host_port_key.to_string())))
-        .with_no_client_auth();
+    let tls_config = platform::danger_rustls::client_config(host_port_key.to_string());
     let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_config));
     tokio_tungstenite::connect_async_tls_with_config(ws_url, None, false, Some(connector)).await.map_err(Box::new)
 }
@@ -3607,7 +3604,8 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
                     app.send_remote_switch(ws_tx, idx, previous_idx, None);
                 }
                 // From the server, it has connected the world already if it could.
-                if !from_server && !app.worlds[idx].connected {
+                // Connecting already (World::connecting): only the switch.
+                if !from_server && !app.worlds[idx].connected_or_pending() {
                     if no_login {
                         // As a command, so the server sets skip_auto_login.
                         let _ = ws_tx.send(WsMessage::SendCommand { world_index: idx, command: format!("/worlds -l {}", name) });

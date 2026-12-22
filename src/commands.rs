@@ -923,7 +923,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             // /worlds -l <name> - connect without auto-login
             if let Some(idx) = app.find_world(&name) {
                 app.switch_world(idx);
-                if !app.current_world().connected {
+                if !app.current_world().connected_or_pending() {
                     if app.current_world().settings.has_connection_settings() {
                         // Set flag to skip auto-login
                         app.current_world_mut().skip_auto_login = true;
@@ -941,8 +941,9 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             if let Some(idx) = app.find_world_typed(&name) {
                 // World exists - switch to it
                 app.switch_world(idx);
-                // Connect if not already connected and has settings
-                if !app.current_world().connected
+                // Connect if not already connected (or connecting: then it only switches)
+                // and has settings
+                if !app.current_world().connected_or_pending()
                     && app.current_world().settings.has_connection_settings()
                 {
                     return Box::pin(handle_command("/__connect", app, event_tx)).await;
@@ -955,10 +956,8 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
         Command::WorldConnectBackground { name, no_login } => {
             // /worlds -b <name> - connect to world without switching to it
             if let Some(idx) = app.find_world(&name) {
-                if app.worlds[idx].connected {
-                    app.add_output(&format!("World '{}' is already connected.", name));
-                } else if !app.worlds[idx].settings.has_connection_settings() {
-                    app.add_output(&format!("World '{}' has no connection settings.", name));
+                if let Some(why) = app.background_connect_refusal(idx, &name) {
+                    app.add_output(&why);
                 } else {
                     app.worlds[idx].skip_auto_login = no_login;
                     let saved_idx = app.current_world_index;
@@ -972,32 +971,8 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             }
         }
         Command::WorldsList => {
-            // Output connected worlds list as text
-            let current_idx = app.current_world_index;
-            const KEEPALIVE_SECS: u64 = 5 * 60;
-            let worlds_info: Vec<util::WorldListInfo> = app.worlds.iter().enumerate().map(|(idx, world)| {
-                let now = std::time::Instant::now();
-                let next_nop = if world.connected {
-                    world.last_send_time.map(|t| KEEPALIVE_SECS.saturating_sub(t.elapsed().as_secs()))
-                } else {
-                    None
-                };
-                util::WorldListInfo {
-                    name: world.name.clone(),
-                    hidden: world.is_hidden(),
-                    connected: world.connected,
-                    is_current: idx == current_idx,
-                    is_ssl: world.is_tls,
-                    is_proxy: world.proxy_pid.is_some(),
-                    unseen_lines: world.unseen_lines,
-                    last_send_secs: world.last_user_command_time.map(|t| now.duration_since(t).as_secs()),
-                    last_recv_secs: world.last_receive_time.map(|t| now.duration_since(t).as_secs()),
-                    last_nop_secs: world.last_nop_time.map(|t| now.duration_since(t).as_secs()),
-                    next_nop_secs: next_nop,
-                    buffer_size: world.output_lines.len() + world.pending_lines.len(),
-                }
-            }).collect();
-            let output = util::format_worlds_list(&worlds_info);
+            // Connected worlds, and those still connecting, as text
+            let output = app.worlds_list_text();
             app.add_output(&output);
         }
         Command::Actions { query } => app.run_actions_command(query),
@@ -1058,6 +1033,12 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             }
             if app.current_world().connected {
                 app.add_output("Already connected. Use /disconnect first.");
+                return false;
+            }
+            // One attempt at a time (World::connecting): a second one used to start over,
+            // saying "Connecting to..." again.
+            if app.current_world().connecting {
+                app.add_output(ALREADY_CONNECTING);
                 return false;
             }
 
@@ -1143,6 +1124,8 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             app.current_world_mut().connect_ip = Some("127.0.0.1".to_string());
             app.current_world_mut().connection_id += 1;
             let reader_conn_id = app.current_world().connection_id;
+            let connecting_world = app.current_world_index;
+            app.set_world_connecting(connecting_world, true);
             let diag = app.current_world_mut().protocol.new_diag();
             let world_name = app.current_world().name.clone();
             let connect_host = host.clone();
@@ -1244,10 +1227,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                                 let mut root_store = RootCertStore::empty();
                                 root_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
 
-                                let config = rustls::ClientConfig::builder()
-                                    .dangerous()
-                                    .with_custom_certificate_verifier(Arc::new(crate::platform::danger_rustls::TofuVerifier::new(format!("{}:{}", connect_host, connect_port))))
-                                    .with_no_client_auth();
+                                let config = crate::platform::danger_rustls::client_config(format!("{}:{}", connect_host, connect_port));
 
                                 let connector = TlsConnector::from(Arc::new(config));
                                 let server_name = match ServerName::try_from(connect_host.clone()) {
@@ -1329,6 +1309,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                                 let final_socket_fd = if is_tls { None } else { socket_fd };
                                 let _ = event_tx_connect.send(AppEvent::ConnectionSuccess(
                                     world_name,
+                                    reader_conn_id,
                                     cmd_tx,
                                     final_socket_fd,
                                     is_tls
@@ -2280,6 +2261,12 @@ pub(crate) fn set_chat_send_to(app: &mut App, idx: usize, kind: crate::chat::Cha
 /// session's `ChatDirectory` cache, and target changes ride the world's `command_tx`
 /// in-band (`WriteCommand::Chat`). Multiuser calls `run_chat_subcommand` directly.
 /// `/chat`'s usage line, said with a word it doesn't take (`util::bad_argument`).
+/// What a connect says to a world whose connect attempt is still in flight
+/// (`World::connecting`) - the console's and both server handlers' Connect alike.
+pub(crate) const ALREADY_CONNECTING: &str = "Already connecting. Use /disconnect to stop.";
+/// What `/dc` (or a client's Disconnect) says when it stops a connect attempt in flight.
+pub(crate) const CONNECT_STOPPED: &str = "Connection attempt stopped.";
+
 pub(crate) const CHAT_USAGE: &str = "Usage: /chat [-w<world>] [status | channels | users | to <target> [-d] | msg <target> <text> | help]";
 
 /// `/chat`'s subcommand and its words (after any `-w<world>`), when `status` or `help` is
@@ -2355,7 +2342,7 @@ pub(crate) fn execute_disconnect_command(
     let targets: Vec<usize> = match world {
         None => vec![message_world_idx],
         Some(w) if w.eq_ignore_ascii_case("-all") => {
-            (0..app.worlds.len()).filter(|&i| app.worlds[i].connected).collect()
+            (0..app.worlds.len()).filter(|&i| app.worlds[i].connected_or_pending()).collect()
         }
         Some(name) => match app.find_world(name) {
             Some(idx) => vec![idx],
@@ -2372,7 +2359,7 @@ pub(crate) fn execute_disconnect_command(
     }
 
     for idx in targets {
-        if app.worlds[idx].connected {
+        if app.worlds[idx].connected_or_pending() {
             disconnect_world(app, idx, is_daemon_mode);
         } else {
             app.emit_client_text(idx, "Not connected.", is_daemon_mode);
@@ -2386,6 +2373,16 @@ pub(crate) fn execute_disconnect_command(
 /// the server's text kept arriving and showing in a world marked disconnected. The
 /// connection id moves on first, so anything that reader still reports is stale.
 pub(crate) fn disconnect_world(app: &mut App, idx: usize, is_daemon_mode: bool) {
+    // A connect attempt still in flight (World::connecting) is stopped: its result arrives
+    // under an old connection id and connects nothing (a socket it made is closed).
+    if !app.worlds[idx].connected && app.worlds[idx].connecting {
+        app.worlds[idx].connection_id += 1;
+        // A chat session not yet ready ends with its handle.
+        app.worlds[idx].chat = None;
+        app.set_world_connecting(idx, false);
+        app.emit_client_text(idx, CONNECT_STOPPED, is_daemon_mode);
+        return;
+    }
     let world = &mut app.worlds[idx];
     // A shell world ends by dropping its session (clear_connection_state does that: SIGHUP
     // + reap on the session's wrapper thread, and the screen freezes). The stale Exited

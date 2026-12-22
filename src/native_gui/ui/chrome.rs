@@ -28,6 +28,9 @@ pub const MONO_LH: f32 = 1.32;
 pub const BAR_HEIGHT: f32 = 26.0;
 /// The More badge's reds (style.css's own, not theme colours).
 const MORE_LABEL: Rgb = [0xcc, 0x1a, 0x0e];
+/// The status bar's tag for a world whose connect attempt is in flight (index.html
+/// `#status-pending`), on More's red.
+const PENDING_LABEL: &str = "Pending";
 const MORE_COUNT: Rgb = [0xa1, 0x0b, 0x00];
 /// PAUSED's `var(--theme-muted-fg, #888)` names no theme colour, so it is always #888.
 const PAUSED_BG: Rgb = [0x88, 0x88, 0x88];
@@ -477,7 +480,9 @@ impl ClayView {
             row = row.child(div().relative().flex_1().min_w_0().flex().py(px(2.0)).child(rows));
         } else {
             // The world: its dot and name, and the [g]/[N] markers; click for the world menu.
-            if let Some(w) = world.filter(|w| !w.name.is_empty() && (w.was_connected || w.is_activity)) {
+            // A world still connecting shows them too: Pending with no name beside it would
+            // name no world.
+            if let Some(w) = world.filter(|w| !w.name.is_empty() && (w.was_connected || w.is_activity || w.connecting())) {
                 let mut name = w.name.clone();
                 if w.gmcp_user_enabled {
                     name.push_str(" [g]");
@@ -502,6 +507,20 @@ impl ClayView {
                                 .child(div().font_weight(FontWeight::BOLD).text_color(t.fg).whitespace_nowrap().child(name))
                                 .on_click(cx.listener(|this, _, _w, cx| this.toggle_menu(MenuKind::Worlds, cx))),
                         ),
+                );
+            }
+
+            // A connect attempt in flight (user request 2026-12-20), red as More is.
+            if world.is_some_and(|w| !w.name.is_empty() && w.connecting()) {
+                row = row.child(
+                    div()
+                        .id("status-pending")
+                        .flex_shrink_0()
+                        .font_family(mono.clone()).line_height(relative(MONO_LH))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .whitespace_nowrap()
+                        .child(badge(PENDING_LABEL, gpui::white(), hsla(MORE_LABEL), (7.0, 7.0), (true, true))),
                 );
             }
 

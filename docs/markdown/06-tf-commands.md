@@ -132,6 +132,18 @@ only repeats/quotes), `/kill <pid>` stops one. `/ps -c<count> <pid>` (Clay's
 own) changes how many runs a `/repeat` has left: `-c5` sets it to 5, `-c+2`
 adds 2, `-c-1` takes 1 away. A count that comes to 0 ends the repeat.
 
+`/ps -<time> <pid>` (Clay's own) changes the time between a process's runs, a
+`/quote`'s lines included, in `/quote`'s time format: seconds (`-10`, `-2.5`),
+hours:minutes (`-0:30` is 30 *minutes*) or hours:minutes:seconds (`-0:00:30`
+is 30 seconds). The next run comes that long after the last one, or at once if
+that time has already passed. A `-P` quote goes on the timer instead of
+prompts. `/ps -10 -c5 <pid>` changes both. A change is kept by `/reload`.
+
+In `/ps`'s COUNT column a `/quote` shows how many lines it has left to send
+(real TinyFugue leaves it blank): a file's (`'file`), a command's output once
+the command has finished (`` `command``, `!command`), `/recall`'s (`#`). While
+a `!command` may still print more, the count is blank.
+
 `/repeat -i <name>` (Clay's own) names a repeat, so the same one can't be
 started twice: while `/repeat -i hp -60 i hp` runs, another `/repeat -i hp ...`
 is refused. `-o` replaces the running one instead, with a new pid. `-q` keeps

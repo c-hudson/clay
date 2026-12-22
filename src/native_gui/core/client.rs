@@ -312,6 +312,12 @@ impl World {
         self.settings.as_ref().is_some_and(|s| s.activity_paused)
     }
 
+    /// A connect attempt in flight (main.rs `World::connecting`, from the server's
+    /// settings; an older server sends none): the status bar's Pending badge.
+    pub fn connecting(&self) -> bool {
+        !self.connected && self.settings.as_ref().is_some_and(|s| s.connecting)
+    }
+
     /// A live shell world with Hide Input on: main.rs `App::hides_input`'s copy (an older
     /// server sends no `hide_input`: the input shows). While it is the world on screen and
     /// the output is not split, the window draws no status bar and no input
@@ -1736,12 +1742,19 @@ impl ClientCore {
                     w.connected = true;
                     w.was_connected = true;
                     w.name = name;
+                    // The attempt is over, whatever order the settings come in.
+                    if let Some(s) = w.settings.as_mut() {
+                        s.connecting = false;
+                    }
                     self.changed();
                 }
             }
             WsMessage::WorldDisconnected { world_index } => {
                 if let Some(w) = self.worlds.get_mut(world_index) {
                     w.connected = false;
+                    if let Some(s) = w.settings.as_mut() {
+                        s.connecting = false;
+                    }
                     // The connection's echo mask (a password prompt's IAC WILL ECHO) ends
                     // with it; keeping it masked every key typed into the next connection.
                     w.echo_masked = false;

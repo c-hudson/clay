@@ -463,6 +463,7 @@
         statusDot: document.getElementById('status-dot'),
         worldName: document.getElementById('world-name'),
         statusMore: document.getElementById('status-more'),
+        statusPending: document.getElementById('status-pending'),
         moreLabel: document.getElementById('more-label'),
         moreCount: document.getElementById('more-count'),
         activityIndicator: document.getElementById('activity-indicator'),
@@ -6120,6 +6121,8 @@
                 if (msg.world_index !== undefined && worlds[msg.world_index]) {
                     worlds[msg.world_index].connected = true;
                     worlds[msg.world_index].was_connected = true;
+                    // The attempt is over, whatever order the settings come in.
+                    if (worlds[msg.world_index].settings) worlds[msg.world_index].settings.connecting = false;
                     updateStatusBar();
                     // If viewing this world, ensure output is rendered
                     // This handles cases where data arrived before WorldConnected
@@ -6132,6 +6135,7 @@
             case 'WorldDisconnected':
                 if (msg.world_index !== undefined && worlds[msg.world_index]) {
                     worlds[msg.world_index].connected = false;
+                    if (worlds[msg.world_index].settings) worlds[msg.world_index].settings.connecting = false;
                     // The connection's echo mask (a password prompt's IAC WILL ECHO) ends
                     // with it - or every key typed into the next connection shows as `*`.
                     // updateStatusBar() below re-applies it to #input.
@@ -10384,6 +10388,12 @@
     // `/pause -w <world>` (main.rs World::activity_paused, in the world's settings; an
     // older server sends none): More never holds the world here, and it raises no
     // activity and no Taskbar Alert. It still cycles and lists like any world.
+    // A connect attempt in flight (main.rs World::connecting, in the world's settings; an
+    // older server sends none): the status bar's Pending badge.
+    function worldConnecting(w) {
+        return !!(w && !w.connected && w.settings && w.settings.connecting === true);
+    }
+
     function worldActivityPaused(w) {
         return !!(w && w.settings && w.settings.activity_paused === true);
     }
@@ -16563,8 +16573,10 @@
         updatePaneBars();
 
         // Connection dot and world name
-        // The Activity world has no connection; it is live whenever it is shown.
-        if (barWorld && barWorld.name && (barWorld.was_connected || barWorld.is_activity)) {
+        // The Activity world has no connection; it is live whenever it is shown. A world
+        // still connecting shows them too: Pending with no name beside it names no world.
+        const barPending = worldConnecting(barWorld);
+        if (barWorld && barWorld.name && (barWorld.was_connected || barWorld.is_activity || barPending)) {
             elements.statusDot.className = 'status-dot' +
                 (barWorld.connected || barWorld.is_activity ? '' : (isWorldReconnecting(barWorld) ? ' reconnecting' : ' off'));
             const gmcpInd = (barWorld && barWorld.gmcp_user_enabled) ? ' [g]' : '';
@@ -16578,6 +16590,9 @@
             elements.statusDot.style.display = 'none';
             elements.worldName.style.display = 'none';
         }
+
+        // Pending: a connect attempt in flight (user request 2026-12-20).
+        elements.statusPending.style.display = (barPending && barWorld.name) ? '' : 'none';
 
         // More/Hist badge: this bar's pane's (the other pane's while the top one has the focus).
         showMoreBadge(elements.statusMore, elements.moreLabel, elements.moreCount, paneMoreHist(barFocused));

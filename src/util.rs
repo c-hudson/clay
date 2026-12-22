@@ -1293,7 +1293,13 @@ pub struct WorldListInfo {
     pub buffer_size: usize,
     /// A hidden shell world (`World::is_hidden`): never listed.
     pub hidden: bool,
+    /// A connect attempt in flight (`World::connecting`): listed, its Unseen column
+    /// `WORLDS_LIST_PENDING` (real tf lists a pending socket too, marked `?`).
+    pub pending: bool,
 }
+
+/// What `/l` shows in the Unseen column of a world whose connect attempt is in flight.
+pub const WORLDS_LIST_PENDING: &str = "[ Pending ]";
 
 /// Format the connected worlds list for /l command output
 /// Returns a string with ANSI color codes for terminal display
@@ -1303,11 +1309,12 @@ pub fn format_worlds_list(worlds: &[WorldListInfo]) -> String {
     const GRAY: &str = "\x1b[90m";
     const YELLOW: &str = "\x1b[33m";
     const CYAN: &str = "\x1b[36m";
+    const RED: &str = "\x1b[31m";
     const RESET: &str = "\x1b[0m";
 
-    // Filter to connected worlds only, a hidden shell world never
+    // Connected worlds and those still connecting, a hidden shell world never
     let connected_worlds: Vec<&WorldListInfo> = worlds.iter()
-        .filter(|w| w.connected && !w.hidden)
+        .filter(|w| (w.connected || w.pending) && !w.hidden)
         .collect();
 
     if connected_worlds.is_empty() {
@@ -1337,12 +1344,16 @@ pub fn format_worlds_list(worlds: &[WorldListInfo]) -> String {
         } else {
             " ".to_string()
         };
-        let unseen_raw = if world.unseen_lines > 0 {
+        let unseen_raw = if world.pending && !world.connected {
+            WORLDS_LIST_PENDING.to_string()
+        } else if world.unseen_lines > 0 {
             world.unseen_lines.to_string()
         } else {
             "—".to_string()
         };
-        let unseen = if world.unseen_lines > 0 {
+        let unseen = if world.pending && !world.connected {
+            format!("{}{}{}", RED, WORLDS_LIST_PENDING, RESET)
+        } else if world.unseen_lines > 0 {
             format!("{}{}{}", YELLOW, world.unseen_lines, RESET)
         } else {
             format!("{}—{}", GRAY, RESET)
@@ -2366,9 +2377,35 @@ mod tests {
             name: "test".into(), connected: false, is_current: false,
             is_ssl: false, is_proxy: false, unseen_lines: 0,
             last_send_secs: None, last_recv_secs: None,
-            last_nop_secs: None, next_nop_secs: None, buffer_size: 0, hidden: false,
+            last_nop_secs: None, next_nop_secs: None, buffer_size: 0, hidden: false, pending: false,
         }];
         assert_eq!(format_worlds_list(&worlds), "No worlds connected.");
+    }
+
+    /// A world still connecting is listed, `[ Pending ]` where its unseen count goes
+    /// (user request 2026-12-20); the columns stay lined up around it.
+    #[test]
+    fn test_worlds_list_shows_a_pending_world() {
+        let world = |name: &str, connected: bool, pending: bool, unseen: usize| WorldListInfo {
+            name: name.into(), connected, is_current: false,
+            is_ssl: false, is_proxy: false, unseen_lines: unseen,
+            last_send_secs: None, last_recv_secs: None,
+            last_nop_secs: None, next_nop_secs: None, buffer_size: 3, hidden: false, pending,
+        };
+        let list = format_worlds_list(&[world("Up", true, false, 7), world("Down", false, true, 0), world("Off", false, false, 0)]);
+        let plain = strip_ansi_codes(&list);
+        let rows: Vec<&str> = plain.lines().collect();
+        assert_eq!(rows.len(), 3, "the header, the connected world and the pending one: {plain}");
+        assert!(rows[1].contains("Up") && rows[1].contains('7'));
+        assert!(rows[2].contains("Down") && rows[2].contains(WORLDS_LIST_PENDING), "{plain}");
+        assert!(!plain.contains("Off"), "a world neither connected nor connecting isn't listed");
+        assert!(list.contains(&format!("\x1b[31m{WORLDS_LIST_PENDING}")), "in red");
+        // The Unseen column ends at the same place in every row.
+        let end = |row: &str, word: &str| row.find(word).unwrap() + word.len();
+        assert_eq!(end(rows[0], "Unseen"), end(rows[2], WORLDS_LIST_PENDING), "{plain}");
+        assert_eq!(end(rows[1], "7"), end(rows[2], WORLDS_LIST_PENDING), "{plain}");
+        // Only a pending world: still a list, not "No worlds connected."
+        assert!(format_worlds_list(&[world("Down", false, true, 0)]).contains("Down"));
     }
 
     #[test]
@@ -2378,7 +2415,7 @@ mod tests {
             is_ssl: true, is_proxy: false, unseen_lines: 5,
             last_send_secs: Some(60), last_recv_secs: Some(30),
             last_nop_secs: Some(120), next_nop_secs: Some(180),
-            buffer_size: 100, hidden: false,
+            buffer_size: 100, hidden: false, pending: false,
         }];
         let result = format_worlds_list(&worlds);
         assert!(result.contains("World"));

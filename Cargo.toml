@@ -5,13 +5,16 @@ edition = "2021"
 rust-version = "1.89"
 
 [dependencies]
-ratatui = "0.26"
-crossterm = { version = "0.27", features = ["event-stream"] }
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
 strsim = "0.11"
 socket2 = { version = "0.5", features = ["all"] }
-unicode-width = "0.1"
+# Exactly 0.2.0: ratatui measures with this crate too, so one version keeps the console's own
+# column counts and ratatui's the same. 0.2.0's table is 0.1.14's; 0.2.1 and up make 261 and
+# more characters (☰ among them) another width, which every interface's columns would follow.
+unicode-width = "=0.2.0"
 # Shell worlds (src/shell): the PTY and terminal emulator. No serde: the screen crosses
 # the wire as Clay's own ShellScreen rows, never as alacritty's types.
 alacritty_terminal = { version = "0.26", default-features = false, optional = true }
@@ -81,13 +84,16 @@ tar = "0.4"
 bzip2 = "0.6"   # its default backend is the pure-Rust libbz2-rs-sys
 
 # Long-term output archive (scrollback storage)
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # SSH-tunneled transport for --console/--gui (optional, see src/ssh.rs).
 # default-features = false + "ring": same crypto-backend policy as rustls/tokio-rustls
 # above - russh's default pulls aws-lc-rs, which needs a C toolchain and does not
 # cross-compile to Android/Termux armv7. ring is pure-Rust and matches everything else.
-russh = { version = "0.63", optional = true, default-features = false, features = ["ring", "rsa"] }
+# Since 0.64 the algorithms are features: without these an AES-only server, an ECDSA key or a
+# key with a passphrase stops working, and nothing says so at build time. This is what 0.63
+# always had; pinned by ssh::login_tests::every_common_ssh_algorithm_is_built_in.
+russh = { version = "0.66", optional = true, default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "hash-sha1", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem"] }
 igd-next = { version = "0.17.1", default-features = false, features = ["aio_tokio"] }
 
 # Native GUI (optional, `native-gui` feature, branch native-gui): Zed's GPUI
@@ -128,11 +134,11 @@ libc = "0.2"
 # Audio playback (optional, requires ALSA dev libraries on Linux)
 rodio = { version = "0.17", optional = true, default-features = false, features = ["wav", "mp3", "vorbis", "flac"] }
 # WebView GUI (native WebView window using system browser engine)
-wry = { version = "0.48", optional = true }
-tao = { version = "0.34", optional = true }
-webkit2gtk = { version = "2.0", optional = true }
-gdk = { version = "0.18", optional = true }
-gtk = { version = "0.18", optional = true }
+wry = { version = "0.58", optional = true }
+tao = { version = "0.38", optional = true }
+webkit2gtk = { version = "3.1", optional = true }
+gdk = { version = "0.19", optional = true }
+gtk = { version = "0.19", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Shell worlds surviving /reload (src/shell/adopt.rs): to re-attach the PTY of a shell
@@ -145,8 +151,8 @@ polling = { version = "3", optional = true }
 # GTK's atk-bridge loads (see webview_gui.rs::disable_a11y_bridge_if_broken) -
 # both already resolved transitively via gtk, this just lets us call them
 # directly.
-gio = { version = "0.18", optional = true }
-glib = { version = "0.18", optional = true }
+gio = { version = "0.22", optional = true }
+glib = { version = "0.22", optional = true }
 # dbind (the library GTK's atk-bridge actually uses to find the AT-SPI bus)
 # resolves the address primarily from an X11 root-window property, not from
 # asking the session D-Bus - see webview_gui.rs::a11y_bus_address_x11. Pure
@@ -181,8 +187,8 @@ objc2-foundation = { version = "0.3", optional = true, default-features = false,
 # Audio playback (uses CoreAudio on macOS automatically)
 rodio = { version = "0.17", optional = true, default-features = false, features = ["wav", "mp3", "vorbis", "flac"] }
 # WebView GUI (native WebView window using system browser engine)
-wry = { version = "0.48", optional = true }
-tao = { version = "0.34", optional = true }
+wry = { version = "0.58", optional = true }
+tao = { version = "0.38", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # The native GUI's spell checking on Windows (ISpellChecker; the windows version GPUI uses).
@@ -196,8 +202,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # Audio playback (uses WASAPI on Windows automatically)
 rodio = { version = "0.17", optional = true, default-features = false, features = ["wav", "mp3", "vorbis", "flac"] }
 # WebView GUI (native WebView window using system browser engine)
-wry = { version = "0.48", optional = true }
-tao = { version = "0.34", optional = true }
+wry = { version = "0.58", optional = true }
+tao = { version = "0.38", optional = true }
 
 # The static Linux builds (musl: the x86_64 and ARM64 release assets, the Drobo build) use
 # mimalloc as their allocator (`#[global_allocator]` in src/main.rs). musl's own malloc was

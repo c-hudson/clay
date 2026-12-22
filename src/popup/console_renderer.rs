@@ -22,7 +22,7 @@ pub fn render_popup(f: &mut Frame, state: &mut PopupState, theme: &Theme) {
         return;
     }
 
-    let area = f.size();
+    let area = f.area();
     let layout = &state.definition.layout;
 
     // Calculate popup dimensions
@@ -2298,7 +2298,7 @@ pub fn render_filter_popup_new(
     cursor: usize,
     theme: &Theme,
 ) {
-    let area = f.size();
+    let area = f.area();
 
     // Small popup in upper right corner
     let popup_width = 40u16.min(area.width);
@@ -2349,7 +2349,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::buffer::Cell;
         let mut terminal = Terminal::new(TestBackend::new(6, 2)).unwrap();
-        let frame = |f: &mut Frame| f.render_widget(Paragraph::new("ab"), f.size());
+        let frame = |f: &mut Frame| f.render_widget(Paragraph::new("ab"), f.area());
         terminal.draw(frame).unwrap();
         // A wheel scroll draws over a blank cell behind ratatui's back.
         let mut over = Cell::default();
@@ -2721,12 +2721,12 @@ mod tests {
             .area;
         let buffer = terminal.backend().buffer();
         assert_eq!(
-            buffer.get(grid_area.x, grid_area.y).bg,
+            buffer[(grid_area.x, grid_area.y)].bg,
             theme.button_selected_bg(),
             "focused grid: selected glyph background must be button_selected_bg()"
         );
         assert_eq!(
-            buffer.get(grid_area.x + 2, grid_area.y).bg,
+            buffer[(grid_area.x + 2, grid_area.y)].bg,
             theme.popup_bg(),
             "the gutter (2 columns right of the glyph) must carry the popup \
              background, not the selection background"
@@ -2750,12 +2750,12 @@ mod tests {
             .area;
         let buffer2 = terminal2.backend().buffer();
         assert_eq!(
-            buffer2.get(grid_area2.x, grid_area2.y).bg,
+            buffer2[(grid_area2.x, grid_area2.y)].bg,
             theme.fg_dim(),
             "unfocused grid: selected glyph background must be fg_dim()"
         );
         assert_eq!(
-            buffer2.get(grid_area2.x + 2, grid_area2.y).bg,
+            buffer2[(grid_area2.x + 2, grid_area2.y)].bg,
             theme.popup_bg(),
             "the gutter must stay plain even while the grid is unfocused"
         );
@@ -2791,7 +2791,7 @@ mod tests {
         // Tab 0 is active by default (no search query yet), occupying its
         // glyph's own 2 display columns at the very start of the strip.
         for x in tabs_rect.x..(tabs_rect.x + tabs_rect.width) {
-            let sym = buffer.get(x, underline_y).symbol();
+            let sym = buffer[(x, underline_y)].symbol();
             let expected_underline = x == tabs_rect.x || x == tabs_rect.x + 1;
             if expected_underline {
                 assert_eq!(sym, "═", "expected the underline under the active glyph at column {x}");

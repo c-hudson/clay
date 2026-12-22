@@ -291,10 +291,39 @@ pub(crate) fn split_pane_rows(area_rows: u16, top_rows: Option<usize>) -> (u16, 
     (top, area_rows.saturating_sub(top + 1).max(1))
 }
 
+/// The cells right of a symbol made of several characters (a flag, `1️⃣`, a family) as this frame
+/// draws them, and those of the last frame drawn over again. A terminal that doesn't join
+/// such a symbol shows its characters side by side, and ratatui (since 0.30) writes only a
+/// symbol's first cell when it goes: half a flag stayed in the input line.
+fn redraw_beside_joined_symbols(buf: &mut ratatui::buffer::Buffer, last: &mut Vec<(u16, u16)>) {
+    use unicode_width::UnicodeWidthStr;
+    let mut now = Vec::new();
+    for y in buf.area.top()..buf.area.bottom() {
+        for x in buf.area.left()..buf.area.right().saturating_sub(1) {
+            let symbol = buf[(x, y)].symbol();
+            if symbol.len() > 4 && symbol.chars().nth(1).is_some() && symbol.width() == 2 {
+                now.push((x + 1, y));
+            }
+        }
+    }
+    for &at in last.iter().filter(|at| !now.contains(at)) {
+        if let Some(cell) = buf.cell_mut(at).filter(|c| c.diff_option == ratatui::buffer::CellDiffOption::None) {
+            cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+        }
+    }
+    *last = now;
+}
+
+/// One frame of the console's screen, the SSH console's too.
 pub(crate) fn ui(f: &mut Frame, app: &mut App) {
+    draw_ui(f, app);
+    redraw_beside_joined_symbols(f.buffer_mut(), &mut app.joined_symbols);
+}
+
+fn draw_ui(f: &mut Frame, app: &mut App) {
     // Minimum 3 lines for output + separator + input. A shell world with Hide Input has
     // neither of the last two (`console_hides_chrome`), and its terminal takes every row.
-    let total_height = f.size().height.max(3);
+    let total_height = f.area().height.max(3);
 
     // A world switch, however it happened: TF's %textdiv for the world now shown.
     let console_switched = app.track_console_world();
@@ -346,7 +375,7 @@ pub(crate) fn ui(f: &mut Frame, app: &mut App) {
     // Store output dimensions for scrolling and more-mode calculations
     // Use max(1) to prevent any division by zero elsewhere
     let new_output_height = focused_rows.max(1);
-    let new_output_width = f.size().width.max(1);
+    let new_output_width = f.area().width.max(1);
     // Mark output for redraw if dimensions changed (terminal resize, a split)
     let whole_output = output_height.max(1);
     let dimensions_changed = new_output_height != app.output_height || new_output_width != app.output_width
@@ -368,12 +397,12 @@ pub(crate) fn ui(f: &mut Frame, app: &mut App) {
     }
     app.output_height = new_output_height;
     app.output_width = new_output_width;
-    app.screen_size = Some((f.size().width, f.size().height));
+    app.screen_size = Some((f.area().width, f.area().height));
     // Send NAWS updates if terminal was resized
     if dimensions_changed {
         app.send_naws_to_all_worlds();
         // TF's RESIZE hook, run from the event loop rather than in the middle of a draw.
-        app.tf_resize = Some((f.size().width, f.size().height));
+        app.tf_resize = Some((f.area().width, f.area().height));
     }
     // A shell world's PTY is as big as the output area of whoever shows it, the console
     // included: re-size it when that area changes (a terminal resize, the input area, a
@@ -392,7 +421,7 @@ pub(crate) fn ui(f: &mut Frame, app: &mut App) {
             Constraint::Length(separator_height),
             Constraint::Length(input_total_height),
         ])
-        .split(f.size());
+        .split(f.area());
 
     let output_area = chunks[0];
     // The map pane's rows at its top; the panes carry their own place below them
@@ -487,7 +516,7 @@ pub(crate) fn ui(f: &mut Frame, app: &mut App) {
         // cursor is still set here, as render_input_area would: ratatui hides the cursor
         // at the end of any draw that sets none.
         if let Some((x, y)) = shell_grid_cursor(app) {
-            f.set_cursor(x, y);
+            f.set_cursor_position((x, y));
         }
     } else {
         // Render separator bar
@@ -2436,13 +2465,13 @@ pub(crate) fn ansi_string_to_buffer(buf: &mut ratatui::buffer::Buffer, x: u16, y
 
         let cell_x = x + col;
         if cell_x < x + max_width {
-            let cell = buf.get_mut(cell_x, y);
+            let cell = &mut buf[(cell_x, y)];
             cell.set_char(c);
             cell.set_style(style);
             col += char_width as u16;
             // For wide characters, mark the next cell as continuation
             if char_width == 2 && col <= max_width {
-                let next_cell = buf.get_mut(x + col - 1, y);
+                let next_cell = &mut buf[(x + col - 1, y)];
                 next_cell.set_char(' ');
                 next_cell.set_style(style);
             }
@@ -2463,7 +2492,7 @@ fn mark_painted_by_crossterm(f: &mut Frame, area: Rect) {
     let buf = f.buffer_mut();
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
-            buf.get_mut(x, y).set_symbol(popup::console_renderer::UNKNOWN_CELL).set_skip(true);
+            buf[(x, y)].set_symbol(popup::console_renderer::UNKNOWN_CELL).set_diff_option(ratatui::buffer::CellDiffOption::Skip);
         }
     }
 }
@@ -3104,6 +3133,10 @@ pub(crate) fn status_indicator(app: &App, world_index: usize) -> (String, bool) 
     }
 }
 
+/// The console separator bar's mark for a world whose connect attempt is in flight
+/// (`World::connecting`), after its name, in the theme's error red.
+pub(crate) const PENDING_INDICATOR: &str = " (Pending)";
+
 /// The indicator's colours: black on red while it says something, the bar's dim fill when not.
 fn status_indicator_style(theme: crate::Theme, active: bool) -> Style {
     if active {
@@ -3196,6 +3229,10 @@ pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
     // `/remote --pause console`: the console doesn't count as watching its world.
     let paused_indicator = if app.console_paused { " [paused]" } else { "" };
 
+    // A connect attempt in flight (`World::connecting`), in red: the console's form of the
+    // GUIs' Pending tag (user request 2026-12-20).
+    let pending_indicator = if world.connecting && !world.connected { PENDING_INDICATOR } else { "" };
+
     // Numeric prefix indicator (TF-parity plan Job 20/P2.4): shown only while a kbnum
     // prefix is pending (Esc-0..9/Esc--), mirroring real TF's own status-line kbnum
     // display (tf-help #kbnum: "the current %kbnum value is displayed near the right end
@@ -3233,8 +3270,10 @@ pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
     let time_display = time_str.clone();
 
     // Only show connection ball, world name, and tag indicator if world has ever connected
-    // Use world.was_connected flag (set to true on first connection)
+    // Use world.was_connected flag (set to true on first connection) - or is connecting
+    // now: "(Pending)" with no name beside it would name no world.
     let was_connected = world.was_connected || world.is_activity;
+    let shows_name = was_connected || !pending_indicator.is_empty();
 
     // The current world has notes (`/note`): "📝 " just before the time, the same symbol
     // the web/GUI status bar shows - and, like the world's name, only once the world has
@@ -3252,7 +3291,7 @@ pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
     // Status indicator on the left (black on red if active, dim underscores if not)
     spans.push(Span::styled(status_str.clone(), status_indicator_style(theme, status_active)));
 
-    let current_pos = if was_connected {
+    let current_pos = if shows_name {
         // Connection status ball (`connection_ball`). Reused for the SSH remote console for
         // free - it renders through this same function on its mirrored worlds.
         spans.push(connection_ball(world, theme));
@@ -3262,6 +3301,10 @@ pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
             world_display.clone(),
             Style::default().fg(theme.fg()),
         ));
+
+        if !pending_indicator.is_empty() {
+            spans.push(Span::styled(pending_indicator, Style::default().fg(theme.fg_error()).add_modifier(Modifier::BOLD)));
+        }
 
         // Tag indicator (cyan, like prompt)
         if !tag_indicator.is_empty() {
@@ -3291,8 +3334,8 @@ pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
             ));
         }
 
-        // Calculate position: status + ball (2 chars) + world name + tag/gmcp/paused/kbnum indicators
-        status_str.len() + 2 + world_display.len() + tag_indicator.len() + gmcp_indicator.len()
+        // Calculate position: status + ball (2 chars) + world name + pending/tag/gmcp/paused/kbnum indicators
+        status_str.len() + 2 + world_display.len() + pending_indicator.len() + tag_indicator.len() + gmcp_indicator.len()
             + paused_indicator.len() + kbnum_indicator.len()
     } else {
         // World never connected - don't show ball or name (still show paused and kbnum)
@@ -3406,7 +3449,7 @@ pub(crate) fn render_input_area(f: &mut Frame, app: &mut App, area: Rect) {
     // program hid its cursor) makes ratatui hide it, as render_shell_crossterm does.
     if app.shell_live(app.current_world_index) {
         if let Some((x, y)) = shell_grid_cursor(app) {
-            f.set_cursor(x, y);
+            f.set_cursor_position((x, y));
         }
         return;
     }
@@ -3453,7 +3496,7 @@ pub(crate) fn render_input_area(f: &mut Frame, app: &mut App, area: Rect) {
         let cursor_x = area.x + cursor_col as u16;
         // Calculate visual line within viewport
         let cursor_y = area.y + (sent_rows + viewport_line) as u16;
-        f.set_cursor(cursor_x, cursor_y.min(area.y + area.height - 1));
+        f.set_cursor_position((cursor_x, cursor_y.min(area.y + area.height - 1)));
     }
 }
 
@@ -3828,7 +3871,7 @@ pub(crate) fn render_confirm_dialog(f: &mut Frame, app: &App) {
         return;
     }
 
-    let area = f.size();
+    let area = f.area();
     let dialog = &app.confirm_dialog;
     let theme = app.settings.theme;
 
@@ -3886,7 +3929,7 @@ pub(crate) fn render_filter_popup(f: &mut Frame, app: &App) {
         return;
     }
 
-    let area = f.size();
+    let area = f.area();
     let filter = &app.filter_popup;
     let theme = app.settings.theme;
 
@@ -3929,7 +3972,7 @@ pub(crate) fn render_search_popup(f: &mut Frame, app: &App) {
         return;
     }
 
-    let area = f.size();
+    let area = f.area();
     let search = &app.search_popup;
     let theme = app.settings.theme;
 
@@ -3976,5 +4019,33 @@ pub(crate) fn render_new_popup(f: &mut Frame, app: &mut App) {
     let tc = app.settings.theme;
     if let Some(state) = app.popup_manager.current_mut() {
         popup::console_renderer::render_popup(f, state, &tc);
+    }
+}
+
+#[cfg(test)]
+mod joined_symbol_tests {
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
+    /// Half a flag stayed on terminals that draw its two letters apart (found 2026-12-22,
+    /// moving to ratatui 0.30): the cell beside it is written when the flag goes, once.
+    #[test]
+    fn the_cell_beside_an_erased_flag_is_written() {
+        for symbol in ["🇫🇷", "1️⃣", "👨‍👩‍👧"] {
+            let area = Rect::new(0, 0, 10, 1);
+            let mut last = Vec::new();
+            let mut frame = |text: &str| {
+                let mut buf = Buffer::empty(area);
+                buf.set_string(0, 0, text, Style::default());
+                super::redraw_beside_joined_symbols(&mut buf, &mut last);
+                buf
+            };
+            let written = |a: &Buffer, b: &Buffer| a.diff(b).iter().map(|(x, _, _)| *x).collect::<Vec<_>>();
+            let shown = frame(&format!("ab{symbol}c"));
+            assert_eq!(written(&shown, &frame(&format!("ab{symbol}c"))), Vec::<u16>::new(), "{symbol}: nothing changed");
+            let gone = frame("ab");
+            assert_eq!(written(&shown, &gone), vec![2, 3, 4], "{symbol}: its both cells and the c");
+            let _ = frame("ab");
+            assert_eq!(written(&frame("ab"), &frame("ab")), Vec::<u16>::new(), "{symbol}: and no more after");
+        }
     }
 }

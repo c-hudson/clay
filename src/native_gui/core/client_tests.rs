@@ -2455,6 +2455,37 @@ fn archive_lines_go_first_and_only_when_unpinned() {
     assert_eq!(w.history_position().0, (Some(total + 1 - MAX_LINES as u64), None));
 }
 
+/// A connect attempt in flight (main.rs `World::connecting`): the native core reads it
+/// from the world's settings, at a connect and when the server changes it, and lets it go
+/// at `WorldConnected` or `WorldDisconnected` whatever order the settings come in; an
+/// older server's missing field is never pending.
+#[test]
+fn a_world_still_connecting_is_known_until_the_attempt_ends() {
+    let mut t = H::password();
+    t.connect_and_login();
+    let mut worlds = vec![world_msg(0, "a", 0..1, 7), world_msg(1, "down", 0..1, 7)];
+    worlds[1].connected = false;
+    worlds[1].settings.connecting = true;
+    t.initial(worlds);
+    assert!(t.core.worlds[1].connecting() && !t.core.worlds[0].connecting());
+    t.msg(WsMessage::WorldConnected { world_index: 1, name: "down".into() });
+    assert!(!t.core.worlds[1].connecting(), "connected: no longer pending");
+    t.msg(WsMessage::WorldDisconnected { world_index: 1 });
+    let mut settings = world_msg(1, "down", 0..1, 7).settings;
+    settings.connecting = true;
+    t.msg(WsMessage::WorldSettingsUpdated { world_index: 1, settings: settings.clone(), name: "down".into() });
+    assert!(t.core.worlds[1].connecting(), "a new attempt");
+    settings.connecting = false;
+    t.msg(WsMessage::WorldSettingsUpdated { world_index: 1, settings, name: "down".into() });
+    assert!(!t.core.worlds[1].connecting(), "the server ended it");
+    let older: crate::websocket::WorldSettingsMsg = serde_json::from_value(serde_json::json!({
+        "hostname": "", "port": "", "user": "", "password": "", "use_ssl": false, "log_enabled": false,
+        "encoding": "utf8", "auto_connect_type": "Connect", "keep_alive_type": "NOP", "keep_alive_cmd": "",
+        "gmcp_packages": "", "has_password": false, "auto_reconnect_secs": "0", "has_notes": false,
+    })).expect("an older server's settings");
+    assert!(!older.connecting, "a server before it: never pending");
+}
+
 /// `/pause -w` (main.rs `World::activity_paused`): the native core reads it from the
 /// world's settings, at a connect and when the server changes it, and a paused world's
 /// text asks for no Taskbar Alert; an older server's missing field pauses nothing.
