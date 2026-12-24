@@ -300,6 +300,7 @@ input[type="checkbox"] { width: 14px; height: 14px; cursor: pointer; accent-colo
 }
 .confirm-box p { margin-bottom: 18px; font-size: 13px; color: var(--editor-fg); }
 .confirm-box .confirm-name { color: var(--editor-accent); }
+.confirm-box p.pattern-text { text-align: left; white-space: pre-line; overflow-wrap: anywhere; }
 .confirm-actions { display: flex; gap: 8px; justify-content: center; }
 </style>
 </head>
@@ -362,6 +363,17 @@ input[type="checkbox"] { width: 14px; height: 14px; cursor: pointer; accent-colo
   </div>
 </div>
 
+<!-- Save: a pattern that can never match -->
+<div class="confirm-overlay hidden" id="patternOverlay">
+  <div class="confirm-box">
+    <p class="pattern-text" id="patternText"></p>
+    <div class="confirm-actions">
+      <button class="danger" id="patternSaveBtn">Save Anyway</button>
+      <button class="primary" id="patternCancelBtn">Cancel</button>
+    </div>
+  </div>
+</div>
+
 <script>
 // ============================================================
 // State
@@ -379,6 +391,11 @@ let editBaseline = '';    // JSON.stringify of the selected action at time of se
 let filterText = '';
 let worldFilterText = '';
 let saveStatusTimeout = null;
+// The server answers CheckAction (InitialState.check_action); the save waiting for that
+// answer or for the user's: { id, action, asked, then, timer }.
+let serverChecksActions = false;
+let actionCheck = null;
+let actionCheckSeq = 0;
 
 // ============================================================
 // WebSocket
@@ -432,6 +449,12 @@ function handleWsMessage(msg) {
       } else {
         document.getElementById('authError').textContent = msg.error || 'Authentication failed';
       }
+      break;
+    case 'InitialState':
+      serverChecksActions = !!msg.check_action;
+      break;
+    case 'ActionProblems':
+      actionProblemsArrived(msg);
       break;
     case 'ActionEditorState':
       { const keep = selAction ? selAction.name : null;
@@ -845,7 +868,7 @@ function renderDetail() {
   const saveBtn = document.createElement('button');
   saveBtn.className = 'primary';
   saveBtn.textContent = 'Save';
-  saveBtn.addEventListener('click', doSaveCurrent);
+  saveBtn.addEventListener('click', () => doSaveCurrent());
 
   footer.appendChild(delBtn);
   footer.appendChild(spacer);
@@ -951,22 +974,64 @@ function currentActionDirty() {
   return JSON.stringify(a) !== editBaseline;
 }
 
-// Save the current action (sends whole list; server replaces + persists).
-function doSaveCurrent() {
+// Save the current action, then run `then` (if given). A pattern that can never match is
+// asked about first, the server being the judge of a Rust regular expression; no answer in
+// three seconds saves, and the server says it in the output.
+function doSaveCurrent(then) {
   const a = currentAction();
   const problem = a ? nameProblem(a) : null;
   if (problem) {
     const el = document.getElementById('nameError');
     if (el) el.textContent = problem;
-    return false;
+    return;
   }
   if (a) a.name = a.name.trim();
-  wsSend({ type: 'UpdateActions', actions });
+  dropActionCheck();
+  if (a && serverChecksActions && ws && ws.readyState === WebSocket.OPEN) {
+    actionCheck = { id: ++actionCheckSeq, action: a, asked: JSON.stringify(a), then,
+                    timer: setTimeout(() => commitSave(a, then, false), 3000) };
+    wsSend({ type: 'CheckAction', request_id: actionCheck.id, action: a });
+    return;
+  }
+  commitSave(a, then, false);
+}
+
+function dropActionCheck() {
+  if (actionCheck) clearTimeout(actionCheck.timer);
+  actionCheck = null;
+  document.getElementById('patternOverlay').classList.add('hidden');
+}
+
+function actionProblemsArrived(msg) {
+  if (!actionCheck || actionCheck.id !== msg.request_id) return;
+  clearTimeout(actionCheck.timer);
+  const { action, asked, then } = actionCheck;
+  if (currentAction() !== action) { dropActionCheck(); return; }
+  // Typed at since: what is saved is what was asked about.
+  if (JSON.stringify(action) !== asked) { doSaveCurrent(then); return; }
+  const problems = msg.problems || [];
+  if (problems.length === 0) { commitSave(action, then, true); return; }
+  document.getElementById('patternText').textContent = problems.join('\n\n');
+  document.getElementById('patternOverlay').classList.remove('hidden');
+  document.getElementById('patternCancelBtn').focus();
+}
+
+document.getElementById('patternSaveBtn').addEventListener('click', () => {
+  if (actionCheck) commitSave(actionCheck.action, actionCheck.then, true);
+});
+document.getElementById('patternCancelBtn').addEventListener('click', dropActionCheck);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !document.getElementById('patternOverlay').classList.contains('hidden')) dropActionCheck();
+});
+
+function commitSave(a, then, patternsChecked) {
+  dropActionCheck();
+  wsSend({ type: 'UpdateActions', actions, patterns_checked: patternsChecked });
   savedSnapshot = JSON.stringify(actions);
   editBaseline = a ? JSON.stringify(a) : '';
   updateUnsaved();
   showSaveStatus('Saved');
-  return true;
+  if (then) then();
 }
 
 // Discard edits to the current action, restoring from editBaseline.
@@ -989,7 +1054,7 @@ function tryLeaveCurrent(proceedFn) {
   }
   const name = (currentAction() && currentAction().name) || '(unnamed)';
   showUnsavedModal(name, {
-    onSave: () => { if (doSaveCurrent()) proceedFn(); },
+    onSave: () => doSaveCurrent(proceedFn),
     onDiscard: () => { discardCurrent(); proceedFn(); },
     onStay: () => {},
   });

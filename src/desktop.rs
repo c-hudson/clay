@@ -73,6 +73,32 @@ pub fn ensure_desktop_file() {
     desktop_file::ensure();
 }
 
+/// Clay's icon, 256x256.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg_attr(not(feature = "webview-gui"), allow(dead_code))]
+pub(crate) const ICON: &[u8] = include_bytes!("../clay_icon.png");
+
+/// The windows' own icon on X11 (`_NET_WM_ICON`): what a window menu, a taskbar or Alt+Tab
+/// draws for a window it can't match to `clay.desktop` - a Clay run from a build directory
+/// writes none, and xfce4's window menu then showed a stock "+". One size, scaled down by
+/// whoever draws it. `None` elsewhere: Wayland and docks go by the app id, Windows and macOS
+/// by the program's own icon.
+#[cfg(feature = "native-gui")]
+pub(crate) fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    #[cfg(target_os = "linux")]
+    {
+        const SIZE: u32 = 128;
+        static SCALED: std::sync::OnceLock<Option<std::sync::Arc<image::RgbaImage>>> = std::sync::OnceLock::new();
+        SCALED.get_or_init(|| {
+            let full = image::load_from_memory(ICON).ok()?;
+            Some(std::sync::Arc::new(full.resize_exact(SIZE, SIZE, image::imageops::FilterType::Lanczos3).to_rgba8()))
+        })
+        .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// The digits and "+", 5x7, a row per byte (bit 4 is the leftmost column).
 #[cfg_attr(not(windows), allow(dead_code))]
 const GLYPHS: [[u8; 7]; 11] = [
@@ -272,7 +298,7 @@ mod desktop_file {
 
     /// Only a file carrying this is Clay's to rewrite.
     pub(super) const MARK: &str = "X-Clay-Generated=true";
-    const ICON: &[u8] = include_bytes!("../clay_icon.png");
+    use super::ICON;
 
     pub(super) fn ensure() {
         let _ = std::thread::Builder::new().name("clay-desktop-file".into()).spawn(|| {
@@ -618,5 +644,22 @@ mod tests {
         assert_eq!(desktop_file::exec_quote(Path::new("/a b/clay")), "\"/a b/clay\"");
         assert_eq!(desktop_file::exec_quote(Path::new("/a$b/c\"d/50%")), r#""/a\\$b/c\\"d/50%%""#);
         assert_eq!(desktop_file::exec_quote(Path::new(r"/a\b")), r#""/a\\\\b""#);
+    }
+
+    /// Every window carries Clay's icon, whether or not a clay.desktop exists.
+    #[cfg(all(target_os = "linux", feature = "native-gui"))]
+    #[test]
+    fn the_windows_carry_clays_icon() {
+        let icon = window_icon().expect("clay_icon.png decodes");
+        assert_eq!(icon.dimensions(), (128, 128));
+        assert!(icon.pixels().any(|p| p.0[3] == 255), "not blank");
+        for (file, src) in [
+            ("ui/mod.rs", include_str!("native_gui/ui/mod.rs")),
+            ("ui/windows/mod.rs", include_str!("native_gui/ui/windows/mod.rs")),
+        ] {
+            let opens = src.matches("WindowOptions {").count();
+            assert!(opens > 0, "{file}");
+            assert_eq!(src.matches("icon: crate::desktop::window_icon(),").count(), opens, "{file}");
+        }
     }
 }

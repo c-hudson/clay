@@ -2044,6 +2044,7 @@ pub(super) fn open_view_window(
                 // Wayland's app id; X11 takes `set_app_id` (below). Docks match the window
                 // to clay.desktop by it (src/desktop.rs).
                 app_id: Some("clay".into()),
+                icon: crate::desktop::window_icon(),
                 ..Default::default()
             },
             |window, cx| {

@@ -173,3 +173,22 @@ pub fn confirm<H: Host>(
     });
     open(host, Kind::Confirm, v, window, cx);
 }
+
+/// The Action editors' Save, for an action whose patterns can never match (`problems`, a
+/// line each): Save Anyway runs `save`, Cancel and Esc go back to the editor as it was.
+pub fn confirm_pattern<H: Host>(
+    host: &mut H,
+    main: gpui::WeakEntity<super::ClayView>,
+    problems: &[String],
+    save: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let text = problems.join("\n\n");
+    let v = cx.new(|cx| {
+        let mut c = small::Confirm::new(main, text, Box::new(save), cx);
+        c.labels = ("Save Anyway", "Cancel");
+        c
+    });
+    open(host, Kind::Confirm, v, window, cx);
+}

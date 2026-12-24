@@ -523,6 +523,17 @@
             </div>
         </div>
 
+        <!-- Action editor's Save: a pattern that can never match -->
+        <div id="action-pattern-modal" class="modal">
+            <div class="modal-content action-confirm-modal-content action-pattern-modal-content">
+                <p id="action-pattern-text"></p>
+                <div class="modal-buttons">
+                    <button id="action-pattern-save-btn">Save Anyway</button>
+                    <button id="action-pattern-cancel-btn">Cancel</button>
+                </div>
+            </div>
+        </div>
+
         <!-- Worlds list popup (/connections or /l) -->
         <div id="worlds-modal" class="modal">
             <div class="modal-content worlds-modal-content">
@@ -661,6 +672,14 @@
                                 <span class="setting-label" id="world-edit-hostname-label">Hostname</span>
                                 <div class="setting-value">
                                     <input type="text" id="world-edit-hostname" class="editor-input" autocomplete="off">
+                                </div>
+                            </div>
+                            <!-- A shell world's Start In (WorldSettings::start_in): shown for Shell only,
+                                 and only by a server that sends it. -->
+                            <div class="setting-row type-gated" id="world-edit-start-in-field" title="The folder the shell starts in, on the machine Clay runs on. Blank: your home folder. ~ works. Used at the next connect.">
+                                <span class="setting-label">Start In</span>
+                                <div class="setting-value">
+                                    <input type="text" id="world-edit-start-in" class="editor-input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="e.g. ~/src (blank: your home folder)">
                                 </div>
                             </div>
                             <!-- A shell world's Hide (WorldSettings::hidden): shown for Shell only,

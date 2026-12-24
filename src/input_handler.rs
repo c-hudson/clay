@@ -1092,10 +1092,6 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                             app.settings.actions.last_mut().unwrap().compile_regex();
                             app.add_output(&format!("Action '{}' created.", action.name));
                         }
-                        // A pattern that can never match: said, not dropped in silence.
-                        for line in action.pattern_problems() {
-                            app.add_output(&line);
-                        }
                         // Save settings to disk
                         let _ = persistence::save_settings(app);
                         // Back to the actions list, to show it updated
@@ -1179,6 +1175,7 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
                     // Hide, a shell world's, after its type (set above).
                     app.set_world_hidden(idx, settings.hidden);
                     app.set_world_hide_input(idx, settings.hide_input);
+                    app.worlds[idx].settings.start_in = settings.start_in;
                     app.worlds[idx].settings.gmcp_packages = settings.gmcp_packages;
                     let (ar_secs, ar_on_web) = crate::WorldSettings::parse_auto_reconnect(&settings.auto_reconnect_secs);
                     app.worlds[idx].settings.auto_reconnect_secs = ar_secs;

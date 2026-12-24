@@ -2752,6 +2752,11 @@ pub struct WorldSettings {
     /// is one terminal window with only the world-switch keys still Clay's. Meaningful
     /// only through `World::hides_input` (and `App::console_hides_chrome`); default off.
     pub hide_input: bool,
+    /// Edit World's Start In, shown for a Shell world only (user request 2026-12-24): the
+    /// folder its shell starts in, on the machine Clay runs on. Blank (the default;
+    /// settings.dat writes it only when set) is the home directory. `~` works, and one that
+    /// can't be entered stops the shell from starting (`shell::session::start_dir`).
+    pub start_in: String,
     /// Only relevant for `WorldType::MudTimedPrompt`: how long
     /// (`App::promote_due_timed_prompts`) waits, after a partial line with no
     /// terminating newline is parked with nothing else arriving, before promoting it to
@@ -2810,6 +2815,7 @@ impl Default for WorldSettings {
             walk_command: String::new(),
             hidden: false,
             hide_input: false,
+            start_in: String::new(),
             prompt_wait_ms: DEFAULT_PROMPT_WAIT_MS,
             tf_type: String::new(),
         }
@@ -7064,6 +7070,9 @@ pub struct App {
     /// Console TUI: the action editor was opened by name (`/actions <name>`), so closing it
     /// goes back to the output, not to a list the user never saw.
     pub actions_edit_direct: bool,
+    /// Console TUI: the action (and its place in the list) the "Pattern Can't Match" popup
+    /// asks about, over the editor it came from (`save_or_ask_action`).
+    pub pending_action_save: Option<(Action, Option<usize>)>,
     /// What `make_world_names_one_word` renamed at the last load, for the output
     /// (`take_world_rename_notes`).
     pub world_rename_notes: Vec<String>,
@@ -7340,6 +7349,7 @@ impl App {
             pending_console_import: None,
             actions_scope: actions::ActionsQuery::default(),
             actions_edit_direct: false,
+            pending_action_save: None,
             world_rename_notes: Vec::new(),
             pending_remote_detach: false,
             pending_remote_switch: None,
@@ -9059,6 +9069,7 @@ impl App {
             walk_command: world.settings.walk_command.clone(),
             hidden: world.settings.hidden,
             hide_input: world.settings.hide_input,
+            start_in: world.settings.start_in.clone(),
             prompt_wait_ms: world.settings.prompt_wait_ms,
             tf_type: world.settings.tf_type.clone(),
             slack_token: world.settings.slack_token.clone(),
@@ -10183,6 +10194,8 @@ impl App {
                     // Absent from a server before the Walk Command: blank.
                     w.settings.walk_command = settings.walk_command.unwrap_or_default();
                     w.settings.hidden = settings.hidden.unwrap_or(false);
+                    // Absent from a server before Start In: blank.
+                    w.settings.start_in = settings.start_in.unwrap_or_default();
                     // `/pause -w`: this mirror counts no unseen lines for it (no_activity).
                     w.activity_paused = settings.activity_paused;
                     // A connect attempt in flight: the separator bar's "(Pending)".
@@ -10561,6 +10574,7 @@ impl App {
             hidden: w.settings.hidden.unwrap_or(false),
             // Absent from a server before Hide Input: the input shows.
             hide_input: w.settings.hide_input.unwrap_or(false),
+            start_in: w.settings.start_in.unwrap_or_default(),
             // World type (and the Slack/Discord fields below) were never hydrated here
             // before — a plain `WorldStateMsg` (connect-time InitialState, not the
             // WorldSettingsUpdated broadcast above) always carries the server's real
@@ -12248,9 +12262,10 @@ impl App {
     ///
     /// The client that saved is told of a pattern that can never match
     /// (`actions::new_pattern_problems`): such an action was dropped at the compile below
-    /// without a word, and a `*` pattern left at Match Type Regexp is one.
-    pub(crate) fn handle_update_actions(&mut self, client_id: u64, actions: Vec<Action>) {
-        let problems = crate::actions::new_pattern_problems(&self.settings.actions, &actions);
+    /// without a word, and a `*` pattern left at Match Type Regexp is one. Not when
+    /// `patterns_checked`: its editor asked before saving ("Save Anyway").
+    pub(crate) fn handle_update_actions(&mut self, client_id: u64, actions: Vec<Action>, patterns_checked: bool) {
+        let problems = if patterns_checked { Vec::new() } else { crate::actions::new_pattern_problems(&self.settings.actions, &actions) };
         if !problems.is_empty() {
             let at = self.ws_client_worlds.get(&client_id).map(|v| v.world_index).unwrap_or(self.current_world_index);
             for line in &problems {
@@ -12263,6 +12278,12 @@ impl App {
         let _ = persistence::save_settings(self);
         // Broadcast update to all clients
         self.ws_broadcast(WsMessage::ActionsUpdated { actions });
+    }
+
+    /// `CheckAction`: what a web page's Action editor asks before it saves.
+    pub(crate) fn ws_check_action(&self, client_id: u64, request_id: u64, action: Action) {
+        let problems = crate::actions::new_pattern_problems(&self.settings.actions, &[action]);
+        self.ws_send_to_client(client_id, WsMessage::ActionProblems { request_id, problems });
     }
 
     /// Activity count leaving out the worlds a viewer has on screen (for per-client counts)
@@ -12972,6 +12993,7 @@ impl App {
             walk_command: Some(world.settings.walk_command.clone()),
             hidden: Some(world.settings.hidden),
             hide_input: Some(world.settings.hide_input),
+            start_in: Some(world.settings.start_in.clone()),
             activity_paused: world.activity_paused,
             connecting: world.connecting,
             world_type: world.settings.world_type.name().to_string(),
@@ -13436,6 +13458,16 @@ impl App {
         }
     }
 
+    /// A shell world's Start In from an editor's Save (`UpdateWorldSettings.start_in`;
+    /// `None` leaves it), one line. Called where `apply_login_matches` is, for the same
+    /// reason.
+    pub(crate) fn apply_start_in(&mut self, world_index: usize, start_in: Option<String>) {
+        let Some(world) = self.worlds.get_mut(world_index).filter(|w| !w.is_activity) else { return };
+        if let Some(start_in) = start_in {
+            world.settings.start_in = start_in.lines().next().unwrap_or("").trim().to_string();
+        }
+    }
+
     /// `WsMessage::UpdateWorldSettings` handling — shared by master-WS and daemon (T36).
     ///
     /// The password guard below is load-bearing, not defensive boilerplate: daemon's inline
@@ -13659,6 +13691,7 @@ impl App {
             walk_command: Some(self.worlds[world_index].settings.walk_command.clone()),
             hidden: Some(self.worlds[world_index].settings.hidden),
             hide_input: Some(self.worlds[world_index].settings.hide_input),
+            start_in: Some(self.worlds[world_index].settings.start_in.clone()),
             activity_paused: self.worlds[world_index].activity_paused,
             connecting: self.worlds[world_index].connecting,
             // Read back from the world's own settings rather than the raw incoming
@@ -21631,8 +21664,9 @@ impl App {
             WsMessage::SelectiveFlush { world_index } => {
                 self.selective_flush(world_index);
             }
-            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, login_user_match, login_password_match, hidden, pueblo_enabled, hide_input, ansi_music, walk_command } => {
+            WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, login_user_match, login_password_match, hidden, pueblo_enabled, hide_input, ansi_music, walk_command, start_in } => {
                 self.apply_login_matches(world_index, login_user_match, login_password_match);
+                self.apply_start_in(world_index, start_in);
                 // A refused rename (not one word, or Activity) keeps the old name: say why.
                 if let Some(refusal) = self.update_world_settings(
                     world_index, name, hostname, port, user, password, use_ssl, log_enabled,
@@ -21660,8 +21694,9 @@ impl App {
                     websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all },
                 );
             }
-            WsMessage::UpdateActions { actions } => {
-                self.handle_update_actions(client_id, actions);
+            WsMessage::CheckAction { request_id, action } => self.ws_check_action(client_id, request_id, action),
+            WsMessage::UpdateActions { actions, patterns_checked } => {
+                self.handle_update_actions(client_id, actions, patterns_checked);
             }
             WsMessage::CalculateNextWorld { current_index, exclude } => {
                 let next_idx = self.calculate_next_world_from(current_index, &exclude);
@@ -22368,6 +22403,7 @@ impl App {
                     walk_command: Some(world.settings.walk_command.clone()),
                     hidden: Some(world.settings.hidden),
                     hide_input: Some(world.settings.hide_input),
+                    start_in: Some(world.settings.start_in.clone()),
                     activity_paused: world.activity_paused,
                     connecting: world.connecting,
                     world_type: world.settings.world_type.name().to_string(),
@@ -22470,6 +22506,7 @@ impl App {
             resume_session: true,
             shown_through: true,
             info_report: true,
+            check_action: true,
             link_key: self.link_key,
             server_id: self.server_id(),
             // The one input area every interface shares; a clay_web visitor's page has its own.
@@ -23897,6 +23934,8 @@ pub(crate) struct WorldEditorSettings {
     /// A shell world's Hide (`WorldSettings::hidden`).
     pub(crate) hidden: bool,
     pub(crate) hide_input: bool,
+    /// A shell world's Start In (`WorldSettings::start_in`).
+    pub(crate) start_in: String,
     /// Only meaningful for `world_type == "mud_timed_prompt"` - see
     /// `WorldSettings::prompt_wait_ms`'s doc comment.
     pub(crate) prompt_wait_ms: u64,
@@ -23946,6 +23985,56 @@ pub(crate) enum RecentWorldsAction {
 }
 
 /// Handle input for new unified popup system
+/// The console Action editor's Save, both consoles': saves and closes the editor, unless one
+/// of the action's patterns can never match - then a popup over the editor asks first
+/// (`action_pattern_key`). A name the save will refuse isn't asked about.
+fn save_or_ask_action(app: &mut App, action: Action, editing_index: Option<usize>) -> NewPopupAction {
+    use popup::definitions::confirm::{create_action_pattern_dialog, CONFIRM_BTN_NO};
+    let others = app.settings.actions.iter().enumerate().filter(|(i, _)| Some(*i) != editing_index);
+    let name_ok = !action.name.trim().is_empty() && !others.into_iter().any(|(_, a)| a.name.eq_ignore_ascii_case(&action.name));
+    if name_ok {
+        let problems = actions::new_pattern_problems(&app.settings.actions, std::slice::from_ref(&action));
+        if !problems.is_empty() {
+            app.popup_manager.push(create_action_pattern_dialog(&problems, app.output_width as usize));
+            // The Enter that pressed Save, pressed again, mustn't answer this too.
+            if let Some(state) = app.popup_manager.current_mut() {
+                state.select_button(CONFIRM_BTN_NO);
+            }
+            app.pending_action_save = Some((action, editing_index));
+            return NewPopupAction::None;
+        }
+    }
+    app.popup_manager.close();
+    NewPopupAction::ActionEditorSave { action, editing_index }
+}
+
+/// A key in the popup `save_or_ask_action` opened: Save Anyway saves and closes the editor
+/// under it, Cancel and Esc go back to that editor as it was.
+fn action_pattern_key(app: &mut App, key: KeyEvent) -> NewPopupAction {
+    use crossterm::event::KeyCode::*;
+    use popup::definitions::confirm::{CONFIRM_BTN_NO, CONFIRM_BTN_YES};
+    let Some(state) = app.popup_manager.current_mut() else { return NewPopupAction::None };
+    let on_save = state.is_button_focused(CONFIRM_BTN_YES);
+    let save = match key.code {
+        Enter => on_save,
+        Char('s') | Char('S') => true,
+        Esc | Char('c') | Char('C') => false,
+        Tab | BackTab | Left | Right | Up | Down => {
+            state.select_button(if on_save { CONFIRM_BTN_NO } else { CONFIRM_BTN_YES });
+            return NewPopupAction::None;
+        }
+        _ => return NewPopupAction::None,
+    };
+    app.popup_manager.close();
+    match app.pending_action_save.take() {
+        Some((action, editing_index)) if save => {
+            app.popup_manager.close();
+            NewPopupAction::ActionEditorSave { action, editing_index }
+        }
+        _ => NewPopupAction::None,
+    }
+}
+
 pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupAction {
     use crossterm::event::KeyCode::*;
     use popup::definitions::help::HELP_BTN_OK;
@@ -23998,7 +24087,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         WORLD_FIELD_LOGIN_USER_MATCH, WORLD_FIELD_LOGIN_PASSWORD_MATCH,
         WORLD_FIELD_GMCP_PACKAGES, WORLD_FIELD_AUTO_RECONNECT, WORLD_FIELD_PROMPT_WAIT_MS,
         WORLD_FIELD_MSP_ENABLED, WORLD_FIELD_MCP_ENABLED, WORLD_FIELD_MCCP2_ENABLED, WORLD_FIELD_TF_TYPE,
-        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_WALK_COMMAND, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT,
+        WORLD_FIELD_STATUS_LINE, WORLD_FIELD_PUEBLO, WORLD_FIELD_ANSI_MUSIC, WORLD_FIELD_WALK_COMMAND, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT, WORLD_FIELD_START_IN,
         WORLD_FIELD_SLACK_TOKEN, WORLD_FIELD_SLACK_CHANNEL, WORLD_FIELD_SLACK_WORKSPACE,
         WORLD_FIELD_DISCORD_TOKEN, WORLD_FIELD_DISCORD_GUILD, WORLD_FIELD_DISCORD_CHANNEL, WORLD_FIELD_DISCORD_DM_USER,
         WORLD_FIELD_DISCORD_CHANNELS, WORLD_FIELD_SLACK_APP_TOKEN, WORLD_FIELD_SLACK_CHANNELS,
@@ -24050,6 +24139,10 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
             app.popup_manager.push(popup::definitions::help::create_topic_help_popup(help_lines));
             return NewPopupAction::None;
         }
+    }
+
+    if popup_id == Some(popup::definitions::confirm::ACTION_PATTERN_POPUP_ID) {
+        return action_pattern_key(app, key);
     }
 
     let is_menu = popup_id == Some(popup::PopupId("menu"));
@@ -25794,8 +25887,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                                 suppress_blanks,
                             };
 
-                            app.popup_manager.close();
-                            return NewPopupAction::ActionEditorSave { action, editing_index };
+                            return save_or_ask_action(app, action, editing_index);
                         } else if state.is_button_focused(EDITOR_BTN_CANCEL) {
                             app.popup_manager.close();
                         } else if state.is_button_focused(EDITOR_BTN_DELETE) {
@@ -25974,8 +26066,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                                 suppress_blanks,
                             };
 
-                            app.popup_manager.close();
-                            return NewPopupAction::ActionEditorSave { action, editing_index };
+                            return save_or_ask_action(app, action, editing_index);
                         } else if btn_id == EDITOR_BTN_CANCEL {
                             app.popup_manager.close();
                         } else if btn_id == EDITOR_BTN_DELETE {
@@ -26044,6 +26135,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                     walk_command: state.get_text(WORLD_FIELD_WALK_COMMAND).unwrap_or("").trim().to_string(),
                     hidden: state.get_bool(WORLD_FIELD_HIDE).unwrap_or(false),
                     hide_input: state.get_bool(WORLD_FIELD_HIDE_INPUT).unwrap_or(false),
+                    start_in: state.get_text(WORLD_FIELD_START_IN).unwrap_or("").trim().to_string(),
                     // Text field parsed on save (same convention as port/auto-reconnect);
                     // anything unparsable falls back to the default rather than 0.
                     prompt_wait_ms: state.get_text(WORLD_FIELD_PROMPT_WAIT_MS)

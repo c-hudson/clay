@@ -305,11 +305,13 @@ pub struct Confirm {
     yes: OnYes,
     /// Y or Enter for Yes, N for No (the world confirm's keys; the action one has only Esc).
     pub yn_keys: bool,
+    /// The two buttons' words.
+    pub labels: (&'static str, &'static str),
 }
 
 impl Confirm {
     pub fn new(main: WeakEntity<ClayView>, text: String, yes: OnYes, cx: &mut Context<Self>) -> Self {
-        Self { main, focus: cx.focus_handle(), text, yes, yn_keys: false }
+        Self { main, focus: cx.focus_handle(), text, yes, yn_keys: false, labels: ("Yes", "No") }
     }
 }
 
@@ -343,14 +345,14 @@ impl Render for Confirm {
                 k.buttons()
                     .child(k.button(
                         "confirm-yes",
-                        "Yes",
+                        self.labels.0,
                         Btn::Plain,
                         Some(Box::new(cx.listener(|this, _, window, cx| {
                             (this.yes)(window, cx);
                             cx.emit(DialogEvent::Close);
                         }))),
                     ))
-                    .child(k.button("confirm-no", "No", Btn::Plain, Some(Box::new(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close)))))),
+                    .child(k.button("confirm-no", self.labels.1, Btn::Plain, Some(Box::new(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close)))))),
             )
             .into_any_element()
     }

@@ -1274,8 +1274,9 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::RequestWorldState { world_index } => {
             app.handle_request_world_state(client_id, world_index);
         }
-        WsMessage::UpdateActions { actions } => {
-            app.handle_update_actions(client_id, actions);
+        WsMessage::CheckAction { request_id, action } => app.ws_check_action(client_id, request_id, action),
+        WsMessage::UpdateActions { actions, patterns_checked } => {
+            app.handle_update_actions(client_id, actions, patterns_checked);
         }
         WsMessage::CreateWorld { name } => {
             app.create_world(client_id, &name);
@@ -1283,8 +1284,9 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::DeleteWorld { world_index } => {
             app.delete_world(world_index);
         }
-        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, login_user_match, login_password_match, hidden, pueblo_enabled, hide_input, ansi_music, walk_command } => {
+        WsMessage::UpdateWorldSettings { world_index, name, hostname, port, user, password, use_ssl, log_enabled, encoding, auto_login, keep_alive_type, keep_alive_cmd, gmcp_packages, auto_reconnect_secs, msp_enabled, mcp_enabled, mccp2_enabled, world_type, prompt_wait_ms, tf_type, slack_token, slack_channel, slack_workspace, discord_token, discord_guild, discord_channel, discord_dm_user, chat, keep_alive_gag_enabled, keep_alive_gag, status_panel, login_command, first_command, login_user_match, login_password_match, hidden, pueblo_enabled, hide_input, ansi_music, walk_command, start_in } => {
             app.apply_login_matches(world_index, login_user_match, login_password_match);
+            app.apply_start_in(world_index, start_in);
             // A refused rename (not one word, or Activity) keeps the old name: say why.
             if let Some(refusal) = app.update_world_settings(
                 world_index, name, hostname, port, user, password, use_ssl, log_enabled,

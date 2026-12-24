@@ -143,17 +143,20 @@ pub struct ShellSession {
 }
 
 impl ShellSession {
-    /// Start `command` (or the login shell) in a PTY of `size` for world `world`.
+    /// Start `command` (or the login shell) in a PTY of `size` for world `world`, in the
+    /// folder `start_in` (`start_dir`: blank is the home directory).
     /// Everything the session has to say arrives as `AppEvent::Shell(world, conn_id, ..)`.
     pub fn start(
         world: &str,
         conn_id: u64,
         command: Option<&str>,
+        start_in: &str,
         size: Size,
         events: tokio::sync::mpsc::Sender<crate::AppEvent>,
     ) -> io::Result<ShellSession> {
         install_logger();
         let size = size.clamped();
+        let working_directory = start_dir(start_in)?;
         let (program, args) = program_and_args(command);
         let mut env = HashMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
@@ -161,7 +164,7 @@ impl ShellSession {
         env.insert("CLAY_WORLD".to_string(), world.to_string());
         let options = tty::Options {
             shell: Some(tty::Shell::new(program, args)),
-            working_directory: home_dir(),
+            working_directory,
             drain_on_exit: true,
             env,
             #[cfg(windows)]
@@ -398,7 +401,46 @@ fn program_and_args(command: Option<&str>) -> (String, Vec<String>) {
     }
 }
 
-/// Where the shell starts: the home directory, not wherever Clay happened to be started.
+/// Where the shell starts: Edit World's Start In (`WorldSettings::start_in`), or the home
+/// directory when it is blank. A leading `~` is the home directory, and a relative path is
+/// taken from there too, never from wherever Clay happened to be started.
+///
+/// A folder that can't be entered is an error that names it. alacritty's child ignores a
+/// failed `chdir`, so the shell - and the Command, which may delete or build things - would
+/// otherwise run in Clay's own directory without a word.
+pub(super) fn start_dir(start_in: &str) -> io::Result<Option<PathBuf>> {
+    let start_in = start_in.trim();
+    let home = home_dir();
+    if start_in.is_empty() {
+        return Ok(home);
+    }
+    let after_tilde = start_in.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with(std::path::is_separator));
+    let dir = match (after_tilde.map(|r| r.trim_start_matches(std::path::is_separator)), home) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) => home.join(rest),
+        (None, Some(home)) => home.join(start_in), // an absolute path replaces it
+        (_, None) => PathBuf::from(start_in),
+    };
+    let refused = |why: String| io::Error::other(format!("Start In \"{}\": {why}", dir.display()));
+    let meta = std::fs::metadata(&dir).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => refused("no such folder".to_string()),
+        _ => refused(e.to_string()),
+    })?;
+    if !meta.is_dir() {
+        return Err(refused("not a folder".to_string()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|e| refused(e.to_string()))?;
+        if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+            return Err(refused(io::Error::last_os_error().to_string()));
+        }
+    }
+    Ok(Some(dir))
+}
+
+/// The user's home directory.
 fn home_dir() -> Option<PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(var).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty() && p.is_dir())

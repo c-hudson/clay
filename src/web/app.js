@@ -592,6 +592,10 @@
         actionConfirmText: document.getElementById('action-confirm-text'),
         actionConfirmYesBtn: document.getElementById('action-confirm-yes-btn'),
         actionConfirmNoBtn: document.getElementById('action-confirm-no-btn'),
+        actionPatternModal: document.getElementById('action-pattern-modal'),
+        actionPatternText: document.getElementById('action-pattern-text'),
+        actionPatternSaveBtn: document.getElementById('action-pattern-save-btn'),
+        actionPatternCancelBtn: document.getElementById('action-pattern-cancel-btn'),
         // Emoji picker popup (Esc-e)
         emojiModal: document.getElementById('emoji-modal'),
         emojiModalTitle: document.getElementById('emoji-modal-title'),
@@ -678,6 +682,8 @@
         worldEditPuebloToggle: document.getElementById('world-edit-pueblo-toggle'),
         worldEditAnsiMusicField: document.getElementById('world-edit-ansi-music-field'),
         worldEditAnsiMusicToggle: document.getElementById('world-edit-ansi-music-toggle'),
+        worldEditStartInField: document.getElementById('world-edit-start-in-field'),
+        worldEditStartIn: document.getElementById('world-edit-start-in'),
         worldEditHideField: document.getElementById('world-edit-hide-field'),
         worldEditHideToggle: document.getElementById('world-edit-hide-toggle'),
         worldEditHideInputField: document.getElementById('world-edit-hide-input-field'),
@@ -1002,6 +1008,13 @@
     var resumeAsked = false;
     // The server answers RequestInfo (InitialState.info_report): /info opens a window.
     var serverInfoReport = false;
+    // The server answers CheckAction (InitialState.check_action): the Action editor's Save
+    // asks it about the patterns first, a Rust regular expression being its to judge.
+    var serverChecksActions = false;
+    // The save waiting for that answer, or for the popup it opened: { id, data, timer }.
+    var actionCheck = null;
+    var actionCheckSeq = 0;
+    var actionPatternPopupOpen = false;
     // The server's link key (InitialState.link_key; 0 from a server before links): a link
     // mark in a line's text is a link only with this number in it (linkMarkPieces), and
     // LinkSend goes only to a server that gave one. picturePrefix: how a picture's mark
@@ -4981,6 +4994,7 @@
                 serverShownThrough = !!msg.shown_through;
                 // The server answers RequestInfo: /info shows its report in a window.
                 serverInfoReport = !!msg.info_report;
+                serverChecksActions = !!msg.check_action;
                 // The key the server's link marks carry (the game's links, Pueblo); with
                 // one, it takes LinkSend. A new key makes the old marks plain text.
                 linkKey = (typeof msg.link_key === 'number' && msg.link_key > 0) ? msg.link_key : 0;
@@ -7010,6 +7024,10 @@
 
             case 'SpellSuggestions':
                 applySpellSuggestions(msg);
+                break;
+
+            case 'ActionProblems':
+                actionProblemsArrived(msg);
                 break;
 
             case 'InfoReport':
@@ -11898,7 +11916,11 @@
             '  sequences (/help music). Off (the default): the',
             '  sequences stay in the text, unplayed.', '',
             'Type Shell: a terminal on the machine Clay runs on; its',
-            '  only settings are Command, Hide and Hide Input.', '',
+            '  only settings are Command, Start In, Hide and Hide',
+            '  Input.', '',
+            'Start In (a Shell world\'s): the folder the shell starts',
+            '  in, on the machine Clay runs on. Blank: your home',
+            '  folder. ~ works. Used at the next connect.', '',
             'Hide (a Shell world\'s): leaves the world out of world',
             '  switching, the tabs, the world menu, /connections and',
             '  Recent Worlds, and its text is never activity. /sh, its',
@@ -18665,6 +18687,7 @@
 
     // Close Actions Editor popup (return to list; opened by name, close it all)
     function closeActionsEditorPopup() {
+        dropActionCheck();
         actionsEditorPopupOpen = false;
         elements.actionsEditorModal.className = 'modal';
         if (actionsEditDirect) {
@@ -18764,6 +18787,50 @@
             suppress_blanks: elements.actionSuppressBlanks.value === 'yes'
         };
 
+        // A pattern that can never match is asked about before it is saved. No answer in
+        // three seconds: save, and the server says it in the output, as an older one does.
+        dropActionCheck();
+        if (serverChecksActions) {
+            const id = ++actionCheckSeq;
+            if (send({ type: 'CheckAction', request_id: id, action: actionData })) {
+                actionCheck = {
+                    id: id,
+                    data: actionData,
+                    timer: setTimeout(function() { commitAction(actionData, false); }, 3000)
+                };
+                return;
+            }
+        }
+        commitAction(actionData, false);
+    }
+
+    // Forget a save that waits for the server's answer or the user's.
+    function dropActionCheck() {
+        if (actionCheck) clearTimeout(actionCheck.timer);
+        actionCheck = null;
+        actionPatternPopupOpen = false;
+        elements.actionPatternModal.className = 'modal';
+    }
+
+    // CheckAction's answer: save, or ask in a popup over the editor.
+    function actionProblemsArrived(msg) {
+        if (!actionCheck || actionCheck.id !== msg.request_id) return;
+        clearTimeout(actionCheck.timer);
+        const problems = msg.problems || [];
+        if (problems.length === 0) {
+            commitAction(actionCheck.data, true);
+            return;
+        }
+        elements.actionPatternText.textContent = problems.join('\n\n');
+        elements.actionPatternModal.className = 'modal visible';
+        actionPatternPopupOpen = true;
+        elements.actionPatternCancelBtn.focus();
+    }
+
+    // patternsChecked: the user was asked (or there was nothing to ask), so the server
+    // doesn't say it in the output too.
+    function commitAction(actionData, patternsChecked) {
+        dropActionCheck();
         if (editingActionIndex < 0) {
             // New action
             actions.push(actionData);
@@ -18776,7 +18843,8 @@
         // Send to server
         send({
             type: 'UpdateActions',
-            actions: actions
+            actions: actions,
+            patterns_checked: patternsChecked
         });
 
         closeActionsEditorPopup();
@@ -20607,6 +20675,8 @@
         elements.worldEditHideToggle.classList.toggle('active', world.settings?.hidden === true);
         worldEditHideInputKnown = typeof world.settings?.hide_input === 'boolean';
         elements.worldEditHideInputToggle?.classList.toggle('active', world.settings?.hide_input === true);
+        worldEditStartInKnown = typeof world.settings?.start_in === 'string';
+        elements.worldEditStartIn.value = world.settings?.start_in || '';
         const statusPanelKnown = typeof world.settings?.status_panel === 'boolean';
         elements.worldEditStatusPanelToggle.classList.toggle('active', world.settings?.status_panel !== false);
         elements.worldEditStatusPanelField.style.display = statusPanelKnown ? '' : 'none';
@@ -20756,6 +20826,8 @@
     let worldEditHideKnown = false;
     // The same for Hide Input (WorldSettingsMsg.hide_input).
     let worldEditHideInputKnown = false;
+    // The same for Start In (WorldSettingsMsg.start_in).
+    let worldEditStartInKnown = false;
 
     // Show/hide World Editor rows for the currently selected Type - called on editor
     // open and on every Type/Keep Alive change (the console equivalent re-runs
@@ -20771,11 +20843,12 @@
         WORLD_EDIT_MUD_FIELD_IDS.forEach(id => elements[id]?.classList.toggle('visible', isMud));
         WORLD_EDIT_SLACK_FIELD_IDS.forEach(id => elements[id]?.classList.toggle('visible', isSlack));
         WORLD_EDIT_DISCORD_FIELD_IDS.forEach(id => elements[id]?.classList.toggle('visible', isDiscord));
-        // A shell world shows only the Hostname row, relabelled "Command", and its Hide -
+        // A shell world shows only the Hostname row, relabelled "Command", its Start In and its Hide -
         // and no Login or Options button or section, which hold nothing for it (.we-shell).
         if (isShell) {
             elements.worldEditHostnameField?.classList.add('visible');
         }
+        elements.worldEditStartInField?.classList.toggle('visible', isShell && worldEditStartInKnown);
         elements.worldEditHideField?.classList.toggle('visible', isShell && worldEditHideKnown);
         elements.worldEditHideInputField?.classList.toggle('visible', isShell && worldEditHideInputKnown);
         worldEditorContent().classList.toggle('we-shell', isShell);
@@ -20888,6 +20961,7 @@
             walk_command: elements.worldEditWalkCommandField.style.display === 'none' ? null : elements.worldEditWalkCommand.value.trim(),
             hidden: worldEditHideKnown ? elements.worldEditHideToggle.classList.contains('active') : null,
             hide_input: worldEditHideInputKnown ? elements.worldEditHideInputToggle.classList.contains('active') : null,
+            start_in: worldEditStartInKnown ? elements.worldEditStartIn.value.trim() : null,
             world_type: worldType,
             prompt_wait_ms: promptWaitMs,
             tf_type: tfType,
@@ -20945,6 +21019,9 @@
         }
         if (worldEditHideInputKnown) {
             world.settings.hide_input = elements.worldEditHideInputToggle.classList.contains('active');
+        }
+        if (worldEditStartInKnown) {
+            world.settings.start_in = elements.worldEditStartIn.value.trim();
         }
         if (elements.worldEditStatusPanelField.style.display !== 'none') {
             world.settings.status_panel = elements.worldEditStatusPanelToggle.classList.contains('active');
@@ -24219,6 +24296,15 @@
                 return;
             }
 
+            // The pattern question, over the editor (Enter presses the focused button)
+            if (actionPatternPopupOpen) {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    dropActionCheck();
+                }
+                return;
+            }
+
             // Handle actions editor popup
             if (actionsEditorPopupOpen) {
                 if (e.key === 'Escape') {
@@ -25030,6 +25116,10 @@
         // Actions Confirm Delete popup
         elements.actionConfirmYesBtn.onclick = confirmDeleteAction;
         elements.actionConfirmNoBtn.onclick = closeActionsConfirmPopup;
+        elements.actionPatternSaveBtn.onclick = function() {
+            if (actionCheck) commitAction(actionCheck.data, true);
+        };
+        elements.actionPatternCancelBtn.onclick = dropActionCheck;
 
         // Worlds list popup
         elements.worldsCloseBtn.onclick = closeWorldsPopup;

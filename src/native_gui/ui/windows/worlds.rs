@@ -111,6 +111,9 @@ struct Editor {
     /// A shell world's Hide Input (`WorldSettingsMsg::hide_input`); None from a server
     /// before it, which shows no Hide Input row.
     hide_input: Option<bool>,
+    /// Whether the server has a shell world's Start In (`WorldSettingsMsg::start_in` is
+    /// Some); a server before it shows no row and Save sends none back.
+    start_in_known: bool,
 }
 
 impl Editor {
@@ -263,6 +266,7 @@ impl WorldsView {
         field("login_password_match", &s.login_password_match, crate::login_watch::PASSWORD_PATTERN, cx);
         field("gmcp", &s.gmcp_packages, "", cx);
         field("walk", s.walk_command.as_deref().unwrap_or(""), "e.g. go %exit% (blank: the exit alone)", cx);
+        field("start_in", s.start_in.as_deref().unwrap_or(""), "e.g. ~/src (blank: your home folder)", cx);
         let editor = Editor {
             index,
             from_selector,
@@ -292,6 +296,7 @@ impl WorldsView {
             error: None,
             hidden: s.hidden,
             hide_input: s.hide_input,
+            start_in_known: s.start_in.is_some(),
             fields,
         };
         // The ##rand## warning follows the command as it is typed.
@@ -393,6 +398,7 @@ impl WorldsView {
             walk_command: ed.walk_known.then(|| t("walk").trim().to_string()),
             hidden: ed.hidden,
             hide_input: ed.hide_input,
+            start_in: ed.start_in_known.then(|| t("start_in").trim().to_string()),
             chat: Some(ChatSettingsUpdate {
                 discord_guild: t("discord_guild").trim().to_string(),
                 discord_channel: t("discord_channel").trim().to_string(),
@@ -755,6 +761,10 @@ impl WorldsView {
         if is_shell {
             // The Host field carries the command; blank runs the login shell.
             server = server.child(row("Command", input("hostname")));
+            // The folder it starts in.
+            if ed.start_in_known {
+                server = server.child(row("Start In", input("start_in")));
+            }
             // Hide: out of cycling, the connected-world lists and activity (/sh reaches it).
             if let Some(hidden) = ed.hidden {
                 server = server.child(row(

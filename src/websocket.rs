@@ -514,6 +514,10 @@ pub enum WsMessage {
         /// as `other_views` is. `serde(default)` = false.
         #[serde(default)]
         info_report: bool,
+        /// `true` = this server takes `CheckAction` (the Action editor's Save asks about a
+        /// pattern that can never match). Gated as `other_views` is. `serde(default)` = false.
+        #[serde(default)]
+        check_action: bool,
         /// The key in this server's link marks (src/linkmark.rs): a mark with any other
         /// key is not a link. Also the gate for `LinkSend`: 0 - a server before links, or
         /// one whose random source failed - means there are none and it must not be sent.
@@ -1047,6 +1051,10 @@ pub enum WsMessage {
         /// an older client, or an editor without the row - leaves it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hide_input: Option<bool>,
+        /// Edit World's Start In for a shell world (`WorldSettings::start_in`). None - an
+        /// older client, or an editor without the row - leaves it; empty clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_in: Option<String>,
     },
     /// World editor "Fetch": look up a chat world's servers/channels with the given
     /// (possibly unsaved) tokens. Empty token = use the stored one. Reply:
@@ -1255,7 +1263,22 @@ pub enum WsMessage {
 
     // Actions (triggers)
     ActionsUpdated { actions: Vec<Action> },
-    UpdateActions { actions: Vec<Action> },
+    /// `patterns_checked`: this client has already asked its user about a pattern that can
+    /// never match ("Save Anyway"), so the server doesn't say it again in the output. False
+    /// from an older client, which only the output tells.
+    UpdateActions {
+        actions: Vec<Action>,
+        #[serde(default)]
+        patterns_checked: bool,
+    },
+    /// The Action editor's Save, before it saves: would any of `action`'s patterns never
+    /// match (client -> server; only to a server whose `InitialState.check_action` is true)?
+    /// For the web pages: a browser can't judge a Rust regular expression. The native GUI
+    /// and the consoles ask `actions::new_pattern_problems` themselves.
+    CheckAction { request_id: u64, action: Action },
+    /// The answer to `CheckAction`, to the asking client only (server -> client): a line for
+    /// each such pattern, none when the action can simply be saved.
+    ActionProblems { request_id: u64, problems: Vec<String> },
 
     // Ban list management
     /// Request current ban list (client -> server)
@@ -2295,6 +2318,10 @@ pub struct WorldSettingsMsg {
     /// `None` from a server before it: the input shows, and the editors have no row.
     #[serde(default)]
     pub hide_input: Option<bool>,
+    /// Mirrors `WorldSettings::start_in` (Edit World's Start In, a shell world's). `None`
+    /// from a server before it: the editors have no row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_in: Option<String>,
     /// `World::activity_paused` (`/pause -w <world>`): no activity and no More for this
     /// world, the clients' paging and Taskbar Alert included. Runtime state, not a setting:
     /// no editor shows it and `UpdateWorldSettings` has no such field. `false` from a

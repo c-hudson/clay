@@ -10946,6 +10946,7 @@ third
             walk_command: None,
             hidden: Some(false),
             hide_input: Some(false),
+            start_in: None,
             activity_paused: false,
             connecting: false,
             world_type: "mud_timed_prompt".to_string(),
@@ -13326,7 +13327,7 @@ third
         app.settings.actions.clear();
         let action = Action { name: "greet".to_string(), command: "say hi".to_string(), ..Action::default() };
 
-        app.handle_update_actions(0, vec![action]);
+        app.handle_update_actions(0, vec![action], false);
 
         assert_eq!(app.settings.actions.len(), 1);
         assert_eq!(app.settings.actions[0].name, "greet");
@@ -13341,7 +13342,7 @@ third
             Action { name: "old2".to_string(), ..Action::default() },
         ];
 
-        app.handle_update_actions(0, vec![Action { name: "new".to_string(), ..Action::default() }]);
+        app.handle_update_actions(0, vec![Action { name: "new".to_string(), ..Action::default() }], false);
 
         assert_eq!(app.settings.actions.len(), 1);
         assert_eq!(app.settings.actions[0].name, "new");
@@ -13565,6 +13566,7 @@ third
             resume_session: false,
             shown_through: false,
             info_report: false,
+            check_action: false,
             link_key: 0,
             server_id: String::new(),
             input_sync: false,
@@ -28621,6 +28623,55 @@ fn the_console_world_editor_has_hide_input_for_a_shell_world() {
     assert!(app.worlds[1].settings.hide_input, "saved");
 }
 
+/// Start In (user request 2026-12-24): in the console's world editor for a shell world only,
+/// under Command, and its Save sets it.
+#[test]
+fn the_console_world_editor_has_start_in_for_a_shell_world() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use popup::definitions::world_editor::{WORLD_BTN_SAVE, WORLD_FIELD_START_IN};
+    let mut app = app_with_a_shell_world(false);
+    app.open_world_editor_popup_new(0, false);
+    let visible = |app: &App| app.popup_manager.current().and_then(|s| s.field(WORLD_FIELD_START_IN)).is_some_and(|f| f.visible);
+    assert!(!visible(&app), "a MUD world has no Start In");
+    app.popup_manager.close_all();
+    app.open_world_editor_popup_new(1, false);
+    assert!(visible(&app), "a shell world does");
+    let state = app.popup_manager.current_mut().unwrap();
+    if state.editing {
+        state.commit_edit();
+    }
+    if let Some(popup::FieldKind::Text { value, .. }) = state.field_mut(WORLD_FIELD_START_IN).map(|f| &mut f.kind) {
+        *value = " ~/src ".to_string();
+    }
+    state.select_button(WORLD_BTN_SAVE);
+    crate::input_handler::handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+    assert_eq!(app.worlds[1].settings.start_in, "~/src", "saved, trimmed");
+}
+
+/// A client's Save: one line, trimmed; None (an older client) leaves it, empty clears it.
+/// Both server handlers apply it, and the web page sends none to a server without it.
+#[test]
+fn a_clients_save_sets_start_in() {
+    let mut app = app_with_a_shell_world(false);
+    app.apply_start_in(1, Some("  /srv/a b \nhidden=true".to_string()));
+    assert_eq!(app.worlds[1].settings.start_in, "/srv/a b");
+    app.apply_start_in(1, None);
+    assert_eq!(app.worlds[1].settings.start_in, "/srv/a b", "None leaves it");
+    app.apply_start_in(1, Some(String::new()));
+    assert!(app.worlds[1].settings.start_in.is_empty(), "empty clears it");
+    assert!(include_str!("main.rs").contains("self.apply_start_in(world_index, start_in);"));
+    assert!(include_str!("daemon.rs").contains("app.apply_start_in(world_index, start_in);"));
+    let js = include_str!("web/app.js");
+    for part in [
+        "worldEditStartInKnown = typeof world.settings?.start_in === 'string';",
+        "elements.worldEditStartInField?.classList.toggle('visible', isShell && worldEditStartInKnown);",
+        "start_in: worldEditStartInKnown ? elements.worldEditStartIn.value.trim() : null,",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    assert!(include_str!("web/index.html").contains("<input type=\"text\" id=\"world-edit-start-in\" class=\"editor-input\""));
+}
+
 /// app.js reads Hide Input as main.rs App::hides_input does (a live shell world's, with
 /// the switch on) and applies it as console_hides_chrome does (not while split), as a body
 /// class rather than an inline display the grep, note and MCP modes overwrite. The status
@@ -29852,7 +29903,7 @@ mod first_use {
         app.settings.actions.clear();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.gui_tx = Some(tx);
-        app.handle_update_actions(0, vec![good.clone(), bad.clone()]);
+        app.handle_update_actions(0, vec![good.clone(), bad.clone()], false);
         let mut told = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             if let WsMessage::ServerData { data, world_index: 0, .. } = msg {
@@ -29861,18 +29912,25 @@ mod first_use {
         }
         assert_eq!(told, bad.pattern_problems());
         assert_eq!(app.settings.actions.len(), 2, "it is saved all the same, as typed");
-        app.handle_update_actions(0, vec![good, bad]);
+        app.handle_update_actions(0, vec![good, bad], false);
         assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|m| matches!(m, WsMessage::ServerData { .. })), "nothing new to say");
     }
 
-    /// The console's own Save says it too, after "Action '...' created.".
+    /// The consoles' Save asks in a popup over the editor instead (user request 2026-12-24):
+    /// Cancel goes back to the editor as it was, Save Anyway saves, and neither says it in
+    /// the output.
     #[test]
-    fn the_consoles_action_save_names_a_pattern_that_can_never_match() {
+    fn the_consoles_action_save_asks_about_a_pattern_that_can_never_match() {
         use popup::definitions::actions::{EDITOR_BTN_SAVE, EDITOR_FIELD_COMMAND, EDITOR_FIELD_NAME, EDITOR_FIELD_PATTERNS};
         let mut app = App::new();
         app.worlds.clear();
         app.worlds.push(World::new("w"));
         app.settings.actions.clear();
+        app.output_width = 80;
+        let press = |app: &mut App, code| {
+            crate::input_handler::handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), app);
+        };
+        let shown = |app: &App| app.popup_manager.current().map(|s| s.definition.id.0);
         app.open_action_editor_popup(None);
         {
             let state = app.popup_manager.current_mut().expect("the editor");
@@ -29881,12 +29939,95 @@ mod first_use {
             state.set_text(EDITOR_FIELD_COMMAND, "wave $1".to_string());
             state.select_button(EDITOR_BTN_SAVE);
         }
-        crate::input_handler::handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        // Enter on Save asks; Enter again is Cancel, as are Esc and C.
+        for cancel in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('c')] {
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(shown(&app), Some("action_pattern"));
+            press(&mut app, cancel);
+            assert_eq!(shown(&app), Some("action_editor"), "{cancel:?}");
+            let state = app.popup_manager.current().unwrap();
+            assert_eq!(state.get_text(EDITOR_FIELD_NAME), Some("wave_back"));
+            assert_eq!(state.get_editable_list_items(EDITOR_FIELD_PATTERNS)[0], "* waves at you.");
+            assert_eq!(state.get_text(EDITOR_FIELD_COMMAND), Some("wave $1"));
+            assert!(app.settings.actions.is_empty() && app.pending_action_save.is_none());
+        }
+        // The editor's S hotkey asks too, and Save Anyway is a button away.
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(shown(&app), Some("action_pattern"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(shown(&app), Some("actions_list"), "saved: back to the list");
         assert_eq!(app.settings.actions.len(), 1);
         assert!(app.settings.actions[0].enabled, "a new action is enabled");
         let said: Vec<&str> = app.worlds[0].output_lines.iter().map(|l| l.text.as_str()).collect();
         assert!(said.iter().any(|l| l.contains("Action 'wave_back' created.")), "{said:?}");
-        assert!(said.iter().any(|l| l.starts_with("Action 'wave_back' will never match \"* waves at you.\"")), "{said:?}");
+        assert!(!said.iter().any(|l| l.contains("will never match")), "{said:?}");
+
+        // Saved again as it is: nothing new to ask.
+        app.open_action_editor_popup(Some(0));
+        app.popup_manager.current_mut().unwrap().select_button(EDITOR_BTN_SAVE);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(shown(&app), Some("actions_list"));
+
+        // The text is wrapped to the screen, every line of it there.
+        let long = vec![format!("Action 'x' will never match \"{}\": bad.", "y".repeat(100))];
+        for cols in [40, 80, 200] {
+            let def = popup::definitions::confirm::create_action_pattern_dialog(&long, cols);
+            let popup::FieldKind::Label { text } = &def.fields[0].kind else { panic!() };
+            assert!(text.lines().all(|l| l.len() <= cols - 8), "{text}");
+            assert_eq!(text.replace(['\n', ' '], ""), long[0].replace(' ', ""));
+        }
+    }
+
+    /// The web pages ask the server (`CheckAction`) and show its answer in a popup; the save
+    /// that follows says so, and the output stays quiet.
+    #[tokio::test]
+    async fn a_web_page_asks_the_server_about_an_actions_patterns() {
+        use crate::actions::{MatchPattern, MatchType};
+        let bad = Action {
+            name: "wave_back".to_string(),
+            match_type: MatchType::Regexp,
+            patterns: vec![MatchPattern { pattern: "* waves at you.".to_string(), compiled_regex: None }],
+            ..Action::default()
+        };
+        let good = Action { match_type: MatchType::Wildcard, ..bad.clone() };
+        assert!(matches!(App::new().build_initial_state(0), WsMessage::InitialState { check_action: true, .. }));
+        for handler_b in [false, true] {
+            let mut app = App::new();
+            app.worlds.clear();
+            app.worlds.push(World::new("w"));
+            app.settings.actions.clear();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.gui_tx = Some(tx);
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(100);
+            for (request_id, action, count) in [(1, good.clone(), 0), (2, bad.clone(), 1)] {
+                let msg = WsMessage::CheckAction { request_id, action };
+                if handler_b {
+                    crate::daemon::handle_daemon_ws_message(&mut app, 0, msg, &event_tx).await;
+                } else {
+                    app.handle_ws_client_msg(0, msg, &event_tx);
+                }
+                let answer = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|m| match m {
+                    WsMessage::ActionProblems { request_id, problems } => Some((request_id, problems.len())),
+                    _ => None,
+                });
+                assert_eq!(answer, Some((request_id, count)), "handler_b {handler_b}");
+                assert!(app.settings.actions.is_empty(), "asking saves nothing");
+            }
+            app.handle_update_actions(0, vec![bad.clone()], true);
+            assert_eq!(app.settings.actions.len(), 1);
+            assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|m| matches!(m, WsMessage::ServerData { .. })), "already asked");
+        }
+        // An older client's save says nothing about it, and is told in the output.
+        let old: WsMessage = serde_json::from_str(r#"{"type":"UpdateActions","actions":[]}"#).unwrap();
+        assert!(matches!(old, WsMessage::UpdateActions { patterns_checked: false, .. }));
+
+        // Both pages ask only a server that answers.
+        for (page, js) in [("app.js", include_str!("web/app.js")), ("action-editor.html", include_str!("web/action-editor.html"))] {
+            assert!(js.contains("serverChecksActions = !!msg.check_action;"), "{page}");
+            assert_eq!(js.matches("type: 'CheckAction'").count(), 1, "{page}");
+            assert!(js.contains("patterns_checked: patternsChecked"), "{page}");
+        }
     }
 
     /// The splash is `SPLASH_LINES` lines wherever it is made, and both GUIs draw what

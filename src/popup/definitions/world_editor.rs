@@ -78,6 +78,9 @@ pub const WORLD_FIELD_HIDE: FieldId = FieldId(50);
 /// Hide Input: a shell world's (`WorldSettings::hide_input`) - no input area or status
 /// bar while its shell runs; shown for a Shell world only.
 pub const WORLD_FIELD_HIDE_INPUT: FieldId = FieldId(51);
+/// Start In: the folder a shell world's shell starts in (`WorldSettings::start_in`); shown
+/// for a Shell world only.
+pub const WORLD_FIELD_START_IN: FieldId = FieldId(56);
 
 // Button IDs
 pub const WORLD_BTN_SAVE: ButtonId = ButtonId(1);
@@ -213,6 +216,8 @@ pub struct WorldSettings {
     pub hidden: bool,
     /// A shell world's Hide Input (`WorldSettings::hide_input`).
     pub hide_input: bool,
+    /// A shell world's Start In (`WorldSettings::start_in`).
+    pub start_in: String,
     /// Only meaningful for `world_type == "mud_timed_prompt"` - see the matching
     /// `WorldSettings::prompt_wait_ms` (main.rs) doc comment.
     pub prompt_wait_ms: u64,
@@ -280,6 +285,11 @@ pub fn create_world_editor_popup(settings: &WorldSettings) -> PopupDefinition {
             FieldKind::text(&settings.hostname),
         ))
         // A shell world's only other settings (update_field_visibility shows them there).
+        .with_field(Field::new(
+            WORLD_FIELD_START_IN,
+            "Start In",
+            FieldKind::text_with_placeholder(&settings.start_in, "home folder, or e.g. ~/src"),
+        ))
         .with_field(Field::new(
             WORLD_FIELD_HIDE,
             "Hide",
@@ -548,6 +558,9 @@ fn world_editor_help_text() -> Vec<String> {
         "gets this shell as you - do not expose Clay to untrusted networks with a shell",
         "world. Not allowed in multiuser mode.",
         "",
+        "Start In (a Shell world's): the folder the shell starts in, on the machine",
+        "Clay runs on. Blank: your home folder. ~ works. Used at the next connect.",
+        "",
         "Hide (a Shell world's): leaves the world out of the switch-world keys, the",
         "tabs, the world menu, /connections and Recent Worlds, and its text is never",
         "activity. /sh, its name and the World Selector still reach it.",
@@ -753,15 +766,15 @@ pub fn update_field_visibility(def: &mut PopupDefinition, world_type: WorldType,
     }
 
     // A shell world (src/shell) shows only the Hostname row, relabelled "Command" (blank
-    // runs the login shell), its Hide and its Hide Input. Every other MUD field stays
-    // hidden.
+    // runs the login shell), its Start In, its Hide and its Hide Input. Every other MUD
+    // field stays hidden.
     if let Some(field) = def.get_field_mut(WORLD_FIELD_HOSTNAME) {
         field.label = if world_type.is_shell() { "Command".to_string() } else { "Hostname".to_string() };
         if world_type.is_shell() {
             field.visible = true;
         }
     }
-    for id in [WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT] {
+    for id in [WORLD_FIELD_START_IN, WORLD_FIELD_HIDE, WORLD_FIELD_HIDE_INPUT] {
         if let Some(field) = def.get_field_mut(id) {
             field.visible = world_type.is_shell();
         }

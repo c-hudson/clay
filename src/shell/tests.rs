@@ -205,7 +205,7 @@ fn real_pty_runs_and_exits() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::AppEvent>(100);
-        let session = ShellSession::start("test", 1, Some("printf 'hi-there\\n'; exit 3"), Size { cols: 40, rows: 10 }, tx).unwrap();
+        let session = ShellSession::start("test", 1, Some("printf 'hi-there\\n'; exit 3"), "", Size { cols: 40, rows: 10 }, tx).unwrap();
 
         // A reaper hammering waitpid(0) the way the event loop does.
         let stop = Arc::new(AtomicBool::new(false));
@@ -315,4 +315,59 @@ fn adopted_pty_runs_and_exits() {
         }
         assert!(exited, "the re-attached session reported Exited after shutdown");
     });
+}
+
+/// Start In: blank is home, `~` and a relative path are taken from home, and a folder that
+/// isn't there (or isn't one, or can't be entered) is refused by name - alacritty would run
+/// the command in Clay's own directory instead.
+#[cfg(unix)]
+#[test]
+fn start_in_names_the_folder_or_says_why_not() {
+    use super::session::start_dir;
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    assert_eq!(start_dir("  ").unwrap().as_ref(), Some(&home));
+    for same in ["~", "~/", "."] {
+        assert_eq!(start_dir(same).unwrap().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap(), "{same}");
+    }
+    assert_eq!(start_dir(" /usr ").unwrap().unwrap(), std::path::Path::new("/usr"));
+    let why = |s: &str| start_dir(s).unwrap_err().to_string();
+    assert_eq!(why("/no/such/place"), "Start In \"/no/such/place\": no such folder");
+    assert_eq!(why("/etc/passwd"), "Start In \"/etc/passwd\": not a folder");
+    assert_eq!(why("~/no-such-place-here"), format!("Start In \"{}/no-such-place-here\": no such folder", home.display()));
+    assert_eq!(why("~nobody-here"), format!("Start In \"{}/~nobody-here\": no such folder", home.display()), "~user is a name, not a home");
+}
+
+/// The shell really starts there.
+#[cfg(unix)]
+#[test]
+fn a_shell_starts_in_its_start_in_folder() {
+    use crate::shell::{ShellEvent, ShellSession, Size};
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::AppEvent>(100);
+        let session = ShellSession::start("test", 1, Some("test \"$(pwd -P)\" = \"$(cd /usr && pwd -P)\" && exit 7; exit 1"), "/usr", Size { cols: 40, rows: 10 }, tx).unwrap();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(ev) = rx.recv().await {
+                if let crate::AppEvent::Shell(_, _, ShellEvent::Exited(code)) = ev {
+                    return code;
+                }
+            }
+            None
+        })
+        .await
+        .expect("the shell exits");
+        assert_eq!(code, Some(7), "started in /usr");
+        drop(session);
+    });
+}
+
+/// A note on a frozen screen goes under its last text, wraps, and scrolls a full one.
+#[test]
+fn a_note_goes_under_a_frozen_screens_text() {
+    let mut s = super::ShellScreen::new(4, 3);
+    s.note("abcdef");
+    assert_eq!(s.lines, ["abcd", "ef", ""]);
+    s.note("ghijk");
+    assert_eq!(s.lines, ["ef", "ghij", "k"]);
+    assert!(s.has_changes());
 }

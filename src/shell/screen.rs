@@ -436,6 +436,33 @@ impl ShellScreen {
         if self.live { 0 } else { (self.cursor.row + 1).saturating_sub(rows) }
     }
 
+    /// Clay's own note under what a frozen screen shows, wrapped, scrolling it up when full.
+    /// For a session that couldn't start; a running one's notes go through its emulator
+    /// (`ShellSession::inject`).
+    #[cfg(feature = "shell-worlds")]
+    pub fn note(&mut self, text: &str) {
+        let rows = self.lines.len();
+        if rows == 0 {
+            return;
+        }
+        self.plain.resize(rows, Vec::new());
+        let chars: Vec<char> = text.chars().collect();
+        for part in chars.chunks(self.cols.max(1) as usize) {
+            let mut y = self.plain.iter().rposition(|r| r.iter().any(|c| *c != ' ')).map_or(0, |y| y + 1);
+            if y == rows {
+                self.lines.remove(0);
+                self.plain.remove(0);
+                self.lines.push(String::new());
+                self.plain.push(Vec::new());
+                y -= 1;
+            }
+            self.lines[y] = part.iter().collect();
+            self.plain[y] = part.to_vec();
+        }
+        self.dirty = vec![true; rows];
+        self.changed = true;
+    }
+
     /// The session ended: freeze the screen.
     pub fn set_exited(&mut self) {
         self.live = false;

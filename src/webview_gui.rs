@@ -1739,6 +1739,12 @@ fn create_webview_window(
         gdk::set_program_class("clay");
         crate::desktop::ensure_desktop_file();
     }
+    // Every window's own icon, `/window`'s included: a window menu or taskbar that can't match
+    // the window to clay.desktop (Termux has none) draws a stock one without it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(icon) = gtk::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(crate::desktop::ICON)) {
+        gtk::Window::set_default_icon(&icon);
+    }
 
     let window_theme = if load_user_theme().is_light() {
         Some(tao::window::Theme::Light)

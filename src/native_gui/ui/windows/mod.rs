@@ -243,6 +243,7 @@ impl ClayView {
                     titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
                     kind: popup_kind(),
                     app_id: Some("clay".into()),
+                    icon: crate::desktop::window_icon(),
                     ..Default::default()
                 },
                 |window, cx| {

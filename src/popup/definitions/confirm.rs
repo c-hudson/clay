@@ -156,6 +156,47 @@ pub fn create_picture_upload_dialog(message: &str) -> PopupDefinition {
     def
 }
 
+/// The console Action editor's question about a pattern that can never match.
+pub const ACTION_PATTERN_POPUP_ID: PopupId = PopupId("action_pattern");
+
+/// Save Anyway or Cancel for an action whose patterns can never match (`problems`, a line
+/// each: `Action::pattern_problems`), wrapped for a screen `cols` wide: a label isn't.
+pub fn create_action_pattern_dialog(problems: &[String], cols: usize) -> PopupDefinition {
+    let width = cols.saturating_sub(8).clamp(20, 64);
+    let message = problems.iter().map(|p| wrap(p, width)).collect::<Vec<_>>().join("\n\n");
+    let mut def = create_confirm_dialog(ACTION_PATTERN_POPUP_ID.0, "Pattern Can't Match", &message);
+    def.buttons.clear();
+    def.layout.max_width_percent = 95;
+    def.with_button(Button::new(CONFIRM_BTN_YES, "Save Anyway").danger().with_shortcut('S'))
+        .with_button(Button::new(CONFIRM_BTN_NO, "Cancel").primary().with_shortcut('C'))
+}
+
+/// `text` in lines of at most `width` columns, broken at spaces (a longer word anywhere).
+fn wrap(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let (mut out, mut used) = (String::new(), 0);
+    for word in text.split(' ') {
+        let len: usize = word.chars().map(|c| c.width().unwrap_or(0)).sum();
+        if used > 0 && used + 1 + len > width {
+            out.push('\n');
+            used = 0;
+        } else if used > 0 {
+            out.push(' ');
+            used += 1;
+        }
+        for c in word.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width {
+                out.push('\n');
+                used = 0;
+            }
+            out.push(c);
+            used += w;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

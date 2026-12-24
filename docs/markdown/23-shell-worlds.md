@@ -15,13 +15,19 @@ to a Clay that has shell worlds. A world you already have named `shell` that isn
 world is left alone. (`/sh <command>` is still TinyFugue's: it runs that command.)
 
 To make one of your own, in the world editor choose **Type: Shell**. A shell world's
-editor has only its Server section (no Login or Options), with three fields,
-**Command**, **Hide** and **Hide Input**:
+editor has only its Server section (no Login or Options), with four fields,
+**Command**, **Start In**, **Hide** and **Hide Input**:
 
 - Leave Command blank to run your login shell (`$SHELL -l`; on Windows, the command
   interpreter in `%COMSPEC%`, usually `cmd.exe`).
 - Set it to run something else instead, for example `top`, `ssh server`, or
   `tmux attach`. It runs through your shell (`$SHELL -lc "<command>"`).
+- Set **Start In** to the folder the shell (or the Command) starts in, for example
+  `~/src` or `/var/log`. It is a folder on the machine Clay runs on. Leave it blank to
+  start in your home folder; `~` stands for that folder, and a path that doesn't begin
+  with `/` (or a drive, on Windows) is taken from it. A change is used the next time the
+  world connects. If the folder doesn't exist or can't be entered, the shell isn't started
+  and Clay says why. A `cd` in your shell's own startup files still wins.
 
 ## Hide
 

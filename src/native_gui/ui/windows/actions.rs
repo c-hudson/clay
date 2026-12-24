@@ -17,7 +17,7 @@ use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::select::{Select, SelectState};
 
 use super::MainEvent;
-use crate::actions::{Action, ActionsQuery, MatchPattern, MatchType};
+use crate::actions::{Action, ActionsQuery, MatchPattern, MatchType, new_pattern_problems};
 use crate::native_gui::ui::ClayView;
 use crate::native_gui::ui::dialogs::{self, DialogEvent, Host};
 use crate::native_gui::ui::kit::{self, Btn, Kit, ListDown, ListEnter, ListEscape, ListPageDown, ListPageUp, ListUp};
@@ -178,7 +178,7 @@ impl ActionsView {
     }
 
     fn send(&self, actions: Vec<Action>, cx: &mut App) {
-        let _ = self.main.update(cx, |v, cx| v.send_message(WsMessage::UpdateActions { actions }, cx));
+        let _ = self.main.update(cx, |v, cx| v.send_message(WsMessage::UpdateActions { actions, patterns_checked: true }, cx));
     }
 
     fn edit(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,7 +227,8 @@ impl ActionsView {
         cx.notify();
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Save; `anyway`: a pattern that can never match has been asked about.
+    fn save(&mut self, anyway: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ed) = &mut self.editor else { return };
         let mut actions = self.main.upgrade().map(|m| m.read(cx).session.core.actions.clone()).unwrap_or_default();
         let name = ed.name.read(cx).value().trim().to_string();
@@ -252,7 +253,19 @@ impl ActionsView {
         a.startup = chosen(&ed.startup, cx) == "Yes";
         a.gui_shortcut = chosen(&ed.shortcut, cx) == "Yes";
         a.suppress_blanks = chosen(&ed.blanks, cx) == "Yes";
-        match ed.index {
+        ed.error = None;
+        let index = ed.index;
+        let problems = if anyway { Vec::new() } else { new_pattern_problems(&actions, std::slice::from_ref(&a)) };
+        if !problems.is_empty() {
+            let me = cx.entity().downgrade();
+            let main = self.main.clone();
+            let save = move |window: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |this, cx| this.save(true, window, cx));
+            };
+            dialogs::confirm_pattern(self, main, &problems, save, window, cx);
+            return;
+        }
+        match index {
             Some(i) if i < actions.len() => actions[i] = a,
             _ => {
                 actions.push(a);
@@ -541,7 +554,7 @@ impl ActionsView {
                         let _ = this.main.update(cx, |v, cx| v.open_surface("action-editor", w, cx));
                     })))))
                     .child(k.button("action-editor-cancel", "Cancel", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| this.close_editor(w, cx))))))
-                    .child(k.button("action-save", "Save", Btn::Primary, Some(Box::new(cx.listener(|this, _, w, cx| this.save(w, cx)))))),
+                    .child(k.button("action-save", "Save", Btn::Primary, Some(Box::new(cx.listener(|this, _, w, cx| this.save(false, w, cx)))))),
             )
             .into_any_element()
     }

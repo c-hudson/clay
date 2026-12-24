@@ -2738,6 +2738,16 @@ body.device-phone .side-tile-label {
     margin-bottom: 12px;
 }
 
+.action-pattern-modal-content {
+    max-width: min(460px, 92vw);
+}
+
+.action-pattern-modal-content p {
+    text-align: left;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+}
+
 .action-field {
     display: flex;
     flex-direction: row;

@@ -3036,6 +3036,14 @@ feature = "the Login Command card in Options (MUD worlds): three lines, run afte
 note = "app.js #world-edit-login-command-field; main.rs App::run_login_commands"
 
 [[item]]
+id = "ui:dialog.world_editor.start_in"
+section = "dialogs"
+phase = 4
+status = "done"
+feature = "Start In under Command (Shell worlds): the folder the shell starts in, blank the home folder; no row for a server before it"
+note = "app.js #world-edit-start-in-field; shell/session.rs start_dir"
+
+[[item]]
 id = "ui:dialog.world_editor.walk_command"
 section = "dialogs"
 phase = 4
@@ -3650,3 +3658,26 @@ phase = 0
 status = "done"
 feature = "action zoom_reset"
 note = "ui/zoom.rs: Ctrl+0 back to 1:1 and the window's original bounds; see action:zoom_in"
+
+[[item]]
+id = "msg:ActionProblems"
+section = "dialogs"
+phase = 0
+status = "waived"
+feature = "handle ActionProblems"
+note = "the native GUI checks patterns itself (actions::new_pattern_problems) and asks with dialogs::confirm_pattern; only a browser needs the server for it"
+
+[[item]]
+id = "wire:ActionProblems"
+section = "dialogs"
+phase = 0
+status = "see"
+feature = "wire ActionProblems"
+
+[[item]]
+id = "wire:CheckAction"
+section = "dialogs"
+phase = 0
+status = "waived"
+feature = "wire CheckAction"
+note = "the native GUI checks patterns itself (actions::new_pattern_problems) and asks with dialogs::confirm_pattern; only a browser needs the server for it"

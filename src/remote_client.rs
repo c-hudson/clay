@@ -2695,7 +2695,7 @@ pub(crate) fn handle_remote_client_key(
                             app.add_output(&format!("Action '{}' deleted.", action_name));
                             // Send UpdateActions to daemon
                             let _ = ws_tx.send(WsMessage::UpdateActions {
-                                actions: app.settings.actions.clone()
+                                actions: app.settings.actions.clone(), patterns_checked: true
                             });
                             // Back to the actions list, to show it updated
                             app.return_to_actions_list();
@@ -2987,7 +2987,7 @@ pub(crate) fn handle_remote_client_key(
                             app.settings.actions[idx].compile_regex();
                             // Send UpdateActions to daemon
                             let _ = ws_tx.send(WsMessage::UpdateActions {
-                                actions: app.settings.actions.clone()
+                                actions: app.settings.actions.clone(), patterns_checked: true
                             });
                             // Update the list display in the popup
                             use popup::definitions::actions::{ActionInfo, filter_actions, ACTIONS_FIELD_FILTER, ACTIONS_FIELD_LIST};
@@ -3120,7 +3120,7 @@ pub(crate) fn handle_remote_client_key(
                 }
                 // Send UpdateActions to daemon
                 let _ = ws_tx.send(WsMessage::UpdateActions {
-                    actions: app.settings.actions.clone()
+                    actions: app.settings.actions.clone(), patterns_checked: true
                 });
                 // Back to the actions list, as the console goes
                 app.return_to_actions_list();
@@ -3196,6 +3196,7 @@ pub(crate) fn handle_remote_client_key(
                     app.worlds[idx].settings.ansi_music = settings.ansi_music;
                     app.worlds[idx].settings.walk_command = settings.walk_command.clone();
                     app.worlds[idx].settings.hidden = settings.hidden;
+                    app.worlds[idx].settings.start_in = settings.start_in.clone();
                     if app.worlds[idx].settings.hide_input != settings.hide_input {
                         app.worlds[idx].settings.hide_input = settings.hide_input;
                         app.needs_output_redraw = true;
@@ -3251,6 +3252,7 @@ pub(crate) fn handle_remote_client_key(
                         walk_command: Some(settings.walk_command),
                         hidden: Some(settings.hidden),
                         hide_input: Some(settings.hide_input),
+                        start_in: Some(settings.start_in),
                         login_command: Some(settings.login_command),
                         first_command: Some(settings.first_command),
                         login_user_match: Some(settings.login_user_match),

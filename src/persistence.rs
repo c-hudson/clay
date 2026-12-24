@@ -663,6 +663,9 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
             writeln!(file, "walk_command={}", world.settings.walk_command)?;
         }
         // Hide, a shell world's (written only when on).
+        if !world.settings.start_in.is_empty() {
+            writeln!(file, "start_in={}", world.settings.start_in)?;
+        }
         if world.settings.hidden {
             writeln!(file, "hidden=true")?;
         }
@@ -1427,6 +1430,7 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         "pueblo_enabled" => world.settings.pueblo_enabled = value == "true",
                         "ansi_music" => world.settings.ansi_music = value == "true",
                         "walk_command" => world.settings.walk_command = value.trim().to_string(),
+                        "start_in" => world.settings.start_in = value.trim().to_string(),
                         "hidden" => world.settings.hidden = value == "true",
                         "hide_input" => world.settings.hide_input = value == "true",
                         "prompt_wait_ms" => {
@@ -2222,6 +2226,9 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
             writeln!(file, "walk_command={}", world.settings.walk_command)?;
         }
         // Hide, a shell world's (written only when on).
+        if !world.settings.start_in.is_empty() {
+            writeln!(file, "start_in={}", world.settings.start_in)?;
+        }
         if world.settings.hidden {
             writeln!(file, "hidden=true")?;
         }
@@ -3192,6 +3199,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             "pueblo_enabled" => tw.settings.pueblo_enabled = value == "true",
                             "ansi_music" => tw.settings.ansi_music = value == "true",
                             "walk_command" => tw.settings.walk_command = value.trim().to_string(),
+                            "start_in" => tw.settings.start_in = value.trim().to_string(),
                             "hidden" => tw.settings.hidden = value == "true",
                             "hide_input" => tw.settings.hide_input = value == "true",
                             "prompt_wait_ms" => {
@@ -3785,6 +3793,7 @@ mod tests {
             pueblo_enabled: true,                          // default: false
             ansi_music: true,                              // default: false
             walk_command: "go %exit%".to_string(),         // default: ""
+            start_in: "~/a=b dir".to_string(),             // default: ""
             hidden: true,                                  // default: false
             hide_input: true,                              // default: false
             mcp_enabled: false,                            // default: true
@@ -3920,6 +3929,7 @@ mod tests {
         assert_eq!(a.walk_command, b.walk_command, "{context}: walk_command");
         assert_eq!(a.hidden, b.hidden, "{context}: hidden");
         assert_eq!(a.hide_input, b.hide_input, "{context}: hide_input");
+        assert_eq!(a.start_in, b.start_in, "{context}: start_in");
         assert_eq!(a.mcp_enabled, b.mcp_enabled, "{context}: mcp_enabled");
         assert_eq!(a.mccp2_enabled, b.mccp2_enabled, "{context}: mccp2_enabled");
         assert_eq!(a.prompt_wait_ms, b.prompt_wait_ms, "{context}: prompt_wait_ms");
@@ -4097,6 +4107,7 @@ mod tests {
         app.worlds[0].settings.world_type = crate::WorldType::Shell;
         app.worlds[0].settings.hidden = true;
         app.worlds[0].settings.hide_input = true;
+        app.worlds[0].settings.start_in = "~/src".to_string();
 
         let mut buf: Vec<u8> = Vec::new();
         save_reload_state_to(&app, &mut buf).expect("save_reload_state_to failed");
@@ -4108,6 +4119,7 @@ mod tests {
         let world = reloaded.worlds.iter().find(|w| w.name == "shell").expect("the shell world came back");
         assert!(world.settings.hidden, "Hide must survive a reload");
         assert!(world.settings.hide_input, "Hide Input must survive a reload");
+        assert_eq!(world.settings.start_in, "~/src", "Start In must survive a reload");
     }
 
     /// `/pause -w` is runtime state: a /reload keeps it, settings.dat never has it.
@@ -5451,6 +5463,7 @@ pattern=foo
         assert_ne!(non_default.pueblo_enabled, default.pueblo_enabled, "pueblo_enabled should differ");
         assert_ne!(non_default.ansi_music, default.ansi_music, "ansi_music should differ");
         assert_ne!(non_default.walk_command, default.walk_command, "walk_command should differ");
+        assert_ne!(non_default.start_in, default.start_in, "start_in should differ");
         assert_ne!(non_default.mcp_enabled, default.mcp_enabled, "mcp_enabled should differ");
         assert_ne!(non_default.mccp2_enabled, default.mccp2_enabled, "mccp2_enabled should differ");
         assert_ne!(non_default.prompt_wait_ms, default.prompt_wait_ms, "prompt_wait_ms should differ");

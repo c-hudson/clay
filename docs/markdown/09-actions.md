@@ -59,7 +59,8 @@ Press `A` to add a new action:
 
 **A new action starts as Regexp.** A pattern written with `*` and `?` wildcards needs its
 Match Type set to **Wildcard**: read as a regular expression, `* tells you: *` is not a
-pattern at all and the action would never run. Clay says so when you save such an action:
+pattern at all and the action would never run. Clay asks in a popup when you save such an
+action. **Save Anyway** saves it as typed; **Cancel** goes back to the editor to correct it:
 
 ```
 Action 'tell_thanks' will never match "* tells you: *": not a valid regular expression

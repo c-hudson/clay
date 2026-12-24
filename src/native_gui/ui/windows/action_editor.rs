@@ -21,7 +21,7 @@ use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 
 use super::MainEvent;
 use super::actions::problem;
-use crate::actions::{Action, MatchPattern, MatchType};
+use crate::actions::{Action, MatchPattern, MatchType, new_pattern_problems};
 use crate::native_gui::ui::ClayView;
 use crate::native_gui::ui::dialogs::{self, DialogEvent, Host};
 use crate::native_gui::ui::kit::{Btn, Kit, Pick};
@@ -355,9 +355,38 @@ impl ActionEditor {
         self.error = None;
         self.saved = json(&self.actions);
         let actions = self.actions.clone();
-        let _ = self.main.update(cx, |v, cx| v.send_message(WsMessage::UpdateActions { actions }, cx));
+        let _ = self.main.update(cx, |v, cx| v.send_message(WsMessage::UpdateActions { actions, patterns_checked: true }, cx));
         self.say("Saved", cx);
         true
+    }
+
+    /// The Save button, and Save in the leave question (`then`: where it goes on to): asks
+    /// first when a pattern can never match, and Cancel there stays on the action.
+    fn save_or_ask(&mut self, then: Option<Leave>, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.main.upgrade().map(|m| m.read(cx).session.core.actions.clone()).unwrap_or_default();
+        let problems = match self.selected.and_then(|i| self.actions.get(i).map(|a| (i, a))) {
+            // A name `save` refuses is what it complains of.
+            Some((i, a)) if problem(&self.actions, a.name.trim(), Some(i)).is_none() => new_pattern_problems(&saved, std::slice::from_ref(a)),
+            _ => Vec::new(),
+        };
+        if problems.is_empty() {
+            self.save_then(then, window, cx);
+            return;
+        }
+        let me = cx.entity().downgrade();
+        let main = self.main.clone();
+        let save = move |window: &mut Window, cx: &mut App| {
+            let _ = me.update(cx, |this, cx| this.save_then(then, window, cx));
+        };
+        dialogs::confirm_pattern(self, main, &problems, save, window, cx);
+    }
+
+    fn save_then(&mut self, then: Option<Leave>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save(cx) {
+            if let Some(to) = then {
+                self.proceed(to, window, cx);
+            }
+        }
     }
 
     /// Cancel: the action as it was.
@@ -374,11 +403,7 @@ impl ActionEditor {
     fn answer(&mut self, choice: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(to) = self.leaving.take() else { return };
         match choice {
-            "save" => {
-                if self.save(cx) {
-                    self.proceed(to, window, cx);
-                }
-            }
+            "save" => self.save_or_ask(Some(to), window, cx),
             "discard" => {
                 self.discard(window, cx);
                 self.proceed(to, window, cx);
@@ -547,8 +572,8 @@ impl ActionEditor {
                         "ae-save",
                         "Save",
                         Btn::Primary,
-                        Some(Box::new(cx.listener(|this, _, _w, cx| {
-                            this.save(cx);
+                        Some(Box::new(cx.listener(|this, _, w, cx| {
+                            this.save_or_ask(None, w, cx);
                         }))),
                     )),
             )

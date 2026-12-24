@@ -73,8 +73,9 @@ impl crate::App {
         let name = self.worlds[idx].name.clone();
         let command = self.worlds[idx].settings.hostname.trim();
         let command = (!command.is_empty()).then(|| command.to_string());
+        let start_in = self.worlds[idx].settings.start_in.clone();
         let size = self.shell_dimensions(idx);
-        match ShellSession::start(&name, conn_id, command.as_deref(), size, events) {
+        match ShellSession::start(&name, conn_id, command.as_deref(), &start_in, size, events) {
             Ok(session) => {
                 self.worlds[idx].shell = Some(session);
                 self.worlds[idx].shell_screen = Some(ShellScreen::new(size.cols, size.rows));
@@ -87,7 +88,16 @@ impl crate::App {
                 }
             }
             Err(e) => {
-                self.add_output_to_world(idx, &format!("Cannot start shell: {e}"));
+                let why = format!("Cannot start shell: {e}");
+                self.add_output_to_world(idx, &why);
+                // An earlier session's frozen screen stays up and covers the output.
+                if let Some(screen) = self.worlds[idx].shell_screen.as_mut() {
+                    screen.note(&format!("[Clay: {why}]"));
+                    self.flush_one_shell_frame(idx);
+                    if idx == self.current_world_index {
+                        self.needs_output_redraw = true;
+                    }
+                }
             }
         }
     }
