@@ -1685,7 +1685,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
     )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
+    crate::rendering::clear_terminal(&mut terminal)?;
 
     // Wait for InitialState
     loop {
@@ -1806,23 +1806,24 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             break;
         }
         // Draw if needed
+        app.follow_find();
         let any_popup_visible = app.has_new_popup() || app.confirm_dialog.visible;
         let popup_changed = any_popup_visible != app.popup_was_visible;
         let urgent_draw = needs_redraw || app.needs_terminal_clear || popup_changed;
         let draw_now = draw_pacer.draw_now(ws_dirty || app.needs_output_redraw, urgent_draw, std::time::Instant::now());
         let draw_due = draw_pacer.due().map(tokio::time::Instant::from_std);
         if draw_now {
-            // When transitioning to popup: terminal.clear() resets ratatui's buffers
+            // When transitioning to popup: clear_terminal resets ratatui's buffers
             // so the diff writes ALL popup cells (full coverage, no bleed-through).
             // Ratatui handles both output and popup rendering when popup is visible.
             if any_popup_visible && !app.popup_was_visible {
-                terminal.clear()?;
+                crate::rendering::clear_terminal(&mut terminal)?;
             }
             app.popup_was_visible = any_popup_visible;
             let cleared = app.needs_terminal_clear;
 
             // Toggle mouse capture when popup visibility changes
-            let want_mouse = any_popup_visible || app.shell_live(app.current_world_index);
+            let want_mouse = any_popup_visible || app.find_visible() || app.shell_live(app.current_world_index);
             if want_mouse && !app.mouse_capture_active {
                 let _ = execute!(std::io::stdout(), EnableMouseCapture);
                 app.mouse_capture_active = true;
@@ -1848,11 +1849,11 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                     crossterm::cursor::MoveTo(0, 0)
                 )?;
                 // Re-enable mouse capture only if a popup is currently visible
-                if app.has_new_popup() {
+                if app.has_new_popup() || app.find_visible() {
                     let _ = execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
                     app.mouse_capture_active = true;
                 }
-                terminal.clear()?;
+                crate::rendering::clear_terminal(&mut terminal)?;
                 app.needs_terminal_clear = false;
             }
 
@@ -1932,6 +1933,14 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             maybe_event = event_stream.next() => {
                 if let Some(Ok(event)) = maybe_event {
                     match event {
+                        // Find's "Jump to" toggle.
+                        Event::Mouse(mouse)
+                            if !app.has_new_popup()
+                                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                && app.find_click(mouse.column, mouse.row) =>
+                        {
+                            needs_redraw = true;
+                        }
                         Event::Mouse(mouse)
                             if !app.has_new_popup()
                                 && (app.input_resize_drag.is_some()
@@ -2044,7 +2053,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                             // O(N^2) - minutes of hang for the 700KB paste that
                             // prompted this, versus milliseconds now.
                             app.drop_sniffer.reset();
-                            if app.has_new_popup() {
+                            if app.has_new_popup() || app.find_visible() {
                                 // A popup's text field takes the paste, as locally.
                                 crate::input_handler::handle_paste(&mut app, &text);
                             } else if let Some(paths) = app.picture_drop(&text) {
@@ -3328,12 +3337,9 @@ pub(crate) fn handle_remote_client_key(
         }
         return false;
     }
-    if app.search_popup.visible {
-        crate::input_handler::handle_search_popup_key(app, key);
-        return false;
-    }
-    if app.filter_popup.visible {
-        handle_remote_filter_popup_key(app, key);
+    app.follow_find();
+    if app.find_visible() {
+        crate::input_handler::handle_find_popup_key(app, key);
         return false;
     }
 
@@ -4126,10 +4132,7 @@ pub(crate) fn dispatch_remote_action(
         // This console's own dictionary, as the local console's.
         "spell_check" => app.handle_spell_check(),
         "search_popup" => {
-            app.search_popup.open();
-            app.current_world_mut().search_active = true;
-            app.refresh_search();
-            app.needs_output_redraw = true;
+            app.toggle_find(true);
         }
 
         // Clay Extensions
@@ -4139,11 +4142,7 @@ pub(crate) fn dispatch_remote_action(
             app.needs_output_redraw = true;
         }
         "filter_popup" => {
-            if app.filter_popup.visible {
-                app.filter_popup.visible = false;
-            } else {
-                app.filter_popup.open();
-            }
+            app.toggle_find(false);
         }
         // TF-parity plan Job 22a (`Esc-L`): same open/close toggle as `filter_popup` above -
         // this client's `FilterPopup` is purely local UI state (finding 33: the real
@@ -4306,52 +4305,6 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         apply_all: Vec::new(),
     });
 }
-pub(crate) fn handle_remote_filter_popup_key(app: &mut App, key: KeyEvent) {
-    use KeyCode::*;
-
-    match key.code {
-        Esc | KeyCode::F(4) => {
-            app.filter_popup.close();
-            app.needs_output_redraw = true;
-        }
-        Backspace => {
-            if app.filter_popup.cursor > 0 {
-                app.filter_popup.cursor -= 1;
-                app.filter_popup.filter_text.remove(app.filter_popup.cursor);
-                app.needs_output_redraw = true;
-            }
-        }
-        Delete => {
-            if app.filter_popup.cursor < app.filter_popup.filter_text.len() {
-                app.filter_popup.filter_text.remove(app.filter_popup.cursor);
-                app.needs_output_redraw = true;
-            }
-        }
-        Left => {
-            if app.filter_popup.cursor > 0 {
-                app.filter_popup.cursor -= 1;
-            }
-        }
-        Right => {
-            if app.filter_popup.cursor < app.filter_popup.filter_text.len() {
-                app.filter_popup.cursor += 1;
-            }
-        }
-        Home => {
-            app.filter_popup.cursor = 0;
-        }
-        End => {
-            app.filter_popup.cursor = app.filter_popup.filter_text.len();
-        }
-        Char(c) => {
-            app.filter_popup.filter_text.insert(app.filter_popup.cursor, c);
-            app.filter_popup.cursor += 1;
-            app.needs_output_redraw = true;
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4957,9 +4910,8 @@ mod tests {
         app.handle_remote_ws_message(WsMessage::ExecuteLocalCommand { command: "/note".into() });
         assert!(matches!(drain(&mut rx).as_slice(), [WsMessage::RequestNoteEditorState { world_index: 0 }]));
         app.open_menu_popup_new();
-        // Down to Notes (Help, Settings, Web, Actions, World Selector, Edit World, Recent
-        // Worlds, Notes).
-        for _ in 0..7 {
+        // Down to Notes (Help, Settings, Web, Actions, Worlds, Recent Worlds, Notes).
+        for _ in 0..6 {
             handle_remote_client_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
         }
         handle_remote_client_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
@@ -4967,20 +4919,102 @@ mod tests {
         assert!(matches!(sent.as_slice(), [WsMessage::RequestNoteEditorState { world_index: 0 }]), "{sent:?}");
     }
 
-    /// The menu's Edit World opens the current world's editor, as `/worlds -e` does.
+    /// The menu's one Find opens the popup with "Jump to" off; F5, Tab and a click on the
+    /// toggle change it and keep the text, as in the local console.
     #[test]
-    fn edit_world_from_the_menu_opens_the_current_worlds_editor() {
-        let (mut app, tx, _rx) = remote_note_app(2);
-        app.current_world_index = 1;
-        app.open_menu_popup_new();
-        // Down to Edit World (Help, Settings, Web, Actions, World Selector, Edit World).
-        for _ in 0..5 {
-            handle_remote_client_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    fn find_from_the_menu_and_its_jump_to_toggle() {
+        let (mut app, tx, _rx) = remote_note_app(1);
+        for n in 0..60 {
+            app.worlds[0].output_lines.push(crate::OutputLine::new(format!("line {n:02}"), n));
         }
-        handle_remote_client_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        let state = app.popup_manager.current().expect("a popup is open");
-        assert_eq!(state.definition.id, crate::popup::PopupId("world_editor"));
-        assert_eq!(state.get_custom("world_index"), Some("1"));
+        app.output_width = 80;
+        app.output_height = 20;
+        app.worlds[0].scroll_to_bottom();
+        let key = |app: &mut crate::App, code| {
+            handle_remote_client_key(app, KeyEvent::new(code, KeyModifiers::NONE), &tx);
+        };
+        app.open_menu_popup_new();
+        for _ in 1..popup::definitions::menu::MenuItem::all(false).len() {
+            key(&mut app, KeyCode::Down);
+        }
+        key(&mut app, KeyCode::Enter);
+        assert!(app.filter_popup.visible && !app.search_popup.visible);
+        for c in "line 1".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.filter_popup.filtered_indices, (10..20).collect::<Vec<_>>(), "typing filters here too");
+        key(&mut app, KeyCode::Tab);
+        assert!(app.search_popup.visible && !app.filter_popup.visible && app.worlds[0].search_active);
+        assert_eq!((app.search_popup.search_text.as_str(), app.search_popup.match_indices.len()), ("line 1", 10));
+        assert!(!app.worlds[0].is_at_bottom(), "at the newest match");
+        // F4 is the other mode's key; then its own closes.
+        key(&mut app, KeyCode::F(4));
+        assert!(app.filter_popup.visible && !app.search_popup.visible && !app.worlds[0].search_active);
+        assert!(app.worlds[0].is_at_bottom());
+        let row = crate::rendering::find_toggle_area(&app);
+        assert!(!app.find_click(row.x, row.y - 1), "the text field's row");
+        assert!(app.find_click(row.x + 2, row.y));
+        assert!(app.search_popup.visible && app.search_popup.search_text == "line 1");
+        // A cursor among characters of more than one byte.
+        for code in [KeyCode::Char('é'), KeyCode::Char('x'), KeyCode::Left, KeyCode::Left, KeyCode::Delete, KeyCode::End, KeyCode::Backspace] {
+            key(&mut app, code);
+        }
+        assert_eq!(app.search_popup.search_text, "line 1");
+        key(&mut app, KeyCode::F(5));
+        assert!(!app.find_visible());
+    }
+
+    /// Find goes away on a shell world and comes back, text and mode kept, on leaving it
+    /// (user request 2026-12-25); /unlimit there ends it.
+    #[test]
+    fn find_is_put_away_on_a_shell_world() {
+        let (mut app, _tx, _rx) = remote_note_app(3);
+        app.output_width = 80;
+        app.output_height = 20;
+        app.worlds[1].settings.world_type = crate::WorldType::Shell;
+        for n in 0..60 {
+            app.worlds[0].output_lines.push(crate::OutputLine::new(format!("orc {n:02}"), n));
+        }
+        app.worlds[2].output_lines.push(crate::OutputLine::new("an orc".into(), 0));
+        for w in &mut app.worlds {
+            w.scroll_to_bottom();
+        }
+        for jump in [true, false] {
+            app.current_world_index = 0;
+            app.toggle_find(jump);
+            app.show_find(jump);
+            for c in "orc".chars() {
+                crate::input_handler::handle_find_popup_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            app.follow_find();
+            app.current_world_index = 1;
+            app.follow_find();
+            assert!(!app.find_visible(), "nothing takes the shell's keys");
+            assert!(app.worlds.iter().all(|w| !w.search_active) && app.worlds[0].is_at_bottom());
+            app.toggle_find(false);
+            assert!(!app.find_visible(), "not opened there either");
+            app.current_world_index = 2;
+            app.follow_find();
+            assert_eq!((app.search_popup.visible, app.filter_popup.visible), (jump, !jump));
+            if jump {
+                assert_eq!((app.search_popup.search_text.as_str(), &app.search_popup.match_indices[..]), ("orc", &[0][..]));
+            } else {
+                assert_eq!((app.filter_popup.filter_text.as_str(), &app.filter_popup.filtered_indices[..]), ("orc", &[0][..]));
+            }
+            // Straight to another world: it looks there.
+            app.current_world_index = 0;
+            app.follow_find();
+            let found = if jump { app.search_popup.match_indices.len() } else { app.filter_popup.filtered_indices.len() };
+            assert_eq!(found, 60);
+            app.close_find();
+        }
+        app.show_find(false);
+        app.current_world_index = 1;
+        app.follow_find();
+        crate::commands::apply_limit_op(&mut app, crate::tf::PendingLimitOp::Clear);
+        app.current_world_index = 0;
+        app.follow_find();
+        assert!(!app.find_visible());
     }
 
     /// The editor's world is an index, and `UpdateNote` goes by index: removing a world

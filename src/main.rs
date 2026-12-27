@@ -3707,7 +3707,7 @@ fn with_terminal_released<T>(
     if app.mouse_capture_active {
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
     }
-    terminal.clear()?;
+    rendering::clear_terminal(terminal)?;
     app.needs_output_redraw = true;
     Ok(result)
 }
@@ -6717,6 +6717,10 @@ pub struct App {
     /// reapplies `foo`, matching real tf's "/relimit repeats the last /limit").
     last_limit: Option<(String, bool, bool, tf::TfMatchMode)>,
     pub search_popup: SearchPopup,
+    /// Find is put away while the console is on a shell world: its "Jump to" then.
+    find_hidden: Option<bool>,
+    /// The world Find last followed the console to (`follow_find`).
+    find_world: Option<String>,
     /// Split-screen text editor for notes and files
     pub editor: EditorState,
     /// New unified popup manager (gradual migration from old popup types)
@@ -7229,6 +7233,8 @@ impl App {
             filter_popup: FilterPopup::new(),
             last_limit: None,
             search_popup: SearchPopup::new(),
+            find_hidden: None,
+            find_world: None,
             editor: EditorState::new(),
             popup_manager: popup::PopupManager::new(),
             last_ctrl_c: None,
@@ -7813,6 +7819,130 @@ impl App {
         if let Some(world) = self.worlds.get(idx) {
             self.filter_popup.update_filter(&world.output_lines);
         }
+    }
+
+    /// The console's Find popup (user request 2026-12-25: F4's and F5's two popups became one
+    /// with a "Jump to" toggle): `filter_popup` is it with the toggle off, `search_popup`
+    /// with it on. At most one of them is visible.
+    pub(crate) fn find_visible(&self) -> bool {
+        self.filter_popup.visible || self.search_popup.visible
+    }
+
+    /// F4 (`jump` off) and F5 (on): opens Find that way; its own key again closes it, the
+    /// other one's flips the toggle and keeps the text.
+    pub(crate) fn toggle_find(&mut self, jump: bool) {
+        if self.current_world().settings.world_type.is_shell() {
+            return;
+        }
+        if self.search_popup.visible && jump || self.filter_popup.visible && !jump {
+            self.close_find();
+        } else {
+            self.show_find(jump);
+        }
+    }
+
+    /// The Find popup in one mode, with whatever text it already had.
+    pub(crate) fn show_find(&mut self, jump: bool) {
+        let (text, cursor) = if self.search_popup.visible {
+            (self.search_popup.search_text.clone(), self.search_popup.cursor)
+        } else if self.filter_popup.visible {
+            (self.filter_popup.filter_text.clone(), self.filter_popup.cursor)
+        } else {
+            (String::new(), 0)
+        };
+        self.close_find();
+        if jump {
+            self.search_popup.open();
+            self.search_popup.search_text = text;
+            self.search_popup.cursor = cursor;
+            self.current_world_mut().search_active = true;
+            self.refresh_search();
+            if let Some(line) = self.search_popup.current_match_line() {
+                input_handler::show_search_match(self, line);
+            }
+        } else {
+            self.filter_popup.open();
+            self.filter_popup.filter_text = text;
+            self.filter_popup.cursor = cursor;
+            self.refresh_filter();
+        }
+        self.needs_output_redraw = true;
+    }
+
+    /// Find follows the world the console is on (user request 2026-12-25): put away on a
+    /// shell world, whose output is a terminal's, and back with its text when that world is
+    /// left; on another world it looks again. State-based and cheap, so both consoles call
+    /// it before a key and before a draw rather than wherever a world can change.
+    pub(crate) fn follow_find(&mut self) {
+        if self.worlds.is_empty() || (!self.find_visible() && self.find_hidden.is_none()) {
+            self.find_world = None;
+            return;
+        }
+        let shell = self.current_world().settings.world_type.is_shell();
+        let jump = if shell {
+            if !self.find_visible() {
+                return;
+            }
+            self.find_hidden = Some(self.search_popup.visible);
+            self.filter_popup.visible = false;
+            self.search_popup.visible = false;
+            None
+        } else if self.find_hidden.is_some() && !self.find_visible() {
+            self.find_hidden.take()
+        } else if self.find_world.as_deref().is_some_and(|w| w != self.current_world().name) {
+            Some(self.search_popup.visible)
+        } else {
+            None
+        };
+        if shell || jump.is_some() {
+            // The world a jump left goes back to its newest lines, as closing Find does.
+            for world in self.worlds.iter_mut().filter(|w| w.search_active) {
+                world.search_active = false;
+                world.scroll_to_bottom();
+            }
+            self.needs_output_redraw = true;
+        }
+        match jump {
+            Some(true) => {
+                self.search_popup.visible = true;
+                self.search_popup.last_searched.clear();
+                self.current_world_mut().search_active = true;
+                self.refresh_search();
+                if let Some(line) = self.search_popup.current_match_line() {
+                    input_handler::show_search_match(self, line);
+                }
+            }
+            Some(false) => {
+                self.filter_popup.visible = true;
+                self.refresh_filter();
+            }
+            None => {}
+        }
+        if self.find_world.as_deref() != Some(self.current_world().name.as_str()) {
+            self.find_world = Some(self.current_world().name.clone());
+        }
+    }
+
+    pub(crate) fn close_find(&mut self) {
+        self.find_hidden = None;
+        if self.search_popup.visible {
+            // Back to the newest lines, as Find found them.
+            self.search_popup.close();
+            let world = self.current_world_mut();
+            world.search_active = false;
+            world.scroll_to_bottom();
+        }
+        self.filter_popup.close();
+        self.needs_output_redraw = true;
+    }
+
+    /// A press on the console's Find popup: its "Jump to" row flips the toggle.
+    pub(crate) fn find_click(&mut self, column: u16, row: u16) -> bool {
+        let on_toggle = self.find_visible() && rendering::find_toggle_area(self).contains(ratatui::layout::Position { x: column, y: row });
+        if on_toggle {
+            self.show_find(!self.search_popup.visible);
+        }
+        on_toggle
     }
 
     /// F5's search run again over the current world's lines, borrowed (as `refresh_filter`).
@@ -9253,6 +9383,7 @@ impl App {
                     startup: action.startup,
                     gui_shortcut: action.gui_shortcut,
                     suppress_blanks: action.suppress_blanks,
+                    ignore_nospoof: action.ignore_nospoof,
                 }
             } else {
                 ActionSettings::default()
@@ -24076,7 +24207,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
         ACTIONS_BTN_ADD, ACTIONS_BTN_EDIT, ACTIONS_BTN_DELETE, ACTIONS_BTN_CANCEL,
         EDITOR_FIELD_NAME, EDITOR_FIELD_WORLD, EDITOR_FIELD_MATCH_TYPE,
         EDITOR_FIELD_PATTERNS, EDITOR_FIELD_COMMAND, EDITOR_FIELD_ENABLED, EDITOR_FIELD_STARTUP,
-        EDITOR_FIELD_GUI_SHORTCUT, EDITOR_FIELD_SUPPRESS_BLANKS,
+        EDITOR_FIELD_GUI_SHORTCUT, EDITOR_FIELD_SUPPRESS_BLANKS, EDITOR_FIELD_IGNORE_NOSPOOF,
         EDITOR_BTN_SAVE, EDITOR_BTN_CANCEL, EDITOR_BTN_DELETE,
     };
     use popup::definitions::world_editor::{
@@ -25858,6 +25989,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                             let startup = state.get_bool(EDITOR_FIELD_STARTUP).unwrap_or(false);
                             let gui_shortcut = state.get_bool(EDITOR_FIELD_GUI_SHORTCUT).unwrap_or(false);
                             let suppress_blanks = state.get_bool(EDITOR_FIELD_SUPPRESS_BLANKS).unwrap_or(false);
+                            let ignore_nospoof = state.get_bool(EDITOR_FIELD_IGNORE_NOSPOOF).unwrap_or(true);
                             let editing_index = state.get_custom("editing_index").and_then(|s| s.parse::<usize>().ok());
 
                             // Read the action-level match type
@@ -25885,6 +26017,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                                 startup,
                                 gui_shortcut,
                                 suppress_blanks,
+                                ignore_nospoof,
                             };
 
                             return save_or_ask_action(app, action, editing_index);
@@ -25970,6 +26103,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         // Not editing: only adjusts a Select field
                         // (Toggle is never touched by arrows; no button navigation here)
                         state.decrease_current();
+                    } else {
+                        // Two toggles share a line.
+                        state.select_beside(false);
                     }
                 }
                 Right => {
@@ -25980,6 +26116,9 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                         }
                     } else if is_select {
                         state.increase_current();
+                    } else {
+                        // Two toggles share a line.
+                        state.select_beside(true);
                     }
                 }
                 Backspace => {
@@ -26039,6 +26178,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                             let startup = state.get_bool(EDITOR_FIELD_STARTUP).unwrap_or(false);
                             let gui_shortcut = state.get_bool(EDITOR_FIELD_GUI_SHORTCUT).unwrap_or(false);
                             let suppress_blanks = state.get_bool(EDITOR_FIELD_SUPPRESS_BLANKS).unwrap_or(false);
+                            let ignore_nospoof = state.get_bool(EDITOR_FIELD_IGNORE_NOSPOOF).unwrap_or(true);
                             let editing_index = state.get_custom("editing_index").and_then(|s| s.parse::<usize>().ok());
 
                             let match_type_str = state.get_selected(EDITOR_FIELD_MATCH_TYPE).unwrap_or("regexp");
@@ -26064,6 +26204,7 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
                                 startup,
                                 gui_shortcut,
                                 suppress_blanks,
+                                ignore_nospoof,
                             };
 
                             return save_or_ask_action(app, action, editing_index);
@@ -27393,7 +27534,7 @@ async fn main() -> io::Result<()> {
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
+    rendering::clear_terminal(&mut terminal)?;
 
     crashlog::session("console");
     let result = run_app(&mut terminal).await;
@@ -27625,7 +27766,7 @@ fn perform_terminal_redraw(app: &mut App, terminal: &mut Terminal<CrosstermBacke
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
         app.mouse_capture_active = true;
     }
-    terminal.clear()?;
+    rendering::clear_terminal(terminal)?;
     app.needs_output_redraw = true;
     Ok(())
 }
@@ -28247,7 +28388,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
 
     // Initial draw - after reload, we need to force a complete redraw
     // because the terminal state may be inconsistent
-    terminal.clear()?;
+    rendering::clear_terminal(terminal)?;
     // Force ratatui to redraw everything by resizing (clears internal buffer cache)
     let size = terminal.size()?;
     terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
@@ -28341,7 +28482,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
     // What the startup printed (the rc's "% Loading commands from ..." and any error in
     // it) is shown now, not at the first keypress.
     if app.needs_output_redraw {
-        terminal.clear()?;
+        rendering::clear_terminal(terminal)?;
         terminal.draw(|f| ui(f, &mut app))?;
         startup_frame = render_output_crossterm(&app);
         app.needs_output_redraw = false;
@@ -28442,6 +28583,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             }
                             _ => { continue; }
                         }
+                    } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && app.find_click(mouse.column, mouse.row) {
+                        // Find's "Jump to" toggle: drawn below.
                     } else if app.input_resize_drag.is_some()
                         || (matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && app.on_separator_row(mouse.row))
                     {
@@ -28563,7 +28706,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                                 world.needs_redraw = true;
                                 world.output_lines.clear();
                                 world.scroll_offset = 0;
-                                terminal.clear()?;
+                                rendering::clear_terminal(terminal)?;
                                 let size = terminal.size()?;
                                 terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
                             }
@@ -28800,7 +28943,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             // (text for a world not on screen asks for no repaint by itself).
                             if app.worlds[world_idx].needs_redraw {
                                 app.worlds[world_idx].needs_redraw = false;
-                                terminal.clear()?;
+                                rendering::clear_terminal(terminal)?;
                                 app.needs_output_redraw = true;
                                 urgent_draw = true;
                             }
@@ -29362,7 +29505,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                         // the select arm above, the clear is followed by a whole repaint.
                         if app.worlds[world_idx].needs_redraw {
                             app.worlds[world_idx].needs_redraw = false;
-                            let _ = terminal.clear();
+                            let _ = rendering::clear_terminal(terminal);
                             app.needs_output_redraw = true;
                             urgent_draw = true;
                         }
@@ -29718,6 +29861,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
         // last such draw was under a frame ago (rendering::DrawPacer): it is owed, and
         // `draw_sleep` brings the loop back for it. A popup opening or closing and a
         // terminal clear are urgent like input, whatever caused them.
+        app.follow_find();
         let any_popup_visible = app.confirm_dialog.visible
             || app.filter_popup.visible
             || app.search_popup.visible
@@ -29729,11 +29873,11 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
         }
         if draw_now {
 
-            // When transitioning to popup: terminal.clear() resets ratatui's buffers so
+            // When transitioning to popup: clear_terminal resets ratatui's buffers so
             // the diff will write ALL popup cells (full coverage, no bleed-through).
             // Ratatui handles both output and popup rendering when popup is visible.
             if any_popup_visible && !app.popup_was_visible {
-                terminal.clear()?;
+                rendering::clear_terminal(terminal)?;
             }
 
             // Detect popup visibility change before updating
@@ -29758,7 +29902,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     std::io::stdout(),
                     crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
                 )?;
-                terminal.clear()?;
+                rendering::clear_terminal(terminal)?;
                 app.needs_terminal_clear = false;
             }
 

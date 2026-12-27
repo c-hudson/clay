@@ -776,6 +776,10 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
         if action.suppress_blanks {
             writeln!(file, "suppress_blanks=true")?;
         }
+        // On is the default, for actions saved before the option too
+        if !action.ignore_nospoof {
+            writeln!(file, "ignore_nospoof=false")?;
+        }
     }
 
     // Bans are not settings: a server keeps them in bans.dat (`http::BanList::kept`).
@@ -1084,6 +1088,7 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                         "startup" => action.startup = value == "true",
                         "gui_shortcut" => action.gui_shortcut = value == "true",
                         "suppress_blanks" => action.suppress_blanks = value == "true",
+                        "ignore_nospoof" => action.ignore_nospoof = value != "false",
                         _ if key.starts_with("pattern.") => {
                             let parts: Vec<&str> = key.splitn(3, '.').collect();
                             if parts.len() == 3 {
@@ -2415,6 +2420,10 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
         if action.suppress_blanks {
             writeln!(file, "suppress_blanks=true")?;
         }
+        // On is the default, for actions saved before the option too
+        if !action.ignore_nospoof {
+            writeln!(file, "ignore_nospoof=false")?;
+        }
     }
 
     Ok(())
@@ -3330,6 +3339,7 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                             "startup" => action.startup = value == "true",
                             "gui_shortcut" => action.gui_shortcut = value == "true",
                         "suppress_blanks" => action.suppress_blanks = value == "true",
+                        "ignore_nospoof" => action.ignore_nospoof = value != "false",
                             _ if key.starts_with("pattern.") => {
                                 // "pattern.N.text"
                                 let parts: Vec<&str> = key.splitn(3, '.').collect();
@@ -3678,6 +3688,7 @@ mod tests {
                     a.startup = true;
                     a.gui_shortcut = true;
                     a.suppress_blanks = true;
+                    a.ignore_nospoof = false;
                     a
                 },
             ],
@@ -3858,6 +3869,7 @@ mod tests {
             assert_eq!(aa.startup, bb.startup, "{context}: action[{i}].startup");
             assert_eq!(aa.gui_shortcut, bb.gui_shortcut, "{context}: action[{i}].gui_shortcut");
             assert_eq!(aa.suppress_blanks, bb.suppress_blanks, "{context}: action[{i}].suppress_blanks");
+            assert_eq!(aa.ignore_nospoof, bb.ignore_nospoof, "{context}: action[{i}].ignore_nospoof");
         }
         assert_eq!(a.editor_side.name(), b.editor_side.name(), "{context}: editor_side");
         assert_eq!(a.text_reveal, b.text_reveal, "{context}: text_reveal");

@@ -1820,6 +1820,8 @@ pub(crate) fn apply_limit_op(app: &mut App, op: tf::PendingLimitOp) {
     match op {
         tf::PendingLimitOp::Clear => {
             app.filter_popup.close();
+            // Put away on a shell world (`App::follow_find`), it doesn't come back.
+            app.find_hidden = app.find_hidden.filter(|jump| *jump);
             app.needs_output_redraw = true;
         }
         tf::PendingLimitOp::Reapply => {
@@ -1840,6 +1842,7 @@ pub(crate) fn apply_limit_op(app: &mut App, op: tf::PendingLimitOp) {
 /// Shared by both `Apply` and `Reapply` above - sets the filter popup's fields and
 /// re-runs its own `update_filter` against the current world's output.
 fn open_limit(app: &mut App, pattern: String, invert: bool, attrs_only: bool, style: tf::TfMatchMode) {
+    app.close_find();
     app.filter_popup.style = style;
     app.filter_popup.invert = invert;
     app.filter_popup.attrs_only = attrs_only;

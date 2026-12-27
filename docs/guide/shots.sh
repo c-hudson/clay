@@ -193,7 +193,7 @@ if want worlds || want world-editor || want actions || want action-gag || want s
     s() { native show $SHOW "$SHOW_PW" "$@"; }
     want worlds && s worlds worlds "open:world-selector;win:worlds;resize:640,330;wait:200"
     want world-editor && s world-editor worlds "open:world-editor;win:worlds;resize:640,400;wait:200"
-    want actions && s actions actions "open:actions;win:actions;resize:760,300;wait:200"
+    want actions && s actions actions "open:actions;win:actions;resize:560,300;wait:200"
     want action-gag && s action-gag actions "type:/actions quiet_crier;key:enter;pump:700"
     want settings && s settings settings "open:setup;wait:200"
     # A click in the Password box, then a made-up password typed into it.

@@ -42,7 +42,7 @@ const CARDS: &[Card] = &[
         title: "Catch up on output",
         desc: &[Seg::B("More"), Seg::T(" means text is waiting: "), Seg::K("Tab"), Seg::T(" or a click shows the next screenful. Click "), Seg::B("ACT"), Seg::T(" for a busy world.")],
     },
-    Card { icon: "help-actions", title: "Automate with Actions", desc: &[Seg::B("Actions"), Seg::T(" auto-respond to what the world sends. "), Seg::B("GUI Menu Shortcut"), Seg::T(" puts one on the icon bar.")] },
+    Card { icon: "help-actions", title: "Automate with Actions", desc: &[Seg::B("Actions"), Seg::T(" auto-respond to what the world sends. "), Seg::B("GUI Menu"), Seg::T(" puts one on the icon bar.")] },
     Card {
         icon: "help-yours",
         title: "Make it yours",

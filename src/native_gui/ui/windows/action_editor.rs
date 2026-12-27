@@ -1,7 +1,7 @@
 //! The Action editor (src/web/action-editor.html), as a window of its own:
 //! - the actions in a list, filtered by text and by world, each with its first pattern;
-//! - the selected one's fields beside it: name, worlds, Enabled / Run at startup / GUI Menu
-//!   Shortcut / Suppress Blanks, the match type, its patterns and its command;
+//! - the selected one's fields beside it: name, worlds, Enabled / Startup / GUI Menu /
+//!   Suppress Blanks / Ignore Nospoof as toggles, the match type, its patterns and its command;
 //! - Save sends the whole list (`UpdateActions`), Cancel puts the action back as it was,
 //!   Delete asks first.
 //!
@@ -16,8 +16,8 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, prelude::*, px, relative,
 };
-use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::tooltip::Tooltip;
 
 use super::MainEvent;
 use super::actions::problem;
@@ -26,6 +26,13 @@ use crate::native_gui::ui::ClayView;
 use crate::native_gui::ui::dialogs::{self, DialogEvent, Host};
 use crate::native_gui::ui::kit::{Btn, Kit, Pick};
 use crate::websocket::WsMessage;
+
+/// What each toggle does, here and in the Actions window's editor (index.html's titles).
+pub const TIP_ENABLED: &str = "Whether this action is active";
+pub const TIP_STARTUP: &str = "Run the command when Clay starts or reloads";
+pub const TIP_SHORTCUT: &str = "Show this action as a one-click shortcut tile in the web/GUI icon bar";
+pub const TIP_BLANKS: &str = "Also hide up to 3 blank lines just before and after a matched line";
+pub const TIP_NOSPOOF: &str = "Match the line without its MUSH tag, such as [Bob(#123)->You]; off matches the line as the game sent it";
 
 /// How long "Saved", "Cancelled" or "Updated from server" shows.
 const STATUS_FOR: Duration = Duration::from_secs(2);
@@ -485,9 +492,23 @@ impl ActionEditor {
         let label = |text: &'static str| div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.fg2).child(text.to_uppercase());
         let note = |text: &'static str| div().text_size(px(11.0)).italic().text_color(t.muted).child(text);
         let field = |l: &'static str, body: gpui::AnyElement| div().flex().flex_col().gap(px(4.0)).child(label(l)).child(body);
-        let check = |id: &'static str, text: &'static str, on: bool, set: fn(&mut Action, bool), cx: &mut Context<Self>| {
-            Checkbox::new(id).label(text).checked(on).on_click(cx.listener(move |this, on: &bool, _w, cx| this.flag(set, *on, cx)))
+        // Two to a line, each its label and a toggle.
+        let toggle = |id: &'static str, text: &'static str, on: bool, tip: &'static str, set: fn(&mut Action, bool)| {
+            div().flex().items_center().justify_between().gap(px(10.0)).child(div().text_size(px(12.0)).child(text)).child(
+                k.toggle(id, on, cx.listener(move |this, _, _w, cx| this.flag(set, !on, cx))).tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)),
+            )
         };
+        let toggles = div()
+            .grid()
+            .grid_cols(2)
+            .w(px(330.0))
+            .gap_x(px(28.0))
+            .gap_y(px(8.0))
+            .child(toggle("ae-enabled", "Enabled", a.enabled, TIP_ENABLED, |a, on| a.enabled = on))
+            .child(toggle("ae-startup", "Startup", a.startup, TIP_STARTUP, |a, on| a.startup = on))
+            .child(toggle("ae-shortcut", "GUI Menu", a.gui_shortcut, TIP_SHORTCUT, |a, on| a.gui_shortcut = on))
+            .child(toggle("ae-blanks", "Suppress Blanks", a.suppress_blanks, TIP_BLANKS, |a, on| a.suppress_blanks = on))
+            .child(toggle("ae-nospoof", "Ignore Nospoof", a.ignore_nospoof, TIP_NOSPOOF, |a, on| a.ignore_nospoof = on));
         let pattern_rows = form.patterns.iter().enumerate().map(|(n, p)| {
             div()
                 .flex()
@@ -513,20 +534,7 @@ impl ActionEditor {
             .gap(px(12.0))
             .child(field("Name", k.input(&form.name).font_family(mono.clone()).into_any_element()))
             .child(field("World", div().flex().flex_col().gap(px(2.0)).child(k.input(&form.world).font_family(mono.clone())).child(note("Comma-separated world names")).into_any_element()))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x(px(20.0))
-                    .gap_y(px(6.0))
-                    .child(check("ae-enabled", "Enabled", a.enabled, |a, on| a.enabled = on, cx))
-                    .child(check("ae-startup", "Run at startup", a.startup, |a, on| a.startup = on, cx))
-                    .child(check("ae-shortcut", "GUI Menu Shortcut", a.gui_shortcut, |a, on| a.gui_shortcut = on, cx))
-                    .child(
-                        check("ae-blanks", "Suppress Blanks", a.suppress_blanks, |a, on| a.suppress_blanks = on, cx)
-                            .tooltip("Also hide up to 3 blank lines just before and after a matched line"),
-                    ),
-            )
+            .child(toggles)
             .child(field("Match Type", div().w(px(200.0)).child(form.match_type.view()).into_any_element()))
             .child(
                 div()

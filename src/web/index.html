@@ -35,10 +35,10 @@
              via JS (applyIconBarPlace/renderIconBar). The built-in tiles reuse the exact
              actions the hamburger menu's data-action dispatch already
              handles; user-defined shortcuts (Actions with GUI Menu
-             Shortcut enabled) are appended after the divider and cycle
+             on) are appended after the divider and cycle
              with the ‹/› arrows - the built-in tiles never move. -->
         <div id="icon-bar" class="icon-bar">
-            <div class="icon-tile" data-action="world-selector" title="World Selector">
+            <div class="icon-tile" data-action="world-selector" title="Worlds">
                 <svg viewBox="0 0 32 32" fill="none">
                     <circle cx="16" cy="16" r="13" stroke="currentColor" stroke-width="1.6"/>
                     <path d="M16 6 18.6 16 13.4 16Z" fill="currentColor"/>
@@ -274,11 +274,9 @@
         <!-- Menu dropdown (unified, opens upward from status/nav bar) -->
         <div id="menu-dropdown" class="menu-dropdown">
             <div class="menu-item" data-action="help">Help<span class="shortcut">F1</span></div>
-            <div class="menu-item" data-action="world-selector">World Selector<span class="shortcut">/worlds</span></div>
-            <div class="menu-item menu-edit-world" data-action="edit-world">Edit World<span class="shortcut">/worlds -e</span></div>
+            <div class="menu-item" data-action="world-selector">Worlds<span class="shortcut">/worlds</span></div>
             <div class="menu-item" data-action="actions">Actions<span class="shortcut">/actions</span></div>
             <div class="menu-item" data-action="setup">Settings<span class="shortcut">/setup</span></div>
-            <div class="menu-item menu-map" data-action="map">Map<span class="shortcut">/map</span></div>
             <div class="menu-item" data-action="emoji_picker">Emoji Picker</div>
             <div class="menu-item" data-action="import-picture" style="display: none;">Share Picture</div>
             <!-- clay_web only (style.css body.web-front): the visitor's Dark - New / Light - New
@@ -287,7 +285,6 @@
             <div class="menu-sep"></div>
             <div class="menu-item" data-action="toggle-tags">Toggle Tags<span class="shortcut">F2</span></div>
             <div class="menu-item" data-action="filter">Find<span class="shortcut">F4</span></div>
-            <div class="menu-item" data-action="search">Search History<span class="shortcut">F5</span></div>
             <div class="menu-sep"></div>
             <div class="menu-item menu-change-password" data-action="change-password" style="display: none;">Change Password</div>
             <div class="menu-item" data-action="new-window">New Window</div>
@@ -344,28 +341,20 @@
             </div>
         </div>
 
-        <!-- Filter popup (F4) -->
+        <!-- Find popup: F4 shows only the matching lines, F5 (Jump to on) goes to them -->
         <div id="filter-popup" class="filter-popup" style="display: none;">
             <div class="filter-popup-header">
                 <span>Find</span>
                 <button id="filter-close-btn" class="popup-close">&#10005;</button>
             </div>
             <div class="filter-popup-content">
-                <span>Filter: </span>
-                <input type="text" id="filter-input" autocomplete="off">
+                <span id="filter-label">Find:</span>
+                <input type="text" id="filter-input" autocomplete="off" aria-labelledby="filter-label">
+                <span id="search-match-info" class="filter-popup-note"></span>
             </div>
-        </div>
-
-        <!-- Search popup (F5) -->
-        <div id="search-popup" class="filter-popup" style="display: none;">
-            <div class="filter-popup-header">
-                <span>Search History [Enter=older]</span>
-                <button id="search-close-btn" class="popup-close">&#10005;</button>
-            </div>
-            <div class="filter-popup-content">
-                <span>Search: </span>
-                <input type="text" id="search-input" autocomplete="off">
-                <span id="search-match-info" style="margin-left:6px;opacity:0.6;"></span>
+            <div class="filter-popup-content filter-popup-options">
+                <span id="find-jump-label">Jump to:</span>
+                <div id="find-jump-toggle" class="toggle" role="switch" aria-checked="false" aria-labelledby="find-jump-label" tabindex="0"></div>
             </div>
         </div>
 
@@ -466,33 +455,38 @@
                     </div>
                     </div>
                     <div class="card">
-                    <div class="action-field">
-                        <label for="action-enabled">Enabled:</label>
-                        <select id="action-enabled" class="form-select">
-                            <option value="yes">Yes</option>
-                            <option value="no">No</option>
-                        </select>
-                    </div>
-                    <div class="action-field">
-                        <label for="action-startup">Startup:</label>
-                        <select id="action-startup" class="form-select">
-                            <option value="no">No</option>
-                            <option value="yes">Yes</option>
-                        </select>
-                    </div>
-                    <div class="action-field" title="Show this action as a one-click shortcut tile in the web/GUI icon bar">
-                        <label for="action-gui-shortcut">GUI Menu Shortcut:</label>
-                        <select id="action-gui-shortcut" class="form-select">
-                            <option value="no">No</option>
-                            <option value="yes">Yes</option>
-                        </select>
-                    </div>
-                    <div class="action-field" title="Also hide up to 3 blank lines just before and after a matched line">
-                        <label for="action-suppress-blanks">Suppress Blanks:</label>
-                        <select id="action-suppress-blanks" class="form-select">
-                            <option value="no">No</option>
-                            <option value="yes">Yes</option>
-                        </select>
+                    <!-- Two to a line, each a toggle as in the Settings. -->
+                    <div class="action-toggles">
+                        <div class="setting-row" title="Whether this action is active">
+                            <span class="setting-label">Enabled:</span>
+                            <div class="setting-value">
+                                <div id="action-enabled-toggle" class="toggle"></div>
+                            </div>
+                        </div>
+                        <div class="setting-row" title="Run the command when Clay starts or reloads">
+                            <span class="setting-label">Startup:</span>
+                            <div class="setting-value">
+                                <div id="action-startup-toggle" class="toggle"></div>
+                            </div>
+                        </div>
+                        <div class="setting-row" title="Show this action as a one-click shortcut tile in the web/GUI icon bar">
+                            <span class="setting-label">GUI Menu:</span>
+                            <div class="setting-value">
+                                <div id="action-gui-shortcut-toggle" class="toggle"></div>
+                            </div>
+                        </div>
+                        <div class="setting-row" title="Also hide up to 3 blank lines just before and after a matched line">
+                            <span class="setting-label">Suppress Blanks:</span>
+                            <div class="setting-value">
+                                <div id="action-suppress-blanks-toggle" class="toggle"></div>
+                            </div>
+                        </div>
+                        <div class="setting-row" title="Match the line without its MUSH tag, such as [Bob(#123)-&gt;You]; off matches the line as the game sent it">
+                            <span class="setting-label">Ignore Nospoof:</span>
+                            <div class="setting-value">
+                                <div id="action-ignore-nospoof-toggle" class="toggle"></div>
+                            </div>
+                        </div>
                     </div>
                     <div class="action-field">
                         <label for="action-command">Command:</label>
@@ -505,7 +499,6 @@
                     <button id="action-editor-help-btn" class="btn btn-help">?</button>
                     <button id="action-editor-delete-btn" class="btn btn-danger">Delete</button>
                     <span class="footer-spacer"></span>
-                    <button id="action-editor-page-btn" class="btn" title="Open standalone action editor">⊞ Editor</button>
                     <button id="action-editor-cancel-btn" class="btn">Cancel</button>
                     <button id="action-save-btn" class="btn btn-primary">Save</button>
                 </div>
@@ -1185,7 +1178,7 @@
                                                 </select>
                                             </div>
                                         </div>
-                                        <div class="setting-row" title="Where the large Worlds/Actions/Settings/Find/Tags icons (plus any Action marked GUI Menu Shortcut) go: a row above or below the output, a column beside it, or nowhere. This interface's own. No effect on the console.">
+                                        <div class="setting-row" title="Where the large Worlds/Actions/Settings/Find/Tags icons (plus any Action with GUI Menu on) go: a row above or below the output, a column beside it, or nowhere. This interface's own. No effect on the console.">
                                             <span class="setting-label">Icon Bar</span>
                                             <div class="setting-value">
                                                 <select id="setup-iconbar-select" class="form-select">

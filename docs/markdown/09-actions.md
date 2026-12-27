@@ -52,8 +52,9 @@ Press `A` to add a new action:
 | Command | Commands to execute (multiline, semicolon-separated) |
 | Enabled | Whether the action is active (a new action is) |
 | Startup | Run the command when Clay starts or reloads |
-| GUI Menu Shortcut | Show the action as a tile in the GUI and web icon bar |
+| GUI Menu | Show the action as a tile in the GUI and web icon bar |
 | Suppress Blanks | Also hide up to 3 blank lines just before and after a matched line (see below) |
+| Ignore Nospoof | Match the line without its MUSH tag. On by default (see below) |
 
 ## Match Types
 
@@ -96,6 +97,36 @@ before or after:
 | `*tells you*` | Any line containing "tells you" |
 | `* pages you:*` | Lines with "pages you:" anywhere |
 | `You feel hungry*` | Lines starting with "You feel hungry" |
+
+### Ignore Nospoof (MUSH tags)
+
+A MUSH can put a tag in front of a line: a nospoof tag saying who really sent it, or a
+channel's name. Clay hides the tag until you press `F2`, so this line
+
+```
+[Bob(#123)->You] <Public> Bob says, "Hello"
+```
+
+is shown as `<Public> Bob says, "Hello"`. With **Ignore Nospoof** on, an action's patterns
+are matched against the line without its tag. A pattern written for the line you see works,
+and `^` means the start of the text after the tag. `$0` leaves the tag out too.
+
+Turn it off to match the line as the game sent it, for instance to check who really sent
+it. The pattern must then allow for the tag:
+
+```
+Name: real_bob
+Match Type: Wildcard
+Pattern: [Bob(#123)->*] *
+Command: /notify $2
+Ignore Nospoof: off
+```
+
+It is on for every action until you turn it off, those made before the option included. An
+action whose pattern names the tag needs it off.
+
+A tag is `[name(...)...]` or `[name:]` at the very start of the line, with a space after
+it. TinyFugue triggers (`/def -t`) always see the whole line, as in TinyFugue.
 
 ## Capture Groups
 

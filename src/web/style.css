@@ -964,7 +964,7 @@ body.device-phone .tabs-ribbon.tabs-vertical { width: 110px; }
 
 /* ─── Icon Bar (Icon Bar setting: top/bottom/left/right/none, per interface) ───
    Large icon+label tiles for the most-used menu items, plus any Action
-   marked "GUI Menu Shortcut" appended at the end of the same row. Placed
+   with "GUI Menu" on appended at the end of the same row. Placed
    and shown by applyIconBarPlace() in app.js; Left/Right make it a column
    (.icon-bar-vertical, below). */
 .icon-bar {
@@ -1899,7 +1899,7 @@ body.desktop-input #menu-dropdown .menu-item[data-action="emoji_picker"] { displ
 body.bar-moving, body.bar-moving * { cursor: grabbing !important; }
 body.bar-moving #tabs-ribbon, body.bar-moving #icon-bar { touch-action: none; }
 
-/* ─── Filter Popup (F4) ─── */
+/* ─── Find Popup (F4, F5) ─── */
 .filter-popup {
     position: fixed;
     top: 10px;
@@ -1930,9 +1930,21 @@ body.bar-moving #tabs-ribbon, body.bar-moving #icon-bar { touch-action: none; }
     gap: 8px;
 }
 
+.filter-popup-options {
+    padding-top: 0;
+}
+
 .filter-popup-content span {
     color: var(--text-color);
     white-space: nowrap;
+}
+
+.filter-popup-content .filter-popup-note {
+    opacity: 0.6;
+}
+
+.filter-popup-note:empty {
+    display: none;
 }
 
 .filter-popup-content input {
@@ -2718,9 +2730,22 @@ body.device-phone .side-tile-label {
 }
 
 .action-patterns-column {
+    /* As wide as the other fields, and narrower where they are (a phone): at a fixed width
+       the X buttons ran off the right edge. */
+    width: 350px;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
+}
+
+/* In a window of its own the fields take the window's width, with no empty strip. */
+html.popup-window .action-patterns-column,
+html.popup-window .action-field > input,
+html.popup-window .action-field > textarea,
+html.popup-window .action-field > .form-select {
+    flex: 1 1 0;
+    min-width: 0;
 }
 
 .actions-editor-modal-content .modal-buttons {
@@ -2757,7 +2782,7 @@ body.device-phone .side-tile-label {
 }
 
 .action-field label {
-    width: 90px;
+    width: 126px;
     flex-shrink: 0;
     text-align: right;
     color: var(--theme-fg-secondary, #c0c0c0);
@@ -2768,6 +2793,7 @@ body.device-phone .side-tile-label {
 .action-field .toggle-btn,
 .action-field .form-select {
     width: 350px;
+    min-width: 0;
     padding: 4px 8px;
     background: var(--theme-bg, #08080a);
     border: 1px solid var(--theme-border-subtle, rgba(255, 255, 255, 0.1));
@@ -2794,6 +2820,39 @@ body.device-phone .side-tile-label {
 .action-field textarea:focus {
     outline: none;
     border-color: var(--accent-color);
+}
+
+/* The action editor's toggles, two to a line, each label as wide as the form's own (126px
+   holds "Suppress Blanks:"). On a phone half the width is less: a label shrinks and wraps. */
+.action-toggles {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px 8px;
+    margin-bottom: 8px;
+}
+
+.action-toggles .setting-label {
+    flex: 0 1 126px;
+    width: auto;
+    min-width: 0;
+    padding-right: 0;
+    margin-right: 10px;
+    font-size: inherit;
+    color: var(--theme-fg-secondary, #c0c0c0);
+}
+
+.action-toggles .setting-value {
+    flex: none;
+}
+
+@media (max-width: 600px) {
+    .action-field label {
+        width: 90px;
+    }
+
+    .action-toggles {
+        font-size: 12px;
+    }
 }
 
 .action-field textarea {
@@ -2956,8 +3015,7 @@ body.device-phone .side-tile-label {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    width: 350px;
-    max-width: 100%;
+    width: 100%;
 }
 
 .action-pattern-row {
@@ -4839,11 +4897,11 @@ body.device-phone .map-icon-btn { width: 40px; height: 40px; }
 body.device-phone .map-card-buttons .btn { flex: 1 1 auto; min-height: 40px; }
 
 /* clay_web (the web-front build, body.web-front): a page onto one world. The menu keeps
-   Help, Emoji Picker, Toggle Tags, Import Picture, Find and Search History (each still
+   Help, Emoji Picker, Toggle Tags, Import Picture, Find (each still
    under its own device rule); the bars lose what means nothing for one world without
    commands: the activity count, the notes icon, the pause badge, the world arrows of the
    phone row, the icon bar. */
-body.web-front #menu-dropdown .menu-item:not([data-action="help"]):not([data-action="emoji_picker"]):not([data-action="toggle-tags"]):not([data-action="import-picture"]):not([data-action="web-theme"]):not([data-action="filter"]):not([data-action="search"]) { display: none !important; }
+body.web-front #menu-dropdown .menu-item:not([data-action="help"]):not([data-action="emoji_picker"]):not([data-action="toggle-tags"]):not([data-action="import-picture"]):not([data-action="web-theme"]):not([data-action="filter"]) { display: none !important; }
 /* The Light/Dark Theme item is the web front's alone: every other page has Settings. */
 body:not(.web-front) #menu-dropdown .menu-web-theme { display: none !important; }
 body.web-front #menu-dropdown .menu-sep { display: none !important; }

@@ -510,6 +510,9 @@ pub struct Field {
     /// Whether this is a filter/search field. Search fields are always ordered
     /// first in the navigation cycle (see `PopupDefinition::ordered_elements`).
     pub search: bool,
+    /// A one-line field (a toggle) that takes half the popup's width: two in a row share a
+    /// line wherever the popup is wide enough (`console_renderer::pairs_fit`).
+    pub half: bool,
 }
 
 impl Field {
@@ -523,6 +526,7 @@ impl Field {
             shortcut: None,
             tab_index: None,
             search: false,
+            half: false,
         }
     }
 
@@ -537,6 +541,7 @@ impl Field {
             shortcut: None,
             tab_index: None,
             search: false,
+            half: false,
         }
     }
 
@@ -563,6 +568,12 @@ impl Field {
     /// buttons -> left buttons).
     pub fn search(mut self) -> Self {
         self.search = true;
+        self
+    }
+
+    /// Take half a line, so that the next half field sits beside this one.
+    pub fn half(mut self) -> Self {
+        self.half = true;
         self
     }
 
@@ -815,6 +826,24 @@ impl PopupDefinition {
     /// not drawn and not focusable, so this doubles as show/hide).
     pub fn get_button_mut(&mut self, id: ButtonId) -> Option<&mut Button> {
         self.buttons.iter_mut().find(|b| b.id == id)
+    }
+
+    /// Which half fields sit on the right of the one before them, by index into `fields`:
+    /// half fields next to each other pair up from the first; any other field between two
+    /// starts again on the left.
+    pub fn right_halves(&self) -> Vec<bool> {
+        let mut left_open = false;
+        self.fields
+            .iter()
+            .map(|f| {
+                if !f.visible {
+                    return false;
+                }
+                let right = f.half && left_open;
+                left_open = f.half && !right;
+                right
+            })
+            .collect()
     }
 
     /// Get focusable field IDs in order
@@ -1161,6 +1190,27 @@ impl PopupState {
             }
         }
         false
+    }
+
+    /// Left/Right on a half field: the one it shares its line with, if there is one there.
+    /// Returns true if moved.
+    pub fn select_beside(&mut self, right: bool) -> bool {
+        let ElementSelection::Field(current) = self.selected else { return false };
+        let halves = self.definition.right_halves();
+        let shown: Vec<usize> = (0..halves.len()).filter(|&i| self.definition.fields[i].visible).collect();
+        let Some(at) = shown.iter().position(|&i| self.definition.fields[i].id == current) else { return false };
+        let other = if right {
+            shown.get(at + 1).copied().filter(|&i| halves[i])
+        } else {
+            at.checked_sub(1).filter(|_| halves[shown[at]]).map(|p| shown[p])
+        };
+        match other.map(|i| &self.definition.fields[i]) {
+            Some(f) if f.is_focusable() => {
+                self.selected = ElementSelection::Field(f.id);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Move to the next button (cycles within buttons only)

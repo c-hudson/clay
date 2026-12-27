@@ -70,7 +70,7 @@ Plays C major scale at 120 BPM, quarter notes, starting at octave 4.
 ANSI Music is a setting of each world, off for every world until you turn it on (earlier
 versions had one switch in Settings, which an upgrade doesn't carry over):
 
-1. Open the world's editor: `/worlds -e <world>`, or Edit World in the GUI and web menus
+1. Open the world's editor: `/worlds -e <world>`, or **Worlds** in the menu and then **Edit**
 2. Turn on "ANSI Music" (a MUD world's option, under Pueblo) and save
 
 With it off, Clay still takes the music sequences out of that world's text; it just

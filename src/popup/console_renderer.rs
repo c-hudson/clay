@@ -97,7 +97,7 @@ fn calculate_popup_area(area: Rect, layout: &PopupLayout, state: &PopupState) ->
         .min(area.width.saturating_sub(2));
 
     // Calculate height based on content
-    let content_height = calculate_content_height(state);
+    let content_height = calculate_content_height(state, pairs_fit(layout, popup_width.saturating_sub(2) as usize));
 
     // For non-centered vertical popups, available space is from line 2 (y=1) to separator bar
     // Must not overlap input window (separator + input = 3 lines from bottom)
@@ -240,13 +240,20 @@ fn calculate_content_width(state: &PopupState, layout: &PopupLayout) -> usize {
     max_width.max(button_row)
 }
 
-/// Calculate required content height
-fn calculate_content_height(state: &PopupState) -> usize {
+/// Whether two half fields (`Field::half`) fit on one line of a popup `width` columns wide
+/// inside its borders: each needs its label's column, a toggle and a space.
+fn pairs_fit(layout: &PopupLayout, width: usize) -> bool {
+    width / 2 >= layout.label_width + 4
+}
+
+/// Calculate required content height; `paired`: half fields share their lines.
+fn calculate_content_height(state: &PopupState, paired: bool) -> usize {
     let mut height = 0;
+    let right_halves = state.definition.right_halves();
     let layout = &state.definition.layout;
 
-    for field in &state.definition.fields {
-        if !field.visible {
+    for (i, field) in state.definition.fields.iter().enumerate() {
+        if !field.visible || (paired && right_halves[i]) {
             continue;
         }
 
@@ -305,6 +312,8 @@ struct FieldRow {
     index: usize,
     height: usize,
     row_start: usize,
+    /// Drawn on the right half of the line the field before it is on.
+    right: bool,
 }
 
 /// Pure, testable core of the popup field-list scroll/windowing decision — measures every
@@ -321,6 +330,7 @@ fn compute_field_layout(
     scroll_offset: usize,
     area_height: usize,
     has_buttons: bool,
+    paired: bool,
 ) -> (Vec<FieldRow>, usize, bool, usize) {
     let blank_line_before_list = definition.layout.blank_line_before_list;
     // Reserve space for buttons if present (1 blank line + 1 button row) — the caller pins
@@ -337,9 +347,15 @@ fn compute_field_layout(
     // in the box exactly as before; only the windowing decision (which whole fields to
     // actually draw) is new.
     let mut rows: Vec<FieldRow> = Vec::with_capacity(definition.fields.len());
+    let right_halves = definition.right_halves();
     let mut cursor = 0usize;
     for (i, field) in definition.fields.iter().enumerate() {
         if !field.visible {
+            continue;
+        }
+        if paired && right_halves[i] {
+            // Beside the field before it, which a line of its own has just been counted for.
+            rows.push(FieldRow { index: i, height: 1, row_start: cursor.saturating_sub(1), right: true });
             continue;
         }
         if blank_line_before_list {
@@ -372,7 +388,7 @@ fn compute_field_layout(
             }
             _ => 1,
         };
-        rows.push(FieldRow { index: i, height: field_height, row_start: cursor });
+        rows.push(FieldRow { index: i, height: field_height, row_start: cursor, right: false });
         cursor += field_height;
     }
     let total_field_rows = rows.last().map(|r| r.row_start + r.height).unwrap_or(0);
@@ -410,12 +426,14 @@ fn render_popup_content(f: &mut Frame, state: &mut PopupState, area: Rect, theme
     let button_space = if has_buttons { 2 } else { 0 };
     let visible_rows = (area.height as usize).saturating_sub(button_space);
 
+    let paired = pairs_fit(&state.definition.layout, available_width);
     let (rows, total_field_rows, needs_scroll, new_scroll_offset) = compute_field_layout(
         &state.definition,
         &state.selected,
         state.scroll_offset,
         area.height as usize,
         has_buttons,
+        paired,
     );
     state.scroll_offset = new_scroll_offset;
     state.field_list_needs_scroll = needs_scroll;
@@ -457,7 +475,14 @@ fn render_popup_content(f: &mut Frame, state: &mut PopupState, area: Rect, theme
         }
 
         let y = area.y + (row.row_start - scroll_offset) as u16;
-        let field_area = Rect::new(area.x, y, field_area_width, row.height as u16);
+        // A half field has half the line, whether or not one sits beside it.
+        let (x, width) = if paired && state.definition.fields[row.index].half {
+            let left = field_area_width / 2;
+            if row.right { (area.x + left, field_area_width - left) } else { (area.x, left) }
+        } else {
+            (area.x, field_area_width)
+        };
+        let field_area = Rect::new(x, y, width, row.height as u16);
         let field_id = state.definition.fields[row.index].id;
         let is_selected = matches!(&state.selected, ElementSelection::Field(id) if *id == field_id);
 
@@ -2417,7 +2442,7 @@ mod tests {
 
         let state = crate::popup::PopupState::new(def);
 
-        let height = calculate_content_height(&state);
+        let height = calculate_content_height(&state, false);
         // 2 fields + 2 for button row (blank + buttons)
         assert_eq!(height, 4);
     }
@@ -2437,7 +2462,7 @@ mod tests {
         let def = many_field_def(3);
         let selected = ElementSelection::Field(FieldId(1));
         // area_height=5, has_buttons -> button_space=2 -> visible_rows=3; 3 fields fit exactly.
-        let (rows, total, needs_scroll, offset) = compute_field_layout(&def, &selected, 0, 5, true);
+        let (rows, total, needs_scroll, offset) = compute_field_layout(&def, &selected, 0, 5, true, false);
         assert_eq!(rows.len(), 3);
         assert_eq!(total, 3);
         assert!(!needs_scroll, "3 rows in a 3-row viewport should NOT need scrolling (boundary case)");
@@ -2449,7 +2474,7 @@ mod tests {
         let def = many_field_def(10);
         // area_height=5, has_buttons -> visible_rows=3; 10 fields >> 3, must scroll.
         let selected_last = ElementSelection::Field(FieldId(10));
-        let (rows, total, needs_scroll, offset) = compute_field_layout(&def, &selected_last, 0, 5, true);
+        let (rows, total, needs_scroll, offset) = compute_field_layout(&def, &selected_last, 0, 5, true, false);
         assert_eq!(rows.len(), 10);
         assert_eq!(total, 10);
         assert!(needs_scroll);
@@ -2459,7 +2484,7 @@ mod tests {
 
         // Now selecting the first field from that scrolled-down position must scroll back up.
         let selected_first = ElementSelection::Field(FieldId(1));
-        let (_, _, _, offset2) = compute_field_layout(&def, &selected_first, offset, 5, true);
+        let (_, _, _, offset2) = compute_field_layout(&def, &selected_first, offset, 5, true, false);
         assert_eq!(offset2, 0, "scrolling up should reveal the first field, not stay scrolled down");
     }
 
@@ -2469,7 +2494,7 @@ mod tests {
         let selected = ElementSelection::Field(FieldId(10));
         // Start with an already-huge stale offset (e.g. left over from a taller terminal) —
         // must clamp down to the real max, not stay pinned to something past the content.
-        let (_, total, needs_scroll, offset) = compute_field_layout(&def, &selected, 9999, 5, true);
+        let (_, total, needs_scroll, offset) = compute_field_layout(&def, &selected, 9999, 5, true, false);
         assert!(needs_scroll);
         let visible_rows = 5usize.saturating_sub(2); // button_space=2
         assert_eq!(offset, total.saturating_sub(visible_rows));
@@ -2486,7 +2511,7 @@ mod tests {
         };
         let selected = ElementSelection::Field(FieldId(1));
         // No buttons -> button_space=0 -> visible_rows == area_height == 5; 5 fields fit exactly.
-        let (_, total, needs_scroll, _) = compute_field_layout(&def_no_buttons, &selected, 0, 5, false);
+        let (_, total, needs_scroll, _) = compute_field_layout(&def_no_buttons, &selected, 0, 5, false, false);
         assert_eq!(total, 5);
         assert!(!needs_scroll);
     }
@@ -2496,7 +2521,7 @@ mod tests {
         let def = many_field_def(10);
         // Nothing selected (e.g. only buttons focusable in some popup) — offset should still
         // be clamped to a valid range rather than left at an out-of-bounds stale value.
-        let (_, total, needs_scroll, offset) = compute_field_layout(&def, &ElementSelection::None, 9999, 5, true);
+        let (_, total, needs_scroll, offset) = compute_field_layout(&def, &ElementSelection::None, 9999, 5, true, false);
         let visible_rows = 5usize.saturating_sub(2);
         assert!(needs_scroll);
         assert_eq!(offset, total.saturating_sub(visible_rows));
@@ -2516,7 +2541,7 @@ mod tests {
 
         // Plenty of room: no scrolling, and each field measures its own fixed size
         // (Tabs = 2 rows, Grid = its configured visible_rows) rather than 1.
-        let (rows, total, needs_scroll, _) = compute_field_layout(&def, &selected, 0, 20, false);
+        let (rows, total, needs_scroll, _) = compute_field_layout(&def, &selected, 0, 20, false, false);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].height, 2, "Tabs must measure as 2 rows (labels + underline)");
         assert_eq!(rows[0].row_start, 0);
@@ -2543,7 +2568,7 @@ mod tests {
         let width = calculate_content_width(&state, &def.layout);
         assert_eq!(width, (4 * CELL_STRIDE + 2).max(def.layout.min_width));
 
-        let height = calculate_content_height(&state);
+        let height = calculate_content_height(&state, false);
         assert_eq!(height, 2 + 3); // Tabs (2) + Grid visible_rows (3)
     }
 

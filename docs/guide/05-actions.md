@@ -107,5 +107,5 @@ To send more than one command, separate them with `;`.
 
 ## Change or switch off an action
 
-In the Actions list, click the action and then **Edit**. Setting **Enabled** to **No**
+In the Actions list, click the action and then **Edit**. Turning **Enabled** off
 switches it off without deleting it. **Delete** removes it.

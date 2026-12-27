@@ -217,14 +217,14 @@ There are no other GUI-only shortcuts beyond what's listed in the Web Interface 
 table. Use the commands themselves (`/worlds`, `/worlds -e`, `/setup`, `/disconnect`) or
 the hamburger menu.
 
-## Filter Popup
+## Find Popup
 
-Press `F4` to open the filter popup:
+Press `F4`, or choose **Find** in the menu or on the icon bar:
 
-- Type text to filter output (case-insensitive)
-- Only matching lines are shown
-- ANSI codes stripped for matching, preserved in display
-- `Esc` or `F4` to close
+- Type text to show only the lines that match (any case; `*` and `?` are wildcards)
+- Turn **Jump to** on, or press `F5`, to keep the whole output and go to the newest match
+  instead; `Enter` goes to an older one
+- `Esc`, or the key you opened it with, closes it
 
 ## Debug Selection
 

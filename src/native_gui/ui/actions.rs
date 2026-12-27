@@ -79,8 +79,8 @@ impl ClayView {
                     self.more_mut().pause();
                 }
             }
-            "filter_popup" => self.toggle_filter(window, cx),
-            "search_popup" => self.toggle_search(window, cx),
+            "filter_popup" => self.toggle_find(false, window, cx),
+            "search_popup" => self.toggle_find(true, window, cx),
             "toggle_limit" => self.toggle_limit(window, cx),
             // TF CLEAR (Esc-^L): "clear screen (can be refilled with scrollback)" - the
             // %textdiv=clear blank after the newest line, until the world is left.

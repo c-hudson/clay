@@ -10,7 +10,7 @@ your character's login. You set a world up once and connect to it by name from t
 <figcaption>The ☰ menu. The grey text beside an item is the command that does the same.</figcaption>
 </figure>
 
-Click **☰**, then **World Selector**. The **Worlds** button on the icon bar at the top of
+Click **☰**, then **Worlds**. The **Worlds** button on the icon bar at the top of
 the window opens it too.
 
 The selector lists every world you have set up, with its address and port. A `*` marks
@@ -63,7 +63,6 @@ game asks. The **Options** page can stay as it is.
 
 Open the World Selector, click the world, then **Edit**. The editor opens with that
 world's settings, and **Delete** at its lower left removes the world after asking you to
-confirm. **☰ > Edit World** opens the editor for the world you are looking at.
+confirm. `/worlds -e` opens the editor for the world you are looking at.
 
-> **In a terminal:** `/worlds -e` edits the current world, and `/worlds -e Stonebridge`
-> edits a world by name.
+> **In a terminal:** `/worlds -e Stonebridge` edits a world by name.

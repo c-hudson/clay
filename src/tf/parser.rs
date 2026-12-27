@@ -2597,8 +2597,8 @@ Output:
 Display:
   F1                   - Show help
   F2                   - Toggle MUD tag display
-  F4                   - Filter output
-  F5                   - Search the output
+  F4                   - Find: show only matching lines
+  F5                   - Find with Jump to on: go to a match
   F8                   - Highlight action matches
   F9                   - Toggle GMCP media audio
   Esc+e                - Open the emoji picker

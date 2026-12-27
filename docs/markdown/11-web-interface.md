@@ -111,6 +111,15 @@ Emoji Picker again. Unplug either one and the phone or tablet layout comes back.
 phone or tablet font size and input height stay as they were, and dialogs keep the
 layout that fits the screen.
 
+**The Android app with a Bluetooth or USB keyboard** (mouse or not) keeps the on-screen
+keyboard down: starting the app, tapping the input or a field of any window, typing and
+turning the screen don't bring it up, even where Android's own "show on-screen keyboard"
+setting for physical keyboards is on. Disconnect the keyboard and it comes back as before.
+With Chinese, Japanese, Korean or Vietnamese enabled in your keyboard app, that app may
+still come up as you type: it needs its place on the screen to offer the characters. The
+theme, key and action editors open in the phone's browser, where Android's setting
+decides.
+
 Settings → Font sets the font, its size per device type and its weight. **Weight** steps
 through the weights the chosen font comes in, by name: the JetBrains Mono that comes with
 Clay goes from Thin to Extra Bold, while most system fonts, `monospace` among them, have
@@ -139,15 +148,13 @@ Click the hamburger icon for:
 | Option | Description |
 |--------|-------------|
 | Help | Keyboard shortcuts and commands (F1) |
-| World Selector | Open the world selector (`/worlds`) |
-| Edit World | Edit the current world's settings (`/worlds -e`) |
+| Worlds | Open the world selector (`/worlds`) |
 | Actions | Open the actions editor (`/actions`) |
 | Settings | Open Settings (`/setup`) |
 | Emoji Picker | Insert an emoji (not on a phone or tablet, whose keyboard has its own, unless the Android app has a keyboard and mouse; `Esc-e` still opens it) |
 | Share Picture | Upload a picture and put its link in the input line (on Android, choose a picture app) |
 | Toggle Tags | Show/hide MUD tags (F2) |
-| Find | Show only matching lines (F4) |
-| Search History | Find text in the output (F5) |
+| Find | Show only the matching lines (F4), or jump to them with its **Jump to** toggle on (F5) |
 | Change Password | (multiuser servers that answer it; not `clay_multi`, whose password.dat is the operator's) Change your password |
 | New Window | Another window on the same connection (not on Android) |
 | Resync | Request full state refresh |
@@ -155,7 +162,9 @@ Click the hamburger icon for:
 
 A world's notes are `/note`, or the 📝 on the status bar once it has some and has
 connected, as its name is (the console shows the same 📝 on its separator bar), and
-`/note -l` lists every world's. Recent
+`/note -l` lists every world's. The
+world you are in is edited with `/worlds -e`, or with **Edit** in the Worlds window, and
+`/map` shows or hides the map. Recent
 Worlds is the `recent_worlds` key action, which has no default key (bind one in the
 keybind editor). Import Settings is the **Import** button on Settings' General tab (before
 the `?`), and `/import` opens it too. Reload is `Ctrl+R` or `/reload`. A picture dragged
@@ -260,7 +269,8 @@ and the Android app since all three run the same interface code.
 | `Ctrl+Up/Down` | Previous/next command history |
 | `Alt+Up/Down` | Resize input area (or drag its top edge; the height is saved) |
 | `F2` | Toggle MUD tags |
-| `F4` | Open filter popup |
+| `F4` | Find: show only the matching lines |
+| `F5` | Find with **Jump to** on: go to a matching line |
 | `F8` | Toggle action highlighting |
 | `Enter` | Send command |
 | `Escape` | Close popup |

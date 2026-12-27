@@ -251,7 +251,8 @@ public class MainActivity extends AppCompatActivity {
     // stop forcing, we know whether that's because the user turned the setting off (leave the
     // IME alone) or because a hardware keyboard just appeared (actively hide it).
     private boolean keyboardForceActive = true;
-    private boolean hardwareKeyboardAttached = false;
+    // Volatile: the page reads it off the UI thread (hasHardwareKeyboard).
+    private volatile boolean hardwareKeyboardAttached = false;
 
     // Whether a mouse is connected. The Configuration says when a keyboard comes or goes, but
     // nothing there says "mouse", so the input devices are scanned and InputManager reports the
@@ -746,6 +747,14 @@ public class MainActivity extends AppCompatActivity {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .putBoolean(KEY_KEYBOARD_ALWAYS_VISIBLE, active).apply();
             runOnUiThread(() -> applyKeyboardForce(active));
+        }
+
+        /** Whether a hardware keyboard is attached, for the page's own start: it used to take
+         *  none for granted until onPageFinished said otherwise, and asked for the on-screen
+         *  keyboard in between. Changes come as window.onHardwareKeyboardChanged. */
+        @JavascriptInterface
+        public boolean hasHardwareKeyboard() {
+            return hardwareKeyboardAttached;
         }
 
         // SSH tunnel option (remote mode only) — see SshProxyManager and
@@ -1321,6 +1330,7 @@ public class MainActivity extends AppCompatActivity {
         screenOrientation = getResources().getConfiguration().orientation;
         // A screen reader moves the focus itself: never pull it back to the input for one.
         keyboardForceActive = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_KEYBOARD_ALWAYS_VISIBLE, true) && !hardwareKeyboardAttached && !isScreenReaderRunning();
+        if (webView instanceof ClayWebView) ((ClayWebView) webView).setHardwareKeyboard(hardwareKeyboardAttached);
         applyKeyboardForce(keyboardForceActive);
         mouseAttached = isMouseAttached();
         inputManager = (android.hardware.input.InputManager) getSystemService(Context.INPUT_SERVICE);
@@ -1419,8 +1429,13 @@ public class MainActivity extends AppCompatActivity {
      *  except it additionally actively hides the IME when force is off *because a hardware
      *  keyboard is attached* (hardwareKeyboardAttached, tracked independently in Java), as
      *  opposed to merely because the user turned the setting off, where the IME is left alone
-     *  rather than being yanked out from under someone mid-interaction. */
+     *  rather than being yanked out from under someone mid-interaction. With a hardware
+     *  keyboard it is never forced, whatever the page last said, and the window's mode hides
+     *  the IME whenever the window gets the focus: UNSPECIFIED with adjustResize lets Android
+     *  put it up for the focused field when the window opens. A tap on a field is the page's
+     *  part (app.js quietOnScreenKeyboard): a WebView can't be told not to ask for the IME. */
     private void applyKeyboardForce(boolean active) {
+        active = active && !hardwareKeyboardAttached;
         keyboardForceActive = active;
         if (webView == null) return;
         androidx.core.view.WindowInsetsControllerCompat controller =
@@ -1432,7 +1447,9 @@ public class MainActivity extends AppCompatActivity {
             controller.show(androidx.core.view.WindowInsetsCompat.Type.ime());
         } else {
             getWindow().setSoftInputMode(
-                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+                (hardwareKeyboardAttached
+                    ? android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                    : android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED)
                 | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             if (hardwareKeyboardAttached) {
                 controller.hide(androidx.core.view.WindowInsetsCompat.Type.ime());
@@ -1774,7 +1791,14 @@ public class MainActivity extends AppCompatActivity {
      * (ClaySession), never saved. Cancel does what the failure dialog's Cancel does.
      */
     private void showSshPasswordDialog(String login, boolean refused, String newHostKey) {
-        final android.widget.EditText field = new android.widget.EditText(this);
+        final android.widget.EditText field = new android.widget.EditText(this) {
+            @Override
+            public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
+                android.view.inputmethod.InputConnection ic = super.onCreateInputConnection(outAttrs);
+                if (hardwareKeyboardAttached) ClayWebView.keysOnly(outAttrs);
+                return ic;
+            }
+        };
         field.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         field.setHint("SSH password");
         int pad = (int) (20 * getResources().getDisplayMetrics().density);
@@ -1805,12 +1829,43 @@ public class MainActivity extends AppCompatActivity {
             })
             .setNegativeButton("Cancel", (d, which) -> loadInterface())
             .create();
-        // The keyboard comes up with the question: typing is the one thing to do here.
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        }
+        sshPasswordDialog = dialog;
+        sshPasswordField = field;
+        dialog.setOnDismissListener(d -> {
+            if (sshPasswordDialog == dialog) {
+                sshPasswordDialog = null;
+                sshPasswordField = null;
+            }
+        });
+        applySshPasswordKeyboard();
         dialog.show();
         field.requestFocus();
+    }
+
+    // The SSH password dialog while it is up, so a keyboard coming or going reaches it too.
+    private AlertDialog sshPasswordDialog;
+    private android.widget.EditText sshPasswordField;
+
+    /** The on-screen keyboard comes up with the SSH password's question - typing is the one
+     *  thing to do there - unless a hardware keyboard is attached, when neither the question,
+     *  a tap on its field nor typing in it brings it up. */
+    private void applySshPasswordKeyboard() {
+        if (sshPasswordDialog == null || sshPasswordField == null) return;
+        android.view.Window w = sshPasswordDialog.getWindow();
+        if (w == null) return;
+        boolean onScreen = !hardwareKeyboardAttached;
+        sshPasswordField.setShowSoftInputOnFocus(onScreen);
+        w.setSoftInputMode(onScreen
+            ? android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+            : android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        if (!sshPasswordDialog.isShowing()) return;
+        android.view.inputmethod.InputMethodManager imm =
+            (android.view.inputmethod.InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.restartInput(sshPasswordField);
+        androidx.core.view.WindowInsetsControllerCompat controller =
+            new androidx.core.view.WindowInsetsControllerCompat(w, sshPasswordField);
+        if (onScreen) controller.show(androidx.core.view.WindowInsetsCompat.Type.ime());
+        else controller.hide(androidx.core.view.WindowInsetsCompat.Type.ime());
     }
 
     /**
@@ -2983,12 +3038,13 @@ public class MainActivity extends AppCompatActivity {
         boolean attached = isHardwareKeyboardAttached(newConfig);
         if (attached == hardwareKeyboardAttached) return;
         hardwareKeyboardAttached = attached;
-        if (attached) {
-            // Hide immediately rather than waiting for JS to round-trip a new
-            // setKeyboardForceActive(false) call — the user just started typing on a real
-            // keyboard, the on-screen one should get out of the way now.
-            applyKeyboardForce(false);
-        }
+        // Attached: hide immediately rather than waiting for JS to round-trip a new
+        // setKeyboardForceActive(false) call — the user just started typing on a real
+        // keyboard, the on-screen one should get out of the way now. Detached: the window
+        // stops hiding it; the page then says whether to put it up.
+        if (webView instanceof ClayWebView) ((ClayWebView) webView).setHardwareKeyboard(attached);
+        applyKeyboardForce(false);
+        applySshPasswordKeyboard();
         if (webView != null) {
             webView.evaluateJavascript(
                 "if (typeof window.onHardwareKeyboardChanged === 'function') window.onHardwareKeyboardChanged("

@@ -111,7 +111,7 @@ pub(crate) fn save_editor_content(app: &mut App) -> KeyAction {
 /// F5's match in the middle of the output (user ruling 2026-11-05: every interface; the GUIs
 /// used to cut their output off at it), as far as the lines before and after it allow:
 /// shown whole, with half the rows to spare below it.
-fn show_search_match(app: &mut App, line_idx: usize) {
+pub(crate) fn show_search_match(app: &mut App, line_idx: usize) {
     let height = (app.output_height as usize).max(1);
     let divider = app.console_divider_rows();
     let metrics = crate::rendering::RowMetrics::new(&app.settings, app.show_tags, (app.output_width as usize).max(1)).with_divider(divider);
@@ -126,80 +126,86 @@ fn show_search_match(app: &mut App, line_idx: usize) {
     metrics.apply_anchor(world, anchor);
 }
 
-/// The F5 Search History popup's keys, for both consoles (the remote console had none).
-pub(crate) fn handle_search_popup_key(app: &mut App, key: KeyEvent) {
+/// A key that edits a one-line text: true when the text changed. `cursor` is a byte offset,
+/// always at a character's start.
+fn edit_find_text(text: &mut String, cursor: &mut usize, key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let before = |text: &str, at: usize| text[..at].chars().next_back().map_or(0, char::len_utf8);
+    let after = |text: &str, at: usize| text[at..].chars().next().map_or(0, char::len_utf8);
     match key.code {
-        KeyCode::Esc | KeyCode::F(5) => {
-            app.search_popup.close();
-            let w = app.current_world_mut();
-            w.search_active = false;
-            w.scroll_to_bottom();
-            app.needs_output_redraw = true;
+        KeyCode::Left => *cursor -= before(text, *cursor),
+        KeyCode::Char('b') if ctrl => *cursor -= before(text, *cursor),
+        KeyCode::Right => *cursor += after(text, *cursor),
+        KeyCode::Char('f') if ctrl => *cursor += after(text, *cursor),
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = text.len(),
+        KeyCode::Backspace if *cursor > 0 => {
+            *cursor -= before(text, *cursor);
+            text.remove(*cursor);
+            return true;
         }
-        KeyCode::Enter => {
-            // Re-update in case lines changed
-            app.refresh_search();
-            if let Some(line_idx) = app.search_popup.advance() {
-                show_search_match(app, line_idx);
-                app.needs_output_redraw = true;
-            }
+        KeyCode::Delete if *cursor < text.len() => {
+            text.remove(*cursor);
+            return true;
         }
-        KeyCode::Backspace => {
-            if app.search_popup.cursor > 0 {
-                app.search_popup.cursor -= 1;
-                app.search_popup.search_text.remove(app.search_popup.cursor);
-                app.refresh_search();
-                if let Some(line_idx) = app.search_popup.current_match_line() {
-                    show_search_match(app, line_idx);
-                }
-                app.needs_output_redraw = true;
-            }
-        }
-        KeyCode::Delete => {
-            if app.search_popup.cursor < app.search_popup.search_text.len() {
-                app.search_popup.search_text.remove(app.search_popup.cursor);
-                app.refresh_search();
-                if let Some(line_idx) = app.search_popup.current_match_line() {
-                    show_search_match(app, line_idx);
-                }
-                app.needs_output_redraw = true;
-            }
-        }
-        KeyCode::Up => {
-            if let Some(line_idx) = app.search_popup.advance() {
-                show_search_match(app, line_idx);
-                app.needs_output_redraw = true;
-            }
-        }
-        KeyCode::Down => {
-            if let Some(line_idx) = app.search_popup.retreat() {
-                show_search_match(app, line_idx);
-                app.needs_output_redraw = true;
-            }
-        }
-        KeyCode::Left => {
-            if app.search_popup.cursor > 0 {
-                app.search_popup.cursor -= 1;
-            }
-        }
-        KeyCode::Right => {
-            if app.search_popup.cursor < app.search_popup.search_text.len() {
-                app.search_popup.cursor += 1;
-            }
-        }
-        KeyCode::Home => { app.search_popup.cursor = 0; }
-        KeyCode::End => { app.search_popup.cursor = app.search_popup.search_text.len(); }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.search_popup.search_text.insert(app.search_popup.cursor, c);
-            app.search_popup.cursor += 1;
-            app.refresh_search();
-            if let Some(line_idx) = app.search_popup.current_match_line() {
-                show_search_match(app, line_idx);
-            }
-            app.needs_output_redraw = true;
+        KeyCode::Char(c) if !ctrl => {
+            text.insert(*cursor, c);
+            *cursor += c.len_utf8();
+            return true;
         }
         _ => {}
     }
+    false
+}
+
+/// The Find popup's keys, for both consoles. F4 and F5 do what they do outside it, Tab
+/// flips "Jump to", Esc closes. Jumping, Enter and Up go to an older match and Down to a
+/// newer one; filtering, Page Up and Page Down scroll what is shown.
+pub(crate) fn handle_find_popup_key(app: &mut App, key: KeyEvent) {
+    let jump = app.search_popup.visible;
+    match key.code {
+        KeyCode::Esc => app.close_find(),
+        KeyCode::F(4) => app.toggle_find(false),
+        KeyCode::F(5) => app.toggle_find(true),
+        KeyCode::Tab => app.show_find(!jump),
+        KeyCode::F(2) => {
+            app.show_tags = !app.show_tags;
+            if jump { app.refresh_search() } else { app.refresh_filter() }
+        }
+        KeyCode::Enter | KeyCode::Up | KeyCode::Down if jump => {
+            if key.code == KeyCode::Enter {
+                // Lines may have come since.
+                app.refresh_search();
+            }
+            let line = if key.code == KeyCode::Down { app.search_popup.retreat() } else { app.search_popup.advance() };
+            if let Some(line) = line {
+                show_search_match(app, line);
+            }
+        }
+        KeyCode::PageUp | KeyCode::PageDown if !jump => {
+            let page = (app.output_height as usize).saturating_sub(2);
+            let filter = &mut app.filter_popup;
+            filter.scroll_offset = if key.code == KeyCode::PageUp {
+                filter.scroll_offset.saturating_sub(page)
+            } else {
+                (filter.scroll_offset + page).min(filter.filtered_indices.len().saturating_sub(1))
+            };
+        }
+        _ if jump => {
+            if edit_find_text(&mut app.search_popup.search_text, &mut app.search_popup.cursor, &key) {
+                app.refresh_search();
+                if let Some(line) = app.search_popup.current_match_line() {
+                    show_search_match(app, line);
+                }
+            }
+        }
+        _ => {
+            if edit_find_text(&mut app.filter_popup.filter_text, &mut app.filter_popup.cursor, &key) {
+                app.refresh_filter();
+            }
+        }
+    }
+    app.needs_output_redraw = true;
 }
 
 pub(crate) enum KeyAction {
@@ -1261,86 +1267,10 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
     }
 
 
-    // Handle filter popup input
-    if app.filter_popup.visible {
-        match key.code {
-            KeyCode::Esc => {
-                app.filter_popup.close();
-                app.needs_output_redraw = true;
-            }
-            KeyCode::F(4) => {
-                // F4 again closes the filter
-                app.filter_popup.close();
-                app.needs_output_redraw = true;
-            }
-            KeyCode::F(2) => {
-                // F2 toggles show_tags while filter is open
-                app.show_tags = !app.show_tags;
-                app.refresh_filter();
-                app.needs_output_redraw = true;
-            }
-            KeyCode::Backspace => {
-                if app.filter_popup.cursor > 0 {
-                    app.filter_popup.cursor -= 1;
-                    app.filter_popup.filter_text.remove(app.filter_popup.cursor);
-                    app.refresh_filter();
-                    app.needs_output_redraw = true;
-                }
-            }
-            KeyCode::Delete => {
-                if app.filter_popup.cursor < app.filter_popup.filter_text.len() {
-                    app.filter_popup.filter_text.remove(app.filter_popup.cursor);
-                    app.refresh_filter();
-                    app.needs_output_redraw = true;
-                }
-            }
-            KeyCode::Left | KeyCode::Char('b') if key.code == KeyCode::Left || key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Left or Ctrl+B = cursor left
-                if app.filter_popup.cursor > 0 {
-                    app.filter_popup.cursor -= 1;
-                }
-            }
-            KeyCode::Right | KeyCode::Char('f') if key.code == KeyCode::Right || key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Right or Ctrl+F = cursor right
-                if app.filter_popup.cursor < app.filter_popup.filter_text.len() {
-                    app.filter_popup.cursor += 1;
-                }
-            }
-            KeyCode::Home => {
-                app.filter_popup.cursor = 0;
-            }
-            KeyCode::End => {
-                app.filter_popup.cursor = app.filter_popup.filter_text.len();
-            }
-            KeyCode::PageUp => {
-                // Scroll up in filtered results
-                let visible_height = app.output_height as usize;
-                app.filter_popup.scroll_offset = app.filter_popup.scroll_offset
-                    .saturating_sub(visible_height.saturating_sub(2));
-                app.needs_output_redraw = true;
-            }
-            KeyCode::PageDown => {
-                // Scroll down in filtered results
-                let visible_height = app.output_height as usize;
-                let max_offset = app.filter_popup.filtered_indices.len().saturating_sub(1);
-                app.filter_popup.scroll_offset = (app.filter_popup.scroll_offset + visible_height.saturating_sub(2))
-                    .min(max_offset);
-                app.needs_output_redraw = true;
-            }
-            KeyCode::Char(c) => {
-                app.filter_popup.filter_text.insert(app.filter_popup.cursor, c);
-                app.filter_popup.cursor += 1;
-                app.refresh_filter();
-                app.needs_output_redraw = true;
-            }
-            _ => {}
-        }
-        return KeyAction::None;
-    }
-
-    // Handle search popup (F5) input
-    if app.search_popup.visible {
-        handle_search_popup_key(app, key);
+    // The Find popup (F4, F5)
+    app.follow_find();
+    if app.find_visible() {
+        handle_find_popup_key(app, key);
         return KeyAction::None;
     }
 
@@ -2258,16 +2188,11 @@ fn dispatch_action_impl(action: &str, app: &mut App) -> Option<KeyAction> {
             KeyAction::Redraw
         }
         "filter_popup" => {
-            app.filter_popup.open();
-            app.refresh_filter();
-            app.needs_output_redraw = true;
+            app.toggle_find(false);
             KeyAction::None
         }
         "search_popup" => {
-            app.search_popup.open();
-            app.current_world_mut().search_active = true;
-            app.refresh_search();
-            app.needs_output_redraw = true;
+            app.toggle_find(true);
             KeyAction::None
         }
         "toggle_action_highlight" => {

@@ -111,7 +111,8 @@ All standard console shortcuts work:
 | `Ctrl+Up/Down` | Previous/next command history |
 | `F1` | Help popup |
 | `F2` | Toggle MUD tags |
-| `F4` | Filter popup |
+| `F4` | Find: show only the matching lines |
+| `F5` | Find with **Jump to** on: go to a matching line |
 | `F8` | Action highlighting |
 | `Ctrl+L` | Redraw screen, keeping only server output |
 
@@ -140,15 +141,13 @@ more from you. Pick one with the arrow keys and Enter.
 | Settings | Global settings (`/setup`) |
 | Web Settings | Web server and remote access (`/web`) |
 | Actions | Triggers and automation (`/actions`) |
-| World Selector | Browse and connect to worlds (`/worlds`) |
-| Edit World | This world's settings (`/worlds -e`) |
+| Worlds | Browse and connect to worlds (`/worlds`) |
 | Recent Worlds | Worlds you were in lately |
 | Notes | This world's notes (`/note`) |
 | Notes List | Every world's notes (`/note -l`) |
 | Import Settings | Settings from another Clay (`/import`) |
 | Emoji Picker | Pick an emoji to type (`Esc-e`) |
-| Filter Output | Show only matching lines (`F4`) |
-| Search Output | Find text in the output |
+| Find | Show only the matching lines (`F4`), or jump to them (`F5`) |
 
 Import Settings is the main instance's own (it brings another Clay's settings into
 the main instance), so a remote console's menu leaves it out and `/import` says so.
@@ -197,7 +196,7 @@ All popup dialogs work in remote console mode:
 - **World Selector** (/worlds): Browse and switch worlds
 - **World Editor** (/worlds -e): Edit world settings
 - **Actions** (/actions): Edit triggers
-- **Filter** (F4): Search output
+- **Find** (F4, F5): Show or jump to matching lines
 
 Popups use the unified popup system with consistent controls.
 

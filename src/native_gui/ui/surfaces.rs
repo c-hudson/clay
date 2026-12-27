@@ -148,11 +148,6 @@ impl ClayView {
             }
             "actions" => self.open_actions(Default::default(), None, cx),
             "world-selector" => self.open_worlds(super::windows::worlds::Show::Selector, cx),
-            // This window's world (`/worlds -e`).
-            "edit-world" => {
-                let current = self.session.core.current;
-                self.open_worlds(super::windows::worlds::Show::Edit(current), cx);
-            }
             "setup" | "web" | "font" | "server" => self.open_settings(super::windows::settings::Tab::from_name(name), cx),
             "notes" => self.open_notes(cx),
             "notes-list" => self.open_notes_list(cx),

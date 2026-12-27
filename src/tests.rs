@@ -8834,6 +8834,7 @@ third
             name: "spam".to_string(),
             command: "/gag".to_string(),
             suppress_blanks: true,
+            ignore_nospoof: false,
             ..Default::default()
         }];
 
@@ -8848,6 +8849,99 @@ third
         let action = restored.settings.actions.iter().find(|a| a.name == "spam")
             .expect("action restored");
         assert!(action.suppress_blanks, "the flag must survive a full reload round trip");
+        assert!(!action.ignore_nospoof, "turned off, it must stay off");
+
+        // Neither file named it before the option: on.
+        let conf = "[action:old]\npattern.0.text=^hi\ncommand=/gag\n";
+        let mut app = App::new();
+        crate::persistence::load_settings_from_str(&mut app, conf);
+        assert!(app.settings.actions[0].ignore_nospoof);
+    }
+
+    /// The console clears its screen without asking the terminal anything: ratatui's own
+    /// `clear` reads the cursor's place, which fails while the event thread has the
+    /// keyboard, and the console exited when a world connected.
+    #[test]
+    fn the_console_clears_without_reading_the_cursor() {
+        for (name, source) in [("main.rs", include_str!("main.rs")), ("remote_client.rs", include_str!("remote_client.rs")),
+            ("rendering.rs", include_str!("rendering.rs")), ("input_handler.rs", include_str!("input_handler.rs"))] {
+            assert!(!source.contains("terminal.clear()"), "{name}: use rendering::clear_terminal");
+            assert!(!source.contains("cursor::position()"), "{name}");
+        }
+        // It empties the screen, and the next draw writes every cell again.
+        use ratatui::{backend::TestBackend, buffer::Buffer, widgets::Paragraph, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(5, 1)).unwrap();
+        terminal.draw(|f| f.render_widget(Paragraph::new("hello"), f.area())).unwrap();
+        crate::rendering::clear_terminal(&mut terminal).unwrap();
+        terminal.backend().assert_buffer(&Buffer::with_lines(["     "]));
+        terminal.draw(|f| f.render_widget(Paragraph::new("hello"), f.area())).unwrap();
+        terminal.backend().assert_buffer(&Buffer::with_lines(["hello"]));
+    }
+
+    /// Ignore Nospoof is in every action editor, on for a new action.
+    #[test]
+    fn ignore_nospoof_is_in_every_action_editor() {
+        let js = include_str!("web/app.js");
+        for part in [
+            "setActionToggle(elements.actionIgnoreNospoofToggle, action.ignore_nospoof !== false);",
+            "setActionToggle(elements.actionIgnoreNospoofToggle, true);",
+            "ignore_nospoof: actionToggleOn(elements.actionIgnoreNospoofToggle)",
+            "action.ignore_nospoof === false ? plainLine : untaggedLine",
+        ] {
+            assert_eq!(js.matches(part).count(), 1, "{part}");
+        }
+        assert!(include_str!("web/index.html").contains("id=\"action-ignore-nospoof-toggle\""));
+        let page = include_str!("web/action-editor.html");
+        assert!(page.contains("a.ignore_nospoof !== false") && page.contains("ignore_nospoof: true"));
+        assert!(include_str!("native_gui/ui/windows/actions.rs").contains("\"Ignore Nospoof:\""));
+        assert!(include_str!("native_gui/ui/windows/action_editor.rs").contains("\"ae-nospoof\""));
+        use crate::popup::definitions::actions::*;
+        let state = crate::popup::PopupState::new(create_action_editor_popup(&ActionSettings::default(), true));
+        assert_eq!(state.get_bool(EDITOR_FIELD_IGNORE_NOSPOOF), Some(true));
+    }
+
+    /// The action editor's toggles are two to a line in the console, one to a line where two
+    /// don't fit; each is clicked where it is drawn, and Left/Right goes between a pair.
+    #[test]
+    fn the_action_editors_toggles_are_two_to_a_line() {
+        use crate::popup::{definitions::actions::*, ElementSelection, PopupState};
+        use ratatui::{backend::TestBackend, Terminal};
+        let theme = crate::Theme::Dark;
+        let draw = |state: &mut PopupState, w: u16| -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(w, 40)).unwrap();
+            terminal.draw(|f| crate::popup::console_renderer::render_popup(f, state, &theme)).unwrap();
+            let b = terminal.backend().buffer().clone();
+            (0..40).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect()).collect()
+        };
+        let mut state = PopupState::new(create_action_editor_popup(&ActionSettings::default(), true));
+        state.open();
+        let lines = draw(&mut state, 80);
+        for pair in [["Enabled: [", "Startup: ["], ["GUI Menu: [", "Suppress Blanks: ["]] {
+            assert!(lines.iter().any(|l| pair.iter().all(|p| l.contains(p))), "{pair:?} in {lines:#?}");
+        }
+        assert!(lines.iter().any(|l| l.contains("Ignore Nospoof: [") && !l.contains("Suppress")));
+        // The colons of each column line up.
+        let col = |label: &str| lines.iter().find_map(|l| l.find(label).map(|b| l[..b].chars().count() + label.len())).unwrap();
+        assert_eq!(col("Enabled:"), col("Ignore Nospoof:"));
+        assert_eq!(col("Startup:"), col("Suppress Blanks:"));
+        let hit = |state: &PopupState, id| state.hit_areas.iter().find(|(_, e)| *e == ElementSelection::Field(id)).unwrap().0;
+        let (l, r) = (hit(&state, EDITOR_FIELD_ENABLED), hit(&state, EDITOR_FIELD_STARTUP));
+        assert!(l.y == r.y && l.x + l.width == r.x, "{l:?} {r:?}");
+
+        state.select_field(EDITOR_FIELD_ENABLED);
+        assert!(!state.select_beside(false) && state.select_beside(true));
+        assert_eq!(state.selected, ElementSelection::Field(EDITOR_FIELD_STARTUP));
+        assert!(!state.select_beside(true) && state.select_beside(false));
+        state.select_field(EDITOR_FIELD_IGNORE_NOSPOOF);
+        assert!(!state.select_beside(true) && !state.select_beside(false));
+        state.select_field(EDITOR_FIELD_COMMAND);
+        assert!(!state.select_beside(true));
+
+        // A phone's terminal: one to a line, every toggle still whole.
+        let lines = draw(&mut state, 38);
+        for label in ["Enabled: [", "Startup: [", "GUI Menu: [", "Suppress Blanks: [", "Ignore Nospoof: ["] {
+            assert!(lines.iter().any(|l| l.contains(label) && l.matches(": [").count() == 1), "{label} in {lines:#?}");
+        }
     }
 
     /// The splash rides the reload state - the flag and its lines - so a reload redraws it
@@ -16323,6 +16417,23 @@ third
         assert!(matches!(parse_command("/unsplit"), Command::Unsplit));
     }
 
+    /// The web page has one Find popup with a "Jump to" toggle, which F4 opens off and F5 on
+    /// (user request 2026-12-25), and one menu item for it.
+    #[test]
+    fn the_web_page_has_one_find_popup_with_a_jump_to_toggle() {
+        let html = include_str!("web/index.html");
+        let js = include_str!("web/app.js");
+        assert_eq!(html.matches("class=\"filter-popup\"").count(), 1);
+        assert!(html.contains("id=\"find-jump-toggle\" class=\"toggle\" role=\"switch\""));
+        assert!(html.contains("<div class=\"menu-item\" data-action=\"filter\">Find<"));
+        for gone in ["data-action=\"search\"", "data-action=\"edit-world\"", "data-action=\"map\""] {
+            assert!(!html.contains(gone), "{gone} left the menu");
+        }
+        let arm = |id: &str| js[js.find(&format!("case '{id}':")).expect(id)..].lines().nth(1).expect("its first line").trim().to_string();
+        assert_eq!(arm("filter_popup"), "toggleFind(false);");
+        assert_eq!(arm("search_popup"), "toggleFind(true);");
+    }
+
     /// F5's match sits in the middle of the output (user ruling 2026-11-05), with the lines
     /// after it below - the console never cut its output off, but put the match at the
     /// bottom; near either end of the buffer it goes as far as it can.
@@ -16344,7 +16455,7 @@ third
         app.current_world_mut().search_active = true;
         let typed = |app: &mut App, text: &str| {
             for c in text.chars() {
-                crate::input_handler::handle_search_popup_key(app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                crate::input_handler::handle_find_popup_key(app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
             }
         };
         // 21 rows: the match, 10 above it and 10 below.
@@ -28885,6 +28996,66 @@ fn a_screen_turn_gives_the_input_its_focus_back() {
     ] {
         assert!(js.contains(part), "app.js no longer has {part:?}");
     }
+}
+
+/// A click or a tap in a field leaves the focus there. The page's own click handler gave the
+/// command input the focus after a click anywhere it didn't list, so nothing could be typed
+/// in Find, the map's room search, Change Password or the emoji search after clicking them
+/// (found 2026-12-26; checked with real clicks in Firefox before and after).
+#[test]
+fn a_click_in_a_field_of_the_page_keeps_the_focus_there() {
+    let js = include_str!("web/app.js");
+    let at = js.find("document.body.onclick = function(e) {").expect("the page's click handler");
+    let handler = &js[at..at + js[at..].find("\n        };\n").unwrap()];
+    let find = handler.find("if (findOpen() && e.target.closest('#filter-popup')) {\n                elements.filterInput.focus();\n                return;").expect("a click in Find is for its field");
+    let field = handler.find("!e.target.closest('input, textarea, select, [contenteditable]')) {\n                elements.input.focus();").expect("no field loses the focus");
+    assert!(find < field);
+    assert_eq!(handler.matches("elements.input.focus();").count(), 1);
+}
+
+/// With a hardware keyboard attached the Android app never brings up the on-screen one (user
+/// report 2026-12-26: a tap on the input put it up beside a Bluetooth keyboard). Checked on
+/// the emulator with Android's own "show on-screen keyboard" on (Android's ImeTracker log:
+/// not one request to show it): at the start, a tap on the input, a turn of the screen, the
+/// fields of Find, Worlds and Settings, a shell world, a second window, the SSH password's
+/// question; unplugged, it comes up as before. Typing on a (uinput) Bluetooth keyboard is
+/// another way up: Gboard shows itself, unless the field takes keys only (TYPE_NULL).
+#[test]
+fn a_hardware_keyboard_keeps_the_on_screen_one_down() {
+    let java = include_str!("../android/app/src/main/java/com/clay/mudclient/MainActivity.java");
+    let js = include_str!("web/app.js");
+    for part in [
+        // The page asks at its start, before it can ask for the on-screen keyboard.
+        "@JavascriptInterface\n        public boolean hasHardwareKeyboard() {\n            return hardwareKeyboardAttached;",
+        // Never forced, whatever the page last said, and hidden when the window gets the focus.
+        "active = active && !hardwareKeyboardAttached;\n        keyboardForceActive = active;",
+        "(hardwareKeyboardAttached\n                    ? android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN",
+        // The app's one field outside the page, followed while it is up.
+        "sshPasswordField.setShowSoftInputOnFocus(onScreen);",
+        "applyKeyboardForce(false);\n        applySshPasswordKeyboard();",
+    ] {
+        assert!(java.contains(part), "MainActivity.java no longer has {part:?}");
+    }
+    assert_eq!(java.matches("new android.widget.EditText(").count(), 1, "a new field needs applySshPasswordKeyboard's treatment");
+    assert!(java.contains("if (hardwareKeyboardAttached) ClayWebView.keysOnly(outAttrs);"));
+    assert_eq!(java.matches("((ClayWebView) webView).setHardwareKeyboard(").count(), 2, "at the start and at every change");
+    let view = include_str!("../android/app/src/main/java/com/clay/mudclient/ClayWebView.java");
+    assert!(view.contains("if (hardwareKeyboard && !typesByComposing(getContext())) {\n            keysOnly(outAttrs);"));
+    assert!(view.contains("outAttrs.inputType = InputType.TYPE_NULL;"));
+    // Asked by name: Android 16 answers null, "the one in use", with an empty list.
+    assert!(view.contains("imm.getEnabledInputMethodSubtypeList(app, true)") && !view.contains("SubtypeList(null"));
+    for part in [
+        "let hardwareKeyboardPresent = !!(window.Android && window.Android.hasHardwareKeyboard\n        && window.Android.hasHardwareKeyboard());",
+        "document.addEventListener('focusin', function(e) { quietOnScreenKeyboard(e.target); }, true);",
+        "el.setAttribute('inputmode', 'none');",
+        // A field's own inputmode (a number pad) goes back when the keyboard is detached.
+        "if (own) el.setAttribute('inputmode', own);\n            else el.removeAttribute('inputmode');",
+        "hardwareKeyboardPresent = !!present;\n        applyOnScreenKeyboardQuiet();",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    let init = &js[js.find("    function init() {").unwrap()..];
+    assert!(init[..init.find("\n    }\n").unwrap()].contains("applyOnScreenKeyboardQuiet();"));
 }
 
 /// The page's General tab (user request 2026-12-04): Archiver is one select of

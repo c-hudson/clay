@@ -1,8 +1,9 @@
-//! F4 Find and F5 Search History, as the web client has them: small popups at the top
-//! right. Find shows only the lines containing its text (`*` and `?` are wildcards);
-//! Esc-L (`toggle_limit`) closes it and brings it back with the last text. Search shows
-//! a matching line in the middle of the output, Enter stepping to older matches; the lines
-//! before and after it can be scrolled to (user ruling 2026-11-05: it used to cut the
+//! Find, as the web client has it: one small popup at the top right with a text field and
+//! a "Jump to" toggle (user request 2026-12-25; it was two popups, Find and Search History).
+//! Off (F4), only the lines containing its text are shown (`*` and `?` are wildcards);
+//! Esc-L (`toggle_limit`) closes it and brings it back with the last text. On (F5), a
+//! matching line is shown in the middle of the output, Enter stepping to older matches; the
+//! lines before and after it can be scrolled to (user ruling 2026-11-05: it used to cut the
 //! output off at the match, so nothing after it could be).
 
 use std::borrow::Cow;
@@ -86,76 +87,61 @@ pub fn plain(text: &str) -> Cow<'_, str> {
 }
 
 pub struct FindState {
-    pub filter_open: bool,
-    pub filter_text: String,
-    /// The last text Find had, for Esc-L.
+    open: bool,
+    /// Put away while the window is on a shell world (`follow_find`).
+    hidden: bool,
+    /// The world it was last on and whether that is a shell, and whether its field had the
+    /// focus when it was put away.
+    place: Option<(String, bool)>,
+    refocus: bool,
+    /// "Jump to": go to a matching line instead of showing only the matching ones.
+    jump: bool,
+    text: String,
+    /// The last text the filter had, for Esc-L.
     last_filter: String,
-    pub search_open: bool,
-    search_text: String,
-    /// The ids of the lines matching the search, oldest first, and the one shown.
+    /// The ids of the lines matching while jumping, oldest first, and the one shown.
     matches: Vec<u64>,
     pos: Option<usize>,
-    filter_input: Entity<InputState>,
-    search_input: Entity<InputState>,
+    input: Entity<InputState>,
 }
 
 impl FindState {
     pub fn new(window: &mut Window, cx: &mut Context<ClayView>) -> Self {
-        let filter_input = cx.new(|cx| InputState::new(window, cx));
-        let search_input = cx.new(|cx| InputState::new(window, cx));
-        cx.subscribe_in(&filter_input, window, |this, input, ev: &InputEvent, _w, cx| {
-            if let InputEvent::Change = ev {
-                this.find.filter_text = input.read(cx).value().to_string();
-                if !this.find.filter_text.is_empty() {
-                    this.find.last_filter = this.find.filter_text.clone();
-                }
-                this.scroll.borrow_mut().follow_bottom();
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe_in(&search_input, window, |this, input, ev: &InputEvent, _w, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, _w, cx| {
             match ev {
                 InputEvent::Change => {
-                    this.find.search_text = input.read(cx).value().to_string();
-                    this.compute_search();
+                    this.find.text = input.read(cx).value().to_string();
+                    this.find_again();
                 }
-                InputEvent::PressEnter { .. } => this.advance_search(),
+                InputEvent::PressEnter { .. } if this.find.jump => {
+                    this.advance_search();
+                    this.show_search_match();
+                }
                 _ => return,
             }
-            this.show_search_match();
             cx.notify();
         })
         .detach();
-        FindState {
-            filter_open: false,
-            filter_text: String::new(),
-            last_filter: String::new(),
-            search_open: false,
-            search_text: String::new(),
-            matches: Vec::new(),
-            pos: None,
-            filter_input,
-            search_input,
-        }
+        FindState { open: false, hidden: false, place: None, refocus: false, jump: false, text: String::new(), last_filter: String::new(), matches: Vec::new(), pos: None, input }
     }
 
-    /// Find is filtering (open, with text).
+    /// The text the output is filtered by (open, not jumping, with text).
     pub fn filtering(&self) -> Option<&str> {
-        (self.filter_open && !self.filter_text.is_empty()).then_some(self.filter_text.as_str())
+        (self.open && !self.hidden && !self.jump && !self.text.is_empty()).then_some(self.text.as_str())
     }
 
-    /// The line the search shows, if any.
+    /// The line "Jump to" shows, if any.
     pub fn search_match(&self) -> Option<u64> {
-        if !self.search_open {
+        if !self.open || self.hidden || !self.jump {
             return None;
         }
         self.pos.and_then(|p| self.matches.get(p).copied())
     }
 
-    /// "(n/m)" or "(no matches)" beside the search field.
+    /// "(n/m)" or "(no matches)" beside the field while jumping.
     fn match_info(&self) -> String {
-        if self.search_text.is_empty() {
+        if !self.jump || self.text.is_empty() {
             String::new()
         } else if self.matches.is_empty() {
             "(no matches)".into()
@@ -185,7 +171,7 @@ impl ClayView {
     }
 
     fn compute_search(&mut self) {
-        let matches = self.session.core.current_world().map(|w| search_matches(w, &self.find.search_text)).unwrap_or_default();
+        let matches = self.session.core.current_world().map(|w| search_matches(w, &self.find.text)).unwrap_or_default();
         self.find.pos = matches.len().checked_sub(1);
         self.find.matches = matches;
     }
@@ -202,37 +188,124 @@ impl ClayView {
         });
     }
 
-    pub(super) fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.filter_open {
-            self.close_filter(window, cx);
+    /// The popup's text or mode changed: the output follows it.
+    fn find_again(&mut self) {
+        if self.find.jump {
+            self.compute_search();
+            self.show_search_match();
         } else {
-            self.find.filter_open = true;
-            self.find.filter_text.clear();
-            let input = self.find.filter_input.clone();
-            input.update(cx, |s, cx| {
-                s.set_value("", window, cx);
-                s.focus(window, cx);
-            });
+            self.find.matches.clear();
+            self.find.pos = None;
+            if !self.find.text.is_empty() {
+                self.find.last_filter = self.find.text.clone();
+            }
+            self.scroll.borrow_mut().follow_bottom();
+        }
+    }
+
+    /// F4 (`jump` off) and F5 (on): opens Find that way; its own key again closes it, the
+    /// other one's flips the toggle and keeps the text.
+    pub(super) fn toggle_find(&mut self, jump: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_shell_world() {
+            return;
+        }
+        if self.find.open && self.find.jump == jump {
+            self.close_find(window, cx);
+        } else if self.find.open {
+            self.set_find_jump(jump, window, cx);
+        } else {
+            self.show_find(jump, String::new(), window, cx);
+            self.find.input.clone().update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// The menu's and the icon bar's Find: opens it with "Jump to" off, or closes it.
+    pub(super) fn find_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jump = self.find.open && self.find.jump;
+        self.toggle_find(jump, window, cx);
+    }
+
+    /// The popup up in one mode with this text, the output following it.
+    fn show_find(&mut self, jump: bool, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = true;
+        self.find.jump = jump;
+        let still = text.is_empty() && self.find.text.is_empty();
+        self.find.text = text.clone();
+        self.find.input.clone().update(cx, |s, cx| s.set_value(text, window, cx));
+        if !still {
+            self.find_again();
         }
         cx.notify();
     }
 
-    fn close_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find.filter_open = false;
-        self.find.filter_text.clear();
+    /// The "Jump to" toggle: the same text in the other mode.
+    fn set_find_jump(&mut self, jump: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.jump = jump;
+        // With nothing typed the view stays where it is.
+        if !self.find.text.is_empty() {
+            self.find_again();
+        }
+        self.find.input.clone().update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn on_shell_world(&self) -> bool {
+        self.session.core.current_world().and_then(|w| w.settings.as_ref()).is_some_and(|s| s.world_type == "shell")
+    }
+
+    /// Find follows the window's world, before each frame (user request 2026-12-25): put
+    /// away on a shell world, whose output is a terminal's and whose keys are the shell's,
+    /// and back with its text when that world is left; on another world it looks again.
+    pub(super) fn follow_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.open {
+            self.find.hidden = false;
+            self.find.place = None;
+            return;
+        }
+        let Some(name) = self.session.core.current_world().map(|w| w.name.clone()) else { return };
+        let now = (name, self.on_shell_world());
+        if self.find.place.as_ref() == Some(&now) {
+            return;
+        }
+        let shell = now.1;
+        let moved = self.find.place.replace(now).is_some();
+        if shell {
+            if !self.find.hidden {
+                self.find.hidden = true;
+                self.find.refocus = gpui::Focusable::focus_handle(self.find.input.read(cx), cx).is_focused(window);
+                if self.find.refocus {
+                    window.focus(&self.focus, cx);
+                }
+            }
+            return;
+        }
+        let back = std::mem::take(&mut self.find.hidden);
+        if moved && !self.find.text.is_empty() {
+            self.find_again();
+        }
+        if back && std::mem::take(&mut self.find.refocus) {
+            self.find.input.clone().update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = false;
+        self.find.text.clear();
+        self.find.matches.clear();
+        self.find.pos = None;
         self.scroll.borrow_mut().follow_bottom();
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
-    /// TF's /limit, /unlimit, /relimit run by this window (`LimitOp`): its Find filter, as
-    /// the console's /limit drives its own. This filter matches text (with * and ?): the
-    /// pattern is shown as typed, whatever its TF match style.
+    /// TF's /limit, /unlimit, /relimit run by this window (`LimitOp`): its Find with "Jump
+    /// to" off, as the console's /limit drives its own. This filter matches text (with * and
+    /// ?): the pattern is shown as typed, whatever its TF match style.
     pub(super) fn apply_limit(&mut self, action: &str, pattern: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = match action {
             "clear" => {
-                if self.find.filter_open {
-                    self.close_filter(window, cx);
+                if self.find.open && !self.find.jump {
+                    self.close_find(window, cx);
                 }
                 return;
             }
@@ -243,109 +316,53 @@ impl ClayView {
             "reapply" => self.find.last_filter.clone(),
             _ => pattern.to_string(),
         };
-        self.find.filter_open = true;
-        self.find.filter_text = text.clone();
-        self.find.last_filter = text.clone();
-        let input = self.find.filter_input.clone();
-        input.update(cx, |s, cx| s.set_value(text, window, cx));
-        self.scroll.borrow_mut().follow_bottom();
-        cx.notify();
+        self.show_find(false, text, window, cx);
     }
 
-    /// Esc-L: close Find, or bring it back with its last text.
+    /// Esc-L: close the filter, or bring it back with its last text.
     pub(super) fn toggle_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.filter_open {
-            if !self.find.filter_text.is_empty() {
-                self.find.last_filter = self.find.filter_text.clone();
-            }
-            self.close_filter(window, cx);
+        if self.find.open && !self.find.jump {
+            self.close_find(window, cx);
         } else if !self.find.last_filter.is_empty() {
-            self.find.filter_open = true;
-            self.find.filter_text = self.find.last_filter.clone();
-            let (input, text) = (self.find.filter_input.clone(), self.find.last_filter.clone());
-            input.update(cx, |s, cx| s.set_value(text, window, cx));
-            self.scroll.borrow_mut().follow_bottom();
-            cx.notify();
+            self.show_find(false, self.find.last_filter.clone(), window, cx);
         }
     }
 
-    pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.search_open {
-            self.close_search(window, cx);
-        } else {
-            self.find.search_open = true;
-            self.find.search_text.clear();
-            self.find.matches.clear();
-            self.find.pos = None;
-            let input = self.find.search_input.clone();
-            input.update(cx, |s, cx| {
-                s.set_value("", window, cx);
-                s.focus(window, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find.search_open = false;
-        self.find.search_text.clear();
-        self.find.matches.clear();
-        self.find.pos = None;
-        self.scroll.borrow_mut().follow_bottom();
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    /// The snapshot tool's typing: into whichever of the two fields has the focus, then
-    /// what a real edit does.
-    /// False when neither field has the focus.
+    /// The snapshot tool's typing: into the field when it has the focus, then what a real
+    /// edit does. False when it hasn't.
     #[cfg(feature = "native-gui-snapshot")]
     pub(super) fn type_into_find(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let search = gpui::Focusable::focus_handle(self.find.search_input.read(cx), cx).is_focused(window);
-        let filter = gpui::Focusable::focus_handle(self.find.filter_input.read(cx), cx).is_focused(window);
-        if !search && !filter {
+        let input = self.find.input.clone();
+        if !gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window) {
             return false;
         }
-        let input = if search { self.find.search_input.clone() } else { self.find.filter_input.clone() };
         input.update(cx, |s, cx| s.insert(text.to_string(), window, cx));
-        let value = input.read(cx).value().to_string();
-        if search {
-            self.find.search_text = value;
-            self.compute_search();
-            self.show_search_match();
-        } else {
-            self.find.filter_text = value.clone();
-            self.find.last_filter = value;
-            self.scroll.borrow_mut().follow_bottom();
-        }
+        self.find.text = input.read(cx).value().to_string();
+        self.find_again();
         cx.notify();
         true
     }
 
-    /// One popup (`.filter-popup`): a header with its title and ✕, then the field.
-    fn find_popup(&self, search: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// The popup (`.filter-popup`): a header with its title and ✕, the field, the toggle.
+    fn find_popup(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = &self.chrome.tokens;
-        let (title, label, input) = if search {
-            ("Search History [Enter=older]", "Search: ", &self.find.search_input)
-        } else {
-            ("Find", "Filter: ", &self.find.filter_input)
-        };
+        let jump = self.find.jump;
         let mono = self.fonts.primary.clone();
         let close = div()
-            .id(if search { "search-close" } else { "filter-close" })
+            .id("filter-close")
             .px(px(4.0))
             .cursor_pointer()
             .text_color(t.accent)
             .child("✕")
-            .on_click(cx.listener(move |this, _, w, cx| if search { this.close_search(w, cx) } else { this.close_filter(w, cx) }));
-        let mut content = div()
+            .on_click(cx.listener(|this, _, w, cx| this.close_find(w, cx)));
+        let note = |text: String| div().opacity(0.6).text_color(t.fg).whitespace_nowrap().child(text);
+        let field = div()
             .flex()
             .items_center()
             .gap(px(8.0))
-            .p(px(8.0))
-            .child(div().text_color(t.fg).whitespace_nowrap().child(label))
+            .child(div().text_color(t.fg).whitespace_nowrap().child("Find:"))
             .child(
-                Input::new(input)
+                Input::new(&self.find.input)
                     .flex_1()
                     // A browser's text input is 20 characters wide by default.
                     .min_w(px(20.0 * 0.6 * self.text_size() + 18.0))
@@ -354,12 +371,16 @@ impl ClayView {
                     .text_size(px(self.text_size()))
                     .bg(super::output::hsla([self.theme.bg.r, self.theme.bg.g, self.theme.bg.b]))
                     .rounded(px(0.0)),
-            );
-        if search {
-            content = content.child(div().ml(px(6.0)).opacity(0.6).text_color(t.fg).whitespace_nowrap().child(self.find.match_info()));
-        }
+            )
+            .children(jump.then(|| note(self.find.match_info())));
+        let toggle = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().text_color(t.fg).whitespace_nowrap().child("Jump to:"))
+            .child(self.kit().toggle("find-jump", jump, cx.listener(move |this, _, w, cx| this.set_find_jump(!jump, w, cx))));
         div()
-            .id(if search { "search-popup" } else { "filter-popup" })
+            .id("filter-popup")
             .occlude()
             .min_w(px(250.0))
             .bg(t.elevated)
@@ -383,34 +404,30 @@ impl ClayView {
                     .font_weight(FontWeight::NORMAL)
                     .border_b_1()
                     .border_color(t.accent)
-                    .child(title)
+                    .child("Find")
                     .child(close),
             )
-            .child(content)
-            // Escape, and the key that opened it, close it.
-            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
-                let key = ev.keystroke.key.as_str();
-                if key == "escape" || key == if search { "f5" } else { "f4" } {
-                    if search { this.close_search(w, cx) } else { this.close_filter(w, cx) }
-                    cx.stop_propagation();
+            .child(div().flex().flex_col().gap(px(8.0)).p(px(8.0)).child(field).child(toggle))
+            // Escape closes it; F4 and F5 do here what they do outside it.
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                match ev.keystroke.key.as_str() {
+                    "escape" => this.close_find(w, cx),
+                    "f4" => this.toggle_find(false, w, cx),
+                    "f5" => this.toggle_find(true, w, cx),
+                    _ => return,
                 }
+                cx.stop_propagation();
             }))
     }
 
-    /// The open popups, top right of the window.
+    /// The popup while it is open, top right of the window.
     pub(super) fn find_popups(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.find.filter_open && !self.find.search_open {
+        if !self.find.open || self.find.hidden {
             return None;
         }
         let vp = window.viewport_size();
-        let mut col = div().flex().flex_col().gap(px(10.0));
-        if self.find.filter_open {
-            col = col.child(self.find_popup(false, cx));
-        }
-        if self.find.search_open {
-            col = col.child(self.find_popup(true, cx));
-        }
-        Some(deferred(anchored().anchor(Anchor::TopRight).position(point(vp.width - px(10.0), px(10.0))).child(col)).with_priority(1).into_any_element())
+        let popup = self.find_popup(cx);
+        Some(deferred(anchored().anchor(Anchor::TopRight).position(point(vp.width - px(10.0), px(10.0))).child(popup)).with_priority(1).into_any_element())
     }
 }
 

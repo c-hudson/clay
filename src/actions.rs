@@ -81,6 +81,12 @@ pub struct Action {
     /// `World::suppress_blanks_remaining`.
     #[serde(default)]
     pub suppress_blanks: bool,
+    /// Ignore Nospoof: the patterns are tried on the line without its leading MUSH tag
+    /// (`util::strip_mud_tag`: `[Name(#123)->You] `, `[chan:] `), which is what the user
+    /// sees with F2 off; off, on the line as the MUD sent it. On unless it was turned off,
+    /// for a new action and for one saved before the option (user request 2026-12-24).
+    #[serde(default = "default_enabled")]
+    pub ignore_nospoof: bool,
 }
 
 impl Default for Action {
@@ -95,6 +101,7 @@ impl Default for Action {
             startup: false,
             gui_shortcut: false,
             suppress_blanks: false,
+            ignore_nospoof: true,
         }
     }
 }
@@ -150,6 +157,17 @@ pub fn pattern_problem(match_type: MatchType, pattern: &str) -> Option<String> {
     let report = error.to_string();
     let reason = report.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it is not valid");
     Some(reason.strip_prefix("error: ").unwrap_or(reason).to_string())
+}
+
+/// The part of `plain` (a line without escape codes) an action's patterns are tried on:
+/// all of it, or with Ignore Nospoof on what follows its MUSH tag.
+fn match_text(plain: &str, ignore_nospoof: bool) -> &str {
+    if !ignore_nospoof {
+        return plain;
+    }
+    // Without escape codes a tag is at the very start, so what is left is the line's end.
+    let kept = strip_mud_tag_cow(plain).len();
+    &plain[plain.len() - kept..]
 }
 
 impl Action {
@@ -993,15 +1011,19 @@ pub fn check_action_triggers_plain(
             continue;
         }
 
+        // The whole line, or without its MUSH tag (Ignore Nospoof). `tag_len`: what was cut.
+        let text = match_text(plain_line, action.ignore_nospoof);
+        let tag_len = plain_line.len() - text.len();
+
         // Test each pattern in order; first match fires the action
         for mp in &action.patterns {
             if let Some(ref regex) = mp.compiled_regex {
                 // Nearly every line matches nearly no action: `is_match` answers that
                 // without the capture-group search `captures` runs (and its allocation).
-                if !regex.is_match(plain_line) {
+                if !regex.is_match(text) {
                     continue;
                 }
-                if let Some(caps) = regex.captures(plain_line) {
+                if let Some(caps) = regex.captures(text) {
                     // Extract capture groups: $0 is full match, $1-$9 are groups
                     let captures: Vec<&str> = caps.iter()
                         .map(|m| m.map(|m| m.as_str()).unwrap_or(""))
@@ -1031,7 +1053,7 @@ pub fn check_action_triggers_plain(
                         .find_map(|cmd| substitute_command_text(cmd))
                         .map(|template| ActionSubstitute {
                             template: template.to_string(),
-                            spans: caps.iter().map(|m| m.map(|m| (m.start(), m.end()))).collect(),
+                            spans: caps.iter().map(|m| m.map(|m| (m.start() + tag_len, m.end() + tag_len))).collect(),
                         });
 
                     // Filter out /gag, /highlight and /substitute, then substitute captures
@@ -1065,11 +1087,12 @@ pub fn check_action_triggers_plain(
 
 /// Pre-compile action patterns into regexes for a specific world.
 /// Flattens across all patterns of all eligible actions.
-/// Call once before iterating over lines, not per-line.
+/// Each comes with its action's Ignore Nospoof. Call once before iterating over lines, not
+/// per-line.
 pub fn compile_action_patterns(
     world_name: &str,
     actions: &[Action],
-) -> Vec<Regex> {
+) -> Vec<(Regex, bool)> {
     let mut compiled = Vec::new();
     for action in actions {
         if !action.enabled {
@@ -1080,7 +1103,7 @@ pub fn compile_action_patterns(
         }
         for mp in &action.patterns {
             if let Some(ref regex) = mp.compiled_regex {
-                compiled.push(regex.clone());
+                compiled.push((regex.clone(), action.ignore_nospoof));
             }
         }
     }
@@ -1090,18 +1113,14 @@ pub fn compile_action_patterns(
 /// Check if a line matches any pre-compiled action pattern (for highlighting)
 pub fn line_matches_compiled_patterns(
     line: &str,
-    patterns: &[Regex],
+    patterns: &[(Regex, bool)],
 ) -> bool {
     if patterns.is_empty() {
         return false;
     }
     let plain_line = strip_ansi_codes(line);
-    for regex in patterns {
-        if regex.is_match(&plain_line) {
-            return true;
-        }
-    }
-    false
+    let untagged = match_text(&plain_line, true);
+    patterns.iter().any(|(regex, ignore_nospoof)| regex.is_match(if *ignore_nospoof { untagged } else { &plain_line }))
 }
 
 #[cfg(test)]
@@ -1563,6 +1582,38 @@ mod tests {
         assert!(check_action_triggers("anything", "", &actions).is_none());
     }
 
+    /// Ignore Nospoof (user report 2026-12-24): on, the line without its MUSH tag; off, the
+    /// line as sent. F8's match follows, and `/substitute` still copies the right text.
+    #[test]
+    fn ignore_nospoof_matches_the_line_without_its_mush_tag() {
+        let tagged = "\x1b[1m[Toobis(#32483)->Adrick]\x1b[0m <Public> SpamBot says, \"Research for you, Adrick. Ready?\"";
+        let mut on = make_action("bot", "<Public> SpamBot says, \"*Adrick*\"", "say $1;/substitute <$1>", MatchType::Wildcard);
+        assert!(on.ignore_nospoof, "on unless it was turned off");
+        let f8 = |line: &str, a: &Action| line_matches_compiled_patterns(line, &compile_action_patterns("", std::slice::from_ref(a)));
+        let hit = check_action_triggers(tagged, "", std::slice::from_ref(&on)).expect("matches without the tag");
+        assert_eq!(hit.commands, ["say Research for you, "]);
+        assert_eq!(strip_ansi_codes(&hit.substitute.unwrap().build(tagged)), "<Research for you, >");
+        assert!(f8(tagged, &on));
+        // A line with no tag matches either way; a tagged one only with it on.
+        let bare = "<Public> SpamBot says, \"Hi Adrick\"";
+        assert!(check_action_triggers(bare, "", std::slice::from_ref(&on)).is_some());
+        on.ignore_nospoof = false;
+        assert!(check_action_triggers(bare, "", std::slice::from_ref(&on)).is_some());
+        assert!(check_action_triggers(tagged, "", std::slice::from_ref(&on)).is_none());
+        assert!(!f8(tagged, &on));
+
+        // A pattern that names the tag needs it off.
+        let mut tag = make_action("tag", r"^\[Toobis\(", "look", MatchType::Regexp);
+        assert!(check_action_triggers(tagged, "", std::slice::from_ref(&tag)).is_none());
+        tag.ignore_nospoof = false;
+        assert!(check_action_triggers(tagged, "", std::slice::from_ref(&tag)).is_some());
+        assert!(f8(tagged, &tag));
+
+        // An action from an older client's save has no such field: on.
+        let old: Action = serde_json::from_str(r#"{"name":"a","world":"","patterns":[],"command":""}"#).unwrap();
+        assert!(old.ignore_nospoof);
+    }
+
     #[test]
     fn test_trigger_strips_ansi() {
         let actions = vec![make_action("test", "hello", "wave", MatchType::Regexp)];
@@ -1703,7 +1754,7 @@ mod tests {
 
     #[test]
     fn test_compiled_patterns_empty() {
-        let patterns: Vec<Regex> = Vec::new();
+        let patterns: Vec<(Regex, bool)> = Vec::new();
         assert!(!line_matches_compiled_patterns("anything", &patterns));
     }
 

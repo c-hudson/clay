@@ -2600,8 +2600,8 @@ id = "ui:output.search"
 section = "output"
 phase = 2
 status = "done"
-feature = "F5 Search History popup: cut output at the match, Enter = older, (i/n)"
-note = "F5 / menu; Enter = older, (n/m), cut at the match"
+feature = "F5: the Find popup with Jump to on: the match in the middle of the output, Enter = older, (i/n)"
+note = "F5, or the toggle in the one Find popup (2026-12-25); F4 turns it off and keeps the text"
 
 [[item]]
 id = "ui:output.font"
@@ -2649,7 +2649,7 @@ section = "status"
 phase = 2
 status = "done"
 feature = "hamburger menu (dropdown upward); items open their features as those land"
-note = "index.html #menu-dropdown: Help, World Selector, Actions, Settings, Map (not on a multiuser server), Emoji Picker (not on a phone or tablet), Share Picture (when the server uploads pictures) | Toggle Tags, Find, Search History | Change Password, New Window, Resync | Logout (Reload and Import Settings left it 2026-10-15: Ctrl+R, and a button on Settings' General tab; Notes, Notes List and Recent Worlds left it 2026-10-17: /note, the status bar's note icon, /note -l, and the recent_worlds key action)"
+note = "index.html #menu-dropdown: Help, Worlds, Actions, Settings, Emoji Picker (not on a phone or tablet), Share Picture (when the server uploads pictures) | Toggle Tags, Find | Change Password, New Window, Resync | Logout (Reload and Import Settings left it 2026-10-15: Ctrl+R, and a button on Settings' General tab; Notes, Notes List and Recent Worlds left it 2026-10-17: /note, the status bar's note icon, /note -l, and the recent_worlds key action; Edit World, Map and Search History left it 2026-12-25: /worlds -e, /map, and Find's Jump to)"
 
 [[item]]
 id = "ui:status.world"
@@ -2992,7 +2992,7 @@ id = "ui:dialog.action_editor"
 section = "dialogs"
 phase = 4
 status = "done"
-feature = "the action editor: name, world, match type, patterns (add/remove), enabled, startup, GUI shortcut, suppress blanks, command; the web's name checks; unseen fields kept"
+feature = "the action editor: name, world, match type, patterns (add/remove), enabled, startup, GUI menu, suppress blanks, ignore nospoof as toggles two to a line, command; the web's name checks; unseen fields kept"
 note = "app.js openActionsEditorPopup"
 
 [[item]]
@@ -3240,7 +3240,7 @@ id = "ui:editor.action"
 section = "dialogs"
 phase = 4
 status = "done"
-feature = "the Action editor as a native window: list with text and world filters, enabled marks and pattern hints; name, worlds, Enabled/Run at startup/GUI Menu Shortcut/Suppress Blanks, match type, patterns (add/remove), command; Save/Cancel/Delete; Save/Discard/Stay on leaving an edited action or closing with changes; a list saved elsewhere taken when nothing is unsaved"
+feature = "the Action editor as a native window: list with text and world filters, enabled marks and pattern hints; name, worlds, Enabled/Startup/GUI Menu/Suppress Blanks/Ignore Nospoof, match type, patterns (add/remove), command; Save/Cancel/Delete; Save/Discard/Stay on leaving an edited action or closing with changes; a list saved elsewhere taken when nothing is unsaved"
 note = "action-editor.html (opened in the browser by the web client); Delete is saved at once and names are checked as the Actions editor checks them (B28)"
 
 [[item]]

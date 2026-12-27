@@ -22,8 +22,7 @@ reports the first time you open its map.
 
 ## Opening the map
 
-Type `/map`, or choose **Map** in the menu (the ☰ button in the GUI, the web page and the
-app). `/map` again closes it.
+Type `/map`. `/map` again closes it.
 
 - **The console** draws the map above the output, two fifths of the output area at most,
   with a bar under it naming the area, the level and how many rooms the map has.

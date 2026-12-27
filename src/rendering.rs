@@ -528,8 +528,7 @@ fn draw_ui(f: &mut Frame, app: &mut App) {
 
     // Render popups if visible (confirm dialog last so it's on top)
     render_confirm_dialog(f, app);
-    render_filter_popup(f, app);
-    render_search_popup(f, app);
+    render_find_popup(f, app);
     // New unified popup system - renders on top of old popups
     render_new_popup(f, app);
 }
@@ -1877,69 +1876,23 @@ pub(crate) fn render_output_crossterm(app: &App) -> Option<std::time::Duration> 
         }
     }
 
-    // The Find and History popups sit at the top of the focused pane.
+    // The Find popup sits at the top of the focused pane.
     let focus_y = panes.iter().find(|p| p.focused).map_or(0, |p| p.y);
-    // Render filter popup if visible (must be after output so it's on top)
-    if app.filter_popup.visible {
-        let popup_width = 40usize.min(term_width);
-        let x = term_width.saturating_sub(popup_width) as u16;
-        let title = " Find [Esc to close] ";
-        let dashes_needed = popup_width.saturating_sub(title.len() + 2); // +2 for corners
-
-        // Draw border top
-        let _ = stdout.queue(cursor::MoveTo(x, focus_y));
-        let border_top = format!("\x1b[36m┌{}{}{}\x1b[0m", title, "─".repeat(dashes_needed), "┐");
-        let _ = stdout.queue(Print(border_top));
-
-        // Draw content line
-        let _ = stdout.queue(cursor::MoveTo(x, focus_y + 1));
-        let mut display_text = app.filter_popup.filter_text.clone();
-        display_text.insert(app.filter_popup.cursor, '▏');
-        let label = "Filter: ";
-        let content_width = label.len() + display_text.chars().count();
-        let inner_width = popup_width.saturating_sub(2); // -2 for side borders
-        let padding = inner_width.saturating_sub(content_width);
-        let _ = stdout.queue(Print(format!("\x1b[36m│\x1b[0m{}{}{}\x1b[36m│\x1b[0m", label, display_text, " ".repeat(padding))));
-
-        // Draw border bottom
-        let _ = stdout.queue(cursor::MoveTo(x, focus_y + 2));
-        let border_bottom = format!("\x1b[36m└{}┘\x1b[0m", "─".repeat(popup_width.saturating_sub(2)));
-        let _ = stdout.queue(Print(border_bottom));
-    }
-
-    // Render search popup if visible (must be after output so it's on top)
-    if app.search_popup.visible {
-        let popup_width = 44usize.min(term_width);
-        let x = term_width.saturating_sub(popup_width) as u16;
-        let title = " History [Enter=older, Esc] ";
-        let dashes_needed = popup_width.saturating_sub(title.len() + 2);
-
-        let _ = stdout.queue(cursor::MoveTo(x, focus_y));
-        let border_top = format!("\x1b[36m┌{}{}{}\x1b[0m", title, "─".repeat(dashes_needed), "┐");
-        let _ = stdout.queue(Print(border_top));
-
-        let _ = stdout.queue(cursor::MoveTo(x, focus_y + 1));
-        let mut display_text = app.search_popup.search_text.clone();
-        display_text.insert(app.search_popup.cursor, '▏');
-        let match_info = if app.search_popup.search_text.is_empty() {
-            String::new()
-        } else if app.search_popup.match_indices.is_empty() {
-            " (no matches)".to_string()
-        } else {
-            format!(" ({}/{})", app.search_popup.current_pos + 1, app.search_popup.match_indices.len())
-        };
-        let label = "Search: ";
-        let content_width = label.len() + display_text.chars().count() + match_info.len();
-        let inner_width = popup_width.saturating_sub(2);
-        let padding = inner_width.saturating_sub(content_width);
-        let _ = stdout.queue(Print(format!(
-            "\x1b[36m│\x1b[0m{}{}\x1b[2m{}\x1b[0m{}\x1b[36m│\x1b[0m",
-            label, display_text, match_info, " ".repeat(padding)
-        )));
-
-        let _ = stdout.queue(cursor::MoveTo(x, focus_y + 2));
-        let border_bottom = format!("\x1b[36m└{}┘\x1b[0m", "─".repeat(popup_width.saturating_sub(2)));
-        let _ = stdout.queue(Print(border_bottom));
+    // The Find popup (must be after output so it's on top)
+    if app.find_visible() {
+        let area = find_popup_area(app, term_width as u16);
+        let rows = find_popup_rows(app, area.width.saturating_sub(2) as usize);
+        let inner = area.width.saturating_sub(2) as usize;
+        let dashes = inner.saturating_sub(FIND_TITLE.len());
+        let _ = stdout.queue(cursor::MoveTo(area.x, focus_y));
+        let _ = stdout.queue(Print(format!("\x1b[36m┌{}{}┐\x1b[0m", FIND_TITLE, "─".repeat(dashes))));
+        for (i, (text, note)) in rows.iter().enumerate() {
+            let pad = inner.saturating_sub(display_width(text) + display_width(note));
+            let _ = stdout.queue(cursor::MoveTo(area.x, focus_y + 1 + i as u16));
+            let _ = stdout.queue(Print(format!("\x1b[36m│\x1b[0m{}\x1b[2m{}\x1b[0m{}\x1b[36m│\x1b[0m", text, note, " ".repeat(pad))));
+        }
+        let _ = stdout.queue(cursor::MoveTo(area.x, focus_y + 1 + rows.len() as u16));
+        let _ = stdout.queue(Print(format!("\x1b[36m└{}┘\x1b[0m", "─".repeat(inner))));
     }
 
     // The cursor: in the grid of a live shell world with the focus, else in the input.
@@ -2930,6 +2883,16 @@ pub(crate) fn build_stats_line_text(entries: &[crate::stats::StatEntry], max_wid
 /// yet) or entries are empty (the world just disconnected and the latch hasn't caught
 /// up to that on this exact frame — better to render a blank reserved row for one
 /// frame than stale text).
+/// Clear the screen and make ratatui draw every cell again. Never `Terminal::clear`: since
+/// ratatui 0.30 it first asks the terminal where the cursor is, and while the main loop's
+/// `EventStream` thread is reading the keyboard that answer never comes, so 2 s later it
+/// failed and the console exited - at every clear no key had caused, a world connecting
+/// among them (v1.8.22 and v1.8.23). A resize to the same size clears just the same.
+pub(crate) fn clear_terminal<B: ratatui::backend::Backend>(terminal: &mut ratatui::Terminal<B>) -> Result<(), B::Error> {
+    let size = terminal.size()?;
+    terminal.resize(Rect::new(0, 0, size.width, size.height))
+}
+
 /// ANSI text as ratatui spans, one per style run, starting from `base`: what a reset,
 /// `39` and `49` go back to - the row's own colours, never the terminal's defaults. Only a
 /// CSI `...m` changes the style; every other escape sequence is dropped.
@@ -3924,94 +3887,67 @@ pub(crate) fn render_confirm_dialog(f: &mut Frame, app: &App) {
     f.render_widget(popup_text, popup_area);
 }
 
-pub(crate) fn render_filter_popup(f: &mut Frame, app: &App) {
-    if !app.filter_popup.visible {
-        return;
-    }
+const FIND_TITLE: &str = " Find [Esc to close] ";
 
-    let area = f.area();
-    let filter = &app.filter_popup;
-    let theme = app.settings.theme;
-
-    // Small popup in upper right corner
-    let popup_width = 40u16.min(area.width);
-    let popup_height = 3u16;
-
-    let x = area.width.saturating_sub(popup_width); // Right edge
-    let y = 0; // Top edge, no gap
-
-    let popup_area = Rect::new(x, y, popup_width, popup_height);
-
-    // Clear the background
-    f.render_widget(ratatui::widgets::Clear, popup_area);
-
-    // Show filter text with cursor
-    let mut display_text = filter.filter_text.clone();
-    display_text.insert(filter.cursor, '|');
-
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(theme.fg_accent())),
-            Span::styled(display_text, Style::default().fg(theme.fg())),
-        ]),
-    ];
-
-    let popup_block = Block::default()
-        .title(" Find [Esc to close] ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.popup_border()))
-        .style(Style::default().bg(theme.popup_bg()));
-
-    let popup_text = Paragraph::new(lines).block(popup_block);
-
-    f.render_widget(popup_text, popup_area);
+/// Where the console's Find popup is on a screen `width` columns wide: the top right of the
+/// focused pane.
+fn find_popup_area(app: &App, width: u16) -> Rect {
+    let y = console_panes(app).iter().find(|p| p.focused).map_or(0, |p| p.y);
+    let w = 44u16.min(width);
+    Rect::new(width - w, y, w, 4)
 }
 
-pub(crate) fn render_search_popup(f: &mut Frame, app: &App) {
-    if !app.search_popup.visible {
-        return;
-    }
+/// The popup's "Jump to" row, which a click flips.
+pub(crate) fn find_toggle_area(app: &App) -> Rect {
+    let area = find_popup_area(app, app.output_width);
+    Rect { x: area.x + 1, y: area.y + 2, width: area.width.saturating_sub(2), height: 1 }
+}
 
-    let area = f.area();
+/// The Find popup's two rows within `inner` columns, each its text and a dim note: the
+/// field with its cursor (the part of a long text around the cursor), and the toggle.
+fn find_popup_rows(app: &App, inner: usize) -> [(String, String); 2] {
     let search = &app.search_popup;
-    let theme = app.settings.theme;
-
-    let popup_width = 44u16.min(area.width);
-    let popup_height = 3u16;
-    let x = area.width.saturating_sub(popup_width);
-    let y = 0;
-    let popup_area = Rect::new(x, y, popup_width, popup_height);
-
-    f.render_widget(ratatui::widgets::Clear, popup_area);
-
-    let mut display_text = search.search_text.clone();
-    display_text.insert(search.cursor, '|');
-
-    let match_info = if search.search_text.is_empty() {
+    let jump = search.visible;
+    let (text, cursor) = if jump { (&search.search_text, search.cursor) } else { (&app.filter_popup.filter_text, app.filter_popup.cursor) };
+    let info = if !jump || text.is_empty() {
         String::new()
     } else if search.match_indices.is_empty() {
         " (no matches)".to_string()
     } else {
         format!(" ({}/{})", search.current_pos + 1, search.match_indices.len())
     };
+    let label = "Find: ";
+    let room = inner.saturating_sub(label.len() + info.len());
+    let mut from = 0;
+    while display_width(&text[from..cursor]) + 1 > room && from < cursor {
+        from += text[from..].chars().next().map_or(1, char::len_utf8);
+    }
+    let mut shown = format!("{}▏{}", &text[from..cursor], &text[cursor..]);
+    while display_width(&shown) > room && shown.pop().is_some() {}
+    let toggle = format!("Jump to: {}", if jump { "[x]" } else { "[ ]" });
+    let mut hint = if jump { "  Tab: off" } else { "  Tab: on" }.to_string();
+    hint.truncate(inner.saturating_sub(toggle.len()));
+    [(format!("{label}{shown}"), info), (toggle, hint)]
+}
 
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("Search: ", Style::default().fg(theme.fg_accent())),
-            Span::styled(display_text, Style::default().fg(theme.fg())),
-            Span::styled(match_info, Style::default().fg(theme.fg_dim())),
-        ]),
-    ];
-
-    let title = " History [Enter=older, Esc] ";
-    let popup_block = Block::default()
-        .title(title)
+pub(crate) fn render_find_popup(f: &mut Frame, app: &App) {
+    if !app.find_visible() {
+        return;
+    }
+    let screen = f.area();
+    let theme = app.settings.theme;
+    let area = find_popup_area(app, screen.width).intersection(screen);
+    f.render_widget(ratatui::widgets::Clear, area);
+    let lines: Vec<Line> = find_popup_rows(app, area.width.saturating_sub(2) as usize)
+        .into_iter()
+        .map(|(text, note)| Line::from(vec![Span::styled(text, Style::default().fg(theme.fg())), Span::styled(note, Style::default().fg(theme.fg_dim()))]))
+        .collect();
+    let block = Block::default()
+        .title(FIND_TITLE)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.popup_border()))
         .style(Style::default().bg(theme.popup_bg()));
-
-    let popup_text = Paragraph::new(lines).block(popup_block);
-    f.render_widget(popup_text, popup_area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// Render new unified popup system

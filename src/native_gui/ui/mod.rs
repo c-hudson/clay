@@ -1677,6 +1677,7 @@ impl Focusable for ClayView {
 
 impl Render for ClayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_find(window, cx);
         // Screen readers (a11y.rs): one noticed for the first time turns Screen Reader mode
         // on for a window that never chose; the output's node lists the newest lines.
         self.sr_detect(window, cx);

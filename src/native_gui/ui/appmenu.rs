@@ -220,10 +220,10 @@ mod items {
             assert_eq!(sections(Shown::default()).last().map(|s| s[0].0), Some("quit"), "the app menu ends with Quit");
             let single = without_quit(Shown::default());
             assert!(single.iter().flatten().all(|(a, _, _)| !matches!(*a, "logout" | "change-password" | "import-picture")));
-            assert!(single.iter().flatten().any(|(a, _, _)| *a == "edit-world"));
-            assert!(all.iter().flatten().any(|(a, _, _)| *a == "edit-world"), "a clay_multi user's own worlds");
+            assert!(single.iter().flatten().any(|(a, _, _)| *a == "world-selector"));
+            assert!(all.iter().flatten().any(|(a, _, _)| *a == "world-selector"), "a clay_multi user's own worlds");
             assert!(all.iter().flatten().all(|(a, _, _)| *a != "change-password"), "password.dat is the operator's");
-            assert!(command_id("edit-world").is_some(), "the Windows menu has an id for it whatever the server");
+            assert!(command_id("logout").is_some(), "the Windows menu has an id for it whatever the server");
         }
 
         #[test]
@@ -883,16 +883,14 @@ mod linux {
             let first = Structure::try_from(root[0][":section"].clone()).expect("a section link");
             assert_eq!(first.fields().len(), 2);
             let labels: Vec<Vec<String>> = group[1..].iter().map(|(_, _, items)| items.iter().map(|i| text(&i["label"])).collect()).collect();
-            assert_eq!(labels[0], ["Help", "World Selector", "Edit World", "Actions", "Settings", "Map", "Emoji Picker", "Share Picture"]);
+            assert_eq!(labels[0], ["Help", "Worlds", "Actions", "Settings", "Emoji Picker", "Share Picture"]);
             assert_eq!(labels[4], ["Quit"]);
             let help = &group[1].2[0];
             assert_eq!(text(&help["action"]), "win.help");
             assert_eq!(text(&help["accel"]), "F1");
             assert!(!group[1].2[1].contains_key("accel"), "a command isn't a key");
             let hidden: Vec<String> = group[1..].iter().flat_map(|(_, _, items)| items.iter().filter(|i| i.contains_key("hidden-when")).map(|i| text(&i["action"]))).collect();
-            // Edit World and Map are always shown since the clay_multi redesign (2026-11-09:
-            // a user's worlds are their own); Import Picture, Change Password and Logout
-            // still depend on the server.
+            // Import Picture, Change Password and Logout depend on the server.
             assert_eq!(hidden, ["win.import-picture", "win.change-password", "win.logout"]);
         }
 
@@ -903,7 +901,7 @@ mod linux {
             let mut actions = WindowActions { choices, shown: Shown::default() };
             assert!(!actions.description("logout").0);
             assert!(actions.description("quit").0);
-            assert!(actions.description("edit-world").0);
+            assert!(actions.description("world-selector").0);
             let changes = actions.show(Shown { multiuser: true, picture_upload: false, change_password: true });
             assert_eq!(changes.len(), 2, "{changes:?}");
             assert_eq!(changes.get("logout"), Some(&true));

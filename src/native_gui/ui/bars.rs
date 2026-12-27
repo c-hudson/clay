@@ -25,7 +25,7 @@ const ICON_BAR_PAD_Y: f32 = 5.0;
 
 /// The built-in tiles: (menu action, icon, label, title).
 const TILES: &[(&str, &str, &str, &str)] = &[
-    ("world-selector", "worlds", "Worlds", "World Selector"),
+    ("world-selector", "worlds", "Worlds", "Worlds"),
     ("actions", "actions", "Actions", "Actions"),
     ("setup", "settings", "Settings", "Settings"),
     ("filter", "find", "Find", "Find"),

@@ -36,6 +36,7 @@ pub const EDITOR_FIELD_ENABLED: FieldId = FieldId(15);
 pub const EDITOR_FIELD_STARTUP: FieldId = FieldId(16);
 pub const EDITOR_FIELD_GUI_SHORTCUT: FieldId = FieldId(17);
 pub const EDITOR_FIELD_SUPPRESS_BLANKS: FieldId = FieldId(18);
+pub const EDITOR_FIELD_IGNORE_NOSPOOF: FieldId = FieldId(19);
 
 // Button IDs - Editor view
 pub const EDITOR_BTN_SAVE: ButtonId = ButtonId(10);
@@ -187,6 +188,7 @@ pub struct ActionSettings {
     pub startup: bool,
     pub gui_shortcut: bool,
     pub suppress_blanks: bool,
+    pub ignore_nospoof: bool,
 }
 
 /// A new action's form, as `Action::default()` is: enabled. Derived, it started with
@@ -204,6 +206,7 @@ impl Default for ActionSettings {
             startup: new.startup,
             gui_shortcut: new.gui_shortcut,
             suppress_blanks: new.suppress_blanks,
+            ignore_nospoof: new.ignore_nospoof,
         }
     }
 }
@@ -249,30 +252,37 @@ pub fn create_action_editor_popup(settings: &ActionSettings, is_new: bool) -> Po
             FieldKind::multiline(&settings.command, 3),
         ))
         .with_field(Field::new(
+            // The toggles, two to a line.
             EDITOR_FIELD_ENABLED,
             "Enabled",
             FieldKind::toggle(settings.enabled),
-        ))
+        ).half())
         .with_field(Field::new(
             EDITOR_FIELD_STARTUP,
             "Startup",
             FieldKind::toggle(settings.startup),
-        ))
+        ).half())
         .with_field(Field::new(
             EDITOR_FIELD_GUI_SHORTCUT,
-            "GUI Shortcut",
+            "GUI Menu",
             FieldKind::toggle(settings.gui_shortcut),
-        ))
+        ).half())
         .with_field(Field::new(
             EDITOR_FIELD_SUPPRESS_BLANKS,
             "Suppress Blanks",
             FieldKind::toggle(settings.suppress_blanks),
-        ))
+        ).half())
+        .with_field(Field::new(
+            EDITOR_FIELD_IGNORE_NOSPOOF,
+            "Ignore Nospoof",
+            FieldKind::toggle(settings.ignore_nospoof),
+        ).half())
         .with_button_if(!is_new, Button::new(EDITOR_BTN_DELETE, "Delete").danger().with_shortcut('D').left_align())
         .with_button(Button::new(EDITOR_BTN_CANCEL, "Cancel").with_shortcut('C'))
         .with_button(Button::new(EDITOR_BTN_SAVE, "Save").primary().with_shortcut('S'))
         .with_layout(PopupLayout {
-            label_width: 12,
+            // Room for "Suppress Blanks: ", so both columns of toggles line up.
+            label_width: 17,
             min_width: 70,
             max_width_percent: 90,
             center_horizontal: true,
@@ -325,7 +335,7 @@ fn action_editor_help_text() -> Vec<String> {
         "Startup: Run this action's command when Clay starts",
         "  or hot-reloads (useful for initialization scripts).",
         "",
-        "GUI Shortcut: Show this action as a one-click shortcut",
+        "GUI Menu: Show this action as a one-click shortcut",
         "  tile in the web/GUI icon bar. No effect on the",
         "  console.",
         "",
@@ -338,6 +348,12 @@ fn action_editor_help_text() -> Vec<String> {
         "  of the game's output waits up to a second to see if",
         "  a matched line follows. Like /gag, the lines are",
         "  hidden rather than discarded - F2 still shows them.",
+        "",
+        "Ignore Nospoof: Match the line without the tag a MUSH",
+        "  puts in front of it, such as [Bob(#123)->You] or",
+        "  [Public:]. On by default. Turn it off to match the",
+        "  line as the game sent it, tag included. The tag is",
+        "  what F2 shows and hides.",
     ].into_iter().map(|s| s.to_string()).collect()
 }
 

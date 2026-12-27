@@ -173,17 +173,14 @@ pub(super) type MenuEntry = (&'static str, &'static str, &'static str);
 /// The hamburger menu (index.html `#menu-dropdown`). `None` is a separator.
 pub(super) const MAIN_MENU: &[Option<MenuEntry>] = &[
     Some(("help", "Help", "F1")),
-    Some(("world-selector", "World Selector", "/worlds")),
-    Some(("edit-world", "Edit World", "/worlds -e")),
+    Some(("world-selector", "Worlds", "/worlds")),
     Some(("actions", "Actions", "/actions")),
     Some(("setup", "Settings", "/setup")),
-    Some(("map", "Map", "/map")),
     Some(("emoji_picker", "Emoji Picker", "")),
     Some(("import-picture", "Share Picture", "")),
     None,
     Some(("toggle-tags", "Toggle Tags", "F2")),
     Some(("filter", "Find", "F4")),
-    Some(("search", "Search History", "F5")),
     None,
     Some(("change-password", "Change Password", "")),
     Some(("new-window", "New Window", "")),
@@ -195,7 +192,8 @@ pub(super) const MAIN_MENU: &[Option<MenuEntry>] = &[
 /// Whether the hamburger shows `action`: Logout only on a multiuser server, Change
 /// Password only where the server answers it (not clay_multi, whose password.dat is the
 /// operator's), Share Picture only where the server uploads pictures (as app.js hides
-/// them). A clay_multi user's worlds and map are their own, so Edit World and Map stay.
+/// them). Edit World, Map and Search History left it 2026-12-25 (user request): `/worlds -e`
+/// or the Worlds window's Edit, `/map`, and Find's "Jump to".
 pub(super) fn menu_shows(action: &str, shown: super::appmenu::Shown) -> bool {
     match action {
         "change-password" => shown.multiuser && shown.change_password,
@@ -791,12 +789,8 @@ impl ClayView {
         match action {
             "toggle-tags" => self.run_action("toggle_tags", window, cx),
             "reload" | "resync" => self.restart_connection(cx),
-            "filter" => self.toggle_filter(window, cx),
-            "search" => self.toggle_search(window, cx),
+            "filter" => self.find_from_menu(window, cx),
             "import-picture" => self.import_picture_menu(window, cx),
-            "map" => {
-                self.map_pane_command("/map", cx);
-            }
             "logout" => {
                 let fx = self.session.core.logout();
                 let rest = self.session.apply(fx);
@@ -971,8 +965,8 @@ mod tests {
         assert_eq!(
             ids(Shown { multiuser: false, picture_upload: false, change_password: true }),
             vec![
-                vec!["help", "world-selector", "edit-world", "actions", "setup", "map", "emoji_picker"],
-                vec!["toggle-tags", "filter", "search"],
+                vec!["help", "world-selector", "actions", "setup", "emoji_picker"],
+                vec!["toggle-tags", "filter"],
                 vec!["new-window", "resync"],
             ],
             "single-user without uploads: no Change Password, Share Picture or Logout, and no empty section after Resync"
@@ -980,12 +974,12 @@ mod tests {
         assert_eq!(
             ids(Shown { multiuser: true, picture_upload: true, change_password: false }),
             vec![
-                vec!["help", "world-selector", "edit-world", "actions", "setup", "map", "emoji_picker", "import-picture"],
-                vec!["toggle-tags", "filter", "search"],
+                vec!["help", "world-selector", "actions", "setup", "emoji_picker", "import-picture"],
+                vec!["toggle-tags", "filter"],
                 vec!["new-window", "resync"],
                 vec!["logout"],
             ],
-            "clay_multi: a user's own worlds and map, Logout, and no Change Password (password.dat is the operator's)"
+            "clay_multi: a user's own worlds, Logout, and no Change Password (password.dat is the operator's)"
         );
         assert_eq!(
             ids(Shown { multiuser: true, picture_upload: true, change_password: true }).get(2).cloned(),

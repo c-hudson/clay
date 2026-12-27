@@ -298,7 +298,7 @@ fn popup_window_spec(kind: &str) -> (&'static str, f64, f64) {
     match kind {
         "settings" => ("Clay - Settings", 520.0, 680.0),
         "help" => ("Clay - Help", 640.0, 720.0),
-        "actions" => ("Clay - Actions", 760.0, 620.0),
+        "actions" => ("Clay - Actions", 560.0, 620.0),
         "info" => ("Clay - Info", 760.0, 760.0),
         _ => ("Clay - Worlds", 640.0, 680.0),
     }

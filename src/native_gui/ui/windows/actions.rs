@@ -15,6 +15,7 @@ use gpui::{
 use gpui_component::IndexPath;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::select::{Select, SelectState};
+use gpui_component::tooltip::Tooltip;
 
 use super::MainEvent;
 use crate::actions::{Action, ActionsQuery, MatchPattern, MatchType, new_pattern_problems};
@@ -70,6 +71,9 @@ pub fn problem(actions: &[Action], name: &str, editing: Option<usize>) -> Option
     None
 }
 
+/// The editor's label column.
+const LABEL_W: f32 = 126.0;
+
 struct Editor {
     /// The action being edited (`None`: a new one).
     index: Option<usize>,
@@ -77,10 +81,11 @@ struct Editor {
     world: Entity<InputState>,
     match_type: Choice,
     patterns: Vec<Entity<InputState>>,
-    enabled: Choice,
-    startup: Choice,
-    shortcut: Choice,
-    blanks: Choice,
+    enabled: bool,
+    startup: bool,
+    shortcut: bool,
+    blanks: bool,
+    nospoof: bool,
     command: Entity<TextareaState>,
     error: Option<String>,
 }
@@ -97,12 +102,6 @@ pub struct ActionsView {
     editor: Option<Editor>,
     stack: dialogs::Stack,
     _subs: Vec<Subscription>,
-}
-
-fn yes_no(yes: bool, window: &mut Window, cx: &mut Context<ActionsView>, no_first: bool) -> Choice {
-    let items = if no_first { vec!["No", "Yes"] } else { vec!["Yes", "No"] };
-    let at = items.iter().position(|v| *v == if yes { "Yes" } else { "No" }).unwrap_or(0);
-    cx.new(|cx| SelectState::new(items, Some(IndexPath::new(at)), window, cx))
 }
 
 fn chosen(c: &Choice, cx: &App) -> &'static str {
@@ -201,11 +200,12 @@ impl ActionsView {
             world: text(&a.world, "(empty = all worlds)", window, cx),
             match_type: cx.new(|cx| SelectState::new(vec!["Regexp", "Wildcard"], Some(IndexPath::new(match_at)), window, cx)),
             patterns: pats.iter().map(|p| text(p, "^pattern$", window, cx)).collect(),
-            enabled: yes_no(a.enabled, window, cx, false),
-            startup: yes_no(a.startup, window, cx, true),
-            shortcut: yes_no(a.gui_shortcut, window, cx, true),
-            // A new action starts with No here (the web keeps the last one's: B26).
-            blanks: yes_no(!new && a.suppress_blanks, window, cx, true),
+            enabled: a.enabled,
+            startup: a.startup,
+            shortcut: a.gui_shortcut,
+            // A new action starts with it off here (the web keeps the last one's: B26).
+            blanks: !new && a.suppress_blanks,
+            nospoof: a.ignore_nospoof,
             command: {
                 let c = a.command.clone();
                 cx.new(|cx| TextareaState::new(window, cx).rows(3).default_value(c).placeholder("Commands (semicolon-separated)"))
@@ -249,10 +249,11 @@ impl ActionsView {
             .map(|pattern| MatchPattern { pattern, compiled_regex: None })
             .collect();
         a.command = ed.command.read(cx).value().to_string();
-        a.enabled = chosen(&ed.enabled, cx) == "Yes";
-        a.startup = chosen(&ed.startup, cx) == "Yes";
-        a.gui_shortcut = chosen(&ed.shortcut, cx) == "Yes";
-        a.suppress_blanks = chosen(&ed.blanks, cx) == "Yes";
+        a.enabled = ed.enabled;
+        a.startup = ed.startup;
+        a.gui_shortcut = ed.shortcut;
+        a.suppress_blanks = ed.blanks;
+        a.ignore_nospoof = ed.nospoof;
         ed.error = None;
         let index = ed.index;
         let problems = if anyway { Vec::new() } else { new_pattern_problems(&actions, std::slice::from_ref(&a)) };
@@ -427,9 +428,10 @@ impl ActionsView {
         let t = k.t.clone();
         let mono = k.fonts.primary.clone();
         let Some(ed) = &self.editor else { return div().into_any_element() };
-        let label = |text: &'static str| div().w(px(90.0)).flex_shrink_0().text_right().text_color(t.fg2).child(text);
-        let row = |l: &'static str, field: gpui::AnyElement| div().flex().items_center().gap(px(10.0)).child(label(l)).child(div().w(px(350.0)).child(field));
-        let select = |c: &Choice| Select::new(c).w(px(350.0)).into_any_element();
+        // As wide as the longest, "Suppress Blanks:".
+        let label = |text: &'static str| div().w(px(LABEL_W)).flex_shrink_0().text_right().text_color(t.fg2).child(text);
+        let row = |l: &'static str, field: gpui::AnyElement| div().flex().items_center().gap(px(10.0)).child(label(l)).child(div().flex_1().min_w_0().child(field));
+        let select = |c: &Choice| Select::new(c).w_full().into_any_element();
         let pattern_rows = ed.patterns.iter().enumerate().map(|(i, p)| {
             div()
                 .flex()
@@ -446,7 +448,8 @@ impl ActionsView {
                 })))).px(px(6.0)).py(px(2.0)))
         });
         let patterns = div()
-            .w(px(350.0))
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -467,6 +470,32 @@ impl ActionsView {
                     .py(px(2.0)),
                 ),
             );
+        // The toggles, two to a line, each label as wide as the form's own.
+        let toggle = |id: &'static str, l: &'static str, on: bool, tip: &'static str, flip: fn(&mut Editor)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(label(l).whitespace_nowrap())
+                .child(
+                    k.toggle(id, on, cx.listener(move |this, _, _w, cx| {
+                        if let Some(ed) = &mut this.editor {
+                            flip(ed);
+                        }
+                        cx.notify();
+                    }))
+                    .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)),
+                )
+        };
+        let toggles = div()
+            .grid()
+            .grid_cols(2)
+            .gap(px(6.0))
+            .child(toggle("action-enabled", "Enabled:", ed.enabled, super::action_editor::TIP_ENABLED, |e| e.enabled = !e.enabled))
+            .child(toggle("action-startup", "Startup:", ed.startup, super::action_editor::TIP_STARTUP, |e| e.startup = !e.startup))
+            .child(toggle("action-shortcut", "GUI Menu:", ed.shortcut, super::action_editor::TIP_SHORTCUT, |e| e.shortcut = !e.shortcut))
+            .child(toggle("action-blanks", "Suppress Blanks:", ed.blanks, super::action_editor::TIP_BLANKS, |e| e.blanks = !e.blanks))
+            .child(toggle("action-nospoof", "Ignore Nospoof:", ed.nospoof, super::action_editor::TIP_NOSPOOF, |e| e.nospoof = !e.nospoof));
         let title = if ed.index.is_some() { "Edit Action" } else { "New Action" };
         let editing = ed.index;
         div()
@@ -514,7 +543,7 @@ impl ActionsView {
                                             .gap(px(10.0))
                                             .child(
                                                 div()
-                                                    .w(px(90.0))
+                                                    .w(px(LABEL_W))
                                                     .flex_shrink_0()
                                                     .text_right()
                                                     .text_color(t.fg2)
@@ -529,17 +558,14 @@ impl ActionsView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.0))
-                                    .child(row("Enabled:", select(&ed.enabled)))
-                                    .child(row("Startup:", select(&ed.startup)))
-                                    .child(row("GUI Menu Shortcut:", select(&ed.shortcut)))
-                                    .child(row("Suppress Blanks:", select(&ed.blanks)))
+                                    .child(toggles)
                                     .child(
                                         div()
                                             .flex()
                                             .items_start()
                                             .gap(px(10.0))
                                             .child(label("Command:"))
-                                            .child(Textarea::new(&ed.command).w(px(350.0)).bg(k.field_bg).text_color(t.fg).font_family(k.fonts.primary.clone()).text_size(px(13.0))),
+                                            .child(div().flex_1().min_w_0().child(Textarea::new(&ed.command).w_full().bg(k.field_bg).text_color(t.fg).font_family(k.fonts.primary.clone()).text_size(px(13.0)))),
                                     )
                                     .child(k.error(ed.error.as_deref())),
                             ),
@@ -550,9 +576,6 @@ impl ActionsView {
                     .child(k.help_button("action-editor-help", cx.listener(|this, _, w, cx| this.help("actionEditor", w, cx))))
                     .when_some(editing, |d, i| d.child(k.button("action-editor-delete", "Delete", Btn::Danger, Some(Box::new(cx.listener(move |this, _, w, cx| this.ask_delete(i, w, cx)))))))
                     .child(div().flex_1())
-                    .child(k.button("action-editor-page", "⊞ Editor", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| {
-                        let _ = this.main.update(cx, |v, cx| v.open_surface("action-editor", w, cx));
-                    })))))
                     .child(k.button("action-editor-cancel", "Cancel", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| this.close_editor(w, cx))))))
                     .child(k.button("action-save", "Save", Btn::Primary, Some(Box::new(cx.listener(|this, _, w, cx| this.save(false, w, cx)))))),
             )

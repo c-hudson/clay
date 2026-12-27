@@ -73,8 +73,8 @@ it is on disk, keeping its port.
 Each page is a Clay of its own on the server, so a visitor has Clay's output handling -
 colours, wrapping, more-mode, prompts, telnet negotiation, ANSI music played by the
 browser - and the hamburger menu holds **Help**, **Emoji Picker**, **Light Theme** (or
-**Dark Theme**: the page's colours, remembered in that browser), **Toggle Tags**, **Find**
-and **Search History**. The text size slider on the bar sets the size for that browser and
+**Dark Theme**: the page's colours, remembered in that browser), **Toggle Tags** and
+**Find**. The text size slider on the bar sets the size for that browser and
 is remembered there too. The bar shows the world's name and connection dot and the More
 indicator; on a phone the row has PgUp and PgDn (no world arrows). Help describes just
 this.

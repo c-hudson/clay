@@ -54,7 +54,7 @@ impl Kind {
         match self {
             Kind::Settings => ("Clay - Settings", 560.0, 680.0),
             Kind::Help => ("Clay - Help", 640.0, 720.0),
-            Kind::Actions => ("Clay - Actions", 760.0, 620.0),
+            Kind::Actions => ("Clay - Actions", 560.0, 620.0),
             Kind::Worlds => ("Clay - Worlds", 640.0, 680.0),
             // The world's name goes in the title once the notes arrive.
             Kind::Notes(_) => ("Clay - Notes", 700.0, 500.0),

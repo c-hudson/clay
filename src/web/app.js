@@ -576,12 +576,12 @@
         actionMatchType: document.getElementById('action-match-type'),
         actionPatternsContainer: document.getElementById('action-patterns-container'),
         actionAddPatternBtn: document.getElementById('action-add-pattern-btn'),
-        actionEditorPageBtn: document.getElementById('action-editor-page-btn'),
         actionCommand: document.getElementById('action-command'),
-        actionEnabled: document.getElementById('action-enabled'),
-        actionStartup: document.getElementById('action-startup'),
-        actionGuiShortcut: document.getElementById('action-gui-shortcut'),
-        actionSuppressBlanks: document.getElementById('action-suppress-blanks'),
+        actionEnabledToggle: document.getElementById('action-enabled-toggle'),
+        actionStartupToggle: document.getElementById('action-startup-toggle'),
+        actionGuiShortcutToggle: document.getElementById('action-gui-shortcut-toggle'),
+        actionSuppressBlanksToggle: document.getElementById('action-suppress-blanks-toggle'),
+        actionIgnoreNospoofToggle: document.getElementById('action-ignore-nospoof-toggle'),
         actionError: document.getElementById('action-error'),
         actionSaveBtn: document.getElementById('action-save-btn'),
         actionEditorDeleteBtn: document.getElementById('action-editor-delete-btn'),
@@ -788,15 +788,12 @@
         setupTransparencyRow: document.getElementById('setup-transparency-row'),
         setupTransparencySlider: document.getElementById('setup-transparency-slider'),
         setupTransparencyValue: document.getElementById('setup-transparency-value'),
-        // Filter popup (F4)
+        // Find popup (F4, F5)
         filterPopup: document.getElementById('filter-popup'),
         filterInput: document.getElementById('filter-input'),
         filterCloseBtn: document.getElementById('filter-close-btn'),
-        // Search popup (F5)
-        searchPopup: document.getElementById('search-popup'),
-        searchInput: document.getElementById('search-input'),
+        findJumpToggle: document.getElementById('find-jump-toggle'),
         searchMatchInfo: document.getElementById('search-match-info'),
-        searchCloseBtn: document.getElementById('search-close-btn'),
         // Help popup (/help)
         helpModal: document.getElementById('help-modal'),
         helpTitle: document.getElementById('help-title'),
@@ -1771,8 +1768,15 @@
     let setupGuiTheme = 'dark';
     let setupTransparency = 1.0;
 
-    // Filter popup state (F4)
+    // The Find popup is one window with a "Jump to" toggle (user request 2026-12-25): open
+    // with it off (F4) is filterPopupOpen, with it on (F5) searchPopupOpen; never both.
     let filterPopupOpen = false;
+    // Put away while this page is on a shell world: null, or its "Jump to" then
+    // (findFollowWorld, with the world it last followed to and whether its field had the
+    // focus). Both flags above are false meanwhile; the field keeps the text.
+    let findHidden = null;
+    let findWorldKey = '';
+    let findRefocus = false;
     let filterText = '';
     // TF-parity plan Job 22b/P2.7 (Esc-L default): remembers the last non-empty filter
     // text so toggle_limit can reapply it after a close - mirrors the console's own
@@ -1780,7 +1784,7 @@
     // since the web Find popup and the console's F4 filter are independent per finding 33.
     let lastFilterText = '';
 
-    // Search popup state (F5)
+    // Find with "Jump to" on (F5)
     let searchPopupOpen = false;
     let searchText = '';
     let searchMatchIndices = [];  // the output_lines objects that match (an index goes stale when older history is put in front)
@@ -2477,7 +2481,9 @@
     let textdivMode = '';
     let textdivStr = '=====';
     let keyboardAlwaysVisible = true;  // Will be synced from server settings
-    let hardwareKeyboardPresent = false;  // Set by Java via window.onHardwareKeyboardChanged
+    // The Android app says so at the start, then through window.onHardwareKeyboardChanged.
+    let hardwareKeyboardPresent = !!(window.Android && window.Android.hasHardwareKeyboard
+        && window.Android.hasHardwareKeyboard());
     let hardwareMousePresent = false;     // Set by Java via window.onHardwareMouseChanged
 
     // Whether the view is following live output (pinned to the bottom). This is the one
@@ -3263,8 +3269,38 @@
     // stays correct without waiting for the next settings sync.
     window.onHardwareKeyboardChanged = function(present) {
         hardwareKeyboardPresent = !!present;
+        applyOnScreenKeyboardQuiet();
         setupToolbars(deviceMode);  // applies the keyboard force, and desktopInputAttached()
     };
+
+    // With a hardware keyboard attached, nothing in the page brings up the on-screen one:
+    // not a tap on the input (user report 2026-12-26: a tap put it up beside a Bluetooth
+    // keyboard, where Android's own "show on-screen keyboard" setting is on), nor a field of
+    // a dialog, nor a focus moved by code. A WebView asks for the keyboard itself and can't
+    // be told not to from Java; inputmode="none" is how a page says it. (Typing brings it up
+    // another way, which is the app's to stop: ClayWebView.keysOnly.) Set as a
+    // field takes the focus - many are made as they are shown - and what the field had goes
+    // back when the keyboard is detached.
+    const OWN_INPUTMODE = 'data-own-inputmode';
+    function quietOnScreenKeyboard(el) {
+        if (!hardwareKeyboardPresent || !el || !el.matches || !el.matches('input, textarea, [contenteditable]')) return;
+        if (!el.hasAttribute(OWN_INPUTMODE)) el.setAttribute(OWN_INPUTMODE, el.getAttribute('inputmode') || '');
+        el.setAttribute('inputmode', 'none');
+    }
+    function applyOnScreenKeyboardQuiet() {
+        if (hardwareKeyboardPresent) {
+            quietOnScreenKeyboard(elements.input);
+            quietOnScreenKeyboard(document.activeElement);
+            return;
+        }
+        document.querySelectorAll('[' + OWN_INPUTMODE + ']').forEach(function(el) {
+            const own = el.getAttribute(OWN_INPUTMODE);
+            if (own) el.setAttribute('inputmode', own);
+            else el.removeAttribute('inputmode');
+            el.removeAttribute(OWN_INPUTMODE);
+        });
+    }
+    document.addEventListener('focusin', function(e) { quietOnScreenKeyboard(e.target); }, true);
 
     // The Android app's screen turning (MainActivity.onScreenTurned; user report 2026-12-19:
     // with a Bluetooth keyboard the input lost the focus at a turn, and keys went nowhere
@@ -3680,6 +3716,7 @@
         // output can take the focus (F6) to be read and scrolled.
         a11yUpgrade(document);
         commandBoxAutocomplete();
+        applyOnScreenKeyboardQuiet();
         setupMapPane();
         watchDialogs();
         sizePopupBaseline();
@@ -8599,7 +8636,7 @@
         const rows = [
             ['Typing', 'Everything you type goes to the game as it is. Up and Down recall what you typed before' + (touch ? '; hold the arrow buttons for history' : '') + '.'],
             ['Catching up', (touch ? 'PgUp and PgDn scroll; when output is held back, PgDn releases a screenful.' : 'Page Up and Page Down scroll; Tab or Page Down releases held-back output.')],
-            ['Find and Search', 'Find (F4) shows only the lines that match; Search History (F5) jumps to a line.'],
+            ['Find', 'Find (F4) shows only the lines that match; with Jump to on (F5) it goes to a matching line instead, Enter to an older one.'],
             ['Tags and emoji', 'Toggle Tags (F2) shows or hides tagged lines; Emoji Picker inserts an emoji into what you are typing.'],
             ['Theme', 'Light Theme / Dark Theme in the menu switches the page\'s colours; the choice is remembered here.'],
             ['Text size', 'The slider on the bar sets the text size for this page; it is remembered here.'],
@@ -10997,49 +11034,121 @@
         saveSplitState();
     }
 
-    // Render output - render all lines as text with line breaks
-    // Filter popup functions
-    function openFilterPopup() {
-        filterPopupOpen = true;
-        filterText = '';
+    // The Find popup shown in one mode with this text, the output following it. Typing,
+    // the toggle, F4/F5 and /limit all come here.
+    function showFind(jump, text) {
+        findWorldKey = findKeyNow();
+        if (findOnShell()) {
+            findHidden = jump;
+            elements.filterInput.value = text;
+            if (!jump && text) lastFilterText = text;
+            return;
+        }
+        findHidden = null;
+        filterPopupOpen = !jump;
+        searchPopupOpen = jump;
         elements.filterPopup.style.display = 'block';
-        elements.filterInput.value = '';
+        if (elements.filterInput.value !== text) elements.filterInput.value = text;
+        elements.findJumpToggle.classList.toggle('active', jump);
+        elements.findJumpToggle.setAttribute('aria-checked', jump ? 'true' : 'false');
+        // Opened, or flipped, with nothing typed: the view stays where it is.
+        const still = !text && !filterText && !searchText;
+        filterText = jump ? '' : text;
+        searchText = jump ? text : '';
+        computeSearchMatches();
+        updateSearchMatchInfo();
+        if (still) return;
+        if (jump) {
+            showSearchMatch();
+        } else {
+            if (text) lastFilterText = text;
+            renderOutput();
+        }
+    }
+
+    // F4 (jump false) and F5 (true): opens Find that way; its own key again closes it, the
+    // other one's flips the toggle and keeps the text.
+    function toggleFind(jump) {
+        if (findOnShell()) return;
+        if (jump ? searchPopupOpen : filterPopupOpen) {
+            closeFind();
+            return;
+        }
+        showFind(jump, findOpen() ? elements.filterInput.value : '');
         elements.filterInput.focus();
     }
 
-    function closeFilterPopup() {
-        filterPopupOpen = false;
-        filterText = '';
-        elements.filterPopup.style.display = 'none';
-        elements.input.focus();
-        renderOutput();
+    function findOpen() { return filterPopupOpen || searchPopupOpen; }
+
+    function findOnShell() {
+        const w = worlds[currentWorldIndex];
+        return !!(w && w.settings && w.settings.world_type === 'shell');
     }
 
-    function updateFilter() {
-        filterText = elements.filterInput.value;
-        if (filterText) lastFilterText = filterText;
-        renderOutput();
+    function findKeyNow() {
+        const w = worlds[currentWorldIndex];
+        return w ? w.name + '|' + findOnShell() : '';
+    }
+
+    // Find follows this page's world, from renderOutput (user request 2026-12-25): put away
+    // on a shell world, whose output is a terminal's and whose keys are the shell's, and
+    // back with its text when that world is left; a jump looks again on another world.
+    // True when it drew the output itself.
+    function findFollowWorld() {
+        if (findHidden === null && !findOpen()) return false;
+        const key = findKeyNow();
+        if (!key || key === findWorldKey) return false;
+        findWorldKey = key;
+        if (findOnShell()) {
+            if (!findOpen()) return false;
+            findHidden = searchPopupOpen;
+            findRefocus = elements.filterPopup.contains(document.activeElement);
+            filterPopupOpen = false;
+            searchPopupOpen = false;
+            filterText = '';
+            searchText = '';
+            searchMatchIndices = [];
+            searchCurrentPos = -1;
+            elements.filterPopup.style.display = 'none';
+            if (findRefocus) elements.input.focus();
+            return false;
+        }
+        const back = findHidden !== null;
+        const jump = back ? findHidden : searchPopupOpen;
+        if (!back && !jump) return false;
+        const text = elements.filterInput.value;
+        showFind(jump, text);
+        if (back && findRefocus) elements.filterInput.focus();
+        return text !== '';
+    }
+
+    function closeFind() {
+        findHidden = null;
+        findRefocus = false;
+        const jumped = searchPopupOpen;
+        filterPopupOpen = false;
+        searchPopupOpen = false;
+        filterText = '';
+        searchText = '';
+        searchMatchIndices = [];
+        searchCurrentPos = -1;
+        elements.filterPopup.style.display = 'none';
+        elements.input.focus();
+        // After a jump, back to the newest lines, as Find found them.
+        renderOutput(jumped ? { toBottom: true } : undefined);
     }
 
     // TF's /limit, /unlimit and /relimit run by this client (LimitOp): its own filter (F4),
     // as the console's /limit drives its own. This filter matches text (with * and ?): a
     // pattern is shown as typed whatever its TF match style.
     function applyLimitOp(msg) {
-        const showFilter = function(text) {
-            filterPopupOpen = true;
-            filterText = text;
-            lastFilterText = text;
-            elements.filterPopup.style.display = 'block';
-            elements.filterInput.value = text;
-            renderOutput();
-        };
         if (msg.action === 'clear') {
-            if (filterPopupOpen) closeFilterPopup();
+            if (filterPopupOpen || findHidden === false) closeFind();
         } else if (msg.action === 'reapply') {
-            if (lastFilterText) showFilter(lastFilterText);
+            if (lastFilterText) showFind(false, lastFilterText);
             else appendClientLine('No previous /limit to repeat.', currentWorldIndex, 'system');
         } else {
-            showFilter(msg.pattern || '');
+            showFind(false, msg.pattern || '');
         }
     }
 
@@ -11107,29 +11216,7 @@
         el.dispatchEvent(new Event('input'));
     }
 
-    // Search popup functions (F5)
-    function openSearchPopup() {
-        searchPopupOpen = true;
-        searchText = '';
-        searchMatchIndices = [];
-        searchCurrentPos = -1;
-        elements.searchPopup.style.display = 'block';
-        elements.searchInput.value = '';
-        if (elements.searchMatchInfo) elements.searchMatchInfo.textContent = '';
-        elements.searchInput.focus();
-    }
-
-    function closeSearchPopup() {
-        searchPopupOpen = false;
-        searchText = '';
-        searchMatchIndices = [];
-        searchCurrentPos = -1;
-        elements.searchPopup.style.display = 'none';
-        elements.input.focus();
-        // Back to the newest lines, as the search found them.
-        renderOutput({ toBottom: true });
-    }
-
+    // Find's "Jump to" (F5)
     function computeSearchMatches() {
         const world = worlds[currentWorldIndex];
         if (!world) { searchMatchIndices = []; return; }
@@ -11158,13 +11245,6 @@
         } else {
             elements.searchMatchInfo.textContent = '(' + (searchCurrentPos + 1) + '/' + searchMatchIndices.length + ')';
         }
-    }
-
-    function updateSearch() {
-        searchText = elements.searchInput.value;
-        computeSearchMatches();
-        updateSearchMatchInfo();
-        showSearchMatch();
     }
 
     function advanceSearch() {
@@ -11322,8 +11402,8 @@
         { heading: 'Display', rows: [
             { l: 'F1', r: 'Show this help' },
             { l: 'F2', r: 'Toggle MUD tag display' },
-            { l: 'F4', r: 'Filter output' },
-            { l: 'F5', r: 'Search the output' },
+            { l: 'F4', r: 'Find: show only the matching lines' },
+            { l: 'F5', r: 'Find with Jump to on: go to a matching line' },
             { l: 'F8', r: 'Highlight action matches' },
             { l: 'F9', r: 'Toggle GMCP media audio' },
         ]},
@@ -11639,7 +11719,7 @@
             {
                 icon: '<path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/>',
                 title: 'Automate with Actions',
-                desc: '<strong>Actions</strong> auto-respond to what the world sends. <strong>GUI Menu Shortcut</strong> puts one on the icon bar.'
+                desc: '<strong>Actions</strong> auto-respond to what the world sends. <strong>GUI Menu</strong> puts one on the icon bar.'
             },
             {
                 icon: '<path d="M4 6h6M14 6h6M4 12h10M18 12h2M4 18h13M20 18h1"/><circle cx="12" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="19" cy="18" r="2"/>',
@@ -12079,7 +12159,7 @@
             '  /notify sends a push notification.', '',
             'Enabled: Whether this action is active.', '',
             'Startup: Run command when Clay starts/hot-reloads.', '',
-            'GUI Menu Shortcut: Show this action as a one-click',
+            'GUI Menu: Show this action as a one-click',
             '  shortcut tile in the web/GUI icon bar.', '',
             'Suppress Blanks: Also hide up to 3 blank lines just',
             '  before and after a matched line, stopping at the',
@@ -12087,7 +12167,12 @@
             '  colour codes counts as blank. A blank line at the end',
             '  of the game\'s output waits up to a second to see if',
             '  a matched line follows. Like /gag, the lines are',
-            '  hidden rather than discarded - F2 still shows them.'
+            '  hidden rather than discarded - F2 still shows them.', '',
+            'Ignore Nospoof: Match the line without the tag a MUSH',
+            '  puts in front of it, such as [Bob(#123)->You] or',
+            '  [Public:]. On by default. Turn it off to match the',
+            '  line as the game sent it, tag included. The tag is',
+            '  what F2 shows and hides.'
         ],
         connections: [
             'Connected Worlds - Active Connections', '',
@@ -12298,7 +12383,10 @@
         return re;
     }
     function lineMatchesAction(line, worldName) {
-        const plainLine = stripAnsiForFilter(line).toLowerCase();
+        const taggedLine = stripAnsiForFilter(line);
+        const plainLine = taggedLine.toLowerCase();
+        // Ignore Nospoof (on unless turned off): without the MUSH tag, as the server matches.
+        const untaggedLine = stripMudTag(taggedLine).toLowerCase();
         for (const action of actions) {
             // Skip disabled actions
             if (action.enabled === false) continue;
@@ -12315,7 +12403,7 @@
                 const patText = typeof mp === 'string' ? mp : (mp.pattern || '');
                 if (!patText || patText.trim() === '') continue;
                 const regex = actionRegex(matchType === 'Wildcard' ? actionWildcardToRegex(patText) : patText);
-                if (regex && regex.test(plainLine)) return true;
+                if (regex && regex.test(action.ignore_nospoof === false ? plainLine : untaggedLine)) return true;
             }
         }
         return false;
@@ -13668,6 +13756,7 @@
         const world = worlds[currentWorldIndex];
         // The focused pane's world decides (and no split at all, see applyShellFull).
         if (!drawingSplit) applyShellFull();
+        if (!drawingSplit && findFollowWorld()) return;
 
         // If no world selected (multiuser mode before connecting), show splash
         if (!world) {
@@ -18622,6 +18711,10 @@
         });
     }
 
+    // The action editor's toggles hold their value themselves: on is the class.
+    function setActionToggle(toggle, on) { toggle.classList.toggle('active', !!on); }
+    function actionToggleOn(toggle) { return toggle.classList.contains('active'); }
+
     // Open Actions Editor popup
     function openActionsEditorPopup(editIndex) {
         actionsEditorPopupOpen = true;
@@ -18645,10 +18738,12 @@
                 ? action.patterns.map(function(p) { return typeof p === 'string' ? p : (p.pattern || ''); })
                 : [];
             elements.actionCommand.value = action.command || '';
-            elements.actionEnabled.value = (action.enabled !== false) ? 'yes' : 'no';
-            elements.actionStartup.value = action.startup ? 'yes' : 'no';
-            elements.actionGuiShortcut.value = action.gui_shortcut ? 'yes' : 'no';
-            elements.actionSuppressBlanks.value = action.suppress_blanks ? 'yes' : 'no';
+            setActionToggle(elements.actionEnabledToggle, action.enabled !== false);
+            setActionToggle(elements.actionStartupToggle, action.startup);
+            setActionToggle(elements.actionGuiShortcutToggle, action.gui_shortcut);
+            setActionToggle(elements.actionSuppressBlanksToggle, action.suppress_blanks);
+            // On unless turned off (a server from before the option sends none).
+            setActionToggle(elements.actionIgnoreNospoofToggle, action.ignore_nospoof !== false);
         } else {
             // New action
             elements.actionEditorTitle.textContent = 'New Action';
@@ -18657,12 +18752,15 @@
             elements.actionMatchType.value = 'Regexp';
             editPatterns = [''];
             elements.actionCommand.value = '';
-            elements.actionEnabled.value = 'yes';
-            elements.actionStartup.value = 'no';
-            elements.actionGuiShortcut.value = 'no';
-            elements.actionSuppressBlanks.value = 'no';
+            setActionToggle(elements.actionEnabledToggle, true);
+            setActionToggle(elements.actionStartupToggle, false);
+            setActionToggle(elements.actionGuiShortcutToggle, false);
+            setActionToggle(elements.actionSuppressBlanksToggle, false);
+            setActionToggle(elements.actionIgnoreNospoofToggle, true);
         }
 
+        // A phone's or tablet's dropdown shows a label of its own.
+        updateCustomDropdown(elements.actionMatchType);
         renderActionPatternRows(editPatterns);
 
         // Add pattern button
@@ -18781,10 +18879,11 @@
             match_type: elements.actionMatchType.value || 'Regexp',
             patterns: filteredPatterns,
             command: elements.actionCommand.value,
-            enabled: elements.actionEnabled.value === 'yes',
-            startup: elements.actionStartup.value === 'yes',
-            gui_shortcut: elements.actionGuiShortcut.value === 'yes',
-            suppress_blanks: elements.actionSuppressBlanks.value === 'yes'
+            enabled: actionToggleOn(elements.actionEnabledToggle),
+            startup: actionToggleOn(elements.actionStartupToggle),
+            gui_shortcut: actionToggleOn(elements.actionGuiShortcutToggle),
+            suppress_blanks: actionToggleOn(elements.actionSuppressBlanksToggle),
+            ignore_nospoof: actionToggleOn(elements.actionIgnoreNospoofToggle)
         };
 
         // A pattern that can never match is asked about before it is saved. No answer in
@@ -22395,16 +22494,8 @@
             // filters are independent client-side state, so this only ever touches this
             // client's own).
             case 'toggle_limit': {
-                if (filterPopupOpen) {
-                    if (filterText) lastFilterText = filterText;
-                    closeFilterPopup();
-                } else if (lastFilterText) {
-                    filterPopupOpen = true;
-                    filterText = lastFilterText;
-                    elements.filterPopup.style.display = 'block';
-                    elements.filterInput.value = lastFilterText;
-                    renderOutput();
-                }
+                if (filterPopupOpen) closeFind();
+                else if (lastFilterText) showFind(false, lastFilterText);
                 return true;
             }
             // TF-parity plan Job 22b/P2.7 (^X^V default): same text a typed /version
@@ -22480,10 +22571,10 @@
                 send({ type: 'SendCommand', world_index: currentWorldIndex, command: '/tag' });
                 return true;
             case 'filter_popup':
-                if (filterPopupOpen) closeFilterPopup(); else openFilterPopup();
+                toggleFind(false);
                 return true;
             case 'search_popup':
-                if (searchPopupOpen) closeSearchPopup(); else openSearchPopup();
+                toggleFind(true);
                 return true;
             case 'emoji_picker':
                 if (emojiPopupOpen) closeEmojiPopup(); else openEmojiPopup();
@@ -23047,9 +23138,9 @@
     // and password-change modals - those are security-relevant gates with
     // their own lifecycle, not menu-item navigation.
     //
-    // `except` names the action about to be dispatched (e.g. 'filter' or
-    // 'search') whose OWN popup should be left untouched here - Find/Search
-    // toggle themselves closed when clicked while already open
+    // `except` names the action about to be dispatched ('filter') whose OWN
+    // popup should be left untouched here - Find toggles itself closed when
+    // clicked while already open
     // (`if (xOpen) close(); else open();` in the switch below), and closing
     // it here first would make that check always see it as closed, silently
     // turning "click to close" into "close then instantly reopen".
@@ -23059,8 +23150,7 @@
     // (it's also missing help/search) - not reachable from here, and not
     // worth unifying with this one for what is a narrowly-scoped fix.
     function closeAllPopups(except) {
-        if (filterPopupOpen && except !== 'filter') closeFilterPopup();
-        if (searchPopupOpen && except !== 'search') closeSearchPopup();
+        if (findOpen() && except !== 'filter') closeFind();
         if (emojiPopupOpen) closeEmojiPopup();
         if (helpPopupOpen) closeHelpPopup();
         // The editor first: closing it goes back to the list.
@@ -23088,13 +23178,6 @@
                 break;
             case 'world-selector':
                 openWorldSelectorPopup();
-                break;
-            case 'map':
-                mapSetOpen(!mapOpen);
-                break;
-            case 'edit-world':
-                // The current world's editor (`/worlds -e`).
-                openWorldEditorPopup(currentWorldIndex);
                 break;
             case 'actions':
                 openActionsPopup();
@@ -23153,10 +23236,7 @@
                 focusInputWithKeyboard();
                 break;
             case 'filter':
-                if (filterPopupOpen) closeFilterPopup(); else openFilterPopup();
-                break;
-            case 'search':
-                if (searchPopupOpen) closeSearchPopup(); else openSearchPopup();
+                if (findOpen()) closeFind(); else toggleFind(false);
                 break;
             case 'reload':
                 // Local only — never restart the remote server
@@ -23993,7 +24073,15 @@
             if (e.target.closest('#output-container') && !document.body.classList.contains('shell-full')) {
                 return;
             }
-            // Don't steal focus from modals, status/nav bars, or form elements
+            // The Find popup isn't a modal: a click anywhere in it (its close button has
+            // closed it by now) is for its field. The command input took the focus, so
+            // nothing could be typed in Find after a click or a tap on it (2026-12-26).
+            if (findOpen() && e.target.closest('#filter-popup')) {
+                elements.filterInput.focus();
+                return;
+            }
+            // Don't steal focus from modals, status/nav bars, or form elements - any field at
+            // all: a list of dialogs misses the next one (the map's room search, Change Password)
             if (!elements.authModal.classList.contains('visible') &&
                 !elements.actionsListModal.classList.contains('visible') &&
                 !elements.actionsEditorModal.classList.contains('visible') &&
@@ -24010,7 +24098,7 @@
                 !e.target.closest('#stats-panel') &&
                 !e.target.closest('#nav-bar') &&
                 !e.target.closest('.menu-dropdown') &&
-                !e.target.closest('select')) {
+                !e.target.closest('input, textarea, select, [contenteditable]')) {
                 elements.input.focus();
             }
         };
@@ -24031,7 +24119,7 @@
                     elements.settingsModal.classList.contains('visible') ||
                     elements.worldEditorModal?.classList.contains('visible') ||
                     elements.passwordModal?.classList.contains('visible') ||
-                    filterPopupOpen ||
+                    findOpen() ||
                     activeCustomDropdown !== null ||
                     importDialogOpen ||
                     revealSpeedDialogOpen ||
@@ -24185,46 +24273,40 @@
             scheduleRenderWindowCheck();
         };
 
-        // Filter input handler
-        elements.filterInput.addEventListener('input', updateFilter);
+        // The Find popup's field
+        elements.filterInput.addEventListener('input', function() {
+            showFind(searchPopupOpen, elements.filterInput.value);
+        });
         // The keys a field takes go no further: F4/F5 reaching the page's own key handler
         // too toggled the popup straight back open.
-        elements.filterInput.addEventListener('keydown', function(e) {
+        elements.filterPopup.addEventListener('keydown', function(e) {
+            const onToggle = e.target === elements.findJumpToggle;
             if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                closeFilterPopup();
+                closeFind();
             } else if (e.key === 'F4') {
-                e.preventDefault();
-                e.stopPropagation();
-                closeFilterPopup();
-            }
-        });
-
-        // Search input handler
-        elements.searchInput.addEventListener('input', updateSearch);
-        elements.searchInput.addEventListener('keydown', function(e) {
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                closeSearchPopup();
+                toggleFind(false);
             } else if (e.key === 'F5') {
-                e.preventDefault();
-                e.stopPropagation();
-                closeSearchPopup();
-            } else if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
+                toggleFind(true);
+            } else if (onToggle && (e.key === 'Enter' || e.key === ' ')) {
+                showFind(!searchPopupOpen, elements.filterInput.value);
+            } else if (e.key === 'Enter' && e.target === elements.filterInput && searchPopupOpen) {
                 advanceSearch();
+            } else {
+                return;
             }
+            e.preventDefault();
+            e.stopPropagation();
+        });
+        elements.findJumpToggle.addEventListener('click', function(e) {
+            // The page's own click handler gives the input line the focus.
+            e.stopPropagation();
+            showFind(!searchPopupOpen, elements.filterInput.value);
+            elements.filterInput.focus();
         });
 
-        // Filter / search close button handlers
+        // Find's close button
         if (elements.filterCloseBtn) {
-            elements.filterCloseBtn.addEventListener('click', closeFilterPopup);
-        }
-        if (elements.searchCloseBtn) {
-            elements.searchCloseBtn.addEventListener('click', closeSearchPopup);
+            elements.filterCloseBtn.addEventListener('click', closeFind);
         }
 
         // Help popup button handlers
@@ -24705,9 +24787,9 @@
 
             // Escape handling: close popups (chord state itself is entirely owned by
             // resolveKeyName above/in the input-level handler now).
-            if (e.key === 'Escape' && filterPopupOpen) {
+            if (e.key === 'Escape' && findOpen()) {
                 e.preventDefault();
-                closeFilterPopup();
+                closeFind();
             } else if (e.key === 'Escape' && deviceModeModalOpen) {
                 e.preventDefault();
                 hideDeviceModeModal();
@@ -25107,11 +25189,11 @@
         };
         elements.actionEditorCancelBtn.onclick = closeActionsEditorPopup;
         elements.actionsEditorCloseBtn.onclick = closeActionsEditorPopup;
-        if (elements.actionEditorPageBtn) {
-            elements.actionEditorPageBtn.onclick = function() { openEditorPage('action-editor'); };
-        }
 
-        // actionEnabled is now a select, no onclick needed
+        [elements.actionEnabledToggle, elements.actionStartupToggle, elements.actionGuiShortcutToggle,
+            elements.actionSuppressBlanksToggle, elements.actionIgnoreNospoofToggle].forEach(function(toggle) {
+            toggle.onclick = function() { setActionToggle(toggle, !actionToggleOn(toggle)); };
+        });
 
         // Actions Confirm Delete popup
         elements.actionConfirmYesBtn.onclick = confirmDeleteAction;

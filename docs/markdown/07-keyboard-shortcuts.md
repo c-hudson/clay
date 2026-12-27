@@ -199,7 +199,7 @@ the full list of changed defaults.
 | `Esc-L` | Toggle the F4 filter popup between no limit and the last limit applied |
 | `^X[` / `^X]` | Half-page back / half-page forward (TF's own `^X` prefix map) |
 | `^X{` / `^X}` | Page back / page forward |
-| `F4` | Open the filter popup to search output |
+| `F4` | Open Find: show only the matching lines |
 
 ## General
 
@@ -207,7 +207,7 @@ the full list of changed defaults.
 |---|---|
 | `F1` | Help |
 | `F2` | Toggle MUD tag display (channel tags, timestamps and gagged lines; never what you typed, which only `/recall -i` shows) |
-| `F5` | Search the output: the newest match is shown in the middle of the output, Enter steps to older ones, and you can scroll back and forward from it. F5 or Esc closes the search and goes back to the newest lines |
+| `F5` | Open Find with **Jump to** on: the newest match is shown in the middle of the output, Enter steps to older ones, and you can scroll back and forward from there |
 | `F8` | Toggle action-pattern highlighting |
 | `F9` | Toggle GMCP media audio |
 | `Esc-e` | Open the emoji picker |
@@ -235,16 +235,27 @@ the full list of changed defaults.
 **S**ave, **C**ancel, **D**elete) activates it directly, without needing to
 tab to it first.
 
-## Filter Popup (F4)
+## Find Popup (F4, F5)
+
+One popup with a text field and a **Jump to** toggle. With it off (`F4`) only the lines that
+match are shown; with it on (`F5`) the output stays whole and goes to a matching line. While
+the popup is open the other key flips the toggle and keeps what you typed. `*` stands for
+any text and `?` for one character.
+
+On a shell world the popup is hidden, so the keys go to the shell; it comes back, with your
+text, when you go to another world.
 
 | Key | Action |
 |---|---|
-| Type text | Filter output to matching lines |
-| `Backspace` / `Delete` | Edit filter text |
-| `Left` / `Right` | Move cursor in filter text |
-| `Home` / `End` | Jump to start/end of filter |
-| `PageUp` / `PageDown` | Scroll through filtered results |
-| `Esc` / `F4` | Close filter and restore the normal view |
+| Type text | Show the matching lines, or jump to the newest one |
+| `Tab` (console) | Flip **Jump to**; a click on it does too, in every interface |
+| `Enter` | Jump to on: the next older match |
+| `Up` / `Down` (console) | Jump to on: an older / a newer match |
+| `PageUp` / `PageDown` (console) | Jump to off: scroll through the matching lines |
+| `Backspace` / `Delete` | Edit the text |
+| `Left` / `Right` | Move cursor in the text |
+| `Home` / `End` | Go to the start/end of the text |
+| `Esc`, or the key of the mode you are in | Close Find and go back to the normal view |
 
 ## Help Popup (F1)
 

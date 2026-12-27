@@ -14,8 +14,8 @@ pub const MENU_FIELD_LIST: FieldId = FieldId(1);
 pub const MENU_BTN_CANCEL: ButtonId = ButtonId(1);
 
 /// What a menu item opens. `/menu` is the console's: every window or popup the console
-/// can open without being told anything more (`/worlds`, `/worlds -e` for the current
-/// world, but not `/worlds -e <name>`).
+/// can open without being told anything more. Edit World left it, World Selector became
+/// Worlds and the two searches one Find with the hamburger's (user request 2026-12-25).
 /// The web and GUI clients have their menu bar instead.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MenuItem {
@@ -24,14 +24,12 @@ pub enum MenuItem {
     WebSettings,
     Actions,
     WorldSelector,
-    EditWorld,
     RecentWorlds,
     Notes,
     NotesList,
     ImportSettings,
     EmojiPicker,
-    FilterOutput,
-    SearchOutput,
+    Find,
 }
 
 impl MenuItem {
@@ -39,7 +37,7 @@ impl MenuItem {
     /// notes too (the server's, fetched and saved over the connection - App::run_note_command).
     pub fn all(is_master: bool) -> Vec<MenuItem> {
         use MenuItem::*;
-        [Help, Setup, WebSettings, Actions, WorldSelector, EditWorld, RecentWorlds, Notes, NotesList, ImportSettings, EmojiPicker, FilterOutput, SearchOutput]
+        [Help, Setup, WebSettings, Actions, WorldSelector, RecentWorlds, Notes, NotesList, ImportSettings, EmojiPicker, Find]
             .into_iter()
             .filter(|i| is_master || !matches!(i, ImportSettings))
             .collect()
@@ -51,15 +49,13 @@ impl MenuItem {
             MenuItem::Setup => "Settings",
             MenuItem::WebSettings => "Web Settings",
             MenuItem::Actions => "Actions",
-            MenuItem::WorldSelector => "World Selector",
-            MenuItem::EditWorld => "Edit World",
+            MenuItem::WorldSelector => "Worlds",
             MenuItem::RecentWorlds => "Recent Worlds",
             MenuItem::Notes => "Notes",
             MenuItem::NotesList => "Notes List",
             MenuItem::ImportSettings => "Import Settings",
             MenuItem::EmojiPicker => "Emoji Picker",
-            MenuItem::FilterOutput => "Filter Output",
-            MenuItem::SearchOutput => "Search Output",
+            MenuItem::Find => "Find",
         }
     }
 
@@ -72,14 +68,12 @@ impl MenuItem {
             MenuItem::WebSettings => "/web",
             MenuItem::Actions => "/actions",
             MenuItem::WorldSelector => "/worlds",
-            MenuItem::EditWorld => "/worlds -e",
             MenuItem::RecentWorlds => "action:recent_worlds",
             MenuItem::Notes => "/note",
             MenuItem::NotesList => "/note -l",
             MenuItem::ImportSettings => "/import",
             MenuItem::EmojiPicker => "action:emoji_picker",
-            MenuItem::FilterOutput => "action:filter_popup",
-            MenuItem::SearchOutput => "action:search_popup",
+            MenuItem::Find => "action:filter_popup",
         }
     }
 }
@@ -137,15 +131,13 @@ fn menu_help_text() -> Vec<String> {
         "  Settings         - Global settings                  (/setup)",
         "  Web Settings     - Web server and remote access     (/web)",
         "  Actions          - Triggers and automation          (/actions)",
-        "  World Selector   - Browse and connect to worlds     (/worlds)",
-        "  Edit World       - This world's settings            (/worlds -e)",
+        "  Worlds           - Browse and connect to worlds     (/worlds)",
         "  Recent Worlds    - Worlds you were in lately        (key)",
         "  Notes            - This world's notes               (/note)",
         "  Notes List       - Every world's notes              (/note -l)",
         "  Import Settings  - From another Clay                (/import)",
         "  Emoji Picker     - Pick an emoji to type            (Esc-e)",
-        "  Filter Output    - Show only matching lines         (F4)",
-        "  Search Output    - Find text in the output          (key)",
+        "  Find             - Show or jump to matching lines   (F4, F5)",
         "",
         "/menu is the console's. The web and GUI interfaces have their menu bar.",
     ].into_iter().map(|s| s.to_string()).collect()
@@ -167,8 +159,8 @@ mod tests {
 
     #[test]
     fn test_menu_items() {
-        assert_eq!(MenuItem::all(true).len(), 13);
-        assert_eq!(MenuItem::EditWorld.command(), "/worlds -e");
+        assert_eq!(MenuItem::all(true).len(), 11);
+        assert_eq!(MenuItem::WorldSelector.label(), "Worlds");
         assert_eq!(MenuItem::Help.label(), "Help");
         assert_eq!(MenuItem::Help.command(), "/help");
         // The remote console has the notes editor and its list, but not Import.
