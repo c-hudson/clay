@@ -1021,6 +1021,7 @@ impl ClayView {
         let t = &self.chrome.tokens;
         let on_sent = self.sent_selection_text().is_some();
         let has_sel = self.editor.selection().is_some() || on_sent;
+        let masked = self.session.core.current_world().is_some_and(|w| w.echo_masked);
         let item = |id: gpui::SharedString, label: String, enabled: bool| {
             let (hover, fg) = (t.hover, t.fg);
             let d = div().id(id).px(px(11.0)).py(px(6.0)).rounded(px(4.0)).font_weight(gpui::FontWeight::MEDIUM).child(label);
@@ -1066,6 +1067,15 @@ impl ClayView {
                 this.copy_input(false, cx);
                 cx.notify();
             })))
+            // Never what is typed at a password prompt: it would leave this machine.
+            .when(self.can_translate(), |p| p.child(item("in-translate".into(), "Translate".into(), has_sel && !masked).on_click(cx.listener(|this, _, _w, cx| {
+                this.input.menu = None;
+                let text = this.sent_selection_text().or_else(|| this.editor.selected_text().map(str::to_string));
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    this.translate(text, cx);
+                }
+                cx.notify();
+            }))))
             .child(item("in-paste".into(), "Paste".into(), true).on_click(cx.listener(|this, _, _w, cx| {
                 this.input.menu = None;
                 this.paste(cx);

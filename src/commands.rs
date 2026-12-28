@@ -536,66 +536,6 @@ fn parse_shortener_reply(
     Ok(link)
 }
 
-/// Translate text using MyMemory API (free, no API key required for up to 1000 words/day)
-pub async fn lookup_translation(text: &str, target_lang: &str) -> Result<String, String> {
-    // Normalize language input (accepts both codes and names)
-    let lang_code = normalize_language_code(target_lang);
-
-    // MyMemory API uses langpair format: source|target
-    // Using "autodetect" as source to auto-detect the input language
-    let encoded_text: String = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("q", text)
-        .append_pair("langpair", &format!("autodetect|{}", lang_code))
-        .finish();
-    let url = format!("https://api.mymemory.translated.net/get?{}", encoded_text);
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP request failed: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("API error: {}", response.status()));
-    }
-
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse JSON: {}", e))?;
-
-    // Check for error response
-    if let Some(response_status) = json.get("responseStatus").and_then(|s| s.as_i64()) {
-        if response_status != 200 {
-            let error_msg = json.get("responseDetails")
-                .and_then(|d| d.as_str())
-                .unwrap_or("Unknown error");
-            return Err(format!("Translation failed: {}", error_msg));
-        }
-    }
-
-    // Get the translated text
-    let translated = json.get("responseData")
-        .and_then(|d| d.get("translatedText"))
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| "No translation found in response".to_string())?;
-
-    // Clean up: ensure single line
-    let result = translated
-        .replace('\n', " ")
-        .replace('\r', "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    Ok(result)
-}
-
 /// Cap a string to max_len bytes at a valid char boundary.
 pub(crate) fn cap_text(s: String, max_len: usize) -> String {
     if s.len() <= max_len {
@@ -670,7 +610,7 @@ pub fn spawn_api_lookup(
         }
         Command::Translate { lang, text } => {
             tokio::spawn(async move {
-                let result = match lookup_translation(&text, &lang).await {
+                let result = match crate::translate::lookup_translation(&text, &lang).await {
                     Ok(trans) => {
                         let ascii = transliterate_to_ascii(&trans);
                         Ok(cap_text(ascii, 1024))

@@ -1275,6 +1275,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
             app.handle_request_world_state(client_id, world_index);
         }
         WsMessage::CheckAction { request_id, action } => app.ws_check_action(client_id, request_id, action),
+        WsMessage::TranslateText { request_id, text } => app.ws_translate(client_id, request_id, text, event_tx),
         WsMessage::UpdateActions { actions, patterns_checked } => {
             app.handle_update_actions(client_id, actions, patterns_checked);
         }

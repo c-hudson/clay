@@ -13661,6 +13661,7 @@ third
             shown_through: false,
             info_report: false,
             check_action: false,
+            translate: false,
             link_key: 0,
             server_id: String::new(),
             input_sync: false,
@@ -30199,6 +30200,30 @@ mod first_use {
             assert_eq!(js.matches("type: 'CheckAction'").count(), 1, "{page}");
             assert!(js.contains("patterns_checked: patternsChecked"), "{page}");
         }
+    }
+
+    /// Right-click > Translate (.claude/rules/translate.md): each page asks only a server that
+    /// does it, in one place, and every menu that has it goes through that.
+    #[test]
+    fn highlighted_text_is_offered_in_english() {
+        let js = include_str!("web/app.js");
+        assert_eq!(js.matches("type: 'TranslateText'").count(), 1);
+        assert!(js.contains("setServerTranslates(!!msg.translate);"));
+        assert!(js.contains("if (!serverTranslates) return;"), "clayTranslate refuses without the server");
+        // The browser's own menu stays wherever nothing is highlighted under the pointer.
+        assert!(js.contains("if (!serverTranslates || window.WEBVIEW_MODE || window.Android) return;"));
+        assert!(js.contains("if (!sel || !pointOnSelection(sel, e.clientX, e.clientY)) return;"));
+        let html = include_str!("web/index.html");
+        for id in ["translate-modal", "translate-text", "translate-copy-btn", "translate-ok-btn", "translate-float"] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+        }
+        let webview = include_str!("webview_gui.rs");
+        assert!(webview.contains("window.clayCanTranslate && window.clayCanTranslate()") && webview.contains("window.clayTranslate(translateText)"));
+        // The Android bar: the page says when, and what.
+        let bar = include_str!("../android/app/src/main/java/com/clay/mudclient/ClayWebView.java");
+        assert!(bar.contains("if (!canTranslate") && bar.contains("window.clayTranslateSelection()"));
+        assert!(js.contains("window.clayTranslateSelection = function()") && js.contains("window.Android.setTranslateAvailable(on)"));
+        assert!(include_str!("../android/app/src/main/java/com/clay/mudclient/MainActivity.java").contains("public void setTranslateAvailable(boolean can)"));
     }
 
     /// The splash is `SPLASH_LINES` lines wherever it is made, and both GUIs draw what

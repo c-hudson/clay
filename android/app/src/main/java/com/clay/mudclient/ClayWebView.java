@@ -4,6 +4,11 @@ import android.content.Context;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.AttributeSet;
+import android.graphics.Rect;
+import android.view.ActionMode;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodInfo;
@@ -23,10 +28,13 @@ import java.util.Locale;
  *
  * And with a hardware keyboard attached, the soft keyboard's app is told the field only takes
  * keys (keysOnly), so typing doesn't bring it up.
+ *
+ * And the bar over highlighted text (Copy, Share...) has Translate, where the server does it.
  */
 public class ClayWebView extends WebView {
     private boolean charInput = false;
     private boolean hardwareKeyboard = false;
+    private boolean canTranslate = false;
 
     public ClayWebView(Context context) {
         super(context);
@@ -86,6 +94,91 @@ public class ClayWebView extends WebView {
             }
         }
         return false;
+    }
+
+    /** The server puts highlighted text into English (app.js setServerTranslates). UI thread. */
+    public void setCanTranslate(boolean can) {
+        canTranslate = can;
+    }
+
+    @Override
+    public ActionMode startActionMode(ActionMode.Callback callback, int type) {
+        return super.startActionMode(callback == null ? null : new WithTranslate(callback), type);
+    }
+
+    @Override
+    public ActionMode startActionMode(ActionMode.Callback callback) {
+        return super.startActionMode(callback == null ? null : new WithTranslate(callback));
+    }
+
+    /** The WebView's own bar over highlighted text, with Translate after its items; what it
+     *  translates is the page's to say (app.js clayTranslateSelection). */
+    private class WithTranslate extends ActionMode.Callback2 {
+        private static final int TRANSLATE = 0x7c1a7;
+        private final ActionMode.Callback own;
+
+        WithTranslate(ActionMode.Callback own) {
+            this.own = own;
+        }
+
+        private void addTranslate(Menu menu) {
+            if (!canTranslate || menu.findItem(TRANSLATE) != null) return;
+            // A field pressed with nothing highlighted has only Paste and Select all.
+            if (menu.findItem(android.R.id.copy) == null && !hasItemTitled(menu, android.R.string.copy)) return;
+            // Right after the bar's first items (Copy), not down in its overflow.
+            // Clay's by name: Android puts a Translate of its own (Google's) beside it when it
+            // sees another language.
+            menu.add(Menu.NONE, TRANSLATE, 0, "Clay Translate")
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        }
+
+        private boolean hasItemTitled(Menu menu, int title) {
+            String wanted = getContext().getString(title);
+            for (int i = 0; i < menu.size(); i++) {
+                MenuItem item = menu.getItem(i);
+                if (item.isVisible() && wanted.contentEquals(String.valueOf(item.getTitle()))) return true;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            boolean shown = own.onCreateActionMode(mode, menu);
+            if (shown) addTranslate(menu);
+            return shown;
+        }
+
+        @Override
+        public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+            // The WebView may fill the bar anew here.
+            boolean changed = own.onPrepareActionMode(mode, menu);
+            addTranslate(menu);
+            return changed;
+        }
+
+        @Override
+        public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+            if (item.getItemId() != TRANSLATE) return own.onActionItemClicked(mode, item);
+            // The bar goes once the page has read the selection, which goes with it.
+            evaluateJavascript(
+                "if (window.clayTranslateSelection) window.clayTranslateSelection();",
+                done -> mode.finish());
+            return true;
+        }
+
+        @Override
+        public void onDestroyActionMode(ActionMode mode) {
+            own.onDestroyActionMode(mode);
+        }
+
+        @Override
+        public void onGetContentRect(ActionMode mode, View view, Rect outRect) {
+            if (own instanceof ActionMode.Callback2) {
+                ((ActionMode.Callback2) own).onGetContentRect(mode, view, outRect);
+            } else {
+                super.onGetContentRect(mode, view, outRect);
+            }
+        }
     }
 
     /** A hardware keyboard came or went; the keyboard's app hears of it at once. UI thread. */

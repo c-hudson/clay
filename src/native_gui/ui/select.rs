@@ -1,5 +1,5 @@
 //! Selecting and copying output, following links, and the output's right-click menu
-//! (the GUI's own, as webview_gui.rs's: Open Link on a link, Copy, Paste, Debug
+//! (the GUI's own, as webview_gui.rs's: Open Link on a link, Copy, Translate, Paste, Debug
 //! Selection).
 //!
 //! A selection is two places in the displayed text (line id, byte), so it stays on the
@@ -442,7 +442,7 @@ impl ClayView {
     }
 
     /// The right-click menu: Open Link (on a link), Copy (the link, or the selection when
-    /// the click was on it), Paste (into the input, as the input's own menu pastes), Debug
+    /// the click was on it), Translate (the selection, into English), Paste (into the input, as the input's own menu pastes), Debug
     /// Selection. On one of the game's command links: Send Command and Copy Command, and
     /// Copy is the selection's alone.
     pub(super) fn context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -509,6 +509,7 @@ impl ClayView {
                 })));
         }
         let can_copy = selected || copy_link.is_some();
+        let can_translate = self.can_translate();
         panel = panel
             .child(item("ctx-copy", "Copy", can_copy).on_click(cx.listener(move |this, _, _w, cx| {
                 this.select.menu = None;
@@ -520,6 +521,14 @@ impl ClayView {
                 }
                 cx.notify();
             })))
+            .when(can_translate, |p| p.child(item("ctx-translate", "Translate", selected).on_click(cx.listener(|this, _, _w, cx| {
+                this.select.menu = None;
+                let text = this.selected_text();
+                if !text.is_empty() {
+                    this.translate(text, cx);
+                }
+                cx.notify();
+            }))))
             .child(item("ctx-paste", "Paste", true).on_click(cx.listener(|this, _, _w, cx| {
                 this.select.menu = None;
                 this.paste(cx);

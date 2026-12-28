@@ -141,6 +141,12 @@ uses the fonts every interface shared before; from then on it has its own. The p
 desktop sizes are kept inside each one as before. A Clay server from before this change
 keeps one set for everything, as it always did.
 
+### Translate
+
+Right-click highlighted output for Clay's menu: Copy, Translate (into English, in a popup) and
+Paste. On a phone or tablet a Translate button appears beside the highlighted text. See
+**Translating Text** in the Interface chapter.
+
 ### Hamburger Menu
 
 Click the hamburger icon for:

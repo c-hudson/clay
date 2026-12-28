@@ -527,6 +527,20 @@
             </div>
         </div>
 
+        <!-- Right-click > Translate (clayTranslate) -->
+        <div id="translate-modal" class="modal" role="dialog" aria-labelledby="translate-title">
+            <div class="modal-content translate-modal-content">
+                <h2 id="translate-title">Translation</h2>
+                <div id="translate-text" tabindex="0" aria-live="polite"></div>
+                <div class="modal-buttons">
+                    <button id="translate-copy-btn">Copy</button>
+                    <button id="translate-ok-btn">Ok</button>
+                </div>
+            </div>
+        </div>
+        <!-- Touch browsers: beside highlighted output (watchTouchSelection) -->
+        <button id="translate-float" type="button" style="display:none;">Translate</button>
+
         <!-- Worlds list popup (/connections or /l) -->
         <div id="worlds-modal" class="modal">
             <div class="modal-content worlds-modal-content">

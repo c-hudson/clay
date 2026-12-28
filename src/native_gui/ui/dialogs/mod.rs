@@ -3,6 +3,7 @@
 //! itself by emitting `Close`, and talks to the server through the main view.
 
 pub mod small;
+mod translate;
 pub mod web;
 
 use gpui::{
@@ -47,6 +48,8 @@ pub enum Kind {
     NotesList,
     AddTheme,
     RecentWorlds,
+    /// The right-click's Translate.
+    Translate,
 }
 
 struct Open {

@@ -518,6 +518,10 @@ pub enum WsMessage {
         /// pattern that can never match). Gated as `other_views` is. `serde(default)` = false.
         #[serde(default)]
         check_action: bool,
+        /// `true` = this server takes `TranslateText` (the right-click's Translate). Gated as
+        /// `other_views` is; false for a clay_web visitor. `serde(default)` = false.
+        #[serde(default)]
+        translate: bool,
         /// The key in this server's link marks (src/linkmark.rs): a mark with any other
         /// key is not a link. Also the gate for `LinkSend`: 0 - a server before links, or
         /// one whose random source failed - means there are none and it must not be sent.
@@ -1279,6 +1283,12 @@ pub enum WsMessage {
     /// The answer to `CheckAction`, to the asking client only (server -> client): a line for
     /// each such pattern, none when the action can simply be saved.
     ActionProblems { request_id: u64, problems: Vec<String> },
+    /// The right-click's Translate: highlighted text to put into English (client -> server;
+    /// only to a server whose `InitialState.translate` is true). `App::ws_translate`.
+    TranslateText { request_id: u64, text: String },
+    /// The answer to `TranslateText`, to the asking client only (server -> client): the
+    /// English, or why there is none (`error`, else empty).
+    TranslateResult { request_id: u64, text: String, error: String },
 
     // Ban list management
     /// Request current ban list (client -> server)

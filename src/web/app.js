@@ -593,6 +593,11 @@
         actionConfirmYesBtn: document.getElementById('action-confirm-yes-btn'),
         actionConfirmNoBtn: document.getElementById('action-confirm-no-btn'),
         actionPatternModal: document.getElementById('action-pattern-modal'),
+        translateModal: document.getElementById('translate-modal'),
+        translateText: document.getElementById('translate-text'),
+        translateCopyBtn: document.getElementById('translate-copy-btn'),
+        translateOkBtn: document.getElementById('translate-ok-btn'),
+        translateFloat: document.getElementById('translate-float'),
         actionPatternText: document.getElementById('action-pattern-text'),
         actionPatternSaveBtn: document.getElementById('action-pattern-save-btn'),
         actionPatternCancelBtn: document.getElementById('action-pattern-cancel-btn'),
@@ -5032,6 +5037,8 @@
                 // The server answers RequestInfo: /info shows its report in a window.
                 serverInfoReport = !!msg.info_report;
                 serverChecksActions = !!msg.check_action;
+                // The server puts highlighted text into English (clayTranslate).
+                setServerTranslates(!!msg.translate);
                 // The key the server's link marks carry (the game's links, Pueblo); with
                 // one, it takes LinkSend. A new key makes the old marks plain text.
                 linkKey = (typeof msg.link_key === 'number' && msg.link_key > 0) ? msg.link_key : 0;
@@ -7061,6 +7068,10 @@
 
             case 'SpellSuggestions':
                 applySpellSuggestions(msg);
+                break;
+
+            case 'TranslateResult':
+                translateArrived(msg);
                 break;
 
             case 'ActionProblems':
@@ -24090,6 +24101,7 @@
                 !elements.worldSelectorModal.classList.contains('visible') &&
                 !elements.settingsModal?.classList.contains('visible') &&
                 !elements.worldEditorModal?.classList.contains('visible') &&
+                !translateOpen() &&
                 !importDialogOpen &&
                 !revealSpeedDialogOpen &&
                 !clockFormatDialogOpen &&
@@ -24120,6 +24132,7 @@
                     elements.worldEditorModal?.classList.contains('visible') ||
                     elements.passwordModal?.classList.contains('visible') ||
                     findOpen() ||
+                    translateOpen() ||
                     activeCustomDropdown !== null ||
                     importDialogOpen ||
                     revealSpeedDialogOpen ||
@@ -24961,39 +24974,27 @@
                 inputMenu = null;
             }
         }
-        function openInputMenu(e) {
-            const input = elements.input;
-            const start = input.selectionStart, end = input.selectionEnd;
+        // A menu of ours at the pointer: items are [label, enabled, run].
+        function openPointerMenu(e, items) {
             closeInputMenu();
             const menu = document.createElement('div');
             menu.className = 'menu-dropdown visible input-menu';
-            const item = function(label, enabled, run) {
+            items.forEach(function(it) {
+                const enabled = it[1], run = it[2];
                 const d = document.createElement('div');
                 d.className = 'menu-item' + (enabled ? '' : ' disabled');
-                d.textContent = label;
-                // Keep the focus in the input.
+                d.textContent = it[0];
+                // Keep the focus and the selection where they are.
                 d.addEventListener('mousedown', function(ev) { ev.preventDefault(); });
                 // On the click, not the press: the release would land on the input below
                 // and undo a selection made at the press.
                 d.addEventListener('click', function(ev) {
                     ev.stopPropagation();
                     closeInputMenu();
-                    if (!enabled) return;
-                    input.focus();
-                    input.setSelectionRange(start, end);
-                    run();
+                    if (enabled) run();
                 });
                 menu.appendChild(d);
-            };
-            const hasSel = start !== end;
-            item('Cut', hasSel, function() {
-                if (document.execCommand('cut') || !document.execCommand('copy')) return;
-                input.setRangeText('', start, end, 'end');
-                input.dispatchEvent(new Event('input', { bubbles: true }));
             });
-            item('Copy', hasSel, function() { document.execCommand('copy'); });
-            item('Paste', true, function() { window.clayPasteIntoInput(); });
-            item('Select All', input.value.length > 0, function() { input.select(); });
             menu.style.left = e.clientX + 'px';
             menu.style.top = e.clientY + 'px';
             document.body.appendChild(menu);
@@ -25003,12 +25004,61 @@
             if (r.right > window.innerWidth) menu.style.left = Math.max(0, window.innerWidth - r.width - 4) + 'px';
             if (r.bottom > window.innerHeight) menu.style.top = Math.max(0, Math.min(e.clientY - r.height, window.innerHeight - r.height - 4)) + 'px';
         }
+        function openInputMenu(e) {
+            const input = elements.input;
+            const start = input.selectionStart, end = input.selectionEnd;
+            const hasSel = start !== end;
+            const onInput = function(run) {
+                return function() {
+                    input.focus();
+                    input.setSelectionRange(start, end);
+                    run();
+                };
+            };
+            const items = [
+                ['Cut', hasSel, onInput(function() {
+                    if (document.execCommand('cut') || !document.execCommand('copy')) return;
+                    input.setRangeText('', start, end, 'end');
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                })],
+                ['Copy', hasSel, onInput(function() { document.execCommand('copy'); })],
+                ['Paste', true, onInput(function() { window.clayPasteIntoInput(); })],
+                ['Select All', input.value.length > 0, onInput(function() { input.select(); })],
+            ];
+            if (serverTranslates) {
+                items.splice(2, 0, ['Translate', hasSel && !inputIsMasked(), onInput(window.clayTranslateSelection)]);
+            }
+            openPointerMenu(e, items);
+        }
         document.addEventListener('contextmenu', function(e) {
             const t = e.target;
             if (!t || !t.closest || !t.closest('#input-container') || t.closest('#input, button')) return;
             e.preventDefault();
             openInputMenu(e);
         });
+        // Highlighted output, in a desktop browser: ours, for Translate, which can't be added
+        // to the browser's (user ruling 2026-12-27: only on the highlighted text; anywhere
+        // else the browser's own stays). The WebView GUI has its own (webview_gui.rs), and
+        // the Android app the bar over the selection.
+        document.addEventListener('contextmenu', function(e) {
+            if (!serverTranslates || window.WEBVIEW_MODE || window.Android) return;
+            if (e.pointerType === 'touch' || (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents)) return;
+            const sel = outputSelection();
+            if (!sel || !pointOnSelection(sel, e.clientX, e.clientY)) return;
+            e.preventDefault();
+            const text = sel.toString();
+            const items = [
+                ['Copy', true, function() { document.execCommand('copy'); }],
+                ['Translate', true, function() { window.clayTranslate(text); }],
+                ['Paste', true, function() { window.clayPasteIntoInput(); }],
+            ];
+            const link = e.target.closest && e.target.closest('a.output-link[href]');
+            if (link && /^https?:$/i.test(link.protocol)) {
+                items.unshift(['Open Link', true, function() { window.open(link.href, '_blank', 'noopener'); }]);
+            }
+            openPointerMenu(e, items);
+        });
+        initTranslate();
         // A press anywhere else, any key, or the window losing the focus or resizing
         // closes it (as the native GUI's).
         document.addEventListener('pointerdown', function(e) {
@@ -26428,6 +26478,174 @@
         if (window.CLAY_HOST_INFO && !window.WEBVIEW_MASTER) sections.push(window.CLAY_HOST_INFO);
         infoReportShown = { title: report.title || 'Info', sections: sections };
         renderInfoDialog(infoReportShown);
+    }
+
+    // ---- Right-click > Translate ----
+    // Highlighted text put into English by the server (TranslateText; src/translate.rs, the
+    // service /translate uses) and shown in a popup with Copy and Ok. Offered in the output
+    // menu below and the input's (openInputMenu), the WebView GUI's output menu
+    // (webview_gui.rs), the Android app's selection bar (ClayWebView.java) and, in a touch
+    // browser, by a button beside the selection.
+    var serverTranslates = false;
+    let translateId = 0;            // the last request
+    let translateWaiting = false;
+    let translateEnglish = '';
+    let translateTimer = null;
+    let translateHadFocus = null;
+
+    function setServerTranslates(on) {
+        serverTranslates = on;
+        // An answer asked for on the connection before this one won't come.
+        if (translateWaiting) showTranslation('', 'The connection was lost. Try again.');
+        if (!on) hideTranslateFloat();
+        if (window.Android && typeof window.Android.setTranslateAvailable === 'function') {
+            window.Android.setTranslateAvailable(on);
+        }
+    }
+
+    window.clayCanTranslate = function() { return serverTranslates; };
+
+    function translateOpen() {
+        return elements.translateModal.classList.contains('visible');
+    }
+
+    window.clayTranslate = function(text) {
+        if (!serverTranslates) return;
+        text = String(text || '').replace(/\u200B/g, '');
+        hideTranslateFloat();
+        if (!translateOpen()) translateHadFocus = document.activeElement;
+        translateId += 1;
+        translateWaiting = true;
+        translateEnglish = '';
+        elements.translateText.textContent = 'Translating...';
+        elements.translateText.className = 'waiting';
+        elements.translateCopyBtn.disabled = true;
+        elements.translateCopyBtn.textContent = 'Copy';
+        elements.translateModal.classList.add('visible');
+        elements.translateOkBtn.focus();
+        clearTimeout(translateTimer);
+        // Longer than the server can take (ten seconds a piece).
+        translateTimer = setTimeout(function() {
+            if (translateWaiting) showTranslation('', 'No answer came. Try again.');
+        }, 90000);
+        if (!send({ type: 'TranslateText', request_id: translateId, text: text })) {
+            showTranslation('', 'Not connected to the server.');
+        }
+    };
+
+    function translateArrived(msg) {
+        if (!translateWaiting || msg.request_id !== translateId) return;
+        showTranslation(msg.text || '', msg.error || '');
+    }
+
+    function showTranslation(text, error) {
+        translateWaiting = false;
+        clearTimeout(translateTimer);
+        translateEnglish = error ? '' : text;
+        elements.translateText.textContent = error || text;
+        elements.translateText.className = error ? 'failed' : '';
+        elements.translateText.scrollTop = 0;
+        elements.translateCopyBtn.disabled = !!error;
+    }
+
+    function closeTranslate() {
+        translateWaiting = false;
+        clearTimeout(translateTimer);
+        elements.translateModal.classList.remove('visible');
+        const had = translateHadFocus;
+        translateHadFocus = null;
+        if (had && had !== document.body && document.contains(had) && had.focus) had.focus();
+    }
+
+    // The highlighted text a pointer or the Android app's bar means: a field's own
+    // selection, else the page's. Never what is typed at a password prompt.
+    window.clayTranslateSelection = function() {
+        const f = document.activeElement;
+        if (f && /^(INPUT|TEXTAREA)$/.test(f.tagName) && f.selectionStart !== f.selectionEnd) {
+            const secret = f.type === 'password' || (f === elements.input && inputIsMasked());
+            window.clayTranslate(secret ? '' : f.value.substring(f.selectionStart, f.selectionEnd));
+            return;
+        }
+        window.clayTranslate(window.getSelection().toString());
+    };
+
+    function inputIsMasked() {
+        const world = worlds[currentWorldIndex];
+        return !!(world && world.echo_masked);
+    }
+
+    // The page's selection when it is in the output (or a split's other pane), else null.
+    function outputSelection() {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0 || sel.isCollapsed || !sel.toString().trim()) return null;
+        const at = sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
+        return at && at.closest('#output-container, #split-output-container') ? sel : null;
+    }
+
+    function pointOnSelection(sel, x, y) {
+        return Array.from(sel.getRangeAt(0).getClientRects()).some(function(r) {
+            return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        });
+    }
+
+    let translateFloatText = '';
+    function hideTranslateFloat() {
+        elements.translateFloat.style.display = 'none';
+    }
+
+    function initTranslate() {
+        elements.translateOkBtn.onclick = closeTranslate;
+        elements.translateCopyBtn.onclick = function() {
+            copyTextToClipboard(translateEnglish);
+            elements.translateCopyBtn.textContent = 'Copied!';
+            elements.translateCopyBtn.focus();
+            setTimeout(function() { elements.translateCopyBtn.textContent = 'Copy'; }, 1500);
+        };
+        // Ahead of every other key handler: while the popup is up, the keys are its own.
+        document.addEventListener('keydown', function(e) {
+            if (!translateOpen()) return;
+            e.stopPropagation();
+            const onCopy = document.activeElement === elements.translateCopyBtn;
+            if (e.key === 'Escape' || (e.key === 'Enter' && !onCopy)) {
+                e.preventDefault();
+                closeTranslate();
+            }
+        }, true);
+
+        // A touch browser: its own bar over the selection takes no items of ours.
+        if (window.Android || window.WEBVIEW_MODE) return;
+        const button = elements.translateFloat;
+        let touch = false;
+        let pressed = false;
+        document.addEventListener('pointerdown', function(e) {
+            touch = e.pointerType === 'touch';
+            pressed = e.target === button;
+        }, true);
+        document.addEventListener('selectionchange', function() {
+            // Pressing the button may undo the selection before its click arrives.
+            if (pressed) return;
+            const sel = touch && serverTranslates && !translateOpen() ? outputSelection() : null;
+            if (!sel) {
+                hideTranslateFloat();
+                return;
+            }
+            translateFloatText = sel.toString();
+            const rects = sel.getRangeAt(0).getClientRects();
+            if (!rects.length) return;
+            const last = rects[rects.length - 1];
+            button.style.display = 'block';
+            // Below the selection's end and its handle, else inside the window's foot.
+            const w = button.offsetWidth, h = button.offsetHeight;
+            const view = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+            button.style.left = Math.max(4, Math.min(last.right - w / 2, window.innerWidth - w - 4)) + 'px';
+            button.style.top = Math.max(4, Math.min(last.bottom + 28, view - h - 4)) + 'px';
+        });
+        button.addEventListener('mousedown', function(e) { e.preventDefault(); });
+        button.addEventListener('click', function(e) {
+            e.stopPropagation();
+            pressed = false;
+            window.clayTranslate(translateFloatText);
+        });
     }
 
     // The report as text, as the console prints it, for Copy.

@@ -1299,6 +1299,20 @@ document.addEventListener('DOMContentLoaded', function() {
             closeCtxMenu();
         });
         ctxMenu.appendChild(copyItem);
+        /* Translate - the selection into English, in app.js's popup (clayTranslate) */
+        if (window.clayCanTranslate && window.clayCanTranslate()) {
+            var translateItem = document.createElement('div');
+            translateItem.textContent = 'Translate';
+            if (!hasSelection) translateItem.className = 'disabled';
+            var translateText = hasSelection ? sel.toString() : '';
+            translateItem.addEventListener('mousedown', function(ev) {
+                ev.stopPropagation();
+                ev.preventDefault(); /* keep the focus in the popup */
+                closeCtxMenu();
+                if (translateText) window.clayTranslate(translateText);
+            });
+            ctxMenu.appendChild(translateItem);
+        }
         /* Paste - into the input, as the input's own Paste (app.js clayPasteIntoInput) */
         var pasteItem = document.createElement('div');
         pasteItem.textContent = 'Paste';

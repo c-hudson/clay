@@ -66,6 +66,7 @@ pub mod crashlog;
 pub mod audio;
 pub mod platform;
 pub mod commands;
+pub mod translate;
 pub mod picture;
 pub mod font_profile;
 pub mod remote_client;
@@ -6939,6 +6940,8 @@ pub struct App {
     /// Remote console only: the server's build for `/version`'s `Remote` line (its
     /// `InitialState.server_version_detail`), while connected to it.
     pub server_version_detail: Option<String>,
+    /// The clients' translations under way (`ws_translate`): each one's request and task.
+    pub(crate) translating: std::collections::HashMap<u64, (u64, tokio::task::AbortHandle)>,
     /// Import Picture (src/picture.rs). The server's pictures still arriving from clients.
     pub(crate) picture_uploads: picture::IncomingUploads,
     /// The master console's own pictures: the batches to upload and the one going up.
@@ -7313,6 +7316,7 @@ impl App {
             next_history_request_id: 0,
             server_version_detail: None,
             picture_uploads: picture::IncomingUploads::default(),
+            translating: std::collections::HashMap::new(),
             console_pictures: picture::ConsolePictures::default(),
             pending_picture_drop: None,
             drop_sniffer: picture::DropSniffer::default(),
@@ -21826,6 +21830,7 @@ impl App {
                 );
             }
             WsMessage::CheckAction { request_id, action } => self.ws_check_action(client_id, request_id, action),
+            WsMessage::TranslateText { request_id, text } => self.ws_translate(client_id, request_id, text, event_tx),
             WsMessage::UpdateActions { actions, patterns_checked } => {
                 self.handle_update_actions(client_id, actions, patterns_checked);
             }
@@ -22638,6 +22643,8 @@ impl App {
             shown_through: true,
             info_report: true,
             check_action: true,
+            // A clay_web visitor has no `/translate` either.
+            translate: self.policy.parse_commands,
             link_key: self.link_key,
             server_id: self.server_id(),
             // The one input area every interface shares; a clay_web visitor's page has its own.
@@ -23686,6 +23693,8 @@ pub enum AppEvent {
     MediaFileReady(usize, String, std::path::PathBuf, i64, i64, bool),  // world_idx, key, path, volume, loops, is_music
     // API lookup result (dict/urban/translate) from spawned task
     ApiLookupResult(u64, usize, Result<String, String>, bool),  // client_id, world_index, Ok(input_text) or Err(error), cursor_start
+    // The right-click's Translate (src/translate.rs): client_id, request_id, the English or why not
+    TranslateResult(u64, u64, Result<String, String>),
     // /remote ping check result (after 2s timeout)
     RemoteListResult(u64, usize, Vec<String>),  // requesting_client_id (0 = console), world_index, output lines
     // The server's own /update check/download is over (src/selfupdate.rs). `reply_to`
@@ -29174,6 +29183,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     AppEvent::ApiLookupResult(client_id, world_index, result, cursor_start) => {
                         app.apply_api_lookup_result(client_id, world_index, result, cursor_start);
                     }
+                    AppEvent::TranslateResult(client_id, request_id, result) => {
+                        app.apply_translate_result(client_id, request_id, result);
+                    }
                     AppEvent::RemoteListResult(requesting_client_id, world_index, lines) => {
                         app.remote_ping_responses = None;
                         if requesting_client_id == 0 {
@@ -29725,6 +29737,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 }
                 AppEvent::ApiLookupResult(client_id, world_index, result, cursor_start) => {
                     app.apply_api_lookup_result(client_id, world_index, result, cursor_start);
+                }
+                AppEvent::TranslateResult(client_id, request_id, result) => {
+                    app.apply_translate_result(client_id, request_id, result);
                 }
                 AppEvent::RemoteListResult(requesting_client_id, world_index, lines) => {
                     app.remote_ping_responses = None;

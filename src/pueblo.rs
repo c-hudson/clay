@@ -694,6 +694,30 @@ fn lex_entity(rest: &str) -> Entity {
     }
 }
 
+/// `text` with its HTML entities as the characters they are (a web service's answer:
+/// src/translate.rs); one that isn't an entity, or is a control character, stays as typed.
+pub fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let len = match lex_entity(rest) {
+            Entity::Char(len, Some(c)) => {
+                out.push(c);
+                len
+            }
+            _ => {
+                out.push('&');
+                1
+            }
+        };
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// HTML's names for 160-255, in order.
 const LATIN1: [&str; 96] = [
     "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo", "not",

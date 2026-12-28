@@ -2773,6 +2773,60 @@ html.popup-window .action-field > .form-select {
     overflow-wrap: anywhere;
 }
 
+/* Right-click > Translate (app.js clayTranslate). */
+.translate-modal-content {
+    width: min(480px, 92vw);
+}
+
+#translate-text {
+    max-height: min(50vh, 260px);
+    overflow-y: auto;
+    padding: 8px;
+    text-align: left;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-color);
+    background: var(--theme-bg, #000);
+    border: 1px solid var(--separator-color);
+    border-radius: var(--radius-sm);
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+#translate-text.waiting {
+    color: var(--theme-fg-secondary, #a89fb4);
+}
+
+#translate-text.failed {
+    color: var(--error-color);
+}
+
+.translate-modal-content .modal-buttons {
+    margin-top: 12px;
+}
+
+.translate-modal-content .modal-buttons button:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+/* A touch browser's own bar can't take an item, so Translate floats by the selection. */
+#translate-float {
+    position: fixed;
+    z-index: 10001;
+    padding: 8px 14px;
+    background: var(--accent-color);
+    color: var(--theme-bg, #121212);
+    border: none;
+    border-radius: 16px;
+    box-shadow: var(--panel-shadow);
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 600;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
 .action-field {
     display: flex;
     flex-direction: row;

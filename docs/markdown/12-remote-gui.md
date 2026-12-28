@@ -125,10 +125,12 @@ different about running it as a native window instead of a browser tab:
 - No browser chrome — no URL bar, tabs, or bookmarks; just the app's own toolbar.
 - No browser autoplay restrictions on ANSI music/audio.
 - Right-click in the output area opens Clay's own menu, which the plain browser client
-  doesn't have. The native GUI's output menu is the same.
+  has only on highlighted text. The native GUI's output menu is the same.
   - **Open Link**, on a link only: opens it in your browser, as clicking it does.
   - **Copy**: on a link, its address; otherwise, or when you right-click on selected
     text, the selection.
+  - **Translate**: the selection into English, in a popup (see **Translating Text** in the
+    Interface chapter).
   - **Paste**: the clipboard into the input line, exactly as the input's own Paste does.
     On macOS the WebView may ask you to confirm it.
   - **Debug Selection** (see below).

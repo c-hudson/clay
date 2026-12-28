@@ -749,6 +749,15 @@ public class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> applyKeyboardForce(active));
         }
 
+        /** Whether the bar over highlighted text offers Translate: the server the page is
+         *  logged in to says so (InitialState.translate). */
+        @JavascriptInterface
+        public void setTranslateAvailable(boolean can) {
+            runOnUiThread(() -> {
+                if (webView instanceof ClayWebView) ((ClayWebView) webView).setCanTranslate(can);
+            });
+        }
+
         /** Whether a hardware keyboard is attached, for the page's own start: it used to take
          *  none for granted until onPageFinished said otherwise, and asked for the on-screen
          *  keyboard in between. Changes come as window.onHardwareKeyboardChanged. */

@@ -704,6 +704,7 @@ impl ClayView {
                 }
             }
             WsMessage::InfoReport { report, .. } => self.show_info(report.clone(), cx),
+            WsMessage::TranslateResult { request_id, text, error } => self.translate_answer(*request_id, text.clone(), error.clone(), cx),
             // /connections: lines of our own, unprefixed (app.js `addRawOutputLines`).
             WsMessage::ConnectionsListResponse { lines } => {
                 for line in lines {
@@ -1054,6 +1055,9 @@ impl ClayView {
     }
 
     fn status_changed(&mut self, now: Seen, cx: &mut Context<Self>) {
+        if !matches!(self.session.core.status(), Status::Online) {
+            self.translate_lost(cx);
+        }
         let log = &mut self.surf.conn_log;
         let resolve = |log: &mut ConnLog, ok: bool, note: Option<String>| {
             if let Some(a) = log.attempts.last_mut().filter(|a| a.ok.is_none()) {

@@ -928,6 +928,9 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                     AppEvent::ApiLookupResult(client_id, world_index, result, cursor_start) => {
                         app.apply_api_lookup_result(client_id, world_index, result, cursor_start);
                     }
+                    AppEvent::TranslateResult(client_id, request_id, result) => {
+                        app.apply_translate_result(client_id, request_id, result);
+                    }
                     AppEvent::RemoteListResult(requesting_client_id, world_index, lines) => {
                         app.remote_ping_responses = None;
                         if requesting_client_id == 0 {

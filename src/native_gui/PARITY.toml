@@ -2560,7 +2560,7 @@ id = "ui:output.context-menu"
 section = "output"
 phase = 2
 status = "done"
-feature = "right-click: Copy, Debug Selection (raw text with <esc>, modal with Copy/Close)"
+feature = "right-click: Copy, Translate (into English, in a popup with Ok and Copy), Debug Selection (raw text with <esc>, modal with Copy/Close)"
 note = "Copy and Debug Selection, styled like the app's other menus"
 
 [[item]]
@@ -2864,7 +2864,7 @@ id = "ui:input.clipboard"
 section = "input"
 phase = 3
 status = "done"
-feature = "select by mouse / Shift+arrows / double and triple click; copy, Ctrl+Shift+V / Shift+Insert / Cmd+V paste; right-click Cut/Copy/Paste/Select All"
+feature = "select by mouse / Shift+arrows / double and triple click; copy, Ctrl+Shift+V / Shift+Insert / Cmd+V paste; right-click Cut/Copy/Translate/Paste/Select All"
 note = "Ctrl+V stays literal-next per the key table (web: B17)"
 
 [[item]]
@@ -3681,3 +3681,27 @@ phase = 0
 status = "waived"
 feature = "wire CheckAction"
 note = "the native GUI checks patterns itself (actions::new_pattern_problems) and asks with dialogs::confirm_pattern; only a browser needs the server for it"
+
+[[item]]
+id = "msg:TranslateResult"
+section = "dialogs"
+phase = 0
+status = "done"
+feature = "handle TranslateResult"
+note = "dialogs/translate.rs: every window sharing the connection sees the answer and takes only its own request's"
+
+[[item]]
+id = "wire:TranslateResult"
+section = "dialogs"
+phase = 0
+status = "see"
+feature = "wire TranslateResult"
+note = "handled: see msg:TranslateResult"
+
+[[item]]
+id = "wire:TranslateText"
+section = "dialogs"
+phase = 0
+status = "done"
+feature = "wire TranslateText"
+note = "sent by the output's and the input's right-click Translate, only when InitialState.translate"

@@ -499,6 +499,9 @@ pub struct ClientCore {
     server_shown_through: bool,
     /// The server takes `RequestInfo` (`InitialState.info_report`): `/info` opens a window.
     pub server_info_report: bool,
+    /// The server takes `TranslateText` (`InitialState.translate`): the right-click menus
+    /// offer Translate.
+    pub server_translate: bool,
     /// The server keeps the input area every interface shares (`InitialState.input_sync`):
     /// each line this window enters is reported (`report_input_line`).
     pub server_input_sync: bool,
@@ -616,6 +619,7 @@ impl ClientCore {
             server_resumes: false,
             server_shown_through: false,
             server_info_report: false,
+            server_translate: false,
             server_input_sync: false,
             input_origin: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1582,7 +1586,7 @@ impl ClientCore {
                 self.set_status(Status::NeedLogin { multiuser: self.multiuser, error: None });
                 self.changed();
             }
-            WsMessage::InitialState { worlds, settings, current_world_index, your_display_id, actions, tf_status, splash_lines, other_views, expand_line, picture_upload, history_on_demand, server_version, server_version_detail, map, resume_session, info_report, shell_worlds, web_front, server_sound, change_password, link_key, shown_through, server_id, input_sync, input_sent, input_history, .. } => {
+            WsMessage::InitialState { worlds, settings, current_world_index, your_display_id, actions, tf_status, splash_lines, other_views, expand_line, picture_upload, history_on_demand, server_version, server_version_detail, map, resume_session, info_report, translate, shell_worlds, web_front, server_sound, change_password, link_key, shown_through, server_id, input_sync, input_sent, input_history, .. } => {
                 self.server_map = map;
                 // The input area is the server's: its lines and history replace this window's.
                 self.server_input_sync = input_sync;
@@ -1594,6 +1598,7 @@ impl ClientCore {
                 self.server_sound = server_sound;
                 self.server_change_password = change_password;
                 self.server_info_report = info_report;
+                self.server_translate = translate;
                 self.server_shell_worlds = shell_worlds;
                 // A pause is a connection's: a new one starts unpaused, and a resync's
                 // `PausedState` follows if this one still is. Kept, the badge outlived a
