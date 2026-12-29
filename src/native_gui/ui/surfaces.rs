@@ -714,9 +714,9 @@ impl ClayView {
             // `/window [world]`: the server connected it; a window of its own shows it.
             WsMessage::OpenWindow { world } => self.open_world_window(world.clone(), cx),
             // The theme editor's themes, and Save's answer.
-            WsMessage::ThemeEditorState { themes_json, active_theme, separator_style, .. } => {
-                let (j, a, sep) = (themes_json.clone(), active_theme.clone(), separator_style.clone());
-                self.in_window::<super::windows::theme_editor::ThemeEditor>(super::windows::Kind::ThemeEditor, move |v, window, cx| v.state(&j, &a, &sep, window, cx), cx);
+            WsMessage::ThemeEditorState { themes_json, active_theme, separator_style, separator_bar, .. } => {
+                let (j, a, sep, bar) = (themes_json.clone(), active_theme.clone(), separator_style.clone(), separator_bar.clone());
+                self.in_window::<super::windows::theme_editor::ThemeEditor>(super::windows::Kind::ThemeEditor, move |v, window, cx| v.state(&j, &a, &sep, bar.as_ref(), window, cx), cx);
             }
             WsMessage::ThemeFileSaved { success, error } => {
                 let (ok, e) = (*success, error.clone());

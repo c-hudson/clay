@@ -947,16 +947,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         // from this handler (T40) - opening any of these editors from a daemon-attached
         // client showed no data, and Save/Add/Delete actions silently did nothing.
         WsMessage::RequestThemeEditorState => {
-            let themes_json = app.theme_file.to_json_all();
-            let theme_names: Vec<String> = app.theme_file.themes.keys().cloned().collect();
-            let active_theme = app.settings.gui_theme.clone();
-            let separator_style = app.settings.separator_style.name().to_string();
-            app.ws_send_to_client(client_id, WsMessage::ThemeEditorState {
-                themes_json,
-                theme_names,
-                active_theme,
-                separator_style,
-            });
+            app.send_theme_editor_state(client_id);
         }
         WsMessage::UpdateThemeColors { theme_name, colors_json } => {
             let base = theme::ThemeColors::builtin(&theme_name).unwrap_or_else(theme::ThemeColors::dark_default);
@@ -981,30 +972,13 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         WsMessage::AddTheme { name, copy_from } => {
             let base_colors = app.theme_file.get(&copy_from).clone();
             app.theme_file.set_theme(&name, base_colors);
-            let themes_json = app.theme_file.to_json_all();
-            let theme_names: Vec<String> = app.theme_file.themes.keys().cloned().collect();
-            let active_theme = app.settings.gui_theme.clone();
-            let separator_style = app.settings.separator_style.name().to_string();
-            app.ws_send_to_client(client_id, WsMessage::ThemeEditorState {
-                themes_json,
-                theme_names,
-                active_theme,
-                separator_style,
-            });
+            app.send_theme_editor_state(client_id);
         }
         WsMessage::DeleteTheme { name } => {
             app.theme_file.remove_theme(&name);
-            let themes_json = app.theme_file.to_json_all();
-            let theme_names: Vec<String> = app.theme_file.themes.keys().cloned().collect();
-            let active_theme = app.settings.gui_theme.clone();
-            let separator_style = app.settings.separator_style.name().to_string();
-            app.ws_send_to_client(client_id, WsMessage::ThemeEditorState {
-                themes_json,
-                theme_names,
-                active_theme,
-                separator_style,
-            });
+            app.send_theme_editor_state(client_id);
         }
+        WsMessage::UpdateSeparatorBar { key, layout, clock_on } => app.set_separator_bar(&key, &layout, clock_on),
         WsMessage::UpdateSeparatorStyle { style } => {
             app.set_separator_style(crate::SeparatorStyle::from_name(&style));
             let settings_msg = app.build_global_settings_msg();

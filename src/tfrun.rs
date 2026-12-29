@@ -727,20 +727,23 @@ impl App {
     /// and sent to the clients when what a world shows changes; the console draws it
     /// from `tf_status`. When it stops being a script's, every interface goes back to
     /// Clay's own bar.
-    pub(crate) fn refresh_tf_status(&mut self) {
+    /// Whether the console has something new to draw.
+    pub(crate) fn refresh_tf_status(&mut self) -> bool {
+        let mut changed = self.refresh_bar_texts();
         if !self.tf_engine.status.customized {
             if !self.tf_status.is_empty() {
                 self.tf_status.clear();
                 self.tf_status_at = None;
                 self.ws_broadcast(WsMessage::TfStatus { world_index: 0, view: None });
                 self.needs_output_redraw = true;
+                changed = true;
             }
-            return;
+            return changed;
         }
         let now = std::time::Instant::now();
         if let Some((at, layout)) = &self.tf_status_at {
             if *layout == self.tf_engine.status && now.duration_since(*at) < std::time::Duration::from_millis(250) {
-                return;
+                return changed;
             }
         }
         self.tf_status_at = Some((now, self.tf_engine.status.clone()));
@@ -753,11 +756,13 @@ impl App {
                 self.ws_broadcast(WsMessage::TfStatus { world_index: idx, view: Some(view) });
                 if idx == crate::rendering::console_bottom_world(self) {
                     self.needs_output_redraw = true;
+                    changed = true;
                 }
             }
         }
         let count = self.worlds.len();
         self.tf_status.retain(|idx, _| *idx < count);
+        changed
     }
 
     /// `/sh` (`TfEffect::Shell`). On Clay's own console it gets the terminal, as in TF

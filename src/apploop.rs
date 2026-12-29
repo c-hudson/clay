@@ -1226,7 +1226,7 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
         // The mapper: changed rooms saved, map views told; the walk timer armed.
         app.flush_map();
         app.flush_logs();
-        if let Some(due) = app.next_walk_deadline() {
+        if let Some(due) = app.next_timed_step() {
             walk_sleep.as_mut().reset(tokio::time::Instant::from_std(due));
         }
 

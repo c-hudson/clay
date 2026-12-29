@@ -94,8 +94,8 @@ pub fn world_switching_options() -> Vec<SelectOption> {
 }
 
 /// Theme options
-pub fn theme_options() -> Vec<SelectOption> {
-    crate::theme::BUILTIN_THEMES.iter().map(|(name, label)| SelectOption::new(*name, *label)).collect()
+pub fn theme_options(current: &str) -> Vec<SelectOption> {
+    crate::theme::picker_themes(current).into_iter().map(|(name, label)| SelectOption::new(name, label)).collect()
 }
 
 /// Editor side options
@@ -457,7 +457,7 @@ pub fn create_setup_popup(
     separator_style: &str,
 ) -> PopupDefinition {
     let world_switching_idx = if world_switching == "alphabetical" { 1 } else { 0 };
-    let gui_theme_idx = crate::theme::BUILTIN_THEMES.iter().position(|(name, _)| *name == gui_theme).unwrap_or(0);
+    let gui_theme_idx = theme_options(gui_theme).iter().position(|o| o.value == gui_theme).unwrap_or(0);
     let editor_side_idx = if editor_side == "right" { 1 } else { 0 };
     let text_reveal_idx = text_reveal_index(text_reveal);
     let tts_engine_idx = tts_engine_index(tts_mode, tts_voice);
@@ -509,7 +509,7 @@ pub fn create_setup_popup(
         .with_field(Field::new(
             SETUP_FIELD_GUI_THEME,
             "GUI Theme",
-            FieldKind::select(theme_options(), gui_theme_idx),
+            FieldKind::select(theme_options(gui_theme), gui_theme_idx),
         ))
         .with_field(Field::new(
             SETUP_FIELD_EDITOR_SIDE,

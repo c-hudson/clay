@@ -428,6 +428,24 @@ fn flatten_into(key: &str, v: &serde_json::Value, origin: StatOrigin, out: &mut 
 /// per-entry budget on top of this since it must fit several entries on one row).
 pub const MAX_STAT_FIELD_WIDTH: usize = 200;
 
+/// app.js `formatStatLabel`: HP/MP/... upper-cased, other keys title-cased.
+pub fn stat_label(key: &str) -> String {
+    let lower = key.to_lowercase();
+    if ["hp", "mp", "mv", "xp", "lvl", "lv"].contains(&lower.as_str()) {
+        return key.to_uppercase();
+    }
+    key.replace(['.', '_'], " ")
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            let first = c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default();
+            first + &c.as_str().to_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Strip every control character from MUD-supplied stat text before it ever reaches a
 /// terminal — a `Char.*` GMCP field or an MSDP variable is attacker-controlled the
 /// same as any other server text, and unlike ordinary output lines this one is never

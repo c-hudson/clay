@@ -1656,7 +1656,7 @@ pub(crate) fn perform_completion(app: &mut App) -> bool {
             let internal_commands = vec![
                 // Clay-specific commands
                 "/help", "/disconnect", "/dc", "/worlds", "/world", "/shell", "/connections", "/server",
-                "/setup", "/web", "/actions", "/reload", "/update", "/quit", "/gag",
+                "/setup", "/settings", "/setting", "/web", "/actions", "/reload", "/update", "/quit", "/gag",
                 "/testmusic", "/dump", "/edit", "/tag", "/menu", "/notify", "/split", "/unsplit", "/links", "/map", "/pause",
                 // TF commands (now available with / prefix)
                 "/set", "/unset", "/let", "/echo", "/send", "/beep", "/quote",

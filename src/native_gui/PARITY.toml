@@ -434,6 +434,14 @@ feature = "handle TfStatus"
 note = "TF status rows"
 
 [[item]]
+id = "msg:BarTexts"
+section = "status"
+phase = 2
+status = "done"
+feature = "handle BarTexts"
+note = "the separator bar's text items (src/sepbar.rs)"
+
+[[item]]
 id = "msg:ThemeCssVarsUpdated"
 section = "settings"
 phase = 2
@@ -2194,6 +2202,22 @@ feature = "wire UpdateSeparatorStyle"
 note = "Save, when the separator style changed"
 
 [[item]]
+id = "wire:UpdateSeparatorBar"
+section = "editors"
+phase = 4
+status = "done"
+feature = "wire UpdateSeparatorBar"
+note = "Save, when a separator bar changed; only to a server whose ThemeEditorState has separator_bar"
+
+[[item]]
+id = "wire:BarTexts"
+section = "status"
+phase = 2
+status = "done"
+feature = "wire BarTexts"
+note = "handled: see msg:BarTexts"
+
+[[item]]
 id = "wire:ThemeEditorState"
 section = "editors"
 phase = 4
@@ -3226,6 +3250,14 @@ phase = 4
 status = "done"
 feature = "the Theme editor as a native window: themes, grouped colours (double-click flashes), SV square + hue bar + hex picker, live preview, separator style, Add/Delete/Save/Reset/Load Defaults; edits go live to every window"
 note = "theme-editor.html (opened in the browser by the web client)"
+
+[[item]]
+id = "ui:editor.separator-bar"
+section = "dialogs"
+phase = 4
+status = "done"
+feature = "the Theme editor's Separator Bar section, named on its left side: the GUI's, a phone's (two lines), the tablet's and web page's or the console's bar; a list of the items to add (Add or a double click), chips to drag along it and an x on each, options, keyboard and Default Bar (user requests 2026-12-28)"
+note = "windows/bar_editor.rs; theme-editor.html buildBarEditor"
 
 [[item]]
 id = "ui:editor.keybind"

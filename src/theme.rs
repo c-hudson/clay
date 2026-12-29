@@ -7,17 +7,55 @@ use std::path::Path;
 
 /// The built-in GUI themes: `(name, label)`. The name is the `gui_theme` setting's value
 /// and the theme's `[theme:name]` section in theme.dat; the label is what the pickers
-/// show. "dark-new"/"light-new" are the Slate/Paper looks (2026-10); "dark"/"light" are
-/// the originals, kept so an existing install looks the same until the user switches.
-pub const BUILTIN_THEMES: [(&str, &str); 4] = [("dark", "Dark"), ("light", "Light"), ("dark-new", "Dark - New"), ("light-new", "Light - New")];
+/// show.
+pub const BUILTIN_THEMES: [(&str, &str); 2] = [("dark", "Dark"), ("light", "Light")];
+
+/// The names the built-in themes of 2026-10 had while the originals were still there
+/// ("Dark - New", "Light - New"), and the built-in each is now (user request 2026-12-28:
+/// the originals went and these took their names).
+const RETIRED_THEMES: [(&str, &str); 2] = [("dark-new", "dark"), ("light-new", "light")];
+
+/// The original dark and light colours (their ANSI palettes are the ones still in use):
+/// only to know them in a theme.dat written while they were the built-ins.
+const ORIGINAL_DARK: &str = "bg=#131926 bg_deep=#131926 bg_surface=#1c1722 bg_elevated=#1f1f1f bg_hover=#2c2535 \
+    fg=#e8e4ec fg_secondary=#a89fb4 fg_muted=#6e6479 fg_dim=#4a4255 accent=#2657ba \
+    accent_dim=#004080 highlight=#e8c46a success=#7ecf8b error=#dc2626 error_dim=#5f0000 \
+    status_bar.bg=#284b63 menu_bar.bg=#152b3a selection.bg=#004080 link=#8cb4e0 prompt=#d4845a \
+    border_subtle=#221c2b border_medium=#2e2738 button.selected_bg=#e8e4ec button.selected_fg=#131926 more_indicator.bg=#5f0000 \
+    activity.bg=#f5f0d8";
+const ORIGINAL_LIGHT: &str = "bg=#e8e8e8 bg_deep=#e8e8e8 bg_surface=#b3b3b3 bg_elevated=#f0f0f0 bg_hover=#d2d2d2 \
+    fg=#1d1d1f fg_secondary=#636366 fg_muted=#8e8e93 fg_dim=#aeaeb2 accent=#b86b3f \
+    accent_dim=#a05a32 highlight=#e08600 success=#34c759 error=#ff3b30 error_dim=#5f0000 \
+    status_bar.bg=#9b9b9b menu_bar.bg=#dcdcdc selection.bg=#b4c8e6 link=#007aff prompt=#b86b3f \
+    border_subtle=#c0c0c0 border_medium=#b0b0b0 button.selected_bg=#1d1d1f button.selected_fg=#e8e8e8 more_indicator.bg=#5f0000 \
+    activity.bg=#fcba03";
+
+/// A theme.dat line, above the first section, saying that its `dark` and `light` are the
+/// ones of today. A file without it is converted as it is read (`ThemeFile::parse`).
+const THEME_FORMAT: &str = "format = 2";
+
+/// A `dark` or `light` section with at least this many colours was written by Clay, which
+/// writes every one; a shorter one is somebody's own changes.
+const WHOLE_SECTION: usize = 20;
 
 /// The label a picker shows for a theme name (a custom theme shows its own name).
 pub fn display_name(name: &str) -> String {
     BUILTIN_THEMES.iter().find(|(n, _)| *n == name).map(|(_, l)| l.to_string()).unwrap_or_else(|| name.to_string())
 }
 
+/// What a picker lists, `(name, label)`: the built-ins, and the theme in use when it is
+/// another, so that saving the settings doesn't change it.
+pub fn picker_themes(current: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = BUILTIN_THEMES.iter().map(|(n, l)| (n.to_string(), l.to_string())).collect();
+    if !current.is_empty() && !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(current)) {
+        out.push((current.to_string(), current.to_string()));
+    }
+    out
+}
+
 /// A `gui_theme` value as stored and compared: trimmed, the built-in names in lower case
-/// (the web client once sent "Dark"/"Light"), empty meaning "dark". A custom theme's name
+/// (the web client once sent "Dark"/"Light"), empty meaning "dark", and a retired built-in's
+/// name (`RETIRED_THEMES`) as the one it became. A custom theme's name
 /// is kept exactly, since theme.dat sections are case-sensitive.
 pub fn normalize_theme_name(name: &str) -> String {
     let trimmed = name.trim();
@@ -25,6 +63,9 @@ pub fn normalize_theme_name(name: &str) -> String {
         return "dark".to_string();
     }
     let lower = trimmed.to_ascii_lowercase();
+    if let Some((_, now)) = RETIRED_THEMES.iter().find(|(was, _)| *was == lower) {
+        return now.to_string();
+    }
     if BUILTIN_THEMES.iter().any(|(n, _)| *n == lower) { lower } else { trimmed.to_string() }
 }
 
@@ -120,42 +161,44 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
-    /// Default dark theme - imported from ~/.clay/theme.dat
+    /// The dark theme: one hue family built from the separator bar's #284b63 - the window a
+    /// darker step of it, menus and cards lighter steps - with one warm accent (the
+    /// prompt's orange). Chosen for its text contrast: muted text is 4.2:1 on the bar.
     pub fn dark_default() -> Self {
         Self {
             // Background hierarchy
-            bg: ThemeColor::new(0x13, 0x19, 0x26),      // #131926
-            bg_deep: ThemeColor::new(0x13, 0x19, 0x26),  // #131926
-            bg_surface: ThemeColor::new(0x1c, 0x17, 0x22), // #1c1722
-            bg_elevated: ThemeColor::new(0x1f, 0x1f, 0x1f), // #1f1f1f
-            bg_hover: ThemeColor::new(0x2c, 0x25, 0x35),  // #2c2535
+            bg: ThemeColor::new(0x0f, 0x1b, 0x26), // #0f1b26
+            bg_deep: ThemeColor::new(0x0b, 0x15, 0x20), // #0b1520
+            bg_surface: ThemeColor::new(0x17, 0x29, 0x3a), // #17293a
+            bg_elevated: ThemeColor::new(0x1e, 0x34, 0x48), // #1e3448
+            bg_hover: ThemeColor::new(0x2f, 0x55, 0x70), // #2f5570
 
             // Foreground hierarchy
-            fg: ThemeColor::new(0xe8, 0xe4, 0xec),        // #e8e4ec
-            fg_secondary: ThemeColor::new(0xa8, 0x9f, 0xb4), // #a89fb4
-            fg_muted: ThemeColor::new(0x6e, 0x64, 0x79),  // #6e6479
-            fg_dim: ThemeColor::new(0x4a, 0x42, 0x55),    // #4a4255
+            fg: ThemeColor::new(0xee, 0xf3, 0xf7), // #eef3f7
+            fg_secondary: ThemeColor::new(0xb8, 0xc9, 0xd6), // #b8c9d6
+            fg_muted: ThemeColor::new(0x9a, 0xb3, 0xc6), // #9ab3c6
+            fg_dim: ThemeColor::new(0x6f, 0x8a, 0xa0), // #6f8aa0
 
             // Semantic colors
-            accent: ThemeColor::new(0x26, 0x57, 0xba),    // #2657ba
-            accent_dim: ThemeColor::new(0x00, 0x40, 0x80), // #004080
-            highlight: ThemeColor::new(0xe8, 0xc4, 0x6a),  // #e8c46a
-            success: ThemeColor::new(0x7e, 0xcf, 0x8b),    // #7ecf8b
-            error: ThemeColor::new(0xdc, 0x26, 0x26),      // #dc2626
-            error_dim: ThemeColor::new(0x5f, 0x00, 0x00),   // #5f0000
+            accent: ThemeColor::new(0xe8, 0x96, 0x5f), // #e8965f
+            accent_dim: ThemeColor::new(0xc9, 0x7a, 0x46), // #c97a46
+            highlight: ThemeColor::new(0xf0, 0xc6, 0x74), // #f0c674
+            success: ThemeColor::new(0x7e, 0xcf, 0x8b), // #7ecf8b
+            error: ThemeColor::new(0xff, 0x7b, 0x7b), // #ff7b7b
+            error_dim: ThemeColor::new(0x5f, 0x1f, 0x1f), // #5f1f1f
 
             // UI elements
             status_bar_bg: ThemeColor::new(0x28, 0x4b, 0x63), // #284b63
-            menu_bar_bg: ThemeColor::new(0x15, 0x2b, 0x3a),    // #152b3a
-            selection_bg: ThemeColor::new(0x00, 0x40, 0x80),   // #004080
-            link: ThemeColor::new(0x8c, 0xb4, 0xe0),        // #8cb4e0
-            prompt: ThemeColor::new(0xd4, 0x84, 0x5a),       // #d4845a
-            border_subtle: ThemeColor::new(0x22, 0x1c, 0x2b),  // #221c2b
-            border_medium: ThemeColor::new(0x2e, 0x27, 0x38),  // #2e2738
-            button_selected_bg: ThemeColor::new(0xe8, 0xe4, 0xec), // #e8e4ec
-            button_selected_fg: ThemeColor::new(0x13, 0x19, 0x26), // #131926
-            more_indicator_bg: ThemeColor::new(0x5f, 0x00, 0x00),  // #5f0000
-            activity_bg: ThemeColor::new(0xf5, 0xf0, 0xd8),       // #f5f0d8
+            menu_bar_bg: ThemeColor::new(0x1b, 0x34, 0x47), // #1b3447
+            selection_bg: ThemeColor::new(0x3a, 0x6a, 0x8e), // #3a6a8e
+            link: ThemeColor::new(0x9e, 0xc5, 0xea), // #9ec5ea
+            prompt: ThemeColor::new(0xe8, 0x96, 0x5f), // #e8965f
+            border_subtle: ThemeColor::new(0x1f, 0x3a, 0x4f), // #1f3a4f
+            border_medium: ThemeColor::new(0x3b, 0x65, 0x84), // #3b6584
+            button_selected_bg: ThemeColor::new(0xee, 0xf3, 0xf7), // #eef3f7
+            button_selected_fg: ThemeColor::new(0x0f, 0x1b, 0x26), // #0f1b26
+            more_indicator_bg: ThemeColor::new(0x5f, 0x1f, 0x1f), // #5f1f1f
+            activity_bg: ThemeColor::new(0xf5, 0xe6, 0xb8), // #f5e6b8
 
             // ANSI palette - Xubuntu Dark
             ansi: [
@@ -179,42 +222,43 @@ impl ThemeColors {
         }
     }
 
-    /// Default light theme - matches current GUI2 light values
+    /// The light theme: a warm off-white ground, charcoal text, a darker beige bar and a
+    /// terracotta accent.
     pub fn light_default() -> Self {
         Self {
             // Background hierarchy
-            bg: ThemeColor::new(232, 232, 232),        // #e8e8e8
-            bg_deep: ThemeColor::new(232, 232, 232),   // #e8e8e8
-            bg_surface: ThemeColor::new(179, 179, 179), // #b3b3b3
-            bg_elevated: ThemeColor::new(240, 240, 240), // #f0f0f0
-            bg_hover: ThemeColor::new(210, 210, 210),   // #d2d2d2
+            bg: ThemeColor::new(0xf6, 0xf2, 0xea), // #f6f2ea
+            bg_deep: ThemeColor::new(0xf6, 0xf2, 0xea), // #f6f2ea
+            bg_surface: ThemeColor::new(0xef, 0xe9, 0xde), // #efe9de
+            bg_elevated: ThemeColor::new(0xfb, 0xf8, 0xf2), // #fbf8f2
+            bg_hover: ThemeColor::new(0xe8, 0xe0, 0xd2), // #e8e0d2
 
             // Foreground hierarchy
-            fg: ThemeColor::new(29, 29, 31),           // #1d1d1f
-            fg_secondary: ThemeColor::new(99, 99, 102), // #636366
-            fg_muted: ThemeColor::new(142, 142, 147),   // #8e8e93
-            fg_dim: ThemeColor::new(174, 174, 178),     // #aeaeb2
+            fg: ThemeColor::new(0x1f, 0x1b, 0x17), // #1f1b17
+            fg_secondary: ThemeColor::new(0x4f, 0x46, 0x3d), // #4f463d
+            fg_muted: ThemeColor::new(0x6f, 0x65, 0x5a), // #6f655a
+            fg_dim: ThemeColor::new(0x9a, 0x90, 0x86), // #9a9086
 
             // Semantic colors
-            accent: ThemeColor::new(184, 107, 63),      // #b86b3f
-            accent_dim: ThemeColor::new(160, 90, 50),   // #a05a32
-            highlight: ThemeColor::new(224, 134, 0),     // #e08600
-            success: ThemeColor::new(52, 199, 89),       // #34c759
-            error: ThemeColor::new(255, 59, 48),         // #ff3b30
-            error_dim: ThemeColor::new(95, 0, 0),        // #5f0000
+            accent: ThemeColor::new(0xb5, 0x55, 0x2b), // #b5552b
+            accent_dim: ThemeColor::new(0xa0, 0x4a, 0x24), // #a04a24
+            highlight: ThemeColor::new(0xe0, 0xa9, 0x3a), // #e0a93a
+            success: ThemeColor::new(0x2e, 0x8b, 0x57), // #2e8b57
+            error: ThemeColor::new(0xc6, 0x28, 0x28), // #c62828
+            error_dim: ThemeColor::new(0x5f, 0x00, 0x00), // #5f0000
 
             // UI elements
-            status_bar_bg: ThemeColor::new(155, 155, 155), // #9b9b9b
-            menu_bar_bg: ThemeColor::new(220, 220, 220),    // #dcdcdc
-            selection_bg: ThemeColor::new(180, 200, 230),   // #b4c8e6
-            link: ThemeColor::new(0, 122, 255),             // #007aff
-            prompt: ThemeColor::new(184, 107, 63),          // #b86b3f (same as accent)
-            border_subtle: ThemeColor::new(192, 192, 192),  // #c0c0c0
-            border_medium: ThemeColor::new(176, 176, 176),  // #b0b0b0
-            button_selected_bg: ThemeColor::new(29, 29, 31),  // #1d1d1f (same as fg)
-            button_selected_fg: ThemeColor::new(232, 232, 232), // #e8e8e8 (same as bg)
-            more_indicator_bg: ThemeColor::new(95, 0, 0),       // #5f0000
-            activity_bg: ThemeColor::new(252, 186, 3),          // #fcba03
+            status_bar_bg: ThemeColor::new(0xe4, 0xdc, 0xcd), // #e4dccd
+            menu_bar_bg: ThemeColor::new(0xdd, 0xd4, 0xc4), // #ddd4c4
+            selection_bg: ThemeColor::new(0xcf, 0xe0, 0xf5), // #cfe0f5
+            link: ThemeColor::new(0x1a, 0x5f, 0xa8), // #1a5fa8
+            prompt: ThemeColor::new(0xa8, 0x4a, 0x22), // #a84a22
+            border_subtle: ThemeColor::new(0xdd, 0xd4, 0xc4), // #ddd4c4
+            border_medium: ThemeColor::new(0xcd, 0xc3, 0xb2), // #cdc3b2
+            button_selected_bg: ThemeColor::new(0x1f, 0x1b, 0x17), // #1f1b17
+            button_selected_fg: ThemeColor::new(0xf6, 0xf2, 0xea), // #f6f2ea
+            more_indicator_bg: ThemeColor::new(0x5f, 0x00, 0x00), // #5f0000
+            activity_bg: ThemeColor::new(0xf1, 0xc8, 0x5c), // #f1c85c
 
             // ANSI palette - Xubuntu with light theme adjustments
             ansi: [
@@ -238,93 +282,23 @@ impl ThemeColors {
         }
     }
 
-    /// "Dark - New": one hue family built from the separator bar's #284b63 - the window a
-    /// darker step of it, menus and cards lighter steps - with one warm accent (the
-    /// prompt's orange). Chosen for its text contrast: muted text is 4.2:1 on the bar
-    /// where the original dark theme's is 1.7:1. The ANSI palette is the dark theme's.
-    pub fn dark_new() -> Self {
-        let mut t = Self::dark_default();
-        t.bg = ThemeColor::new(0x0f, 0x1b, 0x26);
-        t.bg_deep = ThemeColor::new(0x0b, 0x15, 0x20);
-        t.bg_surface = ThemeColor::new(0x17, 0x29, 0x3a);
-        t.bg_elevated = ThemeColor::new(0x1e, 0x34, 0x48);
-        t.bg_hover = ThemeColor::new(0x2f, 0x55, 0x70);
-        t.fg = ThemeColor::new(0xee, 0xf3, 0xf7);
-        t.fg_secondary = ThemeColor::new(0xb8, 0xc9, 0xd6);
-        t.fg_muted = ThemeColor::new(0x9a, 0xb3, 0xc6);
-        t.fg_dim = ThemeColor::new(0x6f, 0x8a, 0xa0);
-        t.accent = ThemeColor::new(0xe8, 0x96, 0x5f);
-        t.accent_dim = ThemeColor::new(0xc9, 0x7a, 0x46);
-        t.highlight = ThemeColor::new(0xf0, 0xc6, 0x74);
-        t.success = ThemeColor::new(0x7e, 0xcf, 0x8b);
-        t.error = ThemeColor::new(0xff, 0x7b, 0x7b);
-        t.error_dim = ThemeColor::new(0x5f, 0x1f, 0x1f);
-        t.status_bar_bg = ThemeColor::new(0x28, 0x4b, 0x63);
-        t.menu_bar_bg = ThemeColor::new(0x1b, 0x34, 0x47);
-        t.selection_bg = ThemeColor::new(0x3a, 0x6a, 0x8e);
-        t.link = ThemeColor::new(0x9e, 0xc5, 0xea);
-        t.prompt = ThemeColor::new(0xe8, 0x96, 0x5f);
-        t.border_subtle = ThemeColor::new(0x1f, 0x3a, 0x4f);
-        t.border_medium = ThemeColor::new(0x3b, 0x65, 0x84);
-        t.button_selected_bg = ThemeColor::new(0xee, 0xf3, 0xf7);
-        t.button_selected_fg = ThemeColor::new(0x0f, 0x1b, 0x26);
-        t.more_indicator_bg = ThemeColor::new(0x5f, 0x1f, 0x1f);
-        t.activity_bg = ThemeColor::new(0xf5, 0xe6, 0xb8);
-        t
-    }
-
-    /// "Light - New": a warm off-white ground, charcoal text, a darker beige bar and a
-    /// terracotta accent. The ANSI palette is the light theme's.
-    pub fn light_new() -> Self {
-        let mut t = Self::light_default();
-        t.bg = ThemeColor::new(0xf6, 0xf2, 0xea);
-        t.bg_deep = ThemeColor::new(0xf6, 0xf2, 0xea);
-        t.bg_surface = ThemeColor::new(0xef, 0xe9, 0xde);
-        t.bg_elevated = ThemeColor::new(0xfb, 0xf8, 0xf2);
-        t.bg_hover = ThemeColor::new(0xe8, 0xe0, 0xd2);
-        t.fg = ThemeColor::new(0x1f, 0x1b, 0x17);
-        t.fg_secondary = ThemeColor::new(0x4f, 0x46, 0x3d);
-        t.fg_muted = ThemeColor::new(0x6f, 0x65, 0x5a);
-        t.fg_dim = ThemeColor::new(0x9a, 0x90, 0x86);
-        t.accent = ThemeColor::new(0xb5, 0x55, 0x2b);
-        t.accent_dim = ThemeColor::new(0xa0, 0x4a, 0x24);
-        t.highlight = ThemeColor::new(0xe0, 0xa9, 0x3a);
-        t.success = ThemeColor::new(0x2e, 0x8b, 0x57);
-        t.error = ThemeColor::new(0xc6, 0x28, 0x28);
-        t.error_dim = ThemeColor::new(0x5f, 0x00, 0x00);
-        t.status_bar_bg = ThemeColor::new(0xe4, 0xdc, 0xcd);
-        t.menu_bar_bg = ThemeColor::new(0xdd, 0xd4, 0xc4);
-        t.selection_bg = ThemeColor::new(0xcf, 0xe0, 0xf5);
-        t.link = ThemeColor::new(0x1a, 0x5f, 0xa8);
-        t.prompt = ThemeColor::new(0xa8, 0x4a, 0x22);
-        t.border_subtle = ThemeColor::new(0xdd, 0xd4, 0xc4);
-        t.border_medium = ThemeColor::new(0xcd, 0xc3, 0xb2);
-        t.button_selected_bg = ThemeColor::new(0x1f, 0x1b, 0x17);
-        t.button_selected_fg = ThemeColor::new(0xf6, 0xf2, 0xea);
-        t.more_indicator_bg = ThemeColor::new(0x5f, 0x00, 0x00);
-        t.activity_bg = ThemeColor::new(0xf1, 0xc8, 0x5c);
-        t
-    }
-
     /// A built-in theme by name (`BUILTIN_THEMES`), or None for a custom one.
     pub fn builtin(name: &str) -> Option<Self> {
         match name {
             "dark" => Some(Self::dark_default()),
             "light" => Some(Self::light_default()),
-            "dark-new" => Some(Self::dark_new()),
-            "light-new" => Some(Self::light_new()),
             _ => None,
         }
     }
 
     /// clay_web's page carries the two themes a visitor may switch between on the page
     /// itself (index.html `WEB_FRONT_THEMES`, app.js `applyWebFrontTheme`; user ruling
-    /// 2026-11-11: Dark - New and Light - New, nothing else, chosen on the page, never in
+    /// 2026-11-11: Dark and Light, nothing else, chosen on the page, never in
     /// web.dat): `{"dark":{..},"light":{..}}` in `to_json`'s shape, or `null` on any other
     /// Clay's page.
     pub fn web_front_themes_json() -> String {
         if cfg!(feature = "web-front") {
-            format!("{{\"dark\":{},\"light\":{}}}", Self::dark_new().to_json(), Self::light_new().to_json())
+            format!("{{\"dark\":{},\"light\":{}}}", Self::dark_default().to_json(), Self::light_default().to_json())
         } else {
             "null".to_string()
         }
@@ -339,6 +313,11 @@ impl ThemeColors {
             if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
         };
         0.2126 * lin(self.bg.r) + 0.7152 * lin(self.bg.g) + 0.0722 * lin(self.bg.b) > 0.4
+    }
+
+    /// Every colour under its theme.dat name.
+    fn all_vars(&self) -> Vec<(String, ThemeColor)> {
+        theme_sections(&format!("[theme:x]\n{}", self.to_theme_file_section())).pop().map(|(_, c)| c).unwrap_or_default()
     }
 
     /// Set a named color variable from a key-value pair
@@ -538,6 +517,81 @@ impl ThemeColors {
     }
 }
 
+/// A theme.dat's sections as written, in their order; a name written twice is one section.
+type Sections = Vec<(String, Vec<(String, ThemeColor)>)>;
+
+fn theme_sections(content: &str) -> Sections {
+    let mut out: Sections = Vec::new();
+    let mut current: Option<usize> = None;
+    for line in content.lines().map(str::trim) {
+        // Skip empty lines and comments
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            // Another grammar's section (clay_web's web.dat holds [global] and [world:]
+            // beside its themes): what follows is not a theme's colours.
+            current = inner.strip_prefix("theme:").map(|name| {
+                let name = name.trim();
+                out.iter().position(|(n, _)| n == name).unwrap_or_else(|| {
+                    out.push((name.to_string(), Vec::new()));
+                    out.len() - 1
+                })
+            });
+            continue;
+        }
+        let (Some(at), Some((key, value))) = (current, line.split_once('=')) else { continue };
+        let value = value.trim();
+        // Strip inline comments: find second # (first # is hex prefix)
+        let value = match value.strip_prefix('#').and_then(|rest| rest.find('#')) {
+            Some(pos) => value[..1 + pos].trim(),
+            None => value,
+        };
+        if let Some(color) = ThemeColor::from_hex(value) {
+            out[at].1.push((key.trim().to_string(), color));
+        }
+    }
+    out
+}
+
+/// One of the original built-ins, from its colours above.
+fn original(colors: &str, mut base: ThemeColors) -> ThemeColors {
+    for (key, color) in colors.split_whitespace().filter_map(|c| c.split_once('=')) {
+        if let Some(color) = ThemeColor::from_hex(color) {
+            base.set_var(key, color);
+        }
+    }
+    base
+}
+
+/// An old theme.dat's sections as today's: `dark-new` and `light-new`, with whatever the
+/// user changed in them, become `dark` and `light`, and the originals go. An original the
+/// user had changed isn't thrown away: it stays as a theme of their own, `dark-old` or
+/// `light-old`. In a file with no `dark-new` a whole `dark` section is Clay's own writing
+/// and goes the same way; a few lines are the user's changes and are kept as changes.
+fn convert_sections(sections: &mut Sections) {
+    for (retired, name) in RETIRED_THEMES {
+        let was = if name == "dark" { original(ORIGINAL_DARK, ThemeColors::dark_default()) } else { original(ORIGINAL_LIGHT, ThemeColors::light_default()) };
+        let new = sections.iter().position(|(n, _)| n == retired).map(|i| sections.remove(i).1);
+        if let Some(i) = sections.iter().position(|(n, _)| n == name) {
+            if new.is_some() || sections[i].1.len() >= WHOLE_SECTION {
+                let mut kept = was.clone();
+                for (key, color) in sections.remove(i).1 {
+                    kept.set_var(&key, color);
+                }
+                if kept != was {
+                    let free = (1..).map(|n| if n == 1 { format!("{name}-old") } else { format!("{name}-old-{n}") });
+                    let aside = free.into_iter().find(|n| !sections.iter().any(|(s, _)| s == n)).unwrap_or_default();
+                    sections.push((aside, kept.all_vars()));
+                }
+            }
+        }
+        if let Some(colors) = new {
+            sections.push((name.to_string(), colors));
+        }
+    }
+}
+
 /// Container for all themes loaded from the theme file
 #[derive(Clone, Debug)]
 pub struct ThemeFile {
@@ -562,64 +616,31 @@ impl ThemeFile {
         Self::parse(&content)
     }
 
+    /// Whether theme.dat text is from before `dark` and `light` were the themes they are
+    /// now, so that `parse` converts it.
+    pub fn is_old_format(content: &str) -> bool {
+        !content.lines().map(str::trim).take_while(|l| !l.starts_with('[')).any(|l| {
+            l.split_once('=').is_some_and(|(k, v)| k.trim() == "format" && v.trim() == "2")
+        })
+    }
+
     /// Parse theme file content
     pub fn parse(content: &str) -> Self {
+        let old = Self::is_old_format(content);
+        let mut sections = theme_sections(content);
+        if old {
+            convert_sections(&mut sections);
+        }
         let mut file = Self::with_defaults();
-        let mut current_theme: Option<String> = None;
-
-        for line in content.lines() {
-            let line = line.trim();
-
-            // Skip empty lines and comments
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            // Section header: [theme:name]
-            if line.starts_with('[') && line.ends_with(']') {
-                let inner = &line[1..line.len() - 1];
-                if let Some(name) = inner.strip_prefix("theme:") {
-                    let name = name.trim().to_string();
-                    // If this theme doesn't exist yet, start from its built-in colours
-                    // (an unknown name from dark's), so a section listing only a few
-                    // keys reads as that theme with those keys changed.
-                    if !file.themes.contains_key(&name) {
-                        file.themes.insert(name.clone(), ThemeColors::builtin(&name).unwrap_or_else(ThemeColors::dark_default));
-                    }
-                    current_theme = Some(name);
-                } else {
-                    // Another grammar's section (clay_web's web.dat holds [global] and
-                    // [world:] beside its themes): what follows is not a theme's colours.
-                    current_theme = None;
-                }
-                continue;
-            }
-
-            // Key = value pair
-            if let Some(ref theme_name) = current_theme {
-                if let Some((key, value)) = line.split_once('=') {
-                    let key = key.trim();
-                    let value = value.trim();
-                    // Strip inline comments: find second # (first # is hex prefix)
-                    let value = if let Some(rest) = value.strip_prefix('#') {
-                        // Skip the leading #, find next # for comment
-                        if let Some(pos) = rest.find('#') {
-                            value[..1 + pos].trim()
-                        } else {
-                            value
-                        }
-                    } else {
-                        value
-                    };
-                    if let Some(color) = ThemeColor::from_hex(value) {
-                        if let Some(theme) = file.themes.get_mut(theme_name) {
-                            theme.set_var(key, color);
-                        }
-                    }
-                }
+        for (name, colors) in sections {
+            // A section starts from its theme's built-in colours (an unknown name from
+            // dark's - in an old file the dark of its time), so one listing only a few
+            // keys reads as that theme with those keys changed.
+            let theme = file.themes.entry(name).or_insert_with(|| if old { original(ORIGINAL_DARK, ThemeColors::dark_default()) } else { ThemeColors::dark_default() });
+            for (key, color) in colors {
+                theme.set_var(&key, color);
             }
         }
-
         file
     }
 
@@ -660,6 +681,7 @@ impl ThemeFile {
         s.push_str("# Colors are #RRGGBB hex values. Lines starting with # are comments.\n");
         s.push_str("# Edit colors and restart Clay (or /reload) to apply changes.\n");
         s.push_str("# Delete this file to regenerate defaults.\n");
+        s.push_str(&format!("{THEME_FORMAT}\n"));
 
         let mut names: Vec<&String> = self.themes.keys().collect();
         names.sort();
@@ -690,6 +712,7 @@ impl ThemeFile {
         s.push_str("# Colors are #RRGGBB hex values. Lines starting with # are comments.\n");
         s.push_str("# Edit colors and restart Clay (or /reload) to apply changes.\n");
         s.push_str("# Delete this file to regenerate defaults.\n");
+        s.push_str(&format!("{THEME_FORMAT}\n"));
         for (name, _) in BUILTIN_THEMES {
             if let Some(colors) = ThemeColors::builtin(name) {
                 s.push_str(&format!("\n[theme:{name}]\n"));
@@ -705,55 +728,106 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_four_builtin_themes_exist_and_load_by_name() {
+    fn the_builtin_themes_exist_and_load_by_name() {
         let file = ThemeFile::with_defaults();
         for (name, label) in BUILTIN_THEMES {
-            assert!(file.themes.contains_key(name), "{name} is built in");
             assert_eq!(ThemeColors::builtin(name).as_ref(), file.themes.get(name), "{name}");
             assert_eq!(display_name(name), label);
         }
-        assert_eq!(file.themes.len(), 4);
-        assert!(ThemeColors::builtin("midnight").is_none());
+        assert_eq!(file.themes.len(), 2);
+        assert!(ThemeColors::builtin("dark-new").is_none() && ThemeColors::builtin("midnight").is_none());
         assert_eq!(display_name("midnight"), "midnight", "a custom theme shows its own name");
-        // The new dark theme keeps the separator bar colour it was built from.
-        assert_eq!(ThemeColors::dark_new().status_bar_bg, ThemeColors::dark_default().status_bar_bg);
-        assert_eq!(ThemeColors::dark_new().ansi, ThemeColors::dark_default().ansi, "the ANSI palette is the dark theme's");
-        assert_eq!(ThemeColors::light_new().ansi, ThemeColors::light_default().ansi);
+    }
+
+    #[test]
+    fn a_picker_keeps_the_theme_in_use() {
+        let listed = |current: &str| picker_themes(current).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(listed("Light"), ["dark", "light"]);
+        assert_eq!(listed(""), ["dark", "light"]);
+        assert_eq!(listed("dark-old"), ["dark", "light", "dark-old"]);
     }
 
     #[test]
     fn light_is_decided_by_the_background_not_the_name() {
         assert!(!ThemeColors::dark_default().is_light());
-        assert!(!ThemeColors::dark_new().is_light());
         assert!(ThemeColors::light_default().is_light());
-        assert!(ThemeColors::light_new().is_light());
     }
 
     #[test]
     fn theme_names_normalize_as_the_settings_store_them() {
         assert_eq!(normalize_theme_name("Light"), "light", "the web client once sent capitalised names");
-        assert_eq!(normalize_theme_name(" Dark - New ".replace(" - ", "-").to_lowercase().trim()), "dark-new");
-        assert_eq!(normalize_theme_name("LIGHT-NEW"), "light-new");
+        assert_eq!(normalize_theme_name(" Dark-New "), "dark", "the newer looks took the originals' names");
+        assert_eq!(normalize_theme_name("light-new"), "light");
         assert_eq!(normalize_theme_name(""), "dark");
         assert_eq!(normalize_theme_name("MyTheme"), "MyTheme", "a custom name keeps its case");
     }
 
+    /// theme.dat as Clay wrote it while there were four built-ins.
+    fn old_file(change: impl Fn(&str, &mut ThemeColors)) -> String {
+        let (dark, light) = (ThemeColors::dark_default(), ThemeColors::light_default());
+        let themes = [("dark", original(ORIGINAL_DARK, dark.clone())), ("dark-new", dark), ("light", original(ORIGINAL_LIGHT, light.clone())), ("light-new", light)];
+        themes.into_iter().map(|(name, mut t)| {
+            change(name, &mut t);
+            format!("[theme:{name}]\n{}\n", t.to_theme_file_section())
+        }).collect()
+    }
+
+    fn names(f: &ThemeFile) -> Vec<&str> {
+        let mut n: Vec<&str> = f.themes.keys().map(|k| k.as_str()).collect();
+        n.sort();
+        n
+    }
+
+    /// User request 2026-12-28: the original Dark and Light go, and the newer two take
+    /// their place, in the files that already hold the originals' colours too.
     #[test]
-    fn a_theme_dat_from_before_the_new_themes_still_has_them() {
-        // The file only lists the two originals (and tweaks one), as every install's did.
-        let file = ThemeFile::parse("[theme:dark]\nbg = #000000\n\n[theme:light]\n");
-        assert_eq!(file.get("dark").bg, ThemeColor::new(0, 0, 0));
-        assert_eq!(file.get("dark-new"), &ThemeColors::dark_new());
-        assert_eq!(file.get("light-new"), &ThemeColors::light_new());
-        // A partial section of a new theme starts from that theme, not from dark.
-        let file = ThemeFile::parse("[theme:light-new]\naccent = #000000\n");
-        assert_eq!(file.get("light-new").bg, ThemeColors::light_new().bg);
-        assert_eq!(file.get("light-new").accent, ThemeColor::new(0, 0, 0));
-        // The generated default file carries all four.
-        let text = ThemeFile::generate_default_file();
-        for (name, _) in BUILTIN_THEMES {
-            assert!(text.contains(&format!("[theme:{name}]")), "{name}");
+    fn an_old_theme_dat_gets_the_new_dark_and_light() {
+        let file = ThemeFile::parse(&old_file(|_, _| {}));
+        assert_eq!(names(&file), ["dark", "light"]);
+        assert_eq!(file.get("dark"), &ThemeColors::dark_default());
+        assert_eq!(file.get("light"), &ThemeColors::light_default());
+        assert_eq!(original(ORIGINAL_DARK, ThemeColors::dark_default()).bg, ThemeColor::new(0x13, 0x19, 0x26));
+        assert_eq!(original(ORIGINAL_LIGHT, ThemeColors::light_default()).bg, ThemeColor::new(232, 232, 232));
+
+        // From before there were newer ones: the whole sections are Clay's own writing.
+        let only_originals: String = old_file(|_, _| {}).split("[theme:").filter(|s| s.starts_with("dark]") || s.starts_with("light]")).map(|s| format!("[theme:{s}")).collect();
+        let file = ThemeFile::parse(&only_originals);
+        assert_eq!((names(&file), file.get("dark"), file.get("light")), (vec!["dark", "light"], &ThemeColors::dark_default(), &ThemeColors::light_default()));
+        // A few lines are the user's own changes, and stay changes.
+        let file = ThemeFile::parse("[theme:dark]\nbg = #000000\n");
+        assert_eq!((names(&file), file.get("dark").bg, file.get("dark").fg), (vec!["dark", "light"], ThemeColor::new(0, 0, 0), ThemeColors::dark_default().fg));
+    }
+
+    #[test]
+    fn what_the_user_changed_in_a_theme_survives_the_conversion() {
+        let red = ThemeColor::new(255, 0, 0);
+        let text = old_file(|name, t| if name == "dark-new" || name == "light" { t.accent = red })
+            + "[theme:dark-old]\nbg = #010203\n[theme:mine]\nbg = #040506\n";
+        let file = ThemeFile::parse(&text);
+        assert_eq!(names(&file), ["dark", "dark-old", "light", "light-old", "mine"]);
+        assert_eq!((file.get("dark").accent, file.get("dark").bg), (red, ThemeColors::dark_default().bg), "a changed Dark - New is Dark");
+        assert_eq!((file.get("light-old").accent, file.get("light-old").bg), (red, ThemeColor::new(232, 232, 232)), "a changed original is kept aside");
+        assert_eq!(file.get("light"), &ThemeColors::light_default());
+        assert_eq!((file.get("mine").bg, file.get("mine").fg), (ThemeColor::new(4, 5, 6), ThemeColor::new(0xe8, 0xe4, 0xec)), "a custom theme's missing colours are still the dark's of its time");
+        // Both at once, with the name taken.
+        let file = ThemeFile::parse(&(old_file(|name, t| if name == "dark" { t.accent = red }) + "[theme:dark-old]\nbg = #010203\n"));
+        assert_eq!((file.get("dark-old").bg, file.get("dark-old-2").accent), (ThemeColor::new(1, 2, 3), red));
+    }
+
+    /// Converted once: what Clay writes says so, and is then read as it stands, even where
+    /// the user picked one of the original colours again.
+    #[test]
+    fn a_written_theme_dat_is_not_converted_again() {
+        let mut file = ThemeFile::parse(&old_file(|_, _| {}));
+        file.set_theme("dark", original(ORIGINAL_DARK, ThemeColors::dark_default()));
+        file.set_theme("dark-new", ThemeColors::light_default());
+        for text in [file.generate_file_content(), ThemeFile::generate_default_file()] {
+            assert!(!ThemeFile::is_old_format(&text));
         }
+        let again = ThemeFile::parse(&file.generate_file_content());
+        assert_eq!(names(&again), ["dark", "dark-new", "light"]);
+        assert_eq!(again.get("dark"), file.get("dark"));
+        assert!(ThemeFile::is_old_format(&old_file(|_, _| {})) && ThemeFile::is_old_format("[theme:x]\nformat = 2\n"));
     }
 
     #[test]
@@ -782,9 +856,9 @@ mod tests {
     #[test]
     fn test_dark_defaults_exist() {
         let dark = ThemeColors::dark_default();
-        assert_eq!(dark.bg, ThemeColor::new(0x13, 0x19, 0x26));
-        assert_eq!(dark.fg, ThemeColor::new(0xe8, 0xe4, 0xec));
-        assert_eq!(dark.accent, ThemeColor::new(0x26, 0x57, 0xba));
+        assert_eq!(dark.bg, ThemeColor::new(0x0f, 0x1b, 0x26));
+        assert_eq!(dark.fg, ThemeColor::new(0xee, 0xf3, 0xf7));
+        assert_eq!(dark.accent, ThemeColor::new(0xe8, 0x96, 0x5f));
         assert_eq!(dark.ansi[0], ThemeColor::new(0, 0, 0));
         assert_eq!(dark.ansi[15], ThemeColor::new(255, 255, 255));
     }
@@ -792,8 +866,8 @@ mod tests {
     #[test]
     fn test_light_defaults_exist() {
         let light = ThemeColors::light_default();
-        assert_eq!(light.bg, ThemeColor::new(232, 232, 232));
-        assert_eq!(light.fg, ThemeColor::new(29, 29, 31));
+        assert_eq!(light.bg, ThemeColor::new(0xf6, 0xf2, 0xea));
+        assert_eq!(light.fg, ThemeColor::new(0x1f, 0x1b, 0x17));
         assert_eq!(light.ansi[3], ThemeColor::new(128, 64, 0)); // darker yellow
         assert_eq!(light.ansi[15], ThemeColor::new(40, 40, 40)); // near black
     }
@@ -822,13 +896,13 @@ ansi.15 = #eeeeee
         assert_eq!(dark.bg, ThemeColor::new(255, 0, 0));
         assert_eq!(dark.fg, ThemeColor::new(0, 255, 0));
         // accent should still be default since not overridden
-        assert_eq!(dark.accent, ThemeColor::new(0x26, 0x57, 0xba));
+        assert_eq!(dark.accent, ThemeColors::dark_default().accent);
 
         // Light theme should have overridden bg
         let light = file.get("light");
         assert_eq!(light.bg, ThemeColor::new(0, 0, 255));
         // fg should still be light default
-        assert_eq!(light.fg, ThemeColor::new(29, 29, 31));
+        assert_eq!(light.fg, ThemeColors::light_default().fg);
 
         // Custom theme should exist, starting from dark defaults
         let custom = file.get("custom");
@@ -853,7 +927,7 @@ ansi.15 = #eeeeee
         let file = ThemeFile::parse("");
         // Should still have defaults
         let dark = file.get("dark");
-        assert_eq!(dark.bg, ThemeColor::new(0x13, 0x19, 0x26));
+        assert_eq!(dark.bg, ThemeColors::dark_default().bg);
     }
 
     #[test]
@@ -862,7 +936,7 @@ ansi.15 = #eeeeee
         let file = ThemeFile::parse(content);
         let dark = file.get("dark");
         // bg should be default (invalid color ignored)
-        assert_eq!(dark.bg, ThemeColor::new(0x13, 0x19, 0x26));
+        assert_eq!(dark.bg, ThemeColors::dark_default().bg);
         // fg should be overridden
         assert_eq!(dark.fg, ThemeColor::new(0, 255, 0));
     }
@@ -872,7 +946,7 @@ ansi.15 = #eeeeee
         let file = ThemeFile::with_defaults();
         let theme = file.get("nonexistent");
         // Should fall back to dark
-        assert_eq!(theme.bg, ThemeColor::new(0x13, 0x19, 0x26));
+        assert_eq!(theme.bg, ThemeColors::dark_default().bg);
     }
 
     #[test]
@@ -896,20 +970,20 @@ ansi.15 = #eeeeee
         let content = ThemeFile::generate_default_file();
         assert!(content.contains("[theme:dark]"));
         assert!(content.contains("[theme:light]"));
-        assert!(content.contains("bg = #131926"));
+        assert!(content.contains("bg = #0f1b26"));
         assert!(content.contains("ansi.0 = #000000"));
         // Should be re-parseable
         let file = ThemeFile::parse(&content);
         let dark = file.get("dark");
-        assert_eq!(dark.bg, ThemeColor::new(0x13, 0x19, 0x26));
+        assert_eq!(dark.bg, ThemeColors::dark_default().bg);
     }
 
     #[test]
     fn test_to_css_vars() {
         let theme = ThemeColors::dark_default();
         let css = theme.to_css_vars();
-        assert!(css.contains("--theme-bg: #131926;"));
-        assert!(css.contains("--theme-fg: #e8e4ec;"));
+        assert!(css.contains("--theme-bg: #0f1b26;"));
+        assert!(css.contains("--theme-fg: #eef3f7;"));
         assert!(css.contains("--theme-ansi-0: #000000;"));
         assert!(css.contains("--theme-ansi-15: #ffffff;"));
     }
@@ -935,9 +1009,29 @@ ansi.15 = #eeeeee
     /// of another grammar ends the theme section, so its keys are never read as colours.
     #[test]
     fn another_grammars_section_ends_a_theme_section() {
-        let f = ThemeFile::parse("[theme:custom]\nbg=#101418\n[world:Gate]\nbg=#ffffff\naccent=#ff0000\n");
+        let f = ThemeFile::parse("format = 2\n[theme:custom]\nbg=#101418\n[world:Gate]\nbg=#ffffff\naccent=#ff0000\n");
         let custom = f.get("custom");
         assert_eq!(custom.bg, ThemeColor::from_hex("#101418").unwrap());
         assert_eq!(custom.accent, ThemeColors::builtin("dark").unwrap().accent, "keys after [world:] are not colours");
+    }
+
+    /// The Theme Editor's page and the Android app's first screen carry these colours too.
+    #[test]
+    fn the_page_and_the_app_carry_the_same_colours() {
+        let page = include_str!("web/theme-editor.html");
+        for (function, theme) in [("darkDefaults", ThemeColors::dark_default()), ("lightDefaults", ThemeColors::light_default())] {
+            let body = &page[page.find(&format!("function {function}()")).unwrap()..];
+            let body = &body[..body.find("\n}").unwrap()];
+            for (key, color) in theme.all_vars() {
+                let hex = color.to_css();
+                assert!(body.contains(&format!(" {key}: '{hex}'")) || body.contains(&format!("'{key}': '{hex}'")), "{function}: {key} {hex}");
+            }
+            assert_eq!(theme.all_vars().len(), 42);
+        }
+        let app = include_str!("../android/app/src/main/java/com/clay/mudclient/MainActivity.java");
+        for (key, color) in ThemeColors::dark_default().all_vars() {
+            let var = format!("--theme-{}: {};", key.replace(['_', '.'], "-"), color.to_css());
+            assert!(app.contains(&var), "MainActivity.java: {var}");
+        }
     }
 }

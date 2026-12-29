@@ -2480,7 +2480,7 @@ fn a_world_still_connecting_is_known_until_the_attempt_ends() {
     worlds[1].settings.connecting = true;
     t.initial(worlds);
     assert!(t.core.worlds[1].connecting() && !t.core.worlds[0].connecting());
-    t.msg(WsMessage::WorldConnected { world_index: 1, name: "down".into() });
+    t.msg(WsMessage::WorldConnected { world_index: 1, name: "down".into(), secure: false });
     assert!(!t.core.worlds[1].connecting(), "connected: no longer pending");
     t.msg(WsMessage::WorldDisconnected { world_index: 1 });
     let mut settings = world_msg(1, "down", 0..1, 7).settings;

@@ -104,7 +104,7 @@ Commands are sent to the currently selected world.
 | `/worlds -e` | Edit current world |
 | `/connections` or `/l` | List connected worlds |
 | `/disconnect` or `/dc` | Disconnect current world |
-| `/setup` | Open global settings |
+| `/setup`, `/settings` | Open global settings |
 | `/actions` | Open actions/triggers editor |
 | `/quit` | Exit Clay |
 

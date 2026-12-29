@@ -6,6 +6,7 @@
 
 pub mod action_editor;
 pub mod actions;
+pub mod bar_editor;
 pub mod emoji;
 pub mod help;
 pub mod info;

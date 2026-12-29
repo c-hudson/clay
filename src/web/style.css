@@ -736,6 +736,37 @@ body.separator-drag #status-bar {
     cursor: ns-resize;
 }
 
+/* A bar the user arranged in the Theme Editor (app.js layoutSeparatorBar); a phone's second
+   line is #nav-bar. TF's own area keeps its places whatever the arrangement: the menu, the
+   area, the notes, the slider. */
+#status-bar:not(.tf-status-on) > .bar-off, #nav-bar > .bar-off { display: none !important; }
+#status-bar.tf-status-on > .tf-status { order: 1; }
+#status-bar.tf-status-on > .status-note-btn { order: 2; }
+#status-bar.tf-status-on > .status-font-slider { order: 3; }
+#nav-bar { font-size: 11.5px; }
+#status-bar.bar-arranged, #nav-bar.bar-arranged { overflow: hidden; }
+#status-bar.bar-arranged > *, #nav-bar.bar-arranged > * { flex-shrink: 0; }
+#status-bar.bar-arranged > .status-spacer, #nav-bar.bar-arranged > .status-spacer { flex: 1 1 0; min-width: 0; }
+#status-bar.bar-arranged > .status-item, #nav-bar.bar-arranged > .status-item { flex-shrink: 1; min-width: 0; max-width: 240px; }
+.bar-arranged .status-world { overflow: hidden; text-overflow: ellipsis; }
+.bar-item { white-space: nowrap; font-family: var(--sans); }
+.bar-divider { width: 1px; height: 14px; background: var(--border-color); }
+#status-bar.bar-arranged > .bar-long, #nav-bar.bar-arranged > .bar-long { flex: 0 1 auto; min-width: 40px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; color: var(--text-color); }
+.bar-quiet { color: var(--theme-fg-secondary, #a89fb4); }
+.bar-vital { display: flex; align-items: center; gap: 5px; }
+.bar-vital-label { color: var(--theme-fg-secondary, #a89fb4); }
+.bar-vital-track { width: 46px; height: 6px; border-radius: 3px; border: 1px solid var(--border-color); background: var(--theme-bg-elevated, #231d2a); overflow: hidden; }
+.bar-vital-fill { display: block; height: 100%; background: var(--accent-color); }
+.bar-vital-value { font-family: var(--mono); font-size: 11px; color: var(--text-color); }
+.bar-lights { display: flex; gap: 4px; }
+.bar-light { padding: 0 4px; border: 1px solid var(--border-color); border-radius: 3px; font-size: 9.5px; font-weight: 700; color: var(--accent-color); }
+.bar-btn {
+    max-width: 160px; padding: 1px 7px; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+    border: 1px solid var(--border-color); border-radius: 4px; background: none; color: var(--text-color); font-size: 11.5px; line-height: 1.364;
+}
+.bar-btn:hover, .bar-btn.active { color: var(--accent-color); }
+.bar-btn:hover { background: var(--theme-bg-hover, #2c2535); }
+
 /* TF's status area (/help status area), once a script has made it its own: its rows
    take the place of the bar's own indicators; the controls stay. */
 #status-bar.tf-status-on { height: auto; min-height: var(--status-height); }
@@ -1796,14 +1827,19 @@ body.device-phone .nav-btn {
     font-size: 11px;
 }
 body.device-phone .nav-btn svg { width: 15px; height: 15px; }
-/* Dark - New on a phone: the nav bar's buttons and font slider keep the original Dark
-   theme's colours (theme.rs `dark_default`; a user ruling, 2026-10-16), on Dark - New's
-   own bar - its ground and top border are not touched - and so do the input area's
-   ground and the line above it (Dark's bg_surface, border_medium). Tablets are not
-   affected. The aliases (--text-color, --border-color, --accent-color) are resolved at
-   :root, so they are restated here, not only the --theme-* values behind them. app.js
-   `markGuiTheme` sets the attribute. */
-body.device-phone[data-gui-theme="dark-new"] #nav-bar > * {
+/* A phone's two lines as the user arranged them: the menu and the font slider on the first,
+   the buttons at its height; a second line with nothing on it isn't there. */
+body.device-phone #status-bar > .status-menu-btn.bar-on,
+body.device-phone #status-bar > .status-font-slider.bar-on { display: flex; }
+body.device-phone #status-bar > .nav-btn { height: 20px; padding: 0 8px; }
+body.device-phone #nav-bar.bar-empty { display: none; }
+/* Dark on a phone: the nav bar's buttons and font slider, and the input area's ground and
+   the line above it, have greys of their own - the first Dark theme's, which this one
+   replaced (user rulings, 2026-10-16 and 2026-12-28). The nav bar's ground and top border
+   are the theme's. Tablets are not affected. The aliases (--text-color, --border-color,
+   --accent-color) are resolved at :root, so they are restated here, not only the --theme-*
+   values behind them. app.js `markGuiTheme` sets the attribute. */
+body.device-phone[data-gui-theme="dark"] #nav-bar > * {
     --theme-fg-secondary: #a89fb4;
     --theme-fg-muted: #6e6479;
     --theme-bg-elevated: #1f1f1f;
@@ -1812,7 +1848,7 @@ body.device-phone[data-gui-theme="dark-new"] #nav-bar > * {
     --border-color: #2e2738;
     --accent-color: #2657ba;
 }
-body.device-phone[data-gui-theme="dark-new"] #input-container {
+body.device-phone[data-gui-theme="dark"] #input-container {
     background-color: #1c1722;
     border-top-color: #2e2738;
 }

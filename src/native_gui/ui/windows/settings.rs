@@ -289,7 +289,11 @@ impl SettingsView {
         }
         let v = Self {
             world_switch: Pick::new(&[("Unseen First", "Unseen First"), ("Alphabetical", "Alphabetical")], &edit.world_switch_mode, window, cx),
-            theme: Pick::new(&crate::theme::BUILTIN_THEMES, &edit.gui_theme, window, cx),
+            theme: {
+                let themes = crate::theme::picker_themes(&edit.gui_theme);
+                let themes: Vec<(&str, &str)> = themes.iter().map(|(n, l)| (n.as_str(), l.as_str())).collect();
+                Pick::new(&themes, &edit.gui_theme, window, cx)
+            },
             tts: tts_pick,
             tts_before: tts_value,
             tts_voice: crate::kokoro::normalize_voice(&tts.voice),

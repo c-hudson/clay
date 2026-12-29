@@ -176,8 +176,9 @@ pub fn get_topic_help(topic: &str) -> Option<Vec<String>> {
             "    /recall -ao searches it as it came",
             "  Enable 'Startup' to run on Clay start/reload",
         ],
-        "setup" => vec![
+        "setup" | "settings" | "setting" => vec![
             "/setup                     Open global settings",
+            "/settings, /setting        The same",
             "",
             "Settings: more mode, spell check, temp convert, world",
             "switching, debug, input height, clear input on send,",

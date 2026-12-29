@@ -636,6 +636,70 @@ select:focus, button:focus { outline: 1px solid var(--editor-accent); outline-of
   51%, 100% { opacity: 0; }
 }
 
+/* The Separator Bar section (buildBarEditor), in place of the picker and the preview: one
+   interface's bar as chips to drag, and the list of what can be added to it */
+.right-panel.show-bar .picker-section, .right-panel.show-bar .preview-section { display: none; }
+.right-panel:not(.show-bar) .bar-section { display: none; }
+.bar-section { padding: 12px 16px; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.bar-section > * { flex-shrink: 0; }
+.section-item { padding: 7px 10px; border-bottom: 1px solid var(--editor-border); font-size: 12px; font-weight: bold; cursor: pointer; border-left: 3px solid transparent; }
+.section-item:hover { background: var(--editor-hover); }
+.section-item:focus-visible { outline: 1px solid var(--editor-accent); outline-offset: -1px; }
+.section-item.selected { background: var(--editor-selected); border-left-color: var(--editor-accent); }
+.bar-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.bar-head .preview-label { margin: 0; }
+.bar-head .preview-label { flex-shrink: 0; }
+.bar-head > button { margin-left: auto; }
+.bar-line-label { margin: 6px 0 3px; font-size: 10px; color: var(--editor-fg2); }
+.bar-strip {
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+  min-height: 36px; padding: 5px 6px; border: 1px solid var(--editor-border); border-radius: 5px; background: var(--theme-status-bar-bg, var(--editor-bg2));
+}
+.bar-chip {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px; padding: 0 8px; max-width: 210px;
+  border: 1px solid var(--editor-border); border-radius: 5px; background: var(--editor-bg3); color: var(--editor-fg);
+  font-size: 12px; white-space: nowrap; cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none;
+}
+.bar-chip > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.bar-chip.chosen, .bar-chip:focus-visible { border-color: var(--editor-accent); outline: none; }
+.bar-chip.spacer { flex: 1 1 0; min-width: 44px; max-width: none; border-style: dashed; }
+.bar-chip.dragged { opacity: 0.35; }
+.bar-x { color: var(--editor-fg2); cursor: pointer; padding: 0 2px; }
+.bar-x:hover { color: var(--editor-error); }
+.bar-mark { position: absolute; width: 3px; height: 30px; border-radius: 1.5px; background: var(--editor-warning); pointer-events: none; }
+.bar-ghost { position: fixed; z-index: 300; pointer-events: none; border-color: var(--editor-accent); opacity: 0.9; }
+.bar-ghost.leaving { border-color: var(--editor-error); color: var(--editor-error); }
+.bar-list {
+  flex: 1 1 140px; min-height: 120px; overflow-y: auto; border: 1px solid var(--editor-border); border-radius: 5px; background: var(--editor-bg3);
+  user-select: none; -webkit-user-select: none; touch-action: pan-y;
+}
+.bar-list::-webkit-scrollbar { width: 8px; }
+.bar-list::-webkit-scrollbar-thumb { background: var(--editor-fg2); border-radius: 4px; }
+#barSection button:disabled { opacity: 0.45; cursor: default; }
+.bar-list:focus-visible { outline: 1px solid var(--editor-accent); }
+.bar-offer { display: flex; gap: 10px; align-items: baseline; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
+.bar-offer:hover { background: var(--editor-hover); }
+.bar-offer.picked { background: var(--editor-accent); color: var(--editor-bg); }
+.bar-offer b { flex: 0 0 200px; font-weight: normal; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.bar-offer span { flex: 1; min-width: 0; font-size: 11px; color: var(--editor-fg2); overflow: hidden; text-overflow: ellipsis; }
+.bar-offer.picked span { color: inherit; }
+.bar-hint { margin: 8px 0 6px; font-size: 11px; color: var(--editor-fg2); }
+.bar-options { margin-top: 8px; padding: 8px; border: 1px solid var(--editor-border); border-radius: 5px; font-size: 12px; }
+.bar-options-head { display: flex; align-items: center; gap: 6px; }
+.bar-options-head span { flex: 1; min-width: 0; color: var(--editor-fg2); font-size: 11px; }
+.bar-options input { width: 100%; margin-top: 6px; padding: 5px 8px; border: 1px solid var(--editor-border); border-radius: 4px; background: var(--editor-bg); color: var(--editor-fg); font: inherit; }
+/* A phone: the colours above, everything else under them at the full width */
+@media (max-width: 700px) {
+  body { display: flex; flex-direction: column; }
+  .main-layout { flex: 1; min-height: 0; height: auto; flex-direction: column; }
+  .color-list-panel { width: auto; min-width: 0; height: 32%; flex-shrink: 0; }
+  .right-panel { min-height: 0; overflow-y: auto; }
+  .bar-section { flex: 1 0 auto; }
+  .bar-list { flex: none; height: 45vh; }
+  .bar-offer { padding: 9px 10px; }
+  .bar-offer b { flex-basis: 150px; }
+}
+
 /* Preview popup mockups - GUI style */
 .preview-popup-overlay {
   position: absolute;
@@ -927,6 +991,23 @@ select:focus, button:focus { outline: 1px solid var(--editor-accent); outline-of
       </div>
     </div>
 
+    <div class="bar-section" id="barSection">
+      <div class="bar-head">
+        <div class="preview-label">Separator Bar</div>
+        <select id="barInterface" aria-label="Whose separator bar"></select>
+        <button id="barDefault">Default Bar</button>
+      </div>
+      <div id="barStrips"></div>
+      <div class="bar-hint">Drag an item along the bar to move it. Press its &times; to take it off.</div>
+      <div class="bar-options" id="barOptions" style="display:none"></div>
+      <div id="barNotes"></div>
+      <div class="bar-head" style="margin-top:8px">
+        <div class="preview-label">Items You Can Add</div>
+        <button id="barAdd" class="primary">Add</button>
+      </div>
+      <div class="bar-list" id="barList" role="listbox" tabindex="0" aria-label="Items you can add"></div>
+    </div>
+
     <div class="preview-section">
       <div class="preview-label">Live Preview</div>
       <div class="preview-container" id="previewContainer">
@@ -1039,15 +1120,15 @@ const VARIABLE_GROUPS = [
 
 function darkDefaults() {
   return {
-    bg: '#131926', bg_deep: '#131926', bg_surface: '#1c1722',
-    bg_elevated: '#1f1f1f', bg_hover: '#2c2535',
-    fg: '#e8e4ec', fg_secondary: '#a89fb4', fg_muted: '#6e6479', fg_dim: '#4a4255',
-    accent: '#2657ba', accent_dim: '#004080', highlight: '#e8c46a',
-    success: '#7ecf8b', error: '#dc2626', error_dim: '#5f0000',
-    'status_bar.bg': '#284b63', 'menu_bar.bg': '#152b3a', 'selection.bg': '#004080', link: '#8cb4e0',
-    prompt: '#d4845a', border_subtle: '#221c2b', border_medium: '#2e2738',
-    'button.selected_bg': '#e8e4ec', 'button.selected_fg': '#131926',
-    'more_indicator.bg': '#5f0000', 'activity.bg': '#f5f0d8',
+    bg: '#0f1b26', bg_deep: '#0b1520', bg_surface: '#17293a',
+    bg_elevated: '#1e3448', bg_hover: '#2f5570',
+    fg: '#eef3f7', fg_secondary: '#b8c9d6', fg_muted: '#9ab3c6', fg_dim: '#6f8aa0',
+    accent: '#e8965f', accent_dim: '#c97a46', highlight: '#f0c674',
+    success: '#7ecf8b', error: '#ff7b7b', error_dim: '#5f1f1f',
+    'status_bar.bg': '#284b63', 'menu_bar.bg': '#1b3447', 'selection.bg': '#3a6a8e', link: '#9ec5ea',
+    prompt: '#e8965f', border_subtle: '#1f3a4f', border_medium: '#3b6584',
+    'button.selected_bg': '#eef3f7', 'button.selected_fg': '#0f1b26',
+    'more_indicator.bg': '#5f1f1f', 'activity.bg': '#f5e6b8',
     'ansi.0': '#000000', 'ansi.1': '#aa0000', 'ansi.2': '#44aa44',
     'ansi.3': '#aa5500', 'ansi.4': '#0039aa', 'ansi.5': '#aa22aa',
     'ansi.6': '#1a92aa', 'ansi.7': '#e8e4ec', 'ansi.8': '#777777',
@@ -1059,15 +1140,15 @@ function darkDefaults() {
 
 function lightDefaults() {
   return {
-    bg: '#e8e8e8', bg_deep: '#e8e8e8', bg_surface: '#b3b3b3',
-    bg_elevated: '#f0f0f0', bg_hover: '#d2d2d2',
-    fg: '#1d1d1f', fg_secondary: '#636366', fg_muted: '#8e8e93', fg_dim: '#aeaeb2',
-    accent: '#b86b3f', accent_dim: '#a05a32', highlight: '#e08600',
-    success: '#34c759', error: '#ff3b30', error_dim: '#5f0000',
-    'status_bar.bg': '#9b9b9b', 'menu_bar.bg': '#dcdcdc', 'selection.bg': '#b4c8e6', link: '#007aff',
-    prompt: '#b86b3f', border_subtle: '#c0c0c0', border_medium: '#b0b0b0',
-    'button.selected_bg': '#1d1d1f', 'button.selected_fg': '#e8e8e8',
-    'more_indicator.bg': '#5f0000', 'activity.bg': '#fcba03',
+    bg: '#f6f2ea', bg_deep: '#f6f2ea', bg_surface: '#efe9de',
+    bg_elevated: '#fbf8f2', bg_hover: '#e8e0d2',
+    fg: '#1f1b17', fg_secondary: '#4f463d', fg_muted: '#6f655a', fg_dim: '#9a9086',
+    accent: '#b5552b', accent_dim: '#a04a24', highlight: '#e0a93a',
+    success: '#2e8b57', error: '#c62828', error_dim: '#5f0000',
+    'status_bar.bg': '#e4dccd', 'menu_bar.bg': '#ddd4c4', 'selection.bg': '#cfe0f5', link: '#1a5fa8',
+    prompt: '#a84a22', border_subtle: '#ddd4c4', border_medium: '#cdc3b2',
+    'button.selected_bg': '#1f1b17', 'button.selected_fg': '#f6f2ea',
+    'more_indicator.bg': '#5f0000', 'activity.bg': '#f1c85c',
     'ansi.0': '#000000', 'ansi.1': '#aa0000', 'ansi.2': '#44aa44',
     'ansi.3': '#804000', 'ansi.4': '#0039aa', 'ansi.5': '#aa22aa',
     'ansi.6': '#1a92aa', 'ansi.7': '#1d1d1f', 'ansi.8': '#777777',
@@ -1077,38 +1158,9 @@ function lightDefaults() {
   };
 }
 
-// The two newer built-ins (theme.rs dark_new / light_new: the Slate and Paper looks).
-function darkNewDefaults() {
-  return Object.assign(darkDefaults(), {
-    bg: '#0f1b26', bg_deep: '#0b1520', bg_surface: '#17293a',
-    bg_elevated: '#1e3448', bg_hover: '#2f5570',
-    fg: '#eef3f7', fg_secondary: '#b8c9d6', fg_muted: '#9ab3c6', fg_dim: '#6f8aa0',
-    accent: '#e8965f', accent_dim: '#c97a46', highlight: '#f0c674',
-    success: '#7ecf8b', error: '#ff7b7b', error_dim: '#5f1f1f',
-    'status_bar.bg': '#284b63', 'menu_bar.bg': '#1b3447', 'selection.bg': '#3a6a8e', link: '#9ec5ea',
-    prompt: '#e8965f', border_subtle: '#1f3a4f', border_medium: '#3b6584',
-    'button.selected_bg': '#eef3f7', 'button.selected_fg': '#0f1b26',
-    'more_indicator.bg': '#5f1f1f', 'activity.bg': '#f5e6b8'
-  });
-}
-
-function lightNewDefaults() {
-  return Object.assign(lightDefaults(), {
-    bg: '#f6f2ea', bg_deep: '#f6f2ea', bg_surface: '#efe9de',
-    bg_elevated: '#fbf8f2', bg_hover: '#e8e0d2',
-    fg: '#1f1b17', fg_secondary: '#4f463d', fg_muted: '#6f655a', fg_dim: '#9a9086',
-    accent: '#b5552b', accent_dim: '#a04a24', highlight: '#e0a93a',
-    success: '#2e8b57', error: '#c62828', error_dim: '#5f0000',
-    'status_bar.bg': '#e4dccd', 'menu_bar.bg': '#ddd4c4', 'selection.bg': '#cfe0f5', link: '#1a5fa8',
-    prompt: '#a84a22', border_subtle: '#ddd4c4', border_medium: '#cdc3b2',
-    'button.selected_bg': '#1f1b17', 'button.selected_fg': '#f6f2ea',
-    'more_indicator.bg': '#5f0000', 'activity.bg': '#f1c85c'
-  });
-}
-
 // Every built-in, fresh (theme::BUILTIN_THEMES).
 function builtinDefaults() {
-  return { dark: darkDefaults(), light: lightDefaults(), 'dark-new': darkNewDefaults(), 'light-new': lightNewDefaults() };
+  return { dark: darkDefaults(), light: lightDefaults() };
 }
 
 // Is a background colour a light one? The server's ThemeColors::is_light rule: WCAG
@@ -1244,6 +1296,7 @@ function handleWsMessage(msg) {
         separatorStyle = (msg.separator_style === 'web') ? 'web' : 'tinyfugue';
       }
       savedSeparatorStyle = separatorStyle;
+      receiveBars(msg.separator_bar);
       const names = Object.keys(themes).sort();
       currentTheme = names.includes(activeThemeName) ? activeThemeName : (names.includes('dark') ? 'dark' : names[0]);
       selectedVar = null;
@@ -1255,8 +1308,12 @@ function handleWsMessage(msg) {
       if (msg.success) {
         savedSnapshot = JSON.stringify(themes);
         savedSeparatorStyle = separatorStyle;
+        barsSaved();
         updateUnsaved();
-        showSaveStatus('Saved');
+        // Saved, the page closes (user request 2026-12-28). A browser lets a script close
+        // only a page a script opened: one opened by the GUI or the Android app stays.
+        window.close();
+        setTimeout(function() { showSaveStatus('Saved. You can close this page.', true); }, 300);
       } else {
         showSaveStatus('Error: ' + (msg.error || 'unknown'));
       }
@@ -1383,23 +1440,24 @@ function rebuildAll() {
   populateThemeSelect();
   buildColorList();
   updatePicker();
+  buildBarEditor();
   updatePreview();
   updateUnsaved();
 }
 
 // ── Save status flash ─────────────────────────────────────────────────────
 
-function showSaveStatus(text) {
+function showSaveStatus(text, stay) {
   const el = document.getElementById('saveStatus');
   el.textContent = text;
   el.classList.add('visible');
-  setTimeout(function() { el.classList.remove('visible'); }, 2000);
+  if (!stay) setTimeout(function() { el.classList.remove('visible'); }, 2000);
 }
 
 // ── Unsaved tracking ──────────────────────────────────────────────────────
 
 function isModified() {
-  return JSON.stringify(themes) !== savedSnapshot || separatorStyle !== savedSeparatorStyle;
+  return JSON.stringify(themes) !== savedSnapshot || separatorStyle !== savedSeparatorStyle || barsModified();
 }
 
 function updateUnsaved() {
@@ -1485,6 +1543,7 @@ function buildColorList() {
   container.innerHTML = '';
   const t = themes[currentTheme];
   if (!t) return;
+  buildBarSectionItem(container);
 
   for (const group of VARIABLE_GROUPS) {
     const groupEl = document.createElement('div');
@@ -1506,7 +1565,7 @@ function buildColorList() {
     for (const v of group.vars) {
       const hex = t[v.key] || '#000000';
       const item = document.createElement('div');
-      item.className = 'color-item' + (selectedVar === v.key ? ' selected' : '');
+      item.className = 'color-item' + (!barShown && selectedVar === v.key ? ' selected' : '');
       item.dataset.key = v.key;
       item.innerHTML = '<div class="color-swatch" style="background:' + hex + '"></div>' +
         '<div class="color-item-info">' +
@@ -1542,7 +1601,7 @@ function buildSeparatorGroup(container) {
 
   const header = document.createElement('div');
   header.className = 'color-group-header';
-  header.innerHTML = '<span class="color-group-arrow">&#9660;</span><span class="color-group-title">Separator Bar</span>';
+  header.innerHTML = '<span class="color-group-arrow">&#9660;</span><span class="color-group-title">Separator Style</span>';
 
   const items = document.createElement('div');
   items.className = 'color-group-items';
@@ -1583,6 +1642,7 @@ function setSeparatorStyle(style) {
 
 function selectVar(key) {
   selectedVar = key;
+  showBarSection(false);
   document.querySelectorAll('.color-item').forEach(function(el) {
     el.classList.toggle('selected', el.dataset.key === key);
   });
@@ -1825,14 +1885,18 @@ function applyColor(hex) {
   // Send update to server (debounced)
   if (isRemoteMode) {
     clearTimeout(updateDebounceTimer);
-    updateDebounceTimer = setTimeout(function() {
-      wsSend({
-        type: 'UpdateThemeColors',
-        theme_name: currentTheme,
-        colors_json: JSON.stringify(themes[currentTheme])
-      });
-    }, 50);
+    updateDebounceTimer = setTimeout(sendColors, 50);
   }
+}
+
+function sendColors() {
+  clearTimeout(updateDebounceTimer);
+  updateDebounceTimer = null;
+  wsSend({
+    type: 'UpdateThemeColors',
+    theme_name: currentTheme,
+    colors_json: JSON.stringify(themes[currentTheme])
+  });
 }
 
 // ── Preview ───────────────────────────────────────────────────────────────
@@ -2052,15 +2116,497 @@ function updatePreview() {
   menu.innerHTML = mh;
 }
 
+// ── Separator bar items (settings.dat; src/sepbar.rs has the rules) ───────
+//
+// The server sends the items there are (`kinds`), every interface's bar and what their
+// options offer (ThemeEditorState.separator_bar); a server from before it sends none, and
+// the section stays hidden. Nothing goes back before Save. The native Theme Editor is
+// windows/bar_editor.rs.
+
+let barInfo = null;         // sepbar::EditorState
+let bars = {};              // key -> items, as edited
+let savedBars = '{}';
+let barShown = false;       // the section shows, in place of the colours
+let barKey = 'web';
+let barChosen = -1;         // the chip whose options show
+let barPicked = '';         // the list's highlighted row, as the item it adds
+let barClockOn = false;     // the clock was put on a bar while Show Clock is Off
+let barDrag = null;
+const BAR_MAX_ITEMS = 40, BAR_MAX_ARG = 80, BAR_SLOP_PX = 3, BAR_DROP_MARGIN = 14;
+
+const barIdOf = spec => spec.split(':', 1)[0];
+const barArgOf = spec => spec.indexOf(':') < 0 ? '' : spec.slice(spec.indexOf(':') + 1);
+const barKind = spec => barInfo.kinds.find(k => k.id === barIdOf(spec));
+const barUsual = key => barInfo.usual[key];
+const barSame = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const barLayout = () => (bars[barKey] || barUsual(barKey)).slice();
+const barRemovable = spec => barIdOf(spec) !== 'menu' || barKey === 'console';
+// sepbar::lines: [start, end) of each line's items.
+function barLines(layout) {
+  const at = layout.indexOf('row');
+  return at < 0 ? [[0, layout.length]] : [[0, at], [at + 1, layout.length]];
+}
+
+function receiveBars(info) {
+  const edited = barsModified();
+  barInfo = info && Array.isArray(info.kinds) && info.usual ? info : null;
+  if (!barInfo) return showBarSection(false);
+  // It also comes after a theme is added or deleted: unsaved changes stay then.
+  savedBars = barsText(barInfo.bars);
+  if (!edited) {
+    bars = JSON.parse(savedBars);
+    // The page that opened this one says whose bar it draws (app.js openEditorPage).
+    const from = (/[#&]bar=([a-z]+)/.exec(location.hash) || [])[1];
+    const keys = barInfo.interfaces.map(i => i[0]);
+    barKey = [from, barKey, 'web'].find(k => keys.includes(k)) || keys[0];
+    barChosen = -1;
+  }
+  const sel = document.getElementById('barInterface');
+  sel.innerHTML = '';
+  barInfo.interfaces.forEach(([key, label]) => {
+    const o = document.createElement('option');
+    o.value = key;
+    o.textContent = label;
+    sel.appendChild(o);
+  });
+  sel.value = barKey;
+}
+
+// The left side's item for the section, over the colours.
+function buildBarSectionItem(container) {
+  if (!barInfo) return;
+  const el = document.createElement('div');
+  el.id = 'barSectionItem';
+  el.className = 'section-item' + (barShown ? ' selected' : '');
+  el.textContent = 'Separator Bar';
+  el.tabIndex = 0;
+  el.setAttribute('role', 'button');
+  el.addEventListener('click', () => showBarSection(true));
+  el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showBarSection(true); } });
+  container.appendChild(el);
+}
+function showBarSection(on) {
+  barShown = on && !!barInfo;
+  document.querySelector('.right-panel').classList.toggle('show-bar', barShown);
+  const item = document.getElementById('barSectionItem');
+  if (item) item.classList.toggle('selected', barShown);
+  document.querySelectorAll('.color-item').forEach(el => el.classList.toggle('selected', !barShown && el.dataset.key === selectedVar));
+  if (barShown) buildBarEditor();
+}
+
+// The bars as text, their keys in order, to compare.
+function barsText(b) {
+  const out = {};
+  Object.keys(b || {}).sort().forEach(k => { out[k] = b[k]; });
+  return JSON.stringify(out);
+}
+function barsModified() {
+  return !!barInfo && (barsText(bars) !== savedBars || barClockOn);
+}
+
+// sepbar::set
+function barSet(layout) {
+  if (barSame(layout, barUsual(barKey))) delete bars[barKey];
+  else bars[barKey] = layout;
+  if (barClockOn && !Object.values(bars).some(l => l.some(s => barIdOf(s) === 'clock'))) barClockOn = false;
+}
+
+// sepbar::changes
+function barChanges() {
+  const saved = JSON.parse(savedBars);
+  const out = barInfo.interfaces.map(i => i[0]).filter(k => !barSame(saved[k], bars[k])).map(k => [k, bars[k] || barUsual(k)]);
+  if (!out.length && barClockOn) out.push([barKey, barLayout()]);
+  return out;
+}
+
+function saveBars() {
+  if (!barsModified()) return;
+  barChanges().forEach(([key, layout]) => wsSend({ type: 'UpdateSeparatorBar', key: key, layout: layout, clock_on: barClockOn }));
+}
+function barsSaved() {
+  if (!barInfo) return;
+  savedBars = barsText(bars);
+  if (barClockOn) barInfo.clock = true;
+  barClockOn = false;
+  buildBarEditor();
+}
+function resetBars() {
+  bars = JSON.parse(savedBars);
+  barClockOn = false;
+  barChosen = -1;
+  barPicked = '';
+}
+
+function barStatLabel(key) {
+  if (['hp', 'mp', 'mv', 'xp', 'lvl', 'lv'].includes(key.toLowerCase())) return key.toUpperCase();
+  return key.replace(/[._]+/g, ' ').split(' ').filter(w => w).map(w => w[0].toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+}
+// sepbar::chip_text
+function barChipText(spec) {
+  const kind = barKind(spec), arg = barArgOf(spec);
+  if (!kind) return barIdOf(spec) + '?';
+  if (kind.arg === 'stat') return barStatLabel(arg) + ' 80/100';
+  if (kind.arg === 'menu') return (barInfo.menu.find(m => m[0] === arg) || [arg, arg])[1];
+  return kind.arg === 'none' ? kind.sample : arg;
+}
+// sepbar::available: the items that aren't on the bar, as { spec, label, hint }.
+function barOffers(layout) {
+  const on = layout.map(s => s.toLowerCase());
+  const out = [];
+  barInfo.kinds.filter(k => barKey === 'phone' || (barKey === 'console' ? k.console : k.gui)).forEach(kind => {
+    const offer = (spec, label) => out.push({ spec: spec, label: label, hint: kind.hint });
+    if (kind.arg === 'none' || kind.arg === 'text') {
+      if (kind.many || !on.includes(kind.id)) offer(kind.arg === 'text' ? 'text:Text' : kind.id, kind.label);
+      return;
+    }
+    const args = kind.arg === 'menu' ? barInfo.menu
+      : kind.arg === 'action' ? barInfo.actions.map(a => [a, a])
+      : (barInfo.stats.length ? barInfo.stats : ['hp']).map(s => [s, barStatLabel(s)]);
+    args.forEach(([arg, label]) => {
+      const spec = kind.id + ':' + arg;
+      if (!on.includes(spec.toLowerCase()) && Array.from(arg).length <= BAR_MAX_ARG) offer(spec, kind.label + ': ' + label);
+    });
+  });
+  return out;
+}
+// sepbar::notes
+function barNotes(layout) {
+  const out = [];
+  if (layout.length >= BAR_MAX_ITEMS) out.push('The bar is full.');
+  if (barInfo.tf_line) out.push('A TinyFugue script draws the separator bar now: it shows in place of this one.');
+  if (layout.some(s => barIdOf(s) === 'clock') && !barInfo.clock) {
+    out.push(barClockOn ? 'Save also turns on Show Clock (Settings > General).' : 'The clock is hidden: Show Clock is Off in Settings > General.');
+  }
+  return out;
+}
+
+// The bar changed: everything that shows it.
+function barEdited(layout, chosen) {
+  barSet(layout);
+  barChosen = chosen;
+  buildBarEditor();
+  updateUnsaved();
+}
+// The highlighted row's item goes on the bar, last. The highlight stays with it, or goes to
+// the row that takes its place.
+function barAdd() {
+  const layout = barLayout(), offers = barOffers(layout);
+  const at = offers.findIndex(o => o.spec === barPicked);
+  if (at < 0 || layout.length >= BAR_MAX_ITEMS) return;
+  if (barPicked === 'clock' && !barInfo.clock) barClockOn = true;
+  layout.push(barPicked);
+  const left = barOffers(layout);
+  if (!left.some(o => o.spec === barPicked)) barPicked = left.length ? left[Math.min(at, left.length - 1)].spec : '';
+  barEdited(layout, -1);
+}
+function barRemove(i) {
+  const layout = barLayout();
+  if (!layout[i] || !barRemovable(layout[i])) return;
+  const line = barLines(layout).find(l => i >= l[0] && i < l[1]);
+  layout.splice(i, 1);
+  // The chip that takes its place, if there is one on its line.
+  const next = line[1] - 1 > line[0] ? Math.min(i, line[1] - 2) : -1;
+  barEdited(layout, barChosen === i ? next : -1);
+}
+function barMove(from, to) {   // sepbar::move_item
+  const layout = barLayout();
+  const item = layout.splice(from, 1)[0];
+  const at = Math.min(to > from ? to - 1 : to, layout.length);
+  layout.splice(at, 0, item);
+  barEdited(layout, at);
+}
+function barStep(i, by) {
+  const n = barLayout().length;
+  if (i >= 0 && i < n && i + by >= 0 && i + by < n) barMove(i, by < 0 ? i - 1 : i + 2);
+}
+function barSetArg(i, arg) {
+  const layout = barLayout();
+  layout[i] = barIdOf(layout[i]) + (arg ? ':' + arg : '');
+  barSet(layout);
+}
+
+function barChipEl(text, cls) {
+  const el = document.createElement('div');
+  el.className = 'bar-chip ' + (cls || '');
+  const s = document.createElement('span');
+  s.textContent = text;
+  el.appendChild(s);
+  return el;
+}
+
+// One strip of chips for each line, each chip with its place in the layout (data-at).
+function buildBarStrips() {
+  const box = document.getElementById('barStrips');
+  box.innerHTML = '';
+  const layout = barLayout(), lines = barLines(layout);
+  const strips = lines.map((l, n) => {
+    if (lines.length > 1) {
+      const label = document.createElement('div');
+      label.className = 'bar-line-label';
+      label.textContent = 'LINE ' + (n + 1);
+      box.appendChild(label);
+    }
+    const strip = document.createElement('div');
+    strip.className = 'bar-strip';
+    box.appendChild(strip);
+    return strip;
+  });
+  layout.forEach((spec, i) => {
+    if (spec === 'row') return;
+    const kind = barKind(spec);
+    const el = barChipEl(barChipText(spec), (barIdOf(spec) === 'spacer' ? 'spacer' : '') + (barChosen === i ? ' chosen' : ''));
+    el.title = kind ? kind.label + ': ' + kind.hint : 'From a newer Clay: kept, not drawn';
+    el.dataset.at = i;
+    el.tabIndex = 0;
+    el.setAttribute('role', 'button');
+    el.setAttribute('aria-label', (kind ? kind.label : barIdOf(spec)) + (kind && kind.arg !== 'none' ? ' ' + barArgOf(spec) : '') +
+      '. Left and Right move it' + (barRemovable(spec) ? ', Delete removes it.' : '.'));
+    el.addEventListener('pointerdown', e => barPress(e, i, barChipText(spec)));
+    el.addEventListener('keydown', e => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.key === 'ArrowLeft') barStep(i, -1);
+      else if (e.key === 'ArrowRight') barStep(i, 1);
+      else if (e.key === 'Delete' || e.key === 'Backspace') { barChosen = i; barRemove(i); }
+      else if (e.key === 'Enter' || e.key === ' ') { barChosen = i; buildBarEditor(); }
+      else return;
+      e.preventDefault();
+      focusBarChip();
+    });
+    if (barRemovable(spec)) {
+      const x = document.createElement('span');
+      x.className = 'bar-x';
+      x.textContent = '×';
+      x.addEventListener('pointerdown', e => e.stopPropagation());
+      x.addEventListener('click', () => barRemove(i));
+      el.appendChild(x);
+    }
+    strips[lines.findIndex(l => i < l[1])].appendChild(el);
+  });
+}
+function focusBarChip() {
+  const el = document.querySelector('#barStrips .bar-chip[data-at="' + barChosen + '"]');
+  if (el) el.focus();
+}
+
+function buildBarEditor() {
+  if (!barInfo) return;
+  const layout = barLayout();
+  buildBarStrips();
+  document.getElementById('barInterface').value = barKey;
+  buildBarList(layout);
+  buildBarNotes(layout);
+  buildBarOptions(layout);
+}
+
+function buildBarList(layout) {
+  const list = document.getElementById('barList');
+  const top = list.scrollTop;
+  const offers = barOffers(layout);
+  list.innerHTML = '';
+  offers.forEach((o, i) => {
+    const row = document.createElement('div');
+    row.className = 'bar-offer';
+    row.id = 'barOffer' + i;
+    row.dataset.spec = o.spec;
+    row.title = o.hint;
+    row.setAttribute('role', 'option');
+    const name = document.createElement('b'), hint = document.createElement('span');
+    name.textContent = o.label;
+    hint.textContent = o.hint;
+    row.append(name, hint);
+    list.appendChild(row);
+  });
+  if (!offers.some(o => o.spec === barPicked)) barPicked = '';
+  list.scrollTop = top;
+  showBarPick();
+}
+// The rows stay as they are: a double click needs both its clicks on one of them.
+function showBarPick(scroll) {
+  const list = document.getElementById('barList');
+  let at = null;
+  Array.from(list.children).forEach(row => {
+    const on = row.dataset.spec === barPicked;
+    row.classList.toggle('picked', on);
+    row.setAttribute('aria-selected', on);
+    if (on) at = row;
+  });
+  if (at) list.setAttribute('aria-activedescendant', at.id); else list.removeAttribute('aria-activedescendant');
+  if (at && scroll) at.scrollIntoView({ block: 'nearest' });
+  document.getElementById('barAdd').disabled = !at || barLayout().length >= BAR_MAX_ITEMS;
+}
+
+function buildBarNotes(layout) {
+  const box = document.getElementById('barNotes');
+  box.innerHTML = '';
+  barNotes(layout).forEach(n => {
+    const p = document.createElement('div');
+    p.className = 'bar-hint';
+    p.textContent = n;
+    box.appendChild(p);
+  });
+}
+
+// The chosen chip's options.
+function buildBarOptions(layout) {
+  const box = document.getElementById('barOptions');
+  const spec = layout[barChosen], kind = spec && barKind(spec);
+  box.innerHTML = '';
+  box.style.display = kind ? '' : 'none';
+  if (!kind) return;
+  const i = barChosen;
+  const head = document.createElement('div');
+  head.className = 'bar-options-head';
+  const name = document.createElement('b');
+  name.textContent = kind.label;
+  const hint = document.createElement('span');
+  hint.textContent = kind.hint;
+  head.append(name, hint);
+  [['◀', 'Move left', i > 0, () => barStep(i, -1)],
+   ['▶', 'Move right', i + 1 < layout.length, () => barStep(i, 1)],
+   ['Remove', 'Take it off the bar', barRemovable(spec), () => barRemove(i)]].forEach(([label, title, on, go]) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.disabled = !on;
+    b.addEventListener('click', go);
+    head.appendChild(b);
+  });
+  box.appendChild(head);
+
+  if (kind.arg === 'text' || kind.arg === 'stat') {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = barArgOf(spec);
+    input.setAttribute('aria-label', kind.arg === 'text' ? 'Text' : 'The value\'s name');
+    input.addEventListener('input', () => {
+      // sepbar::clean_arg; the box itself stays as it is, or the caret would jump.
+      barSetArg(i, Array.from(input.value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')).slice(0, BAR_MAX_ARG).join(''));
+      buildBarStrips();
+      buildBarList(barLayout());
+      updateUnsaved();
+    });
+    box.appendChild(input);
+  }
+}
+
+// ── Dragging: pointer events, so a finger drags as a mouse does. The section holds the
+// pointer, since the chips are made again as the bar changes.
+
+function barPress(e, from, text) {
+  if (e.button !== 0 || barDrag) return;
+  barDrag = { from: from, text: text, id: e.pointerId, x: e.clientX, y: e.clientY, moving: false, over: -1, el: e.currentTarget };
+  document.getElementById('barSection').setPointerCapture(e.pointerId);
+}
+// sepbar::drop_index
+function barDropIndex(rects, x, y) {
+  const off = r => Math.max(r.top - y, y - r.bottom, 0);
+  if (!rects.length) return 0;
+  const nearest = Math.min.apply(null, rects.map(off));
+  const row = r => off(r) <= nearest + 0.5;
+  const before = rects.findIndex(r => row(r) && x < (r.left + r.right) / 2);
+  return before >= 0 ? before : rects.map(row).lastIndexOf(true) + 1;
+}
+function barDragMove(e) {
+  const d = barDrag;
+  if (!d || e.pointerId !== d.id) return;
+  if (!d.moving) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < BAR_SLOP_PX) return;
+    d.moving = true;
+    d.ghost = barChipEl(d.text, 'bar-ghost');
+    d.mark = document.createElement('div');
+    d.mark.className = 'bar-mark';
+    document.body.appendChild(d.ghost);
+    d.el.classList.add('dragged');
+  }
+  // sepbar::drop_place: the nearest line, then the place among its chips.
+  const strips = Array.from(document.querySelectorAll('.bar-strip')).map(el => ({ el: el, box: el.getBoundingClientRect() }));
+  const on = strips.some(s => e.clientX >= s.box.left - BAR_DROP_MARGIN && e.clientX <= s.box.right + BAR_DROP_MARGIN &&
+    e.clientY >= s.box.top - BAR_DROP_MARGIN && e.clientY <= s.box.bottom + BAR_DROP_MARGIN);
+  const off = s => Math.max(s.box.top - e.clientY, e.clientY - s.box.bottom, 0);
+  const n = strips.reduce((best, s, i) => off(s) < off(strips[best]) ? i : best, 0);
+  const box = strips[n].box;
+  const rects = Array.from(strips[n].el.querySelectorAll('.bar-chip')).map(c => c.getBoundingClientRect());
+  const at = barDropIndex(rects, e.clientX, e.clientY);
+  d.over = on ? barLines(barLayout())[n][0] + at : -1;
+  strips[n].el.appendChild(d.mark);
+  d.mark.style.display = on ? '' : 'none';
+  if (on) {
+    // At the end of a row, after the chip before it rather than on the row below.
+    const next = rects[at], prev = rects[at - 1];
+    const after = prev && (!next || Math.abs(prev.top - e.clientY) < Math.abs(next.top - e.clientY) && next.top > prev.bottom);
+    const r = after ? prev : next;
+    d.mark.style.left = (r ? (after ? r.right + 2 : r.left - 4) - box.left : 4) + 'px';
+    d.mark.style.top = (r ? r.top - box.top - 3 : 3) + 'px';
+  }
+  d.ghost.style.left = (e.clientX + 8) + 'px';
+  d.ghost.style.top = (e.clientY + 14) + 'px';
+  d.ghost.classList.toggle('leaving', !on && barRemovable(barLayout()[d.from]));
+}
+function barDragEnd(e, dropped) {
+  const d = barDrag;
+  if (!d || (e && e.pointerId !== d.id)) return;
+  barDrag = null;
+  if (d.ghost) d.ghost.remove();
+  if (d.mark) d.mark.remove();
+  d.el.classList.remove('dragged');
+  if (!dropped) return;
+  if (!d.moving) {
+    barChosen = d.from;
+    buildBarEditor();
+    focusBarChip();
+  } else if (d.over >= 0) {
+    barMove(d.from, d.over);
+  } else {
+    barRemove(d.from);
+  }
+}
+(function() {
+  const box = document.getElementById('barSection');
+  box.addEventListener('pointermove', barDragMove);
+  box.addEventListener('pointerup', e => barDragEnd(e, true));
+  box.addEventListener('pointercancel', e => barDragEnd(e, false));
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && barDrag) { e.preventDefault(); barDragEnd(null, false); } });
+  document.getElementById('barInterface').addEventListener('change', e => {
+    barKey = e.target.value;
+    barChosen = -1;
+    barPicked = '';
+    buildBarEditor();
+  });
+  document.getElementById('barDefault').addEventListener('click', () => barEdited(barUsual(barKey).slice(), -1));
+  document.getElementById('barAdd').addEventListener('click', barAdd);
+  const list = document.getElementById('barList');
+  const rowOf = e => e.target.closest('.bar-offer');
+  list.addEventListener('click', e => { const row = rowOf(e); if (row) { barPicked = row.dataset.spec; showBarPick(); } });
+  list.addEventListener('dblclick', e => { const row = rowOf(e); if (row && row.dataset.spec === barPicked) barAdd(); });
+  list.addEventListener('focus', () => { if (!barPicked && list.firstChild) { barPicked = list.firstChild.dataset.spec; showBarPick(); } });
+  list.addEventListener('keydown', e => {
+    const rows = Array.from(list.children), at = rows.findIndex(r => r.dataset.spec === barPicked);
+    if (e.ctrlKey || e.altKey || e.metaKey || !rows.length) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      barAdd();
+    } else {
+      const to = { ArrowUp: at - 1, ArrowDown: at + 1, Home: 0, End: rows.length - 1 }[e.key];
+      if (to === undefined) return;
+      barPicked = rows[Math.max(0, Math.min(to, rows.length - 1))].dataset.spec;
+      showBarPick(true);
+    }
+    e.preventDefault();
+  });
+})();
+
 // ── Remote save ───────────────────────────────────────────────────────────
 
 function remoteSave() {
   if (!isRemoteMode) return;
+  // The last colour change, if it is still waiting to go: the page closes on the answer.
+  if (updateDebounceTimer) sendColors();
   // Ordered ahead of SaveThemeFile: the server applies the style, then writes
   // settings.dat from the state it just updated.
   if (separatorStyle !== savedSeparatorStyle) {
     wsSend({ type: 'UpdateSeparatorStyle', style: separatorStyle });
   }
+  saveBars();
   wsSend({ type: 'SaveThemeFile' });
 }
 
@@ -2182,6 +2728,7 @@ function resetChanges() {
   if (!confirm('Revert all changes since last load/save?')) return;
   themes = JSON.parse(savedSnapshot);
   separatorStyle = savedSeparatorStyle;
+  resetBars();
   var names = Object.keys(themes).sort();
   if (!themes[currentTheme]) currentTheme = names[0];
   selectedVar = null;

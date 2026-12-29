@@ -273,7 +273,7 @@ mod tests {
 
     /// The line of the report: `38;2;0;0;160` text.
     const KRIN: &str = "\x1b[38;2;0;0;160mKrin says, \"how did he get a non-breaking space in there?\"\x1b[0m";
-    /// The Dark - New theme's output background, near the native GUI's in the report.
+    /// The first Dark theme's output background, as in the report.
     const DARK_BG: Rgb = [0x13, 0x19, 0x26];
 
     #[test]

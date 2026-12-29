@@ -26,6 +26,7 @@ mod more;
 pub mod output;
 mod picture;
 mod select;
+mod sepbar;
 mod sizepopup;
 mod split;
 mod surfaces;
@@ -1017,6 +1018,11 @@ impl ClayView {
             self.chrome.clock = clock;
             cx.notify();
         }
+        let times = self.bar_times();
+        if times != self.chrome.bar_times {
+            self.chrome.bar_times = times;
+            cx.notify();
+        }
         if crate::native_gui::core::perf::enabled() {
             crate::native_gui::core::perf::report();
         }
@@ -1916,6 +1922,7 @@ pub(super) fn bind_main_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", MainCopyCmd, Some(MAIN_CONTEXT)),
     ]);
     windows::emoji::bind_keys(cx);
+    windows::bar_editor::bind_keys(cx);
     kit::bind_list_keys(cx);
     windows::keybind_editor::bind_keys(cx);
 }

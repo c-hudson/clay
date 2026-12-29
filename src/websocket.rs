@@ -627,7 +627,8 @@ pub enum WsMessage {
         /// Empty (and omitted) unless a line in the batch was rewritten; an older client
         /// ignores it and shows the rewrite under F2 too.
         #[serde(default, skip_serializing_if = "Vec::is_empty")] originals: Vec<Option<String>> },
-    WorldConnected { world_index: usize, name: String },
+    /// `secure`: over TLS (false from a server before it).
+    WorldConnected { world_index: usize, name: String, #[serde(default)] secure: bool },
     WorldDisconnected { world_index: usize },
     WorldAdded { world: Box<WorldStateMsg> },
     /// Response to CreateWorld - tells the requesting client the index of the new world
@@ -638,6 +639,9 @@ pub enum WsMessage {
     /// TF's status area as `world_index` shows it now (`tf::status::StatusView`, laid out
     /// by each client to its own width - app.js `layoutTfStatusRow`). `view: None`: no
     /// script has the status area any more, so every world shows Clay's own bar again.
+    /// The separator bar's text items as they read now, by their text (src/sepbar.rs): all
+    /// of them, whenever one changes. Sent only while a layout has one.
+    BarTexts { texts: std::collections::BTreeMap<String, String> },
     TfStatus {
         world_index: usize,
         #[serde(default)]
@@ -1482,6 +1486,10 @@ pub enum WsMessage {
     /// Console separator-bar style ("tinyfugue" | "web"). Applied to the running TUI
     /// immediately; persisted to settings.dat by the SaveThemeFile that follows.
     UpdateSeparatorStyle { style: String },
+    /// One of the separator bars (its key in `sepbar::INTERFACES`), as its items;
+    /// persisted by the SaveThemeFile that follows. Sent only to a server whose
+    /// `ThemeEditorState` had `separator_bar`.
+    UpdateSeparatorBar { key: String, layout: Vec<String>, #[serde(default)] clock_on: bool },
 
     // Theme editor (server -> client)
     ThemeEditorState {
@@ -1492,6 +1500,9 @@ pub enum WsMessage {
         /// not theme.dat, but is edited from the theme editor.
         #[serde(default)]
         separator_style: String,
+        /// The separator bars' editor (src/sepbar.rs); `None` from a server before it.
+        #[serde(default)]
+        separator_bar: Option<crate::sepbar::EditorState>,
     },
     ThemeFileSaved { success: bool, error: Option<String> },
     ThemeCssVarsUpdated { css_vars: String, colors_json: String },
@@ -2096,6 +2107,12 @@ pub struct WorldStateMsg {
     pub last_send_secs: Option<u64>,
     pub last_recv_secs: Option<u64>,
     pub last_nop_secs: Option<u64>,
+    /// How long the world has been connected (`None`: it isn't, or an older server).
+    #[serde(default)]
+    pub connected_secs: Option<u64>,
+    /// Connected over TLS.
+    #[serde(default)]
+    pub secure: bool,
     pub keep_alive_type: String,
     // Timestamped versions of output/pending lines (optional for backward compat)
     #[serde(default)]
@@ -2791,6 +2808,13 @@ pub struct GlobalSettingsMsg {
     /// the client then edits the shared `icon_bar`, and offers only Top and None.
     #[serde(default)]
     pub icon_bar_profiles: Option<std::collections::BTreeMap<String, String>>,
+    /// What each separator bar shows, by its key (`sepbar::INTERFACES`); an interface
+    /// with none draws the usual bar. `None` from a server before layouts.
+    #[serde(default)]
+    pub separator_bars: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    /// The bars' text items as they read now (`WsMessage::BarTexts` follows them).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bar_texts: std::collections::BTreeMap<String, String>,
     /// Each interface's own Screen Reader mode, by its key; off until it chose one. `None`
     /// from a server before Screen Reader mode: the client then has none to show.
     #[serde(default)]

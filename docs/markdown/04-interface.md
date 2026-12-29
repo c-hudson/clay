@@ -61,6 +61,57 @@ colour, or underscores with Settings > Separator Style set to TinyFugue (see **S
 - 10000+ formatted as "10K", "999K"
 - 1000000+ shown as "Alot"
 
+### Arranging the Separator Bar
+
+The Theme Editor (Settings > Theme) has a **Separator Bar** section: press **Separator Bar**
+at the top of its left side. It shows the bar as chips, and under it a list of the items you
+can add. It is in the GUI and on the web page.
+
+First choose whose bar to arrange, from the list beside the title:
+
+| Choice | Whose bar it is |
+|--------|-----------------|
+| GUI | The GUI's, on every computer |
+| Phone | A phone's, in the Android app and in a phone's browser. It has two lines |
+| Tablet / Web | A tablet's, and the web page's in a computer's browser |
+| Console | The console's, attached consoles included |
+
+- **Add an item**: highlight it in the list and press **Add**, or double-click it. It goes on
+  the end of the bar (of line 2, on a phone) and leaves the list.
+- **Move one**: drag its chip along the bar, or to a phone's other line. A line shows where it
+  will land.
+- **Take one off**: press the × on its chip, or drag it off the bar. It is in the list again.
+- **Change one**: click its chip. A text's words and a vital's name can be typed over.
+- **With the keyboard**: `Tab` to the list, choose with `Up` and `Down`, and press `Enter` to
+  add. On a chip, `Left` and `Right` move it and `Delete` removes it. `Esc` cancels a drag.
+
+Nothing changes until **Save**, which saves and closes the editor (a browser page Clay can't
+close says so instead). **Reset** drops what you haven't saved, and **Default Bar** brings
+back Clay's own.
+
+| Item | What it shows | In the console |
+|------|---------------|----------------|
+| Menu, World, Pending, More / History, Activity, Paused, Notes, Font Slider, Scrollback, Clock | Clay's usual bar | All but the menu, font slider and scrollback |
+| Page Up, Page Down, Next World, Previous World | The phone's buttons; only its bar has them | No |
+| Vital | One value the game sends (GMCP or MSDP), as a small gauge, or as a number if it has no maximum. Each value is in the list by name | `HP 80/100` |
+| Room | The room's name and exits, in a world with a map | Yes |
+| Connected For | How long this world has been connected | `up 2h14m` |
+| Idle For | How long since the game last sent anything, from one minute | `idle 3m` |
+| Status Lights | TLS, LOG and TAG, each only while the connection is encrypted, the world is logged or tags are shown (`F2`) | `[tls] [log] [tag]` |
+| Menu Button | One item of the main menu, such as Find. Each is in the list by name | No |
+| Action Button | Runs one of your actions, as its icon bar button does. Each action is in the list by name | No |
+| Text | Your own words, with variables: `Zone: %{zone}` shows what `/set zone` last set, `%{zone-none}` shows `none` until it is set | Yes |
+| Spacer, Divider | A gap that takes the space left over, and a thin line | Yes |
+
+- An item with nothing to say, such as a vital the game hasn't sent, takes no room.
+- A text only reads variables. It never runs a command, so `$[...]` and `$(...)` stay as typed.
+- The menu can be moved but not taken off (the console has none).
+- Texts, spacers and dividers stay in the list, since a bar can have several.
+- A tablet's row of buttons under the bar stays as it is.
+- Putting the clock on the bar while Settings > Show Clock is Off turns Show Clock on when you
+  save.
+- A script's own TinyFugue status line shows in place of the bar.
+
 ### Moving the Tabs and the Icon Bar
 
 In the GUI, the web page and the Android app, the world tabs and the icon bar can be dragged
@@ -239,12 +290,15 @@ Clay supports light and dark themes for both console and GUI:
 - Light: Dark text on light background
 
 **GUI themes** (set in `/setup`; the web and GUI share them):
-- Dark (default): the original dark interface
-- Light: the original light interface
-- Dark - New: slate blues built from the separator bar's colour, with a warm orange accent and higher-contrast text. On a phone (the web page's phone layout and the Android app), the buttons and font slider in the row under the separator bar, and the input area's background and the line above it, keep the original Dark theme's colours.
-- Light - New: a warm off-white interface with charcoal text and a terracotta accent
+- Dark (default): slate blues built from the separator bar's colour, with a warm orange accent and high-contrast text. On a phone (the web page's phone layout and the Android app), the buttons and font slider in the row under the separator bar, and the input area's background and the line above it, are a neutral grey instead.
+- Light: a warm off-white interface with charcoal text and a terracotta accent
 
-Each is a `[theme:name]` section in `~/.clay/theme.dat` (`dark`, `light`, `dark-new`, `light-new`) and can be edited in the theme editor.
+These were called Dark - New and Light - New until they replaced the first Dark and Light.
+Clay converts your settings and `theme.dat` the first time it starts: colours you changed in
+Dark - New or Light - New come along, and a first Dark or Light you had changed is kept as a
+custom theme called `dark-old` or `light-old`.
+
+Each is a `[theme:name]` section in `~/.clay/theme.dat` (`dark`, `light`) and can be edited in the theme editor.
 
 The desktop GUI, the web page and the Android app draw the same chrome from whichever
 theme is chosen: settings grouped in rounded cards, a sidebar of icon-and-label tiles

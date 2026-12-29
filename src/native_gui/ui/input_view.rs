@@ -1469,7 +1469,7 @@ impl ClayView {
                 // with FileEditorState). Only a server from before that sends it back here.
                 Some(_) => self.client_line("This server is too old to open its files with /note <file>; update it.", cx),
             },
-            "/setup" | "/web" | "/font" => self.open_settings(super::windows::settings::Tab::from_name(&first[1..]), cx),
+            "/setup" | "/settings" | "/setting" | "/web" | "/font" => self.open_settings(super::windows::settings::Tab::from_name(&first[1..]), cx),
             "/worlds" | "/world" => {
                 let args: Vec<&str> = command.split_whitespace().skip(1).collect();
                 self.worlds_command(&args, cx);

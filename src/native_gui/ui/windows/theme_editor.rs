@@ -2,7 +2,8 @@
 //! page in the browser that logs in again:
 //! - the themes and their 42 colours, grouped;
 //! - a colour picker (saturation/value square, hue bar, hex);
-//! - a live preview, and the console's separator-bar style.
+//! - a live preview, and the console's separator-bar style;
+//! - the separator bar's items, a section of their own (bar_editor.rs).
 //!
 //! Every change is sent at once (`UpdateThemeColors`, so every window sees it); Save
 //! writes theme.dat (`SaveThemeFile`).
@@ -21,6 +22,7 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 
 use super::MainEvent;
+use super::bar_editor::{BarEdited, BarEditor};
 use crate::native_gui::ui::ClayView;
 use crate::native_gui::ui::dialogs::{self, DialogEvent, Host};
 use crate::native_gui::ui::kit::{Btn, Kit};
@@ -147,6 +149,10 @@ pub struct ThemeEditor {
     selected: Option<String>,
     separator: String,
     saved_separator: String,
+    /// The separator bar's items (bar_editor.rs).
+    pub bar: Entity<BarEditor>,
+    /// The Separator Bar section shows, in place of the colours' picker and preview.
+    bar_shown: bool,
     loaded: bool,
     collapsed: HashSet<&'static str>,
     hsv: (f32, f32, f32),
@@ -158,6 +164,8 @@ pub struct ThemeEditor {
     flash: Option<Flash>,
     pick: Option<Entity<SelectState<Vec<SharedString>>>>,
     send_task: Option<Task<()>>,
+    /// The theme and colours `send_task` is about to send.
+    unsent: Option<(String, String)>,
     stack: dialogs::Stack,
     _subs: Vec<Subscription>,
 }
@@ -165,6 +173,8 @@ pub struct ThemeEditor {
 impl ThemeEditor {
     pub fn new(main: WeakEntity<ClayView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hex = cx.new(|cx| InputState::new(window, cx));
+        let bar = cx.new(|cx| BarEditor::new(main.clone(), window, cx));
+        cx.subscribe(&bar, |_, _, _: &BarEdited, cx| cx.notify()).detach();
         let subs = vec![cx.subscribe_in(&hex, window, |this, input, ev: &InputEvent, _w, cx| {
             if let InputEvent::Change = ev {
                 let v = input.read(cx).value().trim().to_string();
@@ -185,6 +195,8 @@ impl ThemeEditor {
             selected: None,
             separator: "tinyfugue".into(),
             saved_separator: "tinyfugue".into(),
+            bar,
+            bar_shown: false,
             loaded: false,
             collapsed: HashSet::new(),
             hsv: (0.0, 1.0, 1.0),
@@ -196,13 +208,14 @@ impl ThemeEditor {
             flash: None,
             pick: None,
             send_task: None,
+            unsent: None,
             stack: Default::default(),
             _subs: subs,
         }
     }
 
     /// The server's themes (`ThemeEditorState`).
-    pub fn state(&mut self, themes_json: &str, active: &str, separator: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn state(&mut self, themes_json: &str, active: &str, separator: &str, bar: Option<&crate::sepbar::EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(serde_json::Value::Object(all)) = serde_json::from_str::<serde_json::Value>(themes_json) {
             self.themes = all.iter().map(|(name, v)| (name.clone(), with_defaults(name, v.as_object().unwrap_or(&serde_json::Map::new())))).collect();
         }
@@ -211,6 +224,8 @@ impl ThemeEditor {
         }
         self.separator = if separator == "web" { "web".into() } else { "tinyfugue".into() };
         self.saved_separator = self.separator.clone();
+        self.bar.update(cx, |b, cx| b.state(bar, window, cx));
+        self.bar_shown &= bar.is_some();
         self.current = if self.themes.contains_key(active) { active.into() } else if self.themes.contains_key("dark") { "dark".into() } else { self.themes.keys().next().cloned().unwrap_or_default() };
         self.selected = None;
         self.saved = self.snapshot();
@@ -219,12 +234,14 @@ impl ThemeEditor {
         cx.notify();
     }
 
-    /// Save's answer (`ThemeFileSaved`).
+    /// Save's answer (`ThemeFileSaved`): saved, the window closes (user request 2026-12-28);
+    /// a failure is said in it, and nothing is lost.
     pub fn saved(&mut self, success: bool, error: Option<&str>, cx: &mut Context<Self>) {
         if success {
             self.saved = self.snapshot();
             self.saved_separator = self.separator.clone();
-            self.say("Saved", cx);
+            self.bar.update(cx, |b, cx| b.saved(cx));
+            cx.emit(DialogEvent::Close);
         } else {
             self.say(&format!("Error: {}", error.unwrap_or("unknown")), cx);
         }
@@ -234,8 +251,8 @@ impl ThemeEditor {
         serde_json::to_string(&self.themes).unwrap_or_default()
     }
 
-    fn modified(&self) -> bool {
-        self.loaded && (self.snapshot() != self.saved || self.separator != self.saved_separator)
+    fn modified(&self, cx: &App) -> bool {
+        self.loaded && (self.snapshot() != self.saved || self.separator != self.saved_separator || self.bar.read(cx).modified())
     }
 
     fn say(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -275,6 +292,7 @@ impl ThemeEditor {
 
     fn select(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(key.to_string());
+        self.bar_shown = false;
         let hex = self.colors().and_then(|c| c.get(key)).cloned().unwrap_or_else(|| "#000000".into());
         self.hsv = rgb_to_hsv(rgb_of(&hex));
         self.hex.update(cx, |h, cx| h.set_value(hex, window, cx));
@@ -291,11 +309,18 @@ impl ThemeEditor {
         }
         c.insert(key, hex);
         cx.notify();
-        let (theme_name, colors_json) = (self.current.clone(), serde_json::to_string(c).unwrap_or_default());
+        self.unsent = Some((self.current.clone(), serde_json::to_string(c).unwrap_or_default()));
         self.send_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(50)).await;
-            let _ = this.update(cx, |this, cx| this.send(WsMessage::UpdateThemeColors { theme_name, colors_json }, cx));
+            let _ = this.update(cx, |this, cx| this.send_colors(cx));
         }));
+    }
+
+    /// The last colour change, if it is still waiting to go.
+    fn send_colors(&mut self, cx: &mut Context<Self>) {
+        if let Some((theme_name, colors_json)) = self.unsent.take() {
+            self.send(WsMessage::UpdateThemeColors { theme_name, colors_json }, cx);
+        }
     }
 
     fn take_hsv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -358,10 +383,15 @@ impl ThemeEditor {
         }
     }
 
+    /// Save, and close once the server says it is saved (`saved`).
     fn save(&mut self, cx: &mut Context<Self>) {
+        self.send_colors(cx);
         // The style first: the server applies it, then writes settings.dat with it.
         if self.separator != self.saved_separator {
             self.send(WsMessage::UpdateSeparatorStyle { style: self.separator.clone() }, cx);
+        }
+        for msg in self.bar.read(cx).messages() {
+            self.send(msg, cx);
         }
         self.send(WsMessage::SaveThemeFile, cx);
     }
@@ -383,7 +413,7 @@ impl ThemeEditor {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.modified() {
+        if !self.modified(cx) {
             return;
         }
         self.ask(
@@ -393,6 +423,7 @@ impl ThemeEditor {
                     this.themes = t;
                 }
                 this.separator = this.saved_separator.clone();
+                this.bar.update(cx, |b, cx| b.reset(cx));
                 if !this.themes.contains_key(&this.current) {
                     this.current = this.themes.keys().next().cloned().unwrap_or_default();
                 }
@@ -416,7 +447,7 @@ impl ThemeEditor {
             this.rebuild_pick(window, cx);
             cx.notify();
         };
-        if self.modified() {
+        if self.modified(cx) {
             self.ask("Discard current changes and load built-in defaults?", go, window, cx);
         } else {
             go(self, window, cx);
@@ -470,10 +501,36 @@ impl ThemeEditor {
         Ok(())
     }
 
+    pub fn show_bar(&mut self, cx: &mut Context<Self>) {
+        self.bar_shown = true;
+        cx.notify();
+    }
+
     fn color_list(&self, k: &Kit, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = &k.t;
         let Some(colors) = self.colors() else { return div().into_any_element() };
         let mut list = div().flex().flex_col();
+        if self.bar.read(cx).has_section() {
+            let (on, hover) = (self.bar_shown, t.hover);
+            list = list.child(
+                div()
+                    .id("separator-bar-section")
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label("Separator Bar")
+                    .mx(px(6.0))
+                    .mb(px(4.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.accent).text_color(k.field_bg))
+                    .when(!on, |d| d.hover(move |s| s.bg(hover)))
+                    .child("Separator Bar")
+                    .on_click(cx.listener(|this, _, _w, cx| this.show_bar(cx))),
+            );
+        }
         let ansi: Vec<(&str, &str)> = (0..16).map(|i| (ansi_key(i), ANSI_NAMES[i])).collect();
         let groups: Vec<(&'static str, Vec<(&str, &str)>)> = GROUPS.iter().map(|(g, vars)| (*g, vars.to_vec())).chain(std::iter::once(("ANSI Palette", ansi))).collect();
         for (group, vars) in groups {
@@ -504,7 +561,7 @@ impl ThemeEditor {
             }
             for (key, desc) in vars {
                 let hex = colors.get(key).cloned().unwrap_or_else(|| "#000000".into());
-                let selected = self.selected.as_deref() == Some(key);
+                let selected = !self.bar_shown && self.selected.as_deref() == Some(key);
                 let hover = t.hover;
                 let key_owned = key.to_string();
                 list = list.child(
@@ -538,7 +595,7 @@ impl ThemeEditor {
             }
         }
         // The console's separator bar: settings.dat, saved with the theme.
-        list = list.child(div().px(px(10.0)).py(px(6.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.muted).child("SEPARATOR BAR"));
+        list = list.child(div().px(px(10.0)).py(px(6.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.muted).child("SEPARATOR STYLE"));
         for (key, label, desc) in [("tinyfugue", "TinyFugue", "Underscore fill"), ("web", "Clay", "Flat status_bar.bg")] {
             let checked = self.separator == key;
             list = list.child(
@@ -725,6 +782,7 @@ impl ThemeEditor {
                 div().px(px(6.0)).py(px(2.0)).when(i == 1, |d| d.bg(sel).text_color(fg)).when(i != 1, |d| d.text_color(fg2)).child(m.to_string())
             }));
         let now = chrono_now();
+        let usual = crate::sepbar::default_layout(crate::sepbar::GUI);
         div()
             .flex()
             .flex_col()
@@ -744,11 +802,22 @@ impl ThemeEditor {
                     .bg(col("status_bar.bg"))
                     .text_color(fg)
                     .text_size(px(12.0))
-                    .child(div().text_color(col("fg_muted")).child("☰"))
-                    .child(div().flex().gap(px(4.0)).child(div().text_color(col("success")).child("●")).child("MudWorld"))
-                    .child(div().flex_1())
-                    .child(div().text_color(col("fg_muted")).child("A 14"))
-                    .child(now),
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .children(usual.iter().filter_map(|item| {
+                        let badge = |text: &'static str, bg: &str| Some(div().px(px(5.0)).rounded(px(3.0)).text_size(px(10.5)).font_weight(FontWeight::BOLD).bg(col(bg)).child(text));
+                        match item.id.as_str() {
+                            "menu" => Some(div().text_color(col("fg_muted")).child("☰")),
+                            "world" => Some(div().flex().gap(px(4.0)).child(div().text_color(col("success")).child("●")).child("MudWorld")),
+                            "more" => badge("More 12", "more_indicator.bg"),
+                            "activity" => badge("ACT 2", "activity.bg").map(|d| d.text_color(gpui::black())),
+                            "spacer" => Some(div().flex_1()),
+                            "font" => Some(div().text_color(col("fg_muted")).child("A 14")),
+                            "clock" => Some(div().child(now.clone())),
+                            // The rest are seldom there.
+                            _ => None,
+                        }
+                    })),
             )
             .child(div().h(px(26.0)).px(px(8.0)).flex().items_center().bg(col("bg_deep")).border_t_1().border_color(col("border_subtle")).child(div().w(px(2.0)).h(px(14.0)).bg(fg)))
             .into_any_element()
@@ -796,7 +865,7 @@ impl Render for ThemeEditor {
             .border_b_1()
             .border_color(t.border)
             .child(div().font_weight(FontWeight::BOLD).child("Clay Theme Editor"))
-            .when(self.modified(), |d| d.child(div().size(px(8.0)).rounded_full().bg(t.highlight)))
+            .when(self.modified(cx), |d| d.child(div().size(px(8.0)).rounded_full().bg(t.highlight)))
             .children(status.map(|s| div().text_size(px(12.0)).text_color(t.success).child(s)))
             .child(div().flex_1())
             .child(div().text_size(px(12.0)).text_color(t.fg2).child("Theme:"))
@@ -811,7 +880,8 @@ impl Render for ThemeEditor {
             .min_h_0()
             .flex()
             .child(div().id("theme-vars").w(px(260.0)).flex_shrink_0().overflow_y_scroll().border_r_1().border_color(t.border).py(px(4.0)).child(self.color_list(&k, cx)))
-            .child(
+            .when(self.bar_shown, |d| d.child(div().flex_1().min_w_0().h_full().p(px(12.0)).child(self.bar.clone())))
+            .when(!self.bar_shown, |d| d.child(
                 div()
                     .id("theme-right")
                     .flex_1()
@@ -821,7 +891,7 @@ impl Render for ThemeEditor {
                     .flex_col()
                     .child(self.picker(&k, cx))
                     .child(div().px(px(12.0)).pb(px(12.0)).flex().flex_col().gap(px(6.0)).child(div().text_size(px(11.0)).text_color(t.muted).child("LIVE PREVIEW")).child(self.preview(&k))),
-            );
+            ));
         div()
             .id("theme-editor")
             .track_focus(&self.focus)

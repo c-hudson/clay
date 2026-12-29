@@ -227,6 +227,11 @@ pub struct World {
     /// When a line last went to or came from the MUD (Recent Worlds): seeded from
     /// InitialState's last_recv_secs/last_send_secs, then moved on by this client.
     pub last_activity: Option<Instant>,
+    /// When the MUD last sent something, and when the world connected, over TLS or not (the
+    /// separator bar's items, src/sepbar.rs).
+    pub last_recv: Option<Instant>,
+    pub connected_at: Option<Instant>,
+    pub secure: bool,
     /// Bumped whenever `lines` change.
     pub revision: u64,
     pub seen: SeenRanges,
@@ -1742,9 +1747,11 @@ impl ClientCore {
                     self.changed();
                 }
             }
-            WsMessage::WorldConnected { world_index, name } => {
+            WsMessage::WorldConnected { world_index, name, secure } => {
                 if let Some(w) = self.worlds.get_mut(world_index) {
                     w.connected = true;
+                    w.connected_at = Some(Instant::now());
+                    w.secure = secure;
                     w.was_connected = true;
                     w.name = name;
                     // The attempt is over, whatever order the settings come in.
@@ -1859,6 +1866,12 @@ impl ClientCore {
                         w.map.levels.insert(area.clone(), levels);
                     }
                     w.map.apply_area(area, level, replace, rooms);
+                    self.changed();
+                }
+            }
+            WsMessage::BarTexts { texts } => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.bar_texts = texts;
                     self.changed();
                 }
             }
@@ -2118,6 +2131,9 @@ impl ClientCore {
                 .flatten()
                 .min()
                 .and_then(|ago| Instant::now().checked_sub(std::time::Duration::from_secs(ago))),
+            last_recv: m.last_recv_secs.and_then(|s| Instant::now().checked_sub(std::time::Duration::from_secs(s))),
+            connected_at: m.connected_secs.and_then(|s| Instant::now().checked_sub(std::time::Duration::from_secs(s))),
+            secure: m.secure,
             lines,
             ..World::default()
         };
@@ -2292,6 +2308,7 @@ impl ClientCore {
             // are copies: their own worlds already counted them. A hidden shell world
             // raises no activity at all.)
             self.worlds[d.world_index].last_activity = Some(Instant::now());
+            self.worlds[d.world_index].last_recv = Some(Instant::now());
             // A world under `/pause -w` asks for no Taskbar Alert (it still orders Recent
             // Worlds, a list).
             self.live_text |= !d.gagged && !data.is_empty() && !self.worlds[d.world_index].activity_paused();

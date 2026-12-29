@@ -11488,7 +11488,7 @@ third
         assert!(js.contains("elements.statusNoteBtn.style.display = (world && (world.was_connected || world.is_activity) &&"),
             "app.js shows 📝 for a world that has never connected again");
         let chrome = include_str!("native_gui/ui/chrome.rs");
-        assert!(chrome.contains("if world.filter(|w| w.was_connected || w.is_activity).and_then(|w| w.settings.as_ref()).is_some_and(|s| s.has_notes) {"),
+        assert!(chrome.contains("let world = self.session.core.current_world().filter(|w| w.was_connected || w.is_activity)?;\n        let has = world.settings.as_ref().is_some_and(|s| s.has_notes);"),
             "the native GUI shows 📝 for a world that has never connected again");
     }
 
@@ -27563,6 +27563,15 @@ fn app_js_answers_reload_options_in_the_servers_words() {
     assert!(js.contains(&format!("const RELOAD_SWITCH_ELSEWHERE = \"{RELOAD_SWITCH_ELSEWHERE}\";")), "app.js RELOAD_SWITCH_ELSEWHERE drifted from main.rs");
 }
 
+/// /settings and /setting are /setup (user request 2026-12-28).
+#[test]
+fn settings_is_setup() {
+    for line in ["/setup", "/settings", "/setting", "/SETTINGS"] {
+        assert!(matches!(parse_command(line), Command::Setup), "{line}");
+        assert!(crate::popup::definitions::help::get_topic_help(&line[1..].to_lowercase()).is_some(), "/help {line}");
+    }
+}
+
 /// Every Clay command says its usage line to an argument it doesn't take, and does nothing
 /// (user request 2026-12-10: "/update --newestwerwe" ran a plain /update; the search found
 /// two dozen more). A command TinyFugue also has says tf's lines. The guard below reads
@@ -27581,6 +27590,8 @@ fn every_clay_command_reports_an_argument_it_doesnt_take() {
         ("/reach now", "Usage: /reach [--refresh|-r] [--lookup|-l] (unexpected now)".into()),
         ("/stats maybe", "Usage: /stats [hide|show] (unexpected maybe)".into()),
         ("/setup x", "Usage: /setup (unexpected x)".into()),
+        ("/settings x", "Usage: /settings (unexpected x)".into()),
+        ("/setting x", "Usage: /setting (unexpected x)".into()),
         ("/web --x", "Usage: /web (no option --x)".into()),
         ("/menu x", "Usage: /menu (unexpected x)".into()),
         ("/font x", "Usage: /font (unexpected x)".into()),
@@ -30817,5 +30828,255 @@ mod connect_pending {
         app.worlds[0].connecting = true;
         let msg = serde_json::to_value(app.world_settings_msg(0, false)).expect("serializes");
         assert_eq!(msg["connecting"], serde_json::json!(true), "the name app.js reads");
+    }
+}
+
+/// The separator bar as the user arranged it (src/sepbar.rs; user request 2026-12-28).
+mod separator_bar {
+    use super::*;
+    use crate::sepbar::{self, BarItem};
+
+    fn specs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn arranged(items: &[&str]) -> App {
+        let mut app = App::new();
+        app.worlds = vec![World::new("MudWorld"), World::new("Other")];
+        app.current_world_index = 0;
+        app.output_width = 80;
+        let w = &mut app.worlds[0];
+        w.connected = true;
+        w.was_connected = true;
+        w.showing_splash = false;
+        w.is_tls = true;
+        w.connected_at = Some(std::time::SystemTime::now() - Duration::from_secs(8041));
+        w.last_receive_time = std::time::Instant::now().checked_sub(Duration::from_secs(200));
+        app.settings.separator_style = SeparatorStyle::Web;
+        app.set_separator_bar(sepbar::CONSOLE, &specs(items), false);
+        app
+    }
+
+    fn bar(app: &App, width: u16) -> String {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal.draw(|f| rendering::render_separator_bar(f, app, Rect::new(0, 0, width, 1))).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..width).map(|x| buf[(x, 0)].symbol().to_string()).collect()
+    }
+
+    #[test]
+    fn the_console_draws_the_items_in_order() {
+        let mut app = arranged(&["uptime", "divider", "world", "spacer", "vital:HP", "vital:none", "lights", "menu", "idle", "text:Zone %{zone}"]);
+        app.worlds[0].protocol.stats.update_from_gmcp("Char.Vitals", r#"{"hp":"80","maxhp":"100"}"#);
+        app.worlds[0].settings.log_enabled = true;
+        app.tf_engine.set_global("zone", crate::tf::TfValue::String("Docks".into()));
+        app.bar_texts_at = None;
+        app.refresh_bar_texts();
+        let (left, right) = ("up 2h14m | ● MudWorld", "Hp 80/100 [tls] [log] idle 3m Zone Docks".replace("Hp", "HP"));
+        let gap = " ".repeat(80 - crate::display_width(left) - right.len());
+        assert_eq!(bar(&app, 80), format!("{left}{gap}{right}"));
+    }
+
+    /// The usual bar, stored or not, is the bar as it always was, in both styles.
+    #[test]
+    fn the_usual_bar_is_drawn_as_ever() {
+        for style in [SeparatorStyle::Web, SeparatorStyle::TinyFugue] {
+            for width in [30, 60, 100] {
+                let mut app = arranged(&["clock"]);
+                app.settings.show_clock = interface_settings::ShowClock::Custom("%Y".into());
+                app.settings.separator_style = style;
+                app.settings.separator_bars.clear();
+                let usual = bar(&app, width);
+                app.set_separator_bar(sepbar::CONSOLE, &specs(sepbar::DEFAULT_CONSOLE), false);
+                assert!(app.settings.separator_bars.is_empty(), "not kept");
+                app.settings.separator_bars.insert(sepbar::CONSOLE.into(), sepbar::default_layout(sepbar::CONSOLE));
+                assert_eq!(bar(&app, width), usual);
+            }
+        }
+    }
+
+    /// Too narrow a bar cuts names and text short, never what follows them.
+    #[test]
+    fn a_narrow_bar_cuts_text_first() {
+        let mut app = arranged(&["world", "text:A long text that will not fit", "spacer", "clock"]);
+        app.settings.show_clock = interface_settings::ShowClock::Custom("<%%>".into());
+        let wide = bar(&app, 60);
+        assert!(wide.starts_with("● MudWorld A long text that will not fit ") && wide.ends_with(" <%>"), "{wide:?}");
+        let narrow = bar(&app, 30);
+        assert!(narrow.starts_with("● MudWorld A long") && narrow.contains('…') && narrow.ends_with("<%>"), "{narrow:?}");
+        // Narrower still, the text goes and the clock stays.
+        assert_eq!(bar(&app, 18), "● MudWorld     <%>");
+        app.settings.separator_style = SeparatorStyle::TinyFugue;
+        let filled = bar(&app, 60);
+        assert!(filled.contains("fit____") && !filled.trim_end().contains("  "), "{filled:?}");
+    }
+
+    /// The bar is drawn again when a time on it next changes, and only then.
+    #[test]
+    fn the_times_wake_the_console_by_the_minute() {
+        let mut app = arranged(&["world", "spacer", "uptime"]);
+        assert_eq!(app.settings.show_clock, interface_settings::ShowClock::Off);
+        // 8041 s: 59 s into... the minute turns in 59.
+        let due = app.console_clock_due().expect("a time shows");
+        assert!(due > Duration::from_secs(50) && due <= Duration::from_secs(60), "{due:?}");
+        app.worlds[0].connected = false;
+        assert_eq!(app.console_clock_due(), None);
+        let app = arranged(&["world"]);
+        assert_eq!(app.console_clock_due(), None);
+    }
+
+    /// Both server handlers take a bar, tell every client, and refuse a bad one.
+    #[tokio::test]
+    async fn a_bar_is_saved_through_both_handlers() {
+        let (event_tx, _events) = tokio::sync::mpsc::channel::<AppEvent>(10);
+        for handler_b in [false, true] {
+            let mut app = App::new();
+            app.worlds = vec![World::new("w")];
+            app.settings.show_clock = interface_settings::ShowClock::Off;
+            for (key, layout, clock_on) in [
+                ("gui", vec!["menu", "text:x"], false),
+                ("native-linux", vec!["menu"], false),
+                ("bogus", vec!["menu"], false),
+                ("console", vec!["Bad Item"], false),
+                ("phone", vec!["clock"], true),
+            ] {
+                let msg = WsMessage::UpdateSeparatorBar { key: key.into(), layout: specs(&layout), clock_on };
+                if handler_b {
+                    crate::daemon::handle_daemon_ws_message(&mut app, 7, msg, &event_tx).await;
+                } else {
+                    let _ = app.handle_ws_client_msg(7, msg, &event_tx);
+                }
+            }
+            let bars = &app.settings.separator_bars;
+            assert_eq!(bars.keys().collect::<Vec<_>>(), ["gui", "phone"], "handler B: {handler_b}");
+            assert_eq!(sepbar::specs(&bars["phone"]), ["clock", "row", "menu"], "the second line and the menu are put back");
+            assert_eq!(app.settings.show_clock, interface_settings::ShowClock::On);
+            let log = app.ws_broadcast_log.lock().unwrap();
+            let told = log.iter().rev().find_map(|m| match m {
+                WsMessage::GlobalSettingsUpdated { settings, .. } => settings.separator_bars.clone(),
+                _ => None,
+            });
+            assert_eq!(told, Some(sepbar::to_wire(bars)));
+            assert!(log.iter().any(|m| matches!(m, WsMessage::BarTexts { texts } if texts.contains_key("x"))));
+        }
+        // A visitor to clay_web may not.
+        let msg = WsMessage::UpdateSeparatorBar { key: "gui".into(), layout: vec![], clock_on: false };
+        assert!(crate::instance::Policy::visitor().message_refusal(&msg).is_some());
+    }
+
+    /// The Theme Editor is told every bar, the four interfaces (user request 2026-12-28) and
+    /// what can be added; an attached console draws the console's bar, with what the server
+    /// filled in.
+    #[test]
+    fn the_editor_and_an_attached_console_have_what_they_need() {
+        let mut app = arranged(&["text:%{who}", "vital:hp", "uptime"]);
+        app.worlds[0].protocol.stats.update_from_gmcp("Char.Vitals", r#"{"hp":"80","maxhp":"100"}"#);
+        let info = app.separator_bar_editor_state();
+        let named: Vec<(&str, &str)> = info.interfaces.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
+        assert_eq!(named, [("gui", "GUI"), ("phone", "Phone"), ("web", "Tablet / Web"), ("console", "Console")]);
+        assert_eq!(info.usual["phone"], specs(sepbar::DEFAULT_PHONE));
+        assert_eq!(info.stats, ["hp"]);
+        assert_eq!(info.bars["console"], ["text:%{who}", "vital:hp", "uptime"]);
+        assert_eq!(info.kinds.as_array().unwrap().len(), sepbar::KINDS.len());
+        assert_eq!(info.kinds[0]["arg"], "none", "as theme-editor.html reads it");
+
+        app.tf_engine.set_global("who", crate::tf::TfValue::String("Ann".into()));
+        app.bar_texts_at = None;
+        app.refresh_bar_texts();
+        let mut remote = App::new();
+        remote.is_master = false;
+        remote.worlds = vec![World::new("MudWorld")];
+        remote.apply_global_settings(&app.build_global_settings_msg());
+        remote.handle_remote_ws_message(WsMessage::WorldConnected { world_index: 0, name: "MudWorld".into(), secure: true });
+        remote.worlds[0].mirrored_stats = app.worlds[0].protocol.stats.entries().to_vec();
+        assert!(remote.worlds[0].is_tls);
+        assert!(bar(&remote, 40).starts_with("Ann HP 80/100 up <1m"), "{:?}", bar(&remote, 40));
+        remote.handle_remote_ws_message(WsMessage::BarTexts { texts: [("%{who}".to_string(), "Bob".to_string())].into() });
+        assert!(bar(&remote, 40).starts_with("Bob "));
+    }
+
+    /// Texts are read at most four times a second, sent only when one changes, and never
+    /// run anything.
+    #[test]
+    fn texts_are_sent_when_they_change() {
+        let mut app = arranged(&["text:%{a} $(/set b=1)"]);
+        let sent = |app: &App| app.ws_broadcast_log.lock().unwrap().iter().filter(|m| matches!(m, WsMessage::BarTexts { .. })).count();
+        let before = sent(&app);
+        app.tf_engine.set_global("a", crate::tf::TfValue::Integer(1));
+        app.refresh_bar_texts();
+        assert_eq!(sent(&app), before, "too soon");
+        assert!(app.next_timed_step().is_some(), "the loop comes back for it");
+        app.bar_texts_at = None;
+        app.refresh_bar_texts();
+        app.bar_texts_at = None;
+        app.refresh_bar_texts();
+        assert_eq!(sent(&app), before + 1);
+        assert_eq!(app.next_timed_step(), None, "nothing left to wait for");
+        assert_eq!(app.bar_texts["%{a} $(/set b=1)"], "1 $(/set b=1)");
+        assert!(app.tf_engine.get_var("b").is_none());
+    }
+
+    /// Save closes the Theme Editor once the server says it is saved, and first sends a colour
+    /// change that is still waiting to go (user request 2026-12-28).
+    #[test]
+    fn the_theme_editors_save_closes_it() {
+        let page = include_str!("web/theme-editor.html");
+        let answer = &page[page.find("case 'ThemeFileSaved':").unwrap()..page.find("case 'Pong':").unwrap()];
+        let (saved, failed) = answer.split_once("} else {").unwrap();
+        assert!(saved.contains("window.close();") && !failed.contains("window.close"));
+        assert!(page.contains("if (updateDebounceTimer) sendColors();"));
+        let native = include_str!("native_gui/ui/windows/theme_editor.rs");
+        let answer = &native[native.find("pub fn saved(").unwrap()..native.find("fn snapshot(").unwrap()];
+        let (saved, failed) = answer.split_once("} else {").unwrap();
+        assert!(saved.contains("DialogEvent::Close") && !failed.contains("DialogEvent::Close"));
+        assert!(native.contains("fn save(&mut self, cx: &mut Context<Self>) {\n        self.send_colors(cx);"));
+    }
+
+    /// The bar has a section of its own, named on the left side, apart from the live preview
+    /// (user request 2026-12-28), and its items to add are a list.
+    #[test]
+    fn the_bar_has_its_own_section() {
+        let page = include_str!("web/theme-editor.html");
+        assert!(page.contains("buildBarSectionItem(container);") && page.contains(".right-panel.show-bar .preview-section { display: none; }"));
+        assert!(page.contains("role=\"listbox\"") && page.contains("addEventListener('dblclick'") && page.contains("id=\"barAdd\""));
+        let native = include_str!("native_gui/ui/windows/theme_editor.rs");
+        assert!(native.contains("separator-bar-section") && native.contains(".when(!self.bar_shown"));
+        let editor = include_str!("native_gui/ui/windows/bar_editor.rs");
+        assert!(editor.contains("ev.click_count() == 2") && editor.contains("\"bar-add\"") && editor.contains("bar-chip-x-"));
+    }
+
+    /// The page and the web editor know the same items as src/sepbar.rs.
+    #[test]
+    fn the_web_page_knows_the_same_items() {
+        let js = include_str!("web/app.js");
+        let html = include_str!("web/index.html");
+        let own = &js[js.find("function barOwnElement(").unwrap()..js.find("function layoutSeparatorBar(").unwrap()];
+        let made = &js[js.find("function newBarItem(").unwrap()..js.find("function barAction(").unwrap()];
+        for k in sepbar::KINDS {
+            assert!(own.contains(&format!("case '{}'", k.id)) != made.contains(&format!("case '{}'", k.id)), "{}", k.id);
+        }
+        for (action, label) in sepbar::MENU_ITEMS {
+            assert!(js.contains(&format!("'{action}': '{label}'")), "{action}");
+            assert!(html.contains(&format!("data-action=\"{action}\"")), "{action}");
+        }
+        assert!(js.contains("'#bar=' + separatorBarKey()"));
+        let key = &js[js.find("function separatorBarKey(").unwrap()..js.find("function receiveSeparatorBars(").unwrap()];
+        assert!(["'phone'", "'gui'", "'web'"].iter().all(|k| key.contains(k)));
+        // The page's own two bars are a phone's usual two lines, in order.
+        let bars = &html[html.find("id=\"status-bar\"").unwrap()..html.find("id=\"input-container\"").unwrap()];
+        let places: Vec<usize> = [
+            "id=\"status-dot\"", "id=\"status-pending\"", "id=\"status-more\"", "id=\"activity-indicator\"", "id=\"session-paused-indicator\"", "status-spacer", "id=\"status-note-btn\"",
+            "id=\"status-scrollback\"", "id=\"status-time\"", "id=\"nav-bar\"", "id=\"nav-menu-btn\"", "id=\"nav-pgup-btn\"", "id=\"nav-pgdn-btn\"", "id=\"nav-font-slider\"", "nav-spacer",
+            "id=\"nav-up-btn\"", "id=\"nav-down-btn\"",
+        ].iter().map(|id| bars.find(id).unwrap_or_else(|| panic!("{id}"))).collect();
+        assert_eq!(places.len(), sepbar::DEFAULT_PHONE.len());
+        assert!(places.is_sorted());
+        let editor = include_str!("web/theme-editor.html");
+        assert!(editor.contains(&format!("BAR_MAX_ITEMS = {}, BAR_MAX_ARG = {},", sepbar::MAX_ITEMS, sepbar::MAX_ARG)));
+        assert!(editor.contains("if (!barInfo) return;") && editor.contains("if (!barsModified()) return;"), "nothing goes to a server without bars");
+        for note in sepbar::notes(&vec![BarItem::new("clock", ""); sepbar::MAX_ITEMS], &sepbar::EditorState { tf_line: true, ..Default::default() }, true) {
+            assert!(editor.contains(note), "{note}");
+        }
     }
 }

@@ -82,7 +82,9 @@ impl crate::App {
                 self.worlds[idx].connected = true;
                 self.worlds[idx].was_connected = true;
                 self.worlds[idx].reconnect_at = None;
-                self.ws_broadcast(WsMessage::WorldConnected { world_index: idx, name });
+                self.worlds[idx].is_tls = false;
+                self.worlds[idx].connected_at = Some(std::time::SystemTime::now());
+                self.ws_world_connected(idx);
                 if idx == self.current_world_index {
                     self.needs_output_redraw = true;
                 }

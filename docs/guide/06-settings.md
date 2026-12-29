@@ -14,7 +14,7 @@ Clay works well as it comes. These are the settings a new user most often change
 
 ## How it looks
 
-- **Theme** (General page): **Dark**, **Light**, **Dark - New** or **Light - New**.
+- **Theme** (General page): **Dark** or **Light**.
 - **Text size**: drag the slider at the right end of the status bar. It takes effect at
   once.
 - **Font** (Font page): the typeface, its weight and its size.

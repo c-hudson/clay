@@ -562,6 +562,9 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     for (key, place) in &app.settings.icon_bar_profiles {
         writeln!(file, "icon_bar.{key}={}", place.name())?;
     }
+    for (key, layout) in &app.settings.separator_bars {
+        writeln!(file, "separator_bar.{key}={}", crate::sepbar::to_line(layout))?;
+    }
     writeln!(file, "picture_host={}", app.settings.picture_host.name())?;
 
     // Save each world's settings.
@@ -1402,6 +1405,14 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                     "icon_bar" => {
                         app.settings.icon_bar = crate::IconBarMode::from_name(value);
                     }
+                    // One interface's separator bar; a line that isn't a layout is left out.
+                    k if k.starts_with("separator_bar.") => {
+                        if let Some(key) = k.strip_prefix("separator_bar.").filter(|k| crate::sepbar::valid_key(k)) {
+                            if let Some(layout) = crate::sepbar::from_line(key, value) {
+                                app.settings.separator_bars.insert(key.to_string(), layout);
+                            }
+                        }
+                    }
                     // One interface's own icon bar place.
                     k if k.starts_with("icon_bar.") => {
                         if let Some(key) = k.strip_prefix("icon_bar.") {
@@ -1895,6 +1906,9 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     writeln!(file, "icon_bar={}", app.settings.icon_bar.name())?;
     for (key, place) in &app.settings.icon_bar_profiles {
         writeln!(file, "icon_bar.{key}={}", place.name())?;
+    }
+    for (key, layout) in &app.settings.separator_bars {
+        writeln!(file, "separator_bar.{key}={}", crate::sepbar::to_line(layout))?;
     }
     writeln!(file, "picture_host={}", app.settings.picture_host.name())?;
 
@@ -3075,6 +3089,14 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                     "icon_bar" => {
                         app.settings.icon_bar = crate::IconBarMode::from_name(value);
                     }
+                    // One interface's separator bar; a line that isn't a layout is left out.
+                    k if k.starts_with("separator_bar.") => {
+                        if let Some(key) = k.strip_prefix("separator_bar.").filter(|k| crate::sepbar::valid_key(k)) {
+                            if let Some(layout) = crate::sepbar::from_line(key, value) {
+                                app.settings.separator_bars.insert(key.to_string(), layout);
+                            }
+                        }
+                    }
                     // One interface's own icon bar place.
                     k if k.starts_with("icon_bar.") => {
                         if let Some(key) = k.strip_prefix("icon_bar.") {
@@ -3631,7 +3653,7 @@ mod tests {
             debug_enabled: true,               // default: false
             theme: Theme::Light,               // default: Dark
             separator_style: SeparatorStyle::TinyFugue, // default: Web
-            gui_theme: "light-new".to_string(), // default: "dark"
+            gui_theme: "light".to_string(), // default: "dark"
             gui_transparency: 0.7,             // default: 1.0
             color_offset_percent: 42,          // default: 0
             wrapspace: 7,                      // default: 0
@@ -3732,6 +3754,12 @@ mod tests {
             ssh_pipe: true,                    // default: false
             show_clock: crate::interface_settings::ShowClock::Custom("%a %H:%M:%S".to_string()), // default: Off
             icon_bar: IconBarMode::All,        // default: AppTablet
+            separator_bars: [
+                ("console".to_string(), crate::sepbar::from_specs("console", &["clock", "spacer", "text:a=b # %{hp}: \"é\" [x]", "world"]).unwrap()),
+                ("gui".to_string(), crate::sepbar::from_specs("gui", &["menu", "vital:hp", "divider"]).unwrap()),
+            ]
+            .into_iter()
+            .collect(),                        // default: empty
             icon_bar_profiles: [
                 ("native-linux".to_string(), crate::IconBarPlace::Left),
                 ("browser-linux".to_string(), crate::IconBarPlace::None),
@@ -3886,6 +3914,7 @@ mod tests {
         assert_eq!(a.tabs, b.tabs, "{context}: tabs");
         assert_eq!(a.tabs_profiles, b.tabs_profiles, "{context}: tabs_profiles");
         assert_eq!(a.icon_bar_profiles, b.icon_bar_profiles, "{context}: icon_bar_profiles");
+        assert_eq!(a.separator_bars, b.separator_bars, "{context}: separator_bars");
         assert_eq!(a.screen_reader, b.screen_reader, "{context}: screen_reader");
         assert_eq!(a.screen_reader_profiles, b.screen_reader_profiles, "{context}: screen_reader_profiles");
         assert_eq!(a.color_offset_profiles, b.color_offset_profiles, "{context}: color_offset_profiles");
@@ -5423,6 +5452,7 @@ pattern=foo
         assert_ne!(non_default.show_clock, default.show_clock, "show_clock should differ");
         assert_ne!(non_default.icon_bar, default.icon_bar, "icon_bar should differ");
         assert_ne!(non_default.icon_bar_profiles, default.icon_bar_profiles, "icon_bar_profiles should differ");
+        assert_ne!(non_default.separator_bars, default.separator_bars, "separator_bars should differ");
         assert_ne!(non_default.picture_host, default.picture_host, "picture_host should differ");
         assert_ne!(non_default.font_profiles, default.font_profiles, "font_profiles should differ");
         assert_ne!(non_default.text_reveal_profiles, default.text_reveal_profiles, "text_reveal_profiles should differ");

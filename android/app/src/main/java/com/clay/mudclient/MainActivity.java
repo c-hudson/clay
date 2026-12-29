@@ -88,7 +88,7 @@ public class MainActivity extends AppCompatActivity {
         "<!DOCTYPE html><html><head>" +
         "<meta charset='UTF-8'>" +
         "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
-        "<style>*{margin:0;padding:0}body{background:#131926;display:flex;" +
+        "<style>*{margin:0;padding:0}body{background:#0f1b26;display:flex;" +
         "align-items:center;justify-content:center;min-height:100vh}</style>" +
         "</head><body>" +
         "<script>if(window.Android&&typeof Android.loadFullApp==='function')Android.loadFullApp();</script>" +
@@ -96,16 +96,16 @@ public class MainActivity extends AppCompatActivity {
 
     // Default dark theme CSS vars used on first launch before server provides real theme
     private static final String DEFAULT_THEME_CSS =
-        "--theme-bg: #131926;\n--theme-bg-deep: #131926;\n--theme-bg-surface: #1c1722;\n" +
-        "--theme-bg-elevated: #1f1f1f;\n--theme-bg-hover: #2c2535;\n--theme-fg: #e8e4ec;\n" +
-        "--theme-fg-secondary: #a89fb4;\n--theme-fg-muted: #6e6479;\n--theme-fg-dim: #4a4255;\n" +
-        "--theme-accent: #2657ba;\n--theme-accent-dim: #004080;\n--theme-highlight: #e8c46a;\n" +
-        "--theme-success: #7ecf8b;\n--theme-error: #dc2626;\n--theme-error-dim: #5f0000;\n" +
-        "--theme-status-bar-bg: #284b63;\n--theme-menu-bar-bg: #152b3a;\n" +
-        "--theme-selection-bg: #004080;\n--theme-link: #8cb4e0;\n--theme-prompt: #d4845a;\n" +
-        "--theme-border-subtle: #221c2b;\n--theme-border-medium: #2e2738;\n" +
-        "--theme-button-selected-bg: #e8e4ec;\n--theme-button-selected-fg: #131926;\n" +
-        "--theme-more-indicator-bg: #5f0000;\n--theme-activity-bg: #f5f0d8;\n" +
+        "--theme-bg: #0f1b26;\n--theme-bg-deep: #0b1520;\n--theme-bg-surface: #17293a;\n" +
+        "--theme-bg-elevated: #1e3448;\n--theme-bg-hover: #2f5570;\n--theme-fg: #eef3f7;\n" +
+        "--theme-fg-secondary: #b8c9d6;\n--theme-fg-muted: #9ab3c6;\n--theme-fg-dim: #6f8aa0;\n" +
+        "--theme-accent: #e8965f;\n--theme-accent-dim: #c97a46;\n--theme-highlight: #f0c674;\n" +
+        "--theme-success: #7ecf8b;\n--theme-error: #ff7b7b;\n--theme-error-dim: #5f1f1f;\n" +
+        "--theme-status-bar-bg: #284b63;\n--theme-menu-bar-bg: #1b3447;\n" +
+        "--theme-selection-bg: #3a6a8e;\n--theme-link: #9ec5ea;\n--theme-prompt: #e8965f;\n" +
+        "--theme-border-subtle: #1f3a4f;\n--theme-border-medium: #3b6584;\n" +
+        "--theme-button-selected-bg: #eef3f7;\n--theme-button-selected-fg: #0f1b26;\n" +
+        "--theme-more-indicator-bg: #5f1f1f;\n--theme-activity-bg: #f5e6b8;\n" +
         "--theme-ansi-0: #000000;\n--theme-ansi-1: #aa0000;\n--theme-ansi-2: #44aa44;\n" +
         "--theme-ansi-3: #aa5500;\n--theme-ansi-4: #0039aa;\n--theme-ansi-5: #aa22aa;\n" +
         "--theme-ansi-6: #1a92aa;\n--theme-ansi-7: #e8e4ec;\n--theme-ansi-8: #777777;\n" +

@@ -80,13 +80,17 @@ The web interface provides a complete MUD experience:
 ### Separator Bar and Button Row
 
 On a desktop, the separator bar above the input carries the hamburger menu (☰) and the
-font slider.
+font slider. What it shows, and in what order, is yours to arrange in the Theme Editor (see
+the Interface chapter).
 
 On a phone or tablet, a row of buttons sits under the separator bar:
 
 - **PgUp** / **PgDn**: scroll the output
 - **▲** next world, **▼** previous world (as Ctrl+Up and Ctrl+Down)
 - On a phone, the hamburger menu (☰) and the font slider move into this row too
+
+On a phone, that row is the second line of its separator bar, and you can arrange both lines
+in the Theme Editor. A tablet's row stays as it is.
 
 The world tabs and the icon bar can be dragged to another edge of the page: with a mouse,
 press anywhere on the bar and move it; with a finger, hold it for half a second first (a quick

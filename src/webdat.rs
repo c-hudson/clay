@@ -5,7 +5,7 @@
 //! `[section]` header, a bad value or a missing `hostname`/`port` stops clay_web at start,
 //! naming the line. Everything else a visitor's Clay could be configured with is Clay's
 //! default or a fixed value ([`WebDat::apply`], pinned by `web_front_settings_are_pinned`):
-//! the Dark - New theme (a visitor switches to Light - New on the page itself), the status
+//! the Dark theme (a visitor switches to Light on the page itself), the status
 //! panel off, Import Picture off, no triggers, no custom themes; GMCP is refused through
 //! `instance::Policy::gmcp`.
 //!
@@ -195,7 +195,7 @@ impl WebDat {
             websocket_cert_file: self.cert_file.clone(),
             websocket_key_file: self.key_file.clone(),
             // Fixed for every visitor (user rulings 2026-11-11); the rest is Clay's default.
-            gui_theme: "dark-new".to_string(),
+            gui_theme: "dark".to_string(),
             status_panel: false,
             picture_host: crate::picture::PictureService::OFF,
             ..Settings::default()
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(s.websocket_key_file, "");
         assert_eq!(s.websocket_allow_list, "", "everyone may connect");
         assert_eq!(s.web_front_max_sessions, crate::instance::DEFAULT_MAX_VISITORS);
-        assert_eq!(s.gui_theme, "dark-new");
+        assert_eq!(s.gui_theme, "dark");
         assert!(s.more_mode_enabled);
         assert_eq!(s.wrapspace, 0);
         assert!(s.spell_check_enabled);

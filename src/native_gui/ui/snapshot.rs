@@ -446,7 +446,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                 })],
                 "up" | "cup" => {
                     left_down = false;
-                    vec![gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position: at(), modifiers: mods, click_count: 1 })]
+                    vec![gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position: at(), modifiers: mods, click_count: nums.get(2).map_or(1, |n| *n as usize) })]
                 }
                 // Files dropped onto the window as the platform delivers them:
                 // `drop:x,y|/path/one|/path/two` (Import Picture).
@@ -693,6 +693,28 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                 }
                 "sleep" => {
                     std::thread::sleep(Duration::from_millis(nums.first().copied().unwrap_or(0.0) as u64));
+                    Vec::new()
+                }
+                // This window's separator bar: its items (src/sepbar.rs).
+                "sepbar" => {
+                    cx.run_until_parked();
+                    cx.update(|app| println!("snapshot-sepbar: {arg} {}", view.read(app).bar_report()));
+                    Vec::new()
+                }
+                // The Theme Editor's separator bar and where to press its chips (open the
+                // window first: `open:theme`).
+                "bared" => {
+                    use super::windows::{Kind, theme_editor::ThemeEditor};
+                    let handle = cx.update(|app| view.read(app).windows.handle(Kind::ThemeEditor)).unwrap_or_else(|| fail("the theme editor isn't open"));
+                    cx.run_until_parked();
+                    let _ = cx.update_window(handle, |_, w, app| {
+                        let _ = w.draw(app);
+                    });
+                    cx.update(|app| {
+                        let editor = view.read(app).windows.frame(Kind::ThemeEditor).and_then(|f| f.read(app).content::<ThemeEditor>());
+                        let text = editor.map_or("none".to_string(), |e| e.read(app).bar.read(app).report());
+                        println!("snapshot-bared: {arg} {text}");
+                    });
                     Vec::new()
                 }
                 // Where the tabs and the icon bar are, and a drag of one in progress (its

@@ -38,24 +38,6 @@ fn invisible<E: Styled>(mut e: E) -> E {
     e
 }
 
-/// app.js `formatStatLabel`: HP/MP/... upper-cased, other keys title-cased.
-pub fn stat_label(key: &str) -> String {
-    let lower = key.to_lowercase();
-    if ["hp", "mp", "mv", "xp", "lvl", "lv"].contains(&lower.as_str()) {
-        return key.to_uppercase();
-    }
-    key.replace(['.', '_'], " ")
-        .split(' ')
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut c = w.chars();
-            let first = c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default();
-            first + &c.as_str().to_lowercase()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn stat_value(v: &StatValue) -> String {
     match v {
         StatValue::Plain(s) => s.clone(),
@@ -345,11 +327,7 @@ impl ClayView {
                     if this.bar_dragging() {
                         return;
                     }
-                    let command = format!("/{name}");
-                    let world_index = this.session.core.current;
-                    this.more_mut().caught_up();
-                    let fx = this.session.send(WsMessage::SendCommand { world_index, command });
-                    this.after(fx, cx);
+                    this.run_shortcut(&name, cx);
                 }))
             })
             .collect()
@@ -667,7 +645,7 @@ impl ClayView {
 
     fn stat_row(&self, entry: &StatEntry) -> AnyElement {
         let t = &self.chrome.tokens;
-        let mut row = div().flex().items_center().gap(px(6.0)).min_w(px(110.0)).child(div().text_color(t.fg2).whitespace_nowrap().child(stat_label(&entry.key)));
+        let mut row = div().flex().items_center().gap(px(6.0)).min_w(px(110.0)).child(div().text_color(t.fg2).whitespace_nowrap().child(crate::stats::stat_label(&entry.key)));
         if let StatValue::Gauge { current, maximum } = &entry.value {
             let fill = gauge_fill(current, maximum);
             row = row.child(
@@ -693,6 +671,7 @@ mod tests {
 
     #[test]
     fn stat_labels_and_gauges_read_like_the_web_client() {
+        use crate::stats::stat_label;
         assert_eq!(stat_label("hp"), "HP");
         assert_eq!(stat_label("Mv"), "MV");
         assert_eq!(stat_label("char.vitals_max"), "Char Vitals Max");

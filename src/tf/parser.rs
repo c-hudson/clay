@@ -2499,7 +2499,7 @@ Usage: $[function(args)] or in /expr//test"#.to_string()
             "commands" | "cmds" => TfCommandResult::Success(Some(
                 r#"Commands (/help <command> for details)
 Clay:
-  /setup  /web  /reach  /actions  /menu  /connections
+  /setup (/settings)  /web  /reach  /actions  /menu  /connections
   /world  /shell  /server  /disconnect  /dc  /addworld  /unworld
   /reload  /version  /quit  /remote  /pause  /ban  /unban
   /flush  /dump  /note  /tag  /notify  /import  /window
@@ -4745,7 +4745,7 @@ mod tests {
         // (reachable via `main.rs::parse_command`), plus the `/tf<name>` prefix escape.
         const CLAY_NATIVE_ONLY: &[&str] = &[
             "actions", "chat", "dict", "dump", "flush", "font", "import", "info",
-            "menu", "msdp", "mssp", "note", "notify", "pause", "reload", "remote", "server", "setup", "shell", "stats", "tag",
+            "menu", "msdp", "mssp", "note", "notify", "pause", "reload", "remote", "server", "settings", "setup", "shell", "stats", "tag",
             "links", "map", "reach", "split", "testmusic", "tfgag", "tfhelp", "translate", "tts", "unban", "unsplit", "update",
             "urban", "url", "web", "window",
         ];

@@ -94,6 +94,7 @@ pub mod keptwindow;
 pub mod contrast;
 pub mod sshpipe;
 pub mod interface_settings;
+pub mod sepbar;
 pub mod shade;
 pub mod clientconf;
 pub mod selfupdate;
@@ -2357,6 +2358,9 @@ pub struct Settings {
     /// Each interface's own icon bar place, by its key (`valid_interface_key`; user request
     /// 2026-11-04: each interface keeps its own).
     pub icon_bar_profiles: std::collections::BTreeMap<String, IconBarPlace>,
+    /// What each interface's separator bar shows, by its key (src/sepbar.rs; user request
+    /// 2026-12-28); one with none here draws the bar Clay always drew.
+    pub separator_bars: sepbar::Bars,
     /// Import Picture's host (src/picture.rs): where a picture is uploaded, and whether its
     /// link is shortened; Off turns picture uploads off.
     pub picture_host: picture::PictureService,
@@ -2550,6 +2554,7 @@ impl Default for Settings {
             ssh_pipe: false,
             icon_bar: IconBarMode::AppTablet,
             icon_bar_profiles: std::collections::BTreeMap::new(),
+            separator_bars: sepbar::Bars::new(),
             picture_host: picture::PictureService::default(),
             tts_speak_mode: tts::TtsSpeakMode::All,
             tts_voice: kokoro::DEFAULT_VOICE.to_string(),
@@ -3409,7 +3414,7 @@ pub fn parse_command(input: &str) -> Command {
             Ok(want) => Command::Update { want },
             Err(text) => Command::Usage { text },
         },
-        "/setup" => bare(Command::Setup),
+        "/setup" | "/settings" | "/setting" => bare(Command::Setup),
         "/web" => bare(Command::Web),
         "/actions" => Command::Actions { query: actions::ActionsQuery::parse(args) },
         // With arguments these are TF's /listsockets (every interface sends them to TF:
@@ -5033,6 +5038,12 @@ pub struct World {
 }
 
 impl World {
+    /// How long the world has been connected; `None` while it isn't.
+    pub(crate) fn connected_secs(&self) -> Option<u64> {
+        let at = self.connected_at.filter(|_| self.connected)?;
+        Some(SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs()))
+    }
+
     pub fn new(name: &str) -> Self {
         Self::new_with_splash(name, false)
     }
@@ -6884,6 +6895,12 @@ pub struct App {
     pub(crate) tf_status: std::collections::HashMap<usize, tf::status::StatusView>,
     /// When `refresh_tf_status` last evaluated, and the layout it evaluated.
     pub(crate) tf_status_at: Option<(std::time::Instant, tf::status::StatusLayout)>,
+    /// The separator bar's text items as they read now, by their text (`refresh_bar_texts`,
+    /// or, on a remote console, as the server sent them).
+    pub(crate) bar_texts: std::collections::BTreeMap<String, String>,
+    pub(crate) bar_texts_at: Option<std::time::Instant>,
+    /// When they are due to be read again, once a read came too soon.
+    bar_texts_due: Option<std::time::Instant>,
     /// TF's mail check (`App::check_tf_mail`): when it is next due, and what each file
     /// looked like at the last one.
     pub(crate) tf_mail_due: Option<std::time::Instant>,
@@ -7296,6 +7313,9 @@ impl App {
             screen_size: None,
             tf_status: std::collections::HashMap::new(),
             tf_status_at: None,
+            bar_texts: std::collections::BTreeMap::new(),
+            bar_texts_at: None,
+            bar_texts_due: None,
             tf_mail_due: None,
             tf_mail_files: std::collections::HashMap::new(),
             pending_terminal_ops: std::collections::VecDeque::new(),
@@ -7573,6 +7593,8 @@ impl App {
             text_reveal: self.settings.text_reveal.name(),
             text_reveal_profiles: self.settings.text_reveal_profiles.iter().map(|(k, v)| (k.clone(), v.name())).collect(),
             tabs_profiles: Some(self.settings.tabs_profiles.iter().map(|(k, v)| (k.clone(), v.name().to_string())).collect()),
+            separator_bars: Some(sepbar::to_wire(&self.settings.separator_bars)),
+            bar_texts: self.bar_texts.clone(),
             icon_bar_profiles: Some(self.settings.icon_bar_profiles.iter().map(|(k, v)| (k.clone(), v.name().to_string())).collect()),
             screen_reader_profiles: Some(self.settings.screen_reader_profiles.clone()),
             color_offset_profiles: Some(self.settings.color_offset_profiles.clone()),
@@ -7612,7 +7634,15 @@ impl App {
         self.echo_ansi_music = settings.ansi_music_enabled;
         self.settings.theme = Theme::from_name(&settings.console_theme);
         self.settings.separator_style = SeparatorStyle::from_name(&settings.separator_style);
-        self.settings.gui_theme = theme::normalize_theme_name(&settings.gui_theme);
+        // The bar's layout: this console's own is the server's `console-remote`.
+        let bars = settings.separator_bars.as_ref().map(sepbar::from_wire).unwrap_or_default();
+        if self.settings.separator_bars != bars || self.bar_texts != settings.bar_texts {
+            self.settings.separator_bars = bars;
+            self.bar_texts = settings.bar_texts.clone();
+            self.needs_output_redraw = true;
+        }
+        // As the server names it: an older one's Dark - New goes back to it unchanged.
+        self.settings.gui_theme = settings.gui_theme.clone();
         self.settings.gui_transparency = settings.gui_transparency;
         // Color Offset: the shared one, and this attached console's own, kept by the server
         // under its key (src/contrast.rs).
@@ -9435,7 +9465,7 @@ impl App {
             }
             // The activity count is on the bar; the same count again changes nothing.
             WsMessage::ActivityUpdate { count } if *count == self.server_activity_count => RemoteDraw::Nothing,
-            WsMessage::ActivityUpdate { .. } => RemoteDraw::Bar,
+            WsMessage::ActivityUpdate { .. } | WsMessage::BarTexts { .. } => RemoteDraw::Bar,
             // Counts the console draws nowhere.
             WsMessage::UnseenUpdate { .. } | WsMessage::UnseenCleared { .. } => RemoteDraw::Nothing,
             _ => RemoteDraw::All,
@@ -9455,6 +9485,9 @@ impl App {
             // `msg_seq`, so dropping the literal match is a complete fix.
             WsMessage::ServerData { world_index, data, from_server, seq: msg_seq, end_seq, flush, gagged, highlight_colors, archive_sourced, originals, .. } => {
                 if let Some(world) = self.worlds.get_mut(world_index) {
+                    if from_server {
+                        world.last_receive_time = Some(std::time::Instant::now());
+                    }
                     // Flush: clear output buffer before appending new lines
                     // (e.g., splash screen cleared — combined with data to avoid race condition)
                     if flush {
@@ -9585,9 +9618,11 @@ impl App {
                     }
                 }
             }
-            WsMessage::WorldConnected { world_index, .. } => {
+            WsMessage::WorldConnected { world_index, secure, .. } => {
                 if let Some(world) = self.worlds.get_mut(world_index) {
                     world.connected = true;
+                    world.is_tls = secure;
+                    world.connected_at = Some(SystemTime::now());
                     world.was_connected = true;
                     // The attempt is over, whatever order the settings come in.
                     world.connecting = false;
@@ -9677,6 +9712,10 @@ impl App {
                     Some(view) => { self.tf_status.insert(world_index, view); }
                     None => self.tf_status.clear(),
                 }
+                self.needs_output_redraw = true;
+            }
+            WsMessage::BarTexts { texts } => {
+                self.bar_texts = texts;
                 self.needs_output_redraw = true;
             }
             WsMessage::UnseenCleared { world_index } => {
@@ -10588,6 +10627,9 @@ impl App {
         world.scrollback_tx = self.scrollback.as_ref().map(|db| db.sender());
         world.connected = w.connected;
         world.was_connected = w.was_connected;
+        world.is_tls = w.secure;
+        world.connected_at = w.connected_secs.map(|s| SystemTime::now() - Duration::from_secs(s));
+        world.last_receive_time = w.last_recv_secs.and_then(|s| std::time::Instant::now().checked_sub(Duration::from_secs(s)));
         world.is_activity = w.is_activity;
         // Set proxy_pid sentinel if server reports proxy (actual PID not needed for display)
         world.proxy_pid = if w.is_proxy { Some(0) } else { None };
@@ -13441,6 +13483,8 @@ impl App {
             last_send_secs: None,
             last_recv_secs: None,
             last_nop_secs: None,
+            connected_secs: None,
+            secure: false,
             keep_alive_type: world.settings.keep_alive_type.name().to_string(),
             showing_splash: world.showing_splash,
             was_connected: false,
@@ -13903,6 +13947,32 @@ impl App {
     /// second or minute (`ShowClock::tick_secs`), a few ms past it - for the loops' clock
     /// timer; `None` while it shows none, so the default (Off) arms nothing.
     pub(crate) fn console_clock_due(&self) -> Option<Duration> {
+        [self.clock_tick_due(), self.bar_minute_due()].into_iter().flatten().min()
+    }
+
+    /// How long until an arranged bar's Connected For or Idle For next reads differently,
+    /// while it has one (src/sepbar.rs).
+    fn bar_minute_due(&self) -> Option<Duration> {
+        let layout = sepbar::custom(&self.settings.separator_bars, sepbar::CONSOLE)?;
+        let world = self.worlds.get(rendering::console_bottom_world(self)).filter(|w| w.connected)?;
+        let has = |id: &str| layout.iter().any(|i| i.id == id);
+        let up = world.connected_at.filter(|_| has("uptime")).map(|at| SystemTime::now().duration_since(at).unwrap_or_default());
+        let idle = world.last_receive_time.filter(|_| has("idle")).map(|at| at.elapsed());
+        let next = |d: Duration| Duration::from_secs(60) - Duration::from_millis((d.as_millis() % 60_000) as u64) + Duration::from_millis(5);
+        [up, idle].into_iter().flatten().map(next).min()
+    }
+
+    /// The room `idx` is in on its map, wherever that map is kept.
+    pub(crate) fn world_map_room(&self, idx: usize) -> Option<map::wire::MapRoomMsg> {
+        let world = self.worlds.get(idx)?;
+        if !self.is_master {
+            return world.mirrored_map.state.as_ref()?.here.clone();
+        }
+        let room = world.map.graph.get(world.map.here.as_deref()?)?;
+        Some(map::wire::room_msg(&world.map.graph, room))
+    }
+
+    fn clock_tick_due(&self) -> Option<Duration> {
         if self.settings.screen_reader {
             return None;
         }
@@ -14209,6 +14279,113 @@ impl App {
         });
     }
 
+    /// Tell every client `idx` has connected.
+    pub(crate) fn ws_world_connected(&mut self, idx: usize) {
+        let Some(world) = self.worlds.get(idx) else { return };
+        let msg = WsMessage::WorldConnected { world_index: idx, name: world.name.clone(), secure: world.is_tls };
+        self.ws_broadcast(msg);
+    }
+
+    /// The Theme Editor's state (both handlers): the themes, the Separator Style and the
+    /// separator bars' layouts.
+    pub(crate) fn send_theme_editor_state(&mut self, client_id: u64) {
+        let msg = WsMessage::ThemeEditorState {
+            themes_json: self.theme_file.to_json_all(),
+            theme_names: self.theme_file.themes.keys().cloned().collect(),
+            active_theme: self.settings.gui_theme.clone(),
+            separator_style: self.settings.separator_style.name().to_string(),
+            separator_bar: Some(self.separator_bar_editor_state()),
+        };
+        self.ws_send_to_client(client_id, msg);
+    }
+
+    fn separator_bar_editor_state(&self) -> sepbar::EditorState {
+        let mut stats: Vec<String> = Vec::new();
+        for entry in self.worlds.iter().flat_map(|w| w.protocol.stats.entries().to_vec()) {
+            if !stats.iter().any(|s| s.eq_ignore_ascii_case(&entry.key)) {
+                stats.push(entry.key);
+            }
+        }
+        sepbar::EditorState {
+            bars: sepbar::to_wire(&self.settings.separator_bars),
+            actions: self.settings.actions.iter().filter(|a| a.enabled).map(|a| a.name.clone()).collect(),
+            stats,
+            clock: self.settings.show_clock != interface_settings::ShowClock::Off,
+            tf_line: self.tf_engine.status.customized,
+            ..sepbar::EditorState::catalogue()
+        }
+    }
+
+    /// The Theme Editor's Save, for one of the separator bars (both handlers). `clock_on`:
+    /// the clock was added while Show Clock was Off. Every client is told; the
+    /// `SaveThemeFile` that follows writes settings.dat.
+    pub(crate) fn set_separator_bar(&mut self, key: &str, layout: &[String], clock_on: bool) {
+        let Some(layout) = sepbar::from_specs(key, layout).filter(|_| sepbar::valid_key(key)) else {
+            debug_log(true, &format!("separator bar for {key:?} refused"));
+            return;
+        };
+        sepbar::set(&mut self.settings.separator_bars, key, layout);
+        if clock_on && self.settings.show_clock == interface_settings::ShowClock::Off {
+            self.settings.show_clock = interface_settings::ShowClock::On;
+        }
+        self.needs_output_redraw = true;
+        self.bar_texts_at = None;
+        self.refresh_bar_texts();
+        let settings = self.build_global_settings_msg();
+        self.ws_broadcast(WsMessage::GlobalSettingsUpdated { settings, input_height: self.input_height });
+    }
+
+    /// The separator bars' text items read again, at most four times a second, and sent when
+    /// one reads differently. Nothing to do while no layout has one.
+    pub(crate) fn refresh_bar_texts(&mut self) -> bool {
+        if self.settings.separator_bars.is_empty() && self.bar_texts.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if let Some(next) = self.bar_texts_at.map(|at| at + Duration::from_millis(250)).filter(|next| *next > now) {
+            // Too soon: the loop comes back for it (`next_timed_step`), or what a last
+            // command set would wait for the next event.
+            self.bar_texts_due = Some(next);
+            return false;
+        }
+        self.bar_texts_at = Some(now);
+        self.bar_texts_due = None;
+        let texts: std::collections::BTreeMap<String, String> = sepbar::texts(&self.settings.separator_bars)
+            .into_iter()
+            .map(|t| (t.to_string(), sepbar::expand_text(&self.tf_engine, t)))
+            .collect();
+        if texts == self.bar_texts {
+            return false;
+        }
+        self.bar_texts = texts.clone();
+        self.needs_output_redraw = true;
+        self.ws_broadcast(WsMessage::BarTexts { texts });
+        true
+    }
+
+    /// When a loop's walk timer next has something to do: a map walk's step has had its time,
+    /// or the bar's texts are due to be read again.
+    pub(crate) fn next_timed_step(&self) -> Option<std::time::Instant> {
+        [self.next_walk_deadline(), self.bar_texts_due].into_iter().flatten().min()
+    }
+
+    /// Every interface Clay knows of: those with a choice of their own in any per-interface
+    /// setting, and those connected now.
+    fn known_interfaces(&self) -> std::collections::BTreeSet<String> {
+        let s = &self.settings;
+        let mut known: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        known.extend(s.text_reveal_profiles.keys().cloned());
+        known.extend(s.tts_profiles.keys().cloned());
+        known.extend(s.screen_reader_profiles.keys().cloned());
+        known.extend(s.tabs_profiles.keys().cloned());
+        known.extend(s.icon_bar_profiles.keys().cloned());
+        known.extend(s.color_offset_profiles.keys().cloned());
+        known.extend(s.font_profiles.keys().cloned());
+        known.extend(self.ws_client_interface.values().cloned());
+        known.retain(|k| valid_interface_key(k));
+        known
+    }
+
     /// Settings' " [All]" (Ctrl+click on a per-interface setting; user request 2026-12-03):
     /// each of `names` (`interface_settings::ALL`) takes the value `from` has - a client's
     /// own, by its interface key, or the console's (`None`) - in every interface: the
@@ -14224,16 +14401,7 @@ impl App {
             return;
         }
         let from = from.filter(|k| valid_interface_key(k));
-        let s = &self.settings;
-        let mut known: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        known.extend(s.text_reveal_profiles.keys().cloned());
-        known.extend(s.tts_profiles.keys().cloned());
-        known.extend(s.screen_reader_profiles.keys().cloned());
-        known.extend(s.tabs_profiles.keys().cloned());
-        known.extend(s.icon_bar_profiles.keys().cloned());
-        known.extend(s.color_offset_profiles.keys().cloned());
-        known.extend(s.font_profiles.keys().cloned());
-        known.extend(self.ws_client_interface.values().filter(|k| valid_interface_key(k)).cloned());
+        let known = self.known_interfaces();
         let mut done: Vec<&str> = Vec::new();
         for name in names {
             let name = name.as_str();
@@ -18032,7 +18200,7 @@ impl App {
                     self.worlds[idx].shell_screen = Some(screen);
                     self.worlds[idx].connected = true;
                     self.worlds[idx].was_connected = true;
-                    self.ws_broadcast(WsMessage::WorldConnected { world_index: idx, name });
+                    self.ws_world_connected(idx);
                     if idx == self.current_world_index {
                         self.needs_output_redraw = true;
                     }
@@ -20764,7 +20932,7 @@ impl App {
             // fields may still hold values from when it was a MUD world; "connect user
             // pass" must never be posted into a Slack/Discord channel.
             if !self.worlds[world_idx].settings.world_type.is_mud() {
-                self.ws_broadcast(WsMessage::WorldConnected { world_index: world_idx, name: self.worlds[world_idx].name.clone() });
+                self.ws_world_connected(world_idx);
                 return;
             }
             // The First Command goes before anything else, the login included.
@@ -20840,7 +21008,7 @@ impl App {
             }
 
             // Broadcast connection status
-            self.ws_broadcast(WsMessage::WorldConnected { world_index: world_idx, name: self.worlds[world_idx].name.clone() });
+            self.ws_world_connected(world_idx);
             // Clay's one line for a connection made, said here and nowhere else (user
             // ruling 2026-11-23): every path that connects a MUD world ends in this
             // function, so each says it once. It used to be said by two of the callers -
@@ -21874,16 +22042,7 @@ impl App {
             }
             // Theme editor messages
             WsMessage::RequestThemeEditorState => {
-                let themes_json = self.theme_file.to_json_all();
-                let theme_names: Vec<String> = self.theme_file.themes.keys().cloned().collect();
-                let active_theme = self.settings.gui_theme.clone();
-                let separator_style = self.settings.separator_style.name().to_string();
-                self.ws_send_to_client(client_id, WsMessage::ThemeEditorState {
-                    themes_json,
-                    theme_names,
-                    active_theme,
-                    separator_style,
-                });
+                self.send_theme_editor_state(client_id);
             }
             WsMessage::UpdateThemeColors { theme_name, colors_json } => {
                 let base = theme::ThemeColors::builtin(&theme_name).unwrap_or_else(theme::ThemeColors::dark_default);
@@ -21909,31 +22068,14 @@ impl App {
                 let base_colors = self.theme_file.get(&copy_from).clone();
                 self.theme_file.set_theme(&name, base_colors);
                 // Send updated state back to editor
-                let themes_json = self.theme_file.to_json_all();
-                let theme_names: Vec<String> = self.theme_file.themes.keys().cloned().collect();
-                let active_theme = self.settings.gui_theme.clone();
-                let separator_style = self.settings.separator_style.name().to_string();
-                self.ws_send_to_client(client_id, WsMessage::ThemeEditorState {
-                    themes_json,
-                    theme_names,
-                    active_theme,
-                    separator_style,
-                });
+                self.send_theme_editor_state(client_id);
             }
             WsMessage::DeleteTheme { name } => {
                 self.theme_file.remove_theme(&name);
                 // Send updated state back to editor
-                let themes_json = self.theme_file.to_json_all();
-                let theme_names: Vec<String> = self.theme_file.themes.keys().cloned().collect();
-                let active_theme = self.settings.gui_theme.clone();
-                let separator_style = self.settings.separator_style.name().to_string();
-                self.ws_send_to_client(client_id, WsMessage::ThemeEditorState {
-                    themes_json,
-                    theme_names,
-                    active_theme,
-                    separator_style,
-                });
+                self.send_theme_editor_state(client_id);
             }
+            WsMessage::UpdateSeparatorBar { key, layout, clock_on } => self.set_separator_bar(&key, &layout, clock_on),
             WsMessage::UpdateSeparatorStyle { style } => {
                 self.set_separator_style(SeparatorStyle::from_name(&style));
                 // Every client's Settings shows it, so keep every client's copy in sync.
@@ -22562,6 +22704,8 @@ impl App {
                 last_send_secs: world.last_send_time.map(|t| t.elapsed().as_secs()),
                 last_recv_secs: world.last_receive_time.map(|t| t.elapsed().as_secs()),
                 last_nop_secs: world.last_nop_time.map(|t| t.elapsed().as_secs()),
+                connected_secs: world.connected_secs(),
+                secure: world.connected && world.is_tls,
                 keep_alive_type: world.settings.keep_alive_type.name().to_string(),
                 showing_splash: world.showing_splash,
                 was_connected: world.was_connected,
@@ -23840,6 +23984,11 @@ fn load_theme_file(app: &mut App) {
         let _ = std::fs::write(&theme_path, content);
     }
     app.theme_file = theme::ThemeFile::load(&theme_path);
+    // A file from before Dark and Light were today's was converted as it was read: written
+    // back at once, so that what the user edits in it next is read as it stands.
+    if std::fs::read_to_string(&theme_path).is_ok_and(|text| theme::ThemeFile::is_old_format(&text)) {
+        let _ = std::fs::write(&theme_path, app.theme_file.generate_file_content());
+    }
 }
 
 
@@ -29071,8 +29220,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                                 return Ok(());
                             }
                             if world_index < app.worlds.len() && app.worlds[world_index].connected {
-                                let name = app.worlds[world_index].name.clone();
-                                app.ws_broadcast(WsMessage::WorldConnected { world_index, name });
+                                app.ws_world_connected(world_index);
                             }
                             app.current_world_index = prev_index;
                         }
@@ -29121,8 +29269,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                                     return Ok(());
                                 }
                                 if broadcast && world_index < app.worlds.len() && app.worlds[world_index].connected {
-                                    let name = app.worlds[world_index].name.clone();
-                                    app.ws_broadcast(WsMessage::WorldConnected { world_index, name });
+                                    app.ws_world_connected(world_index);
                                 }
                                 if prev_index != world_index {
                                     app.current_world_index = prev_index;
@@ -29608,8 +29755,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             return Ok(());
                         }
                         if world_index < app.worlds.len() && app.worlds[world_index].connected {
-                            let name = app.worlds[world_index].name.clone();
-                            app.ws_broadcast(WsMessage::WorldConnected { world_index, name });
+                            app.ws_world_connected(world_index);
                         }
                         app.current_world_index = prev_index;
                     }
@@ -29692,8 +29838,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                                 return Ok(());
                             }
                             if broadcast && world_index < app.worlds.len() && app.worlds[world_index].connected {
-                                let name = app.worlds[world_index].name.clone();
-                                app.ws_broadcast(WsMessage::WorldConnected { world_index, name });
+                                app.ws_world_connected(world_index);
                             }
                             if prev_index != world_index {
                                 app.current_world_index = prev_index;
@@ -29793,7 +29938,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
         // TF's mail check, and its status area when a script has it: drawn in place of
         // the separator bar, and sent to the clients
         app.check_tf_mail();
-        app.refresh_tf_status();
+        if app.refresh_tf_status() {
+            needs_draw = true;
+        }
 
         // A quote /kill'ed since stops its command (left running, it would print on to
         // nobody).
@@ -29867,7 +30014,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
         if app.flush_map() {
             needs_draw = true;
         }
-        if let Some(due) = app.next_walk_deadline() {
+        if let Some(due) = app.next_timed_step() {
             walk_sleep.as_mut().reset(tokio::time::Instant::from_std(due));
         }
 

@@ -96,7 +96,7 @@ input_height_phone=3
 input_height_tablet=3
 input_height_desktop=3
 theme=dark                          # the console's: dark or light
-gui_theme=dark                      # dark, light, dark-new or light-new: a [theme:name] in theme.dat
+gui_theme=dark                      # dark, light or a custom [theme:name] in theme.dat
 tts_mode=off                        # the console's own: off, local, kokoro or edge
 tts_speak_mode=all                  # all or limit
 tts_voice=af_heart                  # the Kokoro voice (/tts voices)
@@ -212,7 +212,7 @@ the optional command to run instead of the login shell (see
 | `/connections`, `/l` | List connections |
 | `/disconnect`, `/dc` | Disconnect current world |
 | `/send [opts] <text>` | Send text to world(s) |
-| `/setup` | Open global settings |
+| `/setup`, `/settings` | Open global settings |
 | `/web` | Open web settings |
 | `/actions` | Open actions editor |
 | `/reload` | Hot reload |

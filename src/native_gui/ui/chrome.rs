@@ -245,6 +245,8 @@ pub struct Chrome {
     pub slider: Rc<Cell<Bounds<Pixels>>>,
     pub slider_drag: bool,
     pub clock: String,
+    /// The bar's Connected For and Idle For as last drawn (`ClayView::bar_times`).
+    pub bar_times: String,
     pub stats_collapsed: bool,
     /// The TF status rows' width in columns, as last measured.
     pub tf_cols: Rc<Cell<usize>>,
@@ -265,6 +267,7 @@ impl Chrome {
             slider: Rc::new(Cell::new(Bounds::default())),
             slider_drag: false,
             clock: String::new(),
+            bar_times: String::new(),
             stats_collapsed: crate::native_gui::core::store::pref("stats_collapsed").as_deref() == Some("1"),
             tf_cols: Rc::new(Cell::new(80)),
             tabs_scroll: gpui::ScrollHandle::new(),
@@ -432,16 +435,18 @@ impl ClayView {
 
         let mut row = div().flex().flex_1().items_center().px(px(12.0)).gap(px(10.0)).text_size(px(11.5)).font_family(sans.clone()).line_height(relative(SANS_LH));
 
-        // The menu button.
-        let menu_open = self.chrome.menu == Some(MenuKind::Main);
-        row = row.child(
-            // The menu goes first: an absolute element's origin is where it would have
-            // been in flow, and before the button that is the button's top-left corner.
-            div()
-                .relative()
-                .when(menu_open, |d| d.child(self.main_menu(cx)))
-                .child(self.icon_button("menu-btn", "menu", "Menu", cx).on_click(cx.listener(|this, _, _w, cx| this.toggle_menu(MenuKind::Main, cx)))),
-        );
+        // The bar as the user arranged it (src/sepbar.rs). TF's own area keeps the menu
+        // first and the usual controls last.
+        let (layout, arranged) = self.bar_layout();
+        let menu_first = tf.is_some() || layout.first().is_some_and(|i| i.id == "menu");
+        // Where the connection's own news goes: after Pending, or what stands nearest it.
+        let note_at = ["pending", "world", "menu"].iter().find_map(|id| layout.iter().position(|i| i.id == *id)).unwrap_or(0);
+        if menu_first {
+            row = row.child(self.menu_button(cx));
+            if tf.is_none() && note_at == 0 {
+                row = row.children(self.connection_note().map(|note| div().text_color(t.muted).whitespace_nowrap().overflow_hidden().child(note)));
+            }
+        }
 
         if let Some(view) = tf {
             // TF's status area in place of the bar's own indicators; the controls stay.
@@ -477,9 +482,74 @@ impl ClayView {
             );
             row = row.child(div().relative().flex_1().min_w_0().flex().py(px(2.0)).child(rows));
         } else {
+            for (nth, item) in layout.iter().enumerate().filter(|(_, i)| i.id != "menu" || !menu_first) {
+                row = row.children(self.bar_item(item, nth, arranged, cx));
+                if nth == note_at {
+                    row = row.children(self.connection_note().map(|note| div().text_color(t.muted).whitespace_nowrap().overflow_hidden().child(note)));
+                }
+            }
+        }
+
+        // TF's area hides everything but the notes and the font slider.
+        if self.tf_hidden_indicators() {
+            row = row.children(self.notes_button(cx)).child(self.font_slider(cx));
+        }
+        let _ = window;
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_h(px(BAR_HEIGHT))
+            .bg(if tf_on_output_bg { hsla(self.palette.bg) } else { self.bar_colour(focused) })
+            .child(div().h(px(1.0)).bg(t.border))
+            .child(div().flex().min_h(px(BAR_HEIGHT - 2.0)).child(row))
+            .child(div().h(px(1.0)).bg(t.border_subtle))
+            .when(!focused, |d| {
+                d.capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _w, cx| this.split_focus_swap(cx)))
+            })
+            .into_any_element()
+    }
+
+    /// The menu button, with the menu it opens.
+    fn menu_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let menu_open = self.chrome.menu == Some(MenuKind::Main);
+        // The menu goes first: an absolute element's origin is where it would have
+        // been in flow, and before the button that is the button's top-left corner.
+        div()
+            .relative()
+            .flex_shrink_0()
+            .when(menu_open, |d| d.child(self.main_menu(cx)))
+            .child(self.icon_button("menu-btn", "menu", "Menu", cx).on_click(cx.listener(|this, _, _w, cx| this.toggle_menu(MenuKind::Main, cx))))
+            .into_any_element()
+    }
+
+    /// The notes icon, when this world has notes - only once it has connected, as its
+    /// name is (a 📝 with no name beside it named no world).
+    fn notes_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let world = self.session.core.current_world().filter(|w| w.was_connected || w.is_activity)?;
+        let has = world.settings.as_ref().is_some_and(|s| s.has_notes);
+        has.then(|| self.emoji_button("status-note", "📝", "Notes").on_click(cx.listener(|this, _, w, cx| this.open_surface("notes", w, cx))).into_any_element())
+    }
+
+    /// One item of the bar (src/sepbar.rs), `None` while it has nothing to say. `arranged`:
+    /// the user's own bar, where a long name gives way to its neighbours.
+    fn bar_item(&self, item: &crate::sepbar::BarItem, nth: usize, arranged: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.chrome.tokens.clone();
+        let mono = self.fonts.primary.clone();
+        let core = &self.session.core;
+        let world = core.current_world();
+        match item.id.as_str() {
+            "menu" => return Some(self.menu_button(cx)),
+            "spacer" => return Some(div().flex_1().into_any_element()),
+            "font" => return Some(self.font_slider(cx)),
+            "notes" => return self.notes_button(cx),
+            // More (held output) or History (scrolled back): click releases a screenful.
+            "more" => return self.more_badge("status-more", cx),
             // The world: its dot and name, and the [g]/[N] markers; click for the world menu.
             // A world still connecting shows them too: Pending with no name beside it would
             // name no world.
+            "world" => {
             if let Some(w) = world.filter(|w| !w.name.is_empty() && (w.was_connected || w.is_activity || w.connecting())) {
                 let mut name = w.name.clone();
                 if w.gmcp_user_enabled {
@@ -489,8 +559,7 @@ impl ClayView {
                     name.push_str(&format!(" [{n}]"));
                 }
                 let open = self.chrome.menu == Some(MenuKind::Worlds);
-                row = row.child(
-                    div()
+                return Some(IntoElement::into_any_element(div()
                         .relative()
                         .when(open, |d| d.child(self.world_menu(cx)))
                         .child(
@@ -500,36 +569,29 @@ impl ClayView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .min_w(px(76.0))
+                                .when(arranged, |d| d.max_w(px(240.0)))
                                 .cursor_pointer()
                                 .child(status_dot(t.dot(w)))
-                                .child(div().font_weight(FontWeight::BOLD).text_color(t.fg).whitespace_nowrap().child(name))
+                                .child(div().font_weight(FontWeight::BOLD).text_color(t.fg).whitespace_nowrap().when(arranged, |d| d.min_w_0().overflow_hidden().text_ellipsis()).child(name))
                                 .on_click(cx.listener(|this, _, _w, cx| this.toggle_menu(MenuKind::Worlds, cx))),
-                        ),
-                );
+                        )));
             }
-
+            }
             // A connect attempt in flight (user request 2026-12-20), red as More is.
+            "pending" => {
             if world.is_some_and(|w| !w.name.is_empty() && w.connecting()) {
-                row = row.child(
-                    div()
+                return Some(IntoElement::into_any_element(div()
                         .id("status-pending")
                         .flex_shrink_0()
                         .font_family(mono.clone()).line_height(relative(MONO_LH))
                         .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
                         .whitespace_nowrap()
-                        .child(badge(PENDING_LABEL, gpui::white(), hsla(MORE_LABEL), (7.0, 7.0), (true, true))),
-                );
+                        .child(badge(PENDING_LABEL, gpui::white(), hsla(MORE_LABEL), (7.0, 7.0), (true, true)))));
             }
-
-            if let Some(note) = self.connection_note() {
-                row = row.child(div().text_color(t.muted).whitespace_nowrap().overflow_hidden().child(note));
             }
-
-            // More (held output) or History (scrolled back): click releases a screenful.
-            row = row.children(self.more_badge("status-more", cx));
-
             // Activity elsewhere: click goes to the next world.
+            "activity" => {
             if core.activity > 0 {
                 let cur = core.current;
                 let names: Vec<&str> = core
@@ -557,41 +619,24 @@ impl ClayView {
                 if !tip.is_empty() {
                     act = act.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx));
                 }
-                row = row.child(act);
+                return Some(IntoElement::into_any_element(act));
             }
-
+            }
             // This session paused (/remote --pause).
+            "paused" => {
             if core.paused {
-                row = row.child(
-                    div()
+                return Some(IntoElement::into_any_element(div()
                         .flex_shrink_0()
                         .font_family(mono.clone()).line_height(relative(MONO_LH))
                         .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
                         .opacity(0.85)
-                        .child(badge("PAUSED", gpui::white(), hsla(PAUSED_BG), (7.0, 7.0), (true, true))),
-                );
+                        .child(badge("PAUSED", gpui::white(), hsla(PAUSED_BG), (7.0, 7.0), (true, true)))));
             }
-        }
-
-        // The spacer (TF's strip takes the room itself).
-        if !self.tf_hidden_indicators() {
-            row = row.child(div().flex_1());
-        }
-
-        // The notes icon, when this world has notes - only once it has connected, as its
-        // name is (a 📝 with no name beside it named no world).
-        if world.filter(|w| w.was_connected || w.is_activity).and_then(|w| w.settings.as_ref()).is_some_and(|s| s.has_notes) {
-            row = row.child(self.emoji_button("status-note", "📝", "Notes").on_click(cx.listener(|this, _, w, cx| this.open_surface("notes", w, cx))));
-        }
-
-        row = row.child(self.font_slider(cx));
-
-        // TF's area hides the scrollback badge and the clock too.
-        if !self.tf_hidden_indicators() {
+            }
+            "scrollback" => {
             if let Some(pct) = self.session.core.backfill_progress() {
-                row = row.child(
-                    div()
+                return Some(IntoElement::into_any_element(div()
                         .flex()
                         .items_center()
                         .flex_shrink_0()
@@ -600,31 +645,20 @@ impl ClayView {
                         .font_weight(FontWeight::BOLD)
                         .whitespace_nowrap()
                         .child(badge("Scrollback", gpui::black(), t.accent, (6.0, 5.0), (true, false)).opacity(0.85).border_1().border_color(gpui::transparent_black()))
-                        .child(badge(format!("{pct}%"), gpui::white(), t.surface, (5.0, 6.0), (false, true)).border_1().border_l_0().border_color(t.accent)),
-                );
+                        .child(badge(format!("{pct}%"), gpui::white(), t.surface, (5.0, 6.0), (false, true)).border_1().border_l_0().border_color(t.accent))));
+            }
             }
             // Show Clock Off: no clock at all.
-            if !self.chrome.clock.is_empty() {
-                row = row.child(
-                    div().flex_shrink_0().font_family(mono.clone()).line_height(relative(MONO_LH)).text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(t.fg).whitespace_nowrap().child(self.chrome.clock.clone()),
-                );
+            "clock" => {
+                if !self.chrome.clock.is_empty() {
+                    return Some(
+                        div().flex_shrink_0().font_family(mono.clone()).line_height(relative(MONO_LH)).text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(t.fg).whitespace_nowrap().child(self.chrome.clock.clone()).into_any_element(),
+                    );
+                }
             }
+            _ => return self.bar_extra(item, nth, cx),
         }
-        let _ = window;
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .min_h(px(BAR_HEIGHT))
-            .bg(if tf_on_output_bg { hsla(self.palette.bg) } else { self.bar_colour(focused) })
-            .child(div().h(px(1.0)).bg(t.border))
-            .child(div().flex().min_h(px(BAR_HEIGHT - 2.0)).child(row))
-            .child(div().h(px(1.0)).bg(t.border_subtle))
-            .when(!focused, |d| {
-                d.capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _w, cx| this.split_focus_swap(cx)))
-            })
-            .into_any_element()
+        None
     }
 
     /// Whether TF's status area is standing in for the bar's indicators.

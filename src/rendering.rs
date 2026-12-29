@@ -2805,6 +2805,18 @@ const STATS_LINE_FIELD_WIDTH: usize = 24;
 /// Separator placed between adjacent entries on the status line.
 const STATS_LINE_SEP: &str = "  ";
 
+/// A stat's value as the console writes it: `80/100`, or the value alone.
+fn stat_value_text(value: &crate::stats::StatValue) -> String {
+    match value {
+        crate::stats::StatValue::Gauge { current, maximum } => format!(
+            "{}/{}",
+            crate::stats::sanitize_and_cap(current, STATS_LINE_FIELD_WIDTH),
+            crate::stats::sanitize_and_cap(maximum, STATS_LINE_FIELD_WIDTH),
+        ),
+        crate::stats::StatValue::Plain(v) => crate::stats::sanitize_and_cap(v, STATS_LINE_FIELD_WIDTH),
+    }
+}
+
 /// Builds the console status line's plain text (plan Job 4, D3) for a row `max_width`
 /// columns wide, from `World::current_stat_entries()` in the exact order that method
 /// returns (vitals first, per D2 point 5 — never re-sorted here). `None` when there is
@@ -2832,14 +2844,7 @@ pub(crate) fn build_stats_line_text(entries: &[crate::stats::StatEntry], max_wid
 
     for entry in entries {
         let key = crate::stats::sanitize_and_cap(&entry.key, STATS_LINE_FIELD_WIDTH);
-        let value_text = match &entry.value {
-            crate::stats::StatValue::Gauge { current, maximum } => format!(
-                "{}/{}",
-                crate::stats::sanitize_and_cap(current, STATS_LINE_FIELD_WIDTH),
-                crate::stats::sanitize_and_cap(maximum, STATS_LINE_FIELD_WIDTH),
-            ),
-            crate::stats::StatValue::Plain(v) => crate::stats::sanitize_and_cap(v, STATS_LINE_FIELD_WIDTH),
-        };
+        let value_text = stat_value_text(&entry.value);
         let key_width = display_width(&key);
         let value_width = display_width(&value_text);
         let sep_width = if text.is_empty() { 0 } else { display_width(STATS_LINE_SEP) };
@@ -3153,6 +3158,162 @@ pub(crate) fn render_pane_bar(f: &mut Frame, app: &App, area: Rect, world_index:
     f.render_widget(paragraph, area);
 }
 
+/// One item of a bar the user arranged: its text, or a spacer. `shrink`: the span that may
+/// be cut short, with "…", where the bar is too narrow.
+struct BarPiece<'a> {
+    spans: Vec<Span<'a>>,
+    shrink: Option<usize>,
+    spacer: bool,
+}
+
+impl<'a> BarPiece<'a> {
+    fn new(spans: Vec<Span<'a>>) -> Self {
+        BarPiece { spans, shrink: None, spacer: false }
+    }
+
+    fn width(&self) -> usize {
+        self.spans.iter().map(|s| display_width(&s.content)).sum()
+    }
+}
+
+/// The narrowest a name, a room or a text is cut to.
+const BAR_ITEM_MIN: usize = 8;
+
+/// The separator bar as the user arranged it (src/sepbar.rs): each item the console can
+/// draw, a column between two, the room left over shared by the spacers. An item with
+/// nothing to say takes no room. Too narrow, the widest name, room or text is cut first;
+/// More, Activity and the clock never are.
+fn render_bar_layout(f: &mut Frame, app: &App, layout: &[crate::sepbar::BarItem], world_index: usize, focused: bool, area: Rect) {
+    let theme = app.settings.theme;
+    let sep_style = app.settings.separator_style;
+    let width = area.width as usize;
+    let mut pieces: Vec<BarPiece> = layout.iter().filter_map(|item| bar_piece(app, layout, item, world_index, width)).collect();
+
+    // A column between two items that both say something.
+    let gaps = |pieces: &[BarPiece]| pieces.windows(2).filter(|w| !w[0].spacer && !w[1].spacer).count();
+    let mut room = width.saturating_sub(gaps(&pieces));
+    let mut used: usize = pieces.iter().map(BarPiece::width).sum();
+    while used > room {
+        let Some((i, at, cols)) = pieces.iter().enumerate()
+            .filter_map(|(i, p)| p.shrink.map(|at| (i, at, display_width(&p.spans[at].content))))
+            .filter(|(_, _, cols)| *cols > BAR_ITEM_MIN)
+            .max_by_key(|(_, _, cols)| *cols)
+        else {
+            // All as short as they get: the last room or text goes, before anything beside
+            // it is cut off at the edge.
+            let Some(i) = pieces.iter().rposition(|p| p.shrink == Some(0)) else { break };
+            used -= pieces.remove(i).width();
+            room = width.saturating_sub(gaps(&pieces));
+            continue;
+        };
+        let to = cols.saturating_sub(used - room).max(BAR_ITEM_MIN).min(cols - 1);
+        let cut = crate::stats::sanitize_and_cap(&pieces[i].spans[at].content, to);
+        used = used - cols + display_width(&cut);
+        pieces[i].spans[at].content = cut.into();
+    }
+
+    let fill = |n: usize| Span::styled(sep_style.fill_char().to_string().repeat(n), Style::default().fg(theme.fg_dim()));
+    let left = room.saturating_sub(used);
+    let spacers = pieces.iter().filter(|p| p.spacer).count();
+    let mut spans: Vec<Span> = Vec::new();
+    let (mut nth, mut before) = (0, None);
+    for piece in pieces {
+        if piece.spacer {
+            // The odd columns go to the first ones.
+            spans.push(fill(left / spacers + usize::from(nth < left % spacers)));
+            nth += 1;
+        } else if before == Some(false) {
+            spans.push(fill(1));
+        }
+        before = Some(piece.spacer);
+        spans.extend(piece.spans);
+    }
+    if spacers == 0 {
+        spans.push(fill(left));
+    }
+    if !focused && sep_style == crate::SeparatorStyle::TinyFugue {
+        spans = grey_bar_text(spans, app);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(bar_background(app, focused))), area);
+}
+
+/// What `item` says now for `world_index`, `None` for nothing (or a thing only the GUIs
+/// draw).
+fn bar_piece<'a>(app: &'a App, layout: &[crate::sepbar::BarItem], item: &'a crate::sepbar::BarItem, world_index: usize, width: usize) -> Option<BarPiece<'a>> {
+    use crate::sepbar;
+    let world = app.worlds.get(world_index)?;
+    let theme = app.settings.theme;
+    let plain = Style::default().fg(theme.fg());
+    let accent = Style::default().fg(theme.fg_accent());
+    let bold = Style::default().fg(theme.fg_highlight()).add_modifier(Modifier::BOLD);
+    let text = |t: String| (!t.is_empty()).then(|| BarPiece { spans: vec![Span::styled(t, plain)], shrink: Some(0), spacer: false });
+    let one = |t: String, style: Style| Some(BarPiece::new(vec![Span::styled(t, style)]));
+    // As the usual bar has it: a world never connected isn't named, unless it is connecting.
+    let was_connected = world.was_connected || world.is_activity;
+    let pending = world.connecting && !world.connected;
+    match item.id.as_str() {
+        "spacer" => Some(BarPiece { spans: Vec::new(), shrink: None, spacer: true }),
+        "divider" => one("|".into(), Style::default().fg(theme.fg_dim())),
+        // Its own columns, filled or not, so the bar doesn't jump as lines are held.
+        "more" => {
+            let (label, active) = status_indicator(app, world_index);
+            one(label, status_indicator_style(theme, active))
+        }
+        "world" => {
+            let mut spans = Vec::new();
+            let named = was_connected || pending;
+            if named {
+                spans.push(connection_ball(world, theme));
+                spans.push(Span::styled(world.name.clone(), plain));
+                if app.show_tags && !layout.iter().any(|i| i.id == "lights") {
+                    spans.push(Span::styled(" [tag]", accent));
+                }
+                if world.gmcp_user_enabled {
+                    spans.push(Span::styled(" [g]", accent));
+                }
+            }
+            if let Some(n) = app.input.kbnum {
+                spans.push(Span::styled(format!(" [{n}]"), bold));
+            }
+            (!spans.is_empty()).then_some(BarPiece { spans, shrink: named.then_some(1), spacer: false })
+        }
+        "pending" if pending => one(PENDING_INDICATOR.trim_start().into(), Style::default().fg(theme.fg_error()).add_modifier(Modifier::BOLD)),
+        "paused" if app.console_paused => one("[paused]".into(), Style::default().fg(theme.fg_highlight())),
+        "activity" => {
+            let count = if app.is_master { app.activity_count() } else { app.server_activity_count };
+            let label = if width < 60 { "Act" } else { "Activity:" };
+            if count > 0 { one(format!("({label} {count})"), bold) } else { None }
+        }
+        "notes" if was_connected && world.has_notes(app.is_master) => one("📝".into(), plain),
+        "clock" => app.console_clock().and_then(|t| one(t, plain)),
+        "vital" => {
+            let entries = world.current_stat_entries();
+            let entry = entries.iter().find(|e| e.key.eq_ignore_ascii_case(&item.arg))?;
+            Some(BarPiece::new(vec![
+                Span::styled(format!("{} ", crate::stats::sanitize_and_cap(&crate::stats::stat_label(&entry.key), STATS_LINE_FIELD_WIDTH)), Style::default().fg(theme.fg_dim())),
+                Span::styled(stat_value_text(&entry.value), plain),
+            ]))
+        }
+        "room" => {
+            let room = app.world_map_room(world_index)?;
+            text(crate::stats::sanitize_stat_text(&sepbar::room_text(&room)))
+        }
+        "uptime" => world.connected_secs().and_then(|s| one(sepbar::uptime_text(s), plain)),
+        "idle" if world.connected => one(sepbar::idle_text(world.last_receive_time?.elapsed().as_secs())?, plain),
+        "lights" => {
+            let on = [
+                (world.connected && world.is_tls, "[tls]"),
+                (world.settings.log_enabled, "[log]"),
+                (app.show_tags, "[tag]"),
+            ];
+            let lit: Vec<&str> = on.iter().filter(|(on, _)| *on).map(|(_, t)| *t).collect();
+            if lit.is_empty() { None } else { one(lit.join(" "), accent) }
+        }
+        "text" => text(crate::stats::sanitize_stat_text(app.bar_texts.get(&item.arg)?)),
+        _ => None,
+    }
+}
+
 pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
     // The bottom pane's world (the only pane while not split), grey while a split's top
     // pane has the focus.
@@ -3160,6 +3321,10 @@ pub(crate) fn render_separator_bar(f: &mut Frame, app: &App, area: Rect) {
     let focused = !app.split.is_some_and(|s| s.focus_top);
     if let Some(view) = app.tf_status.get(&world_index) {
         render_tf_status(f, app, view, area);
+        return;
+    }
+    if let Some(layout) = crate::sepbar::custom(&app.settings.separator_bars, crate::sepbar::CONSOLE) {
+        render_bar_layout(f, app, layout, world_index, focused, area);
         return;
     }
     let width = area.width as usize;

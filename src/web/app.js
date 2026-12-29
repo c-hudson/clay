@@ -2637,20 +2637,23 @@
     }
 
     // The GUI theme's name on the page (`body[data-gui-theme]`), for the few rules that
-    // belong to one theme rather than to its colours - Dark - New's phone nav bar keeps
-    // the original Dark buttons (style.css). Remembered, so an Android cold start, which
+    // belong to one theme rather than to its colours - Dark's phone nav bar has colours
+    // of its own (style.css). Remembered, so an Android cold start, which
     // paints from its cached colours before the server says which theme they are, starts
     // with it too.
     const GUI_THEME_KEY = 'clay-gui-theme';
     function markGuiTheme(name) {
         if (!name) return;
+        // What Dark and Light were called for a while (theme.rs RETIRED_THEMES): remembered
+        // by an app from then, or sent by a server from then.
+        name = { 'dark-new': 'dark', 'light-new': 'light' }[name] || name;
         document.body.dataset.guiTheme = name;
         try { localStorage.setItem(GUI_THEME_KEY, name); } catch (e) {}
     }
 
     // clay_web: the visitor's own choice between the two themes the page carries
-    // (window.WEB_FRONT_THEMES, from theme.rs web_front_themes_json: dark = Dark - New,
-    // light = Light - New; user ruling 2026-11-11), remembered in this browser like the text
+    // (window.WEB_FRONT_THEMES, from theme.rs web_front_themes_json: dark and light;
+    // user ruling 2026-11-11), remembered in this browser like the text
     // size. The server's theme is not applied on a web-front page (the InitialState and
     // GlobalSettingsUpdated theme blocks skip it), so a settings broadcast can't undo it.
     const WEB_FRONT_THEME_KEY = 'clay_web_front_theme';
@@ -2666,7 +2669,7 @@
     function applyWebFrontTheme(choice) {
         if (!webFrontThemes || !webFrontThemes[choice]) return false;
         applyThemeColors(JSON.stringify(webFrontThemes[choice]));
-        markGuiTheme(choice === 'light' ? 'light-new' : 'dark-new');
+        markGuiTheme(choice);
         applyThemeAppearance();
         const item = document.querySelector('#menu-dropdown .menu-web-theme');
         if (item) item.textContent = choice === 'light' ? 'Dark Theme' : 'Light Theme';
@@ -3012,7 +3015,7 @@
     const RELOAD_SWITCH_ELSEWHERE = "/reload --console and --gui switch the Clay they're typed in, and this window has none to switch. /reload alone reloads the server.";
 
     const INTERNAL_COMMANDS = [
-        'help', 'version', 'quit', 'reload', 'update', 'setup', 'web', 'reach', 'actions',
+        'help', 'version', 'quit', 'reload', 'update', 'setup', 'settings', 'setting', 'web', 'reach', 'actions',
         'worlds', 'world', 'shell', 'connections', 'l', 'disconnect', 'dc', 'connect', 'server', 'import',
         'flush', 'menu', 'split', 'unsplit', 'links', 'send', 'remote', 'pause', 'ban', 'unban',
         'testmusic', 'dump', 'mssp', 'msdp', 'stats', 'info', 'notify', 'addworld', 'note', 'tag', 'tags',
@@ -3712,6 +3715,8 @@
         // (sharedIconBarPlace) - place it again on every device-mode change (auto-detect at
         // startup, or the manual long-press override).
         applyIconBarPlace(myIconBarPlace());
+        // A phone's separator bar is not a tablet's.
+        layoutSeparatorBar();
     }
 
     // Initialize
@@ -3760,7 +3765,7 @@
         // follows.
         try {
             const cachedTheme = localStorage.getItem(GUI_THEME_KEY);
-            if (cachedTheme) document.body.dataset.guiTheme = cachedTheme;
+            markGuiTheme(cachedTheme);
         } catch (e) {}
         applyThemeAppearance();
         // clay_web: the visitor's remembered Light/Dark choice, before the first InitialState.
@@ -5114,6 +5119,9 @@
                         if (!w) return;
                         const ago = [w.last_recv_secs, w.last_send_secs].filter(v => typeof v === 'number');
                         if (ago.length) w._lastActivityMs = nowMs - Math.min.apply(null, ago) * 1000;
+                        // The separator bar's Idle For and Connected For.
+                        if (typeof w.last_recv_secs === 'number') w._lastRecvMs = nowMs - w.last_recv_secs * 1000;
+                        if (typeof w.connected_secs === 'number') w._connectedAtMs = nowMs - w.connected_secs * 1000;
                     });
                 }
 
@@ -5981,7 +5989,10 @@
                         // their own worlds already counted.
                         // A hidden shell world raises no activity at all.
                         const liveText = isFromServer && !isGapFill && !world.is_activity && !isHiddenWorld(world);
-                        if (liveText) noteWorldActivity(msg.world_index);
+                        if (liveText) {
+                            noteWorldActivity(msg.world_index);
+                            if (worlds[msg.world_index]) worlds[msg.world_index]._lastRecvMs = Date.now();
+                        }
                         if (liveText && !msg.gagged && msg.data && !worldActivityPaused(world)) noteTaskbarAlert();
 
                         // Prepend any partial line from previous read (only for server data)
@@ -6179,6 +6190,8 @@
                 if (msg.world_index !== undefined && worlds[msg.world_index]) {
                     worlds[msg.world_index].connected = true;
                     worlds[msg.world_index].was_connected = true;
+                    worlds[msg.world_index].secure = !!msg.secure;
+                    worlds[msg.world_index]._connectedAtMs = Date.now();
                     // The attempt is over, whatever order the settings come in.
                     if (worlds[msg.world_index].settings) worlds[msg.world_index].settings.connecting = false;
                     updateStatusBar();
@@ -6347,6 +6360,12 @@
                         elements.output.innerHTML = '';
                     }
                 }
+                break;
+
+            case 'BarTexts':
+                // The separator bar's text items, as they read now.
+                barTexts = msg.texts || {};
+                updateBarItems();
                 break;
 
             case 'TfStatus':
@@ -6688,6 +6707,7 @@
                     renderActionsList();
                 }
                 renderIconBar();
+                updateBarItems();
                 break;
 
             case 'CalculatedWorld':
@@ -6899,6 +6919,7 @@
                     if (msg.world_index === currentWorldIndex) {
                         updateStatsPanel();
                     }
+                    if (msg.world_index === bottomPaneWorld()) updateBarItems();
                 }
                 break;
 
@@ -9722,6 +9743,8 @@
                 break;
 
             case '/setup':
+            case '/settings':
+            case '/setting':
                 openSettingsPopup('general');
                 break;
 
@@ -10161,6 +10184,7 @@
     }
     function mapOnState(msg) {
         mapOf(msg.world_index).state = msg.state || null;
+        if (msg.world_index === bottomPaneWorld()) updateBarItems();
         // A picked room's route was worked out from where you were: once you are somewhere
         // else (a walk over, or moved by hand), it is asked for again - or dropped when
         // you are there.
@@ -11338,7 +11362,7 @@
             { l: '/gag [pattern]', r: 'Gag lines matching pattern (none: turn gags on)' },
             { l: '/&lt;action_name&gt; [args]', r: 'Execute named action' },
             { heading: 'Settings' },
-            { l: '/setup', r: 'Open global settings' },
+            { l: '/setup, /settings', r: 'Open global settings' },
             { l: '/web', r: 'Open web server settings' },
             { l: '/reach [-r] [-l]', r: 'How other devices can reach this Clay' },
             { l: '/tag', r: 'Toggle MUD tag display (F2)' },
@@ -14582,7 +14606,7 @@
         // background show through, but reversing text requires a concrete color to
         // swap *in as* the new foreground, so the default has to be resolved here too.
         function getThemeBgRgb() {
-            return getThemeVarRgb('--theme-bg', [19, 25, 38]); // #131926, Clay's dark theme default
+            return getThemeVarRgb('--theme-bg', [15, 27, 38]); // #0f1b26, Clay's dark theme default
         }
 
         // Get RGB from class name or style
@@ -16665,6 +16689,246 @@
         else scheduleStatusBar();
     }
 
+    // The separator bar as the user arranged it in the Theme Editor (src/sepbar.rs; user
+    // requests 2026-12-28). The bars' own elements are moved, so their handlers and whatever
+    // shows or hides them go on working; one the bar hasn't is `.bar-off`. The added kinds
+    // (vitals, the room, times, lights, buttons, text) are made here, filled in by
+    // updateBarItems, and hidden while they have nothing to say. A phone's bar has two lines:
+    // #status-bar, and #nav-bar under it from 'row' on; a tablet's #nav-bar is left alone.
+    let separatorBars = {};
+    let barTexts = {};
+    let barLaidOut = '';
+    let barItems = [];
+    let barHome = null;     // each bar's own elements, in the page's order
+
+    // Whose bar this page draws (sepbar::INTERFACES).
+    function separatorBarKey() {
+        if (deviceMode === 'phone' && touchLayout()) return 'phone';
+        return window.WEBVIEW_MODE && !window.Android ? 'gui' : 'web';
+    }
+
+    function receiveSeparatorBars(settings) {
+        separatorBars = settings.separator_bars || {};
+        barTexts = settings.bar_texts || {};
+        layoutSeparatorBar();
+    }
+
+    // An item's own element, on a phone's line `row`: the menu and the font slider have one
+    // for each.
+    function barOwnElement(id, phone, row) {
+        const bar = elements.statusBar;
+        switch (id) {
+            case 'menu': return row ? elements.navMenuBtn : elements.menuBtn;
+            case 'world': return elements.statusItem;
+            case 'pending': return elements.statusPending;
+            case 'more': return elements.statusMore;
+            case 'activity': return elements.activityIndicator;
+            case 'paused': return document.getElementById('session-paused-indicator');
+            case 'notes': return elements.statusNoteBtn;
+            case 'font': return (row ? elements.navFontSlider : elements.fontSliderInput).parentElement;
+            case 'scrollback': return document.getElementById('status-scrollback');
+            case 'clock': return elements.statusTime;
+            case 'pgup': return phone ? elements.navPgUpBtn : null;
+            case 'pgdn': return phone ? elements.navPgDnBtn : null;
+            case 'next_world': return phone ? elements.navUpBtn : null;
+            case 'prev_world': return phone ? elements.navDownBtn : null;
+            default: return null;
+        }
+    }
+
+    function layoutSeparatorBar() {
+        const key = separatorBarKey();
+        const layout = separatorBars[key];     // none: the usual bar, as the page has it
+        const sig = layout ? key + JSON.stringify(layout) : '';
+        if (sig !== barLaidOut) {
+            barLaidOut = sig;
+            const bars = [elements.statusBar, elements.navBar];
+            if (!barHome) barHome = bars.map(bar => Array.from(bar.children));
+            barItems.forEach(it => it.el.remove());
+            barItems = [];
+            bars.forEach((bar, i) => {
+                bar.classList.remove('bar-arranged', 'bar-empty');
+                barHome[i].forEach(el => { el.classList.remove('bar-off', 'bar-on'); bar.appendChild(el); });
+            });
+            if (layout) arrangeBars(bars, layout, key === 'phone');
+        }
+        updateBarItems();
+    }
+
+    function arrangeBars(bars, layout, phone) {
+        const used = new Set();
+        const count = [0, 0];
+        let row = 0;
+        layout.forEach(spec => {
+            const cut = spec.indexOf(':');
+            const id = cut < 0 ? spec : spec.slice(0, cut);
+            const arg = cut < 0 ? '' : spec.slice(cut + 1);
+            if (id === 'row') { row = 1; return; }
+            let el = barOwnElement(id, phone, row);
+            if (el) {
+                el.classList.add('bar-on');
+                used.add(el);
+            } else {
+                el = newBarItem(id, arg);
+                if (!el) return;
+                barItems.push({ id: id, arg: arg, el: el });
+            }
+            count[row]++;
+            bars[row].appendChild(el);
+        });
+        bars.slice(0, phone ? 2 : 1).forEach((bar, i) => {
+            bar.classList.add('bar-arranged');
+            bar.classList.toggle('bar-empty', !count[i]);
+            barHome[i].forEach(el => { if (el !== elements.tfStatus && !used.has(el)) el.classList.add('bar-off'); });
+        });
+    }
+
+    function newBarItem(id, arg) {
+        const make = (tag, cls) => {
+            const el = document.createElement(tag);
+            el.className = 'bar-item ' + cls;
+            return el;
+        };
+        switch (id) {
+            case 'spacer': return make('div', 'status-spacer');
+            case 'divider': return make('div', 'bar-divider');
+            case 'vital': {
+                const el = make('div', 'bar-vital');
+                el.innerHTML = '<span class="bar-vital-label"></span><span class="bar-vital-track"><span class="bar-vital-fill"></span></span><span class="bar-vital-value"></span>';
+                return el;
+            }
+            case 'room': case 'text': return make('div', 'bar-long');
+            case 'uptime': case 'idle': return make('div', 'bar-quiet');
+            case 'lights': return make('div', 'bar-lights');
+            case 'button': case 'action': {
+                const el = make('button', 'bar-btn');
+                el.type = 'button';
+                // The input keeps the keyboard.
+                el.addEventListener('mousedown', e => e.preventDefault());
+                el.addEventListener('click', e => {
+                    e.stopPropagation();
+                    if (id === 'button') {
+                        handleMenuItem(arg);
+                    } else {
+                        const action = barAction(arg);
+                        if (action) invokeShortcutAction(action);
+                    }
+                });
+                return el;
+            }
+            default: return null;  // a newer Clay's: kept there, nothing here
+        }
+    }
+
+    function barAction(name) {
+        return (actions || []).find(a => a && a.enabled !== false && a.name && a.name.toLowerCase() === name.toLowerCase());
+    }
+
+    // sepbar::duration: the two largest units.
+    function barDuration(secs) {
+        const d = Math.floor(secs / 86400), h = Math.floor(secs / 3600) % 24, m = Math.floor(secs / 60) % 60;
+        if (d > 0) return d + 'd' + h + 'h';
+        if (h > 0) return h + 'h' + String(m).padStart(2, '0') + 'm';
+        return m + 'm';
+    }
+
+    function barTimeText(id, world) {
+        const at = world && world.connected ? (id === 'uptime' ? world._connectedAtMs : world._lastRecvMs) : undefined;
+        if (typeof at !== 'number') return '';
+        const secs = Math.max(0, Math.floor((Date.now() - at) / 1000));
+        if (id === 'uptime') return 'up ' + (secs < 60 ? '<1m' : barDuration(secs));
+        return secs < 60 ? '' : 'idle ' + barDuration(secs);
+    }
+
+    const BAR_SHORT_EXITS = { north: 'n', south: 's', east: 'e', west: 'w', northeast: 'ne', northwest: 'nw', southeast: 'se', southwest: 'sw', up: 'u', down: 'd' };
+    function barRoomText(room) {
+        if (!room) return '';
+        const exits = (room.exits || []).map(e => { const d = e.dir || e.cmd || ''; return BAR_SHORT_EXITS[d] || d; });
+        return ((room.name || '').trim() + (exits.length ? ' [' + exits.join(' ') + ']' : '')).trim();
+    }
+
+    // Written only where it reads differently: some of this comes several times a second.
+    function setBarItem(el, text) {
+        if (el.textContent !== text) {
+            el.textContent = text;
+            el.title = text;
+        }
+        const display = text === '' ? 'none' : '';
+        if (el.style.display !== display) el.style.display = display;
+    }
+
+    // Fill in the added items (`times`: only those the clock moves).
+    function updateBarItems(times) {
+        if (!barItems.length) return;
+        const idx = bottomPaneWorld();
+        const world = worlds[idx];
+        barItems.forEach(it => {
+            const el = it.el;
+            if (it.id === 'uptime' || it.id === 'idle') {
+                setBarItem(el, barTimeText(it.id, world));
+                return;
+            }
+            if (times) return;
+            switch (it.id) {
+                case 'vital': {
+                    const want = it.arg.toLowerCase();
+                    const entry = world && Array.isArray(world.stats) ? world.stats.find(s => s.key.toLowerCase() === want) : null;
+                    el.style.display = entry ? '' : 'none';
+                    if (!entry) break;
+                    const gauge = entry.value && entry.value.Gauge;
+                    el.children[0].textContent = formatStatLabel(entry.key);
+                    el.children[1].style.display = gauge ? '' : 'none';
+                    if (gauge) el.children[1].firstElementChild.style.width = gaugeFillPercent(gauge) + '%';
+                    el.children[2].textContent = gauge ? gauge.current + '/' + gauge.maximum : statValueText(entry.value);
+                    break;
+                }
+                case 'room': {
+                    const state = mapOf(idx).state;
+                    setBarItem(el, barRoomText(state && state.here));
+                    break;
+                }
+                case 'text': setBarItem(el, (barTexts[it.arg] || '').trim()); break;
+                case 'lights': {
+                    const lit = [];
+                    if (world && world.connected && world.secure) lit.push(['TLS', 'The connection is encrypted']);
+                    if (world && world.settings && world.settings.log_enabled) lit.push(['LOG', "This world's output is written to a log file"]);
+                    if (showTags) lit.push(['TAG', 'Tags are shown (F2)']);
+                    const sig = lit.map(l => l[0]).join(' ');
+                    if (el.dataset.lit !== sig) {
+                        el.dataset.lit = sig;
+                        el.innerHTML = '';
+                        lit.forEach(l => {
+                            const s = document.createElement('span');
+                            s.className = 'bar-light';
+                            s.textContent = l[0];
+                            s.title = l[1];
+                            el.appendChild(s);
+                        });
+                    }
+                    el.style.display = sig ? '' : 'none';
+                    break;
+                }
+                case 'button': {
+                    const label = BAR_MENU_LABELS[it.arg];
+                    const item = document.querySelector('#menu-dropdown .menu-item[data-action="' + (label ? it.arg : '') + '"]');
+                    setBarItem(el, label && item && getComputedStyle(item).display !== 'none' ? label : '');
+                    el.classList.toggle('active', it.arg === 'toggle-tags' && showTags);
+                    break;
+                }
+                case 'action': {
+                    const action = barAction(it.arg);
+                    setBarItem(el, action ? action.name : '');
+                    break;
+                }
+            }
+        });
+    }
+    // sepbar::MENU_ITEMS.
+    const BAR_MENU_LABELS = {
+        'help': 'Help', 'world-selector': 'Worlds', 'actions': 'Actions', 'setup': 'Settings', 'filter': 'Find',
+        'toggle-tags': 'Tags', 'emoji_picker': 'Emoji', 'import-picture': 'Share Picture', 'new-window': 'New Window', 'resync': 'Resync'
+    };
+
     function updateStatusBar() {
         const world = worlds[currentWorldIndex];
         reportBadge();
@@ -16749,6 +17013,7 @@
 
         updateScrollbackProgress();
         renderTfStatus();
+        updateBarItems();
         renderTabsRibbon();
         renderIconBar();
         // Keep an open world-switch dropdown live - e.g. a disconnected
@@ -17087,6 +17352,7 @@
         if (elements.statusTime.textContent !== text) elements.statusTime.textContent = text;
         const display = text === '' ? 'none' : '';
         if (elements.statusTime.style.display !== display) elements.statusTime.style.display = display;
+        updateBarItems(true);
     }
 
     // Show Clock's Custom entry: its label carries the format the value holds (the console's
@@ -19162,7 +19428,9 @@
 
     function openEditorPage(page) {
         var url;
-        var pagePath = basePath() + (page ? '/' + page : '/');
+        var pagePath = basePath() + (page ? '/' + page : '/') +
+            // Which interface's separator bar it opens on: this one's.
+            (page === 'theme-editor' ? '#bar=' + separatorBarKey() : '');
         // Through a pipe there is no web port to load the page from. The WebView GUI running
         // Clay itself comes in through the in-process link (a pipe) too, and its Clay
         // serves the pages only once the user turns the web server on (user request
@@ -19414,6 +19682,9 @@
         elements.setupColorOffsetValue.textContent = setupColorOffset === 0 ? 'OFF' : setupColorOffset + '%';
         // Theme dropdown
         // The option values are the theme names the server uses (theme::BUILTIN_THEMES).
+        // A theme that isn't built in is listed while it is the one in use.
+        Array.from(elements.setupThemeSelect.options).slice(2).forEach(o => o.remove());
+        if (setupGuiTheme !== 'dark' && setupGuiTheme !== 'light') elements.setupThemeSelect.add(new Option(setupGuiTheme, setupGuiTheme));
         elements.setupThemeSelect.value = setupGuiTheme;
         if (elements.setupThemeSelect.value !== setupGuiTheme) elements.setupThemeSelect.value = 'dark';
         updateCustomDropdown(elements.setupThemeSelect);
@@ -22723,6 +22994,7 @@
         return (iconBarProfiles && iconBarProfiles[fontProfileKey]) || sharedIconBarPlace();
     }
     function receiveIconBar(settings) {
+        receiveSeparatorBars(settings);
         if (settings.icon_bar !== undefined) iconBarShared = settings.icon_bar || 'app_tablet';
         iconBarProfiles = settings.icon_bar_profiles ? Object.assign({}, settings.icon_bar_profiles) : null;
         applyIconBarPlace(myIconBarPlace());
@@ -23028,6 +23300,7 @@
         if (elements.iconBarTagsTile) {
             elements.iconBarTagsTile.classList.toggle('active', showTags);
         }
+        updateBarItems();
     }
 
     // World-switch dropdown: opened by clicking the world name on the status
@@ -23230,7 +23503,7 @@
                 openEditorPage('keybind-editor');
                 break;
             case 'web-theme':
-                // clay_web: Dark - New / Light - New, this browser's choice.
+                // clay_web: Dark / Light, this browser's choice.
                 toggleWebFrontTheme();
                 break;
             case 'toggle-tags':

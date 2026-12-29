@@ -237,10 +237,11 @@ Send text to one or more worlds.
 ## Settings Commands
 
 ### /setup
-Open the Global Settings popup.
+Open the Global Settings popup. `/settings` and `/setting` are the same command.
 
 ```
 /setup
+/settings
 ```
 
 **Available settings:**
@@ -251,7 +252,7 @@ Open the Global Settings popup.
 - Show tags - Show/hide MUD tags (also F2)
 - Input height - The console's input area height (1-15); the GUI, the web page and the Android app each keep their own, set from their own Settings
 - Console Theme - Dark or Light
-- GUI Theme - Dark, Light, Dark - New or Light - New (see Themes in the Interface chapter)
+- GUI Theme - Dark or Light (see Themes in the Interface chapter)
 - Preferred Interface - What a bare `clay` on this machine starts in: TUI, GUI or Web GUI, only those it can run (kept on this machine, not the Clay you are attached to)
 
 ### /server
