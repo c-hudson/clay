@@ -205,7 +205,7 @@ fn real_pty_runs_and_exits() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::AppEvent>(100);
-        let session = ShellSession::start("test", 1, Some("printf 'hi-there\\n'; exit 3"), "", Size { cols: 40, rows: 10 }, tx).unwrap();
+        let session = ShellSession::start("test", crate::WorldKey::test(1), 1, Some("printf 'hi-there\\n'; exit 3"), "", Size { cols: 40, rows: 10 }, tx).unwrap();
 
         // A reaper hammering waitpid(0) the way the event loop does.
         let stop = Arc::new(AtomicBool::new(false));
@@ -287,7 +287,7 @@ fn adopted_pty_runs_and_exits() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::AppEvent>(100);
-        let session = ShellSession::adopt("reloaded", 1, master, pid, Size { cols: 40, rows: 10 }, tx).expect("adopt");
+        let session = ShellSession::adopt("reloaded", crate::WorldKey::test(1), 1, master, pid, Size { cols: 40, rows: 10 }, tx).expect("adopt");
 
         // The child's marker reaches the screen.
         let mut saw = false;
@@ -345,7 +345,7 @@ fn a_shell_starts_in_its_start_in_folder() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::AppEvent>(100);
-        let session = ShellSession::start("test", 1, Some("test \"$(pwd -P)\" = \"$(cd /usr && pwd -P)\" && exit 7; exit 1"), "/usr", Size { cols: 40, rows: 10 }, tx).unwrap();
+        let session = ShellSession::start("test", crate::WorldKey::test(1), 1, Some("test \"$(pwd -P)\" = \"$(cd /usr && pwd -P)\" && exit 7; exit 1"), "/usr", Size { cols: 40, rows: 10 }, tx).unwrap();
         let code = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(ev) = rx.recv().await {
                 if let crate::AppEvent::Shell(_, _, ShellEvent::Exited(code)) = ev {

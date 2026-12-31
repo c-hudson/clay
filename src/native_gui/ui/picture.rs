@@ -162,6 +162,7 @@ impl ClayView {
     /// pasted into a live shell world.
     fn insert_picture_links(&mut self, links: &str, cx: &mut Context<Self>) {
         if self.session.core.current_is_live_shell() {
+            self.release_held_key(cx);
             let fx = self.session.core.shell_paste(links.to_string());
             let rest = self.session.apply(fx);
             self.after(rest, cx);

@@ -356,6 +356,26 @@ body {
     font-size: var(--pm-small, 8px);
 }
 
+/* AutoSize (app.js autoSizeLines): a line of a block made to fit the
+   output, one row at the size given inline; a rule on one row, its spare characters (.as-cut)
+   without width but still there to select and copy. */
+#output > .line.as-fit, #split-output > .line.as-fit {
+    white-space: pre;
+    letter-spacing: 0;
+    word-spacing: 0;
+    padding-left: 0;
+    text-indent: 0;
+}
+#output > .line.as-rule, #split-output > .line.as-rule {
+    white-space: pre;
+    overflow: hidden;
+}
+#output .as-cut, #split-output .as-cut {
+    font-size: 0 !important;
+    letter-spacing: 0;
+    width: 0 !important;
+}
+
 /* New Indicator's background style (src/newbg.rs): the green glow behind the first 4 cells
    of every row of a line this client owns. --new-glow is the four cells as hard stops, built
    by newGlowGradient() in app.js from the theme's background; on the block, so each wrapped
@@ -852,6 +872,35 @@ body.separator-drag #status-bar {
 .pane-bar .pane-bar-spacer { visibility: hidden; }
 body.device-phone .pane-bar .pane-bar-spacer { display: none; }
 .pane-bar .status-item { cursor: inherit; }
+/* Its × at the right end: /unsplit. */
+.pane-bar-close {
+    margin-left: auto;
+    flex-shrink: 0;
+    width: 26px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--theme-fg-secondary, #a89fb4);
+    font: inherit;
+    font-size: 20px;
+    line-height: 20px;
+    text-align: center;
+    cursor: pointer;
+}
+.pane-bar-close:hover {
+    background: var(--theme-bg-hover, #2c2535);
+    color: var(--text-color);
+}
+/* A finger needs more than a mouse: the bar's whole height. */
+body.device-phone .pane-bar-close,
+body.device-tablet .pane-bar-close {
+    width: 40px;
+    height: 100%;
+    margin-right: -8px;
+    font-size: 24px;
+}
 .pane-bar.pane-unfocused,
 #status-bar.pane-unfocused {
     background: var(--pane-unfocused-bg, #555);

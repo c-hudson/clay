@@ -284,6 +284,10 @@ const TRIM_SLACK: usize = MAX_LINES / 8;
 type HistoryPos = (Option<u64>, Option<ArchiveCursor>);
 
 impl World {
+    pub fn is_shell(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| s.world_type == "shell")
+    }
+
     /// A shell world with Hide on: main.rs `World::is_hidden`'s copy, read from the
     /// server's settings (an older server sends no `hidden`: not hidden). Left out of the
     /// tabs, the world menu, Recent Worlds, connected cycling, `/split`'s pick and the
@@ -545,6 +549,12 @@ pub struct ClientCore {
     other_view_dims: Vec<crate::websocket::ViewDims>,
     /// The world in a split's other pane (`/split`): the switch keys never land on it.
     pub split_skip: Option<usize>,
+    /// Where ^A Space comes back to: the last world on this window that isn't a shell
+    /// world, by name.
+    shell_from: Option<String>,
+    /// Worlds renamed since the window last looked (old name, new name), for what it keeps
+    /// by name (`take_renames`).
+    renames: Vec<(String, String)>,
     /// The server takes `OtherViews` (its `InitialState` says so); an older one would
     /// close the connection on it.
     server_takes_other_views: bool,
@@ -645,6 +655,8 @@ impl ClientCore {
             other_views: Vec::new(),
             other_view_dims: Vec::new(),
             split_skip: None,
+            shell_from: None,
+            renames: Vec::new(),
             server_takes_other_views: false,
             server_expands_line: false,
             server_picture_upload: false,
@@ -737,6 +749,11 @@ impl ClientCore {
         }
         self.superseded_cache = (key != by_target).then_some(by_target);
         self.cache_key = Some(key);
+    }
+
+    /// The renames since the last call, oldest first.
+    pub fn take_renames(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.renames)
     }
 
     /// The world to come back to (the user's last, or one just switched to).
@@ -1123,6 +1140,7 @@ impl ClientCore {
     pub fn focus_world(&mut self, index: usize, mut others: Vec<usize>) -> Vec<Effect> {
         if index < self.worlds.len() && index != self.current {
             let previous = self.current;
+            self.leaving_for_shell_cycle();
             self.current = index;
             others.sort_unstable();
             others.dedup();
@@ -1186,6 +1204,7 @@ impl ClientCore {
     fn switch_to(&mut self, index: usize, now: Instant) {
         if index < self.worlds.len() && index != self.current {
             let previous = self.current;
+            self.leaving_for_shell_cycle();
             self.current = index;
             // A world that has had output since its splash shows the output (app.js
             // switchWorldLocal).
@@ -1222,6 +1241,14 @@ impl ClientCore {
         self.take()
     }
 
+    /// ^A Space: the next shell world, or back.
+    pub fn cycle_shell(&mut self, now: Instant) -> Vec<Effect> {
+        if let Some(target) = self.shell_cycle_target() {
+            self.switch_to(target, now);
+        }
+        self.take()
+    }
+
     /// Step through the connected worlds in list order, `n` at a time (app.js
     /// `cycleConnectedWorldLocal`); negative goes back.
     pub fn cycle_connected(&mut self, n: isize, now: Instant) -> Vec<Effect> {
@@ -1239,6 +1266,21 @@ impl ClientCore {
             self.switch_to(connected[next as usize], now);
         }
         self.take()
+    }
+
+    /// Where ^A Space goes from here (`shell::cycle::next`).
+    pub fn shell_cycle_target(&self) -> Option<usize> {
+        let places: Vec<crate::shell::cycle::Place> = self.worlds.iter()
+            .map(|w| crate::shell::cycle::Place { name: &w.name, shell: w.is_shell(), connected: w.connected, activity: w.is_activity })
+            .collect();
+        crate::shell::cycle::next(&places, self.current, self.shell_from.as_deref(), &self.skip())
+    }
+
+    /// The world left is the one ^A Space comes back to, unless it is a shell world.
+    fn leaving_for_shell_cycle(&mut self) {
+        if let Some(w) = self.worlds.get(self.current).filter(|w| !w.is_shell()) {
+            self.shell_from = Some(w.name.clone());
+        }
     }
 
     /// What the map pane shows (none when it is closed): the server hears it when it
@@ -1569,12 +1611,13 @@ impl ClientCore {
             // A command the server parsed that opens something on this side (app.js
             // `executeLocalCommand`): the window acts on it.
             m @ (WsMessage::ExecuteLocalCommand { .. } | WsMessage::SetInputBuffer { .. }) => self.out.push(Effect::Event(Box::new(m))),
-            WsMessage::KeybindingsUpdated { bindings_json } => {
+            WsMessage::KeybindingsUpdated { bindings_json, shell_cycle_keys } => {
                 // The key table changed (the keybind editor): the window's keys follow.
                 if let Some(s) = self.settings.as_mut() {
                     self.settings_rev = self.settings_rev.wrapping_add(1);
-                    if !bindings_json.is_empty() && s.keybindings_json != bindings_json {
+                    if !bindings_json.is_empty() && (s.keybindings_json != bindings_json || s.shell_cycle_keys != shell_cycle_keys) {
                         s.keybindings_json = bindings_json;
+                        s.shell_cycle_keys = shell_cycle_keys;
                         self.changed();
                     }
                 }
@@ -1908,7 +1951,18 @@ impl ClientCore {
             WsMessage::WorldSettingsUpdated { world_index, settings, name } => {
                 if let Some(w) = self.worlds.get_mut(world_index) {
                     w.settings = Some(settings);
-                    w.name = name;
+                    let old = std::mem::replace(&mut w.name, name.clone());
+                    if old != name {
+                        for kept in self.shell_from.iter_mut().chain(&mut self.preferred_world) {
+                            if *kept == old {
+                                *kept = name.clone();
+                            }
+                        }
+                        if let Some(i) = self.resume_sent.remove(&old) {
+                            self.resume_sent.insert(name.clone(), i);
+                        }
+                        self.renames.push((old, name));
+                    }
                     self.changed();
                 }
             }
@@ -2846,6 +2900,7 @@ pub fn settings_update(s: &GlobalSettingsMsg) -> WsMessage {
         // The Android app's Partial Magnify: this GUI's save leaves it as it is.
         partial_magnify: None,
         partial_magnify_mode: None,
+        auto_size_profile: s.auto_size_profile_update(crate::font_profile::native_key()),
         keyboard_always_visible: s.keyboard_always_visible,
         tabs: s.tabs.clone(),
         icon_bar: s.icon_bar.clone(),

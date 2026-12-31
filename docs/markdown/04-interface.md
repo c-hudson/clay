@@ -86,20 +86,20 @@ First choose whose bar to arrange, from the list beside the title:
   add. On a chip, `Left` and `Right` move it and `Delete` removes it. `Esc` cancels a drag.
 
 Nothing changes until **Save**, which saves and closes the editor (a browser page Clay can't
-close says so instead). **Reset** drops what you haven't saved, and **Default Bar** brings
+close says so instead). **Reset** drops what you haven't saved, and **Default** brings
 back Clay's own.
 
 | Item | What it shows | In the console |
 |------|---------------|----------------|
-| Menu, World, Pending, More / History, Activity, Paused, Notes, Font Slider, Scrollback, Clock | Clay's usual bar | All but the menu, font slider and scrollback |
+| Menu, Name (the world's), Pending, More (or History), Activity, Paused, Notes, Font, Scrollback, Clock | Clay's usual bar | All but the menu, font slider and scrollback |
 | Page Up, Page Down, Next World, Previous World | The phone's buttons; only its bar has them | No |
 | Vital | One value the game sends (GMCP or MSDP), as a small gauge, or as a number if it has no maximum. Each value is in the list by name | `HP 80/100` |
 | Room | The room's name and exits, in a world with a map | Yes |
-| Connected For | How long this world has been connected | `up 2h14m` |
-| Idle For | How long since the game last sent anything, from one minute | `idle 3m` |
-| Status Lights | TLS, LOG and TAG, each only while the connection is encrypted, the world is logged or tags are shown (`F2`) | `[tls] [log] [tag]` |
-| Menu Button | One item of the main menu, such as Find. Each is in the list by name | No |
-| Action Button | Runs one of your actions, as its icon bar button does. Each action is in the list by name | No |
+| Uptime | How long this world has been connected | `up 2h14m` |
+| Idle | How long since the game last sent anything, from one minute | `idle 3m` |
+| Lights | TLS, LOG and TAG, each only while the connection is encrypted, the world is logged or tags are shown (`F2`) | `[tls] [log] [tag]` |
+| Menu: Find, and the rest | A button for one item of the main menu. Each is in the list by name | No |
+| Action | A button that runs one of your actions, as its icon bar button does. Each action is in the list by name | No |
 | Text | Your own words, with variables: `Zone: %{zone}` shows what `/set zone` last set, `%{zone-none}` shows `none` until it is set | Yes |
 | Spacer, Divider | A gap that takes the space left over, and a thin line | Yes |
 
@@ -159,7 +159,9 @@ web page and the Android app.
   connected one alphabetically, else the next of all worlds). **`/split <world>`** shows
   that world instead (an unknown name is an error); while already split, it puts that
   world in the pane without the focus.
-- **`/unsplit`** closes the pane that does *not* have the focus.
+- **`/unsplit`** closes the pane that does *not* have the focus. In the GUI, the web page
+  and the Android app, so does the **×** at the right end of the bar between the panes. The
+  console has no ×.
 - Neither command connects or disconnects anything.
 - **The focus** is the pane that gets what you type, your commands and your keys: `/world
   X` switches the focused pane, Page Up scrolls it. Move it with **Shift+Tab** in every

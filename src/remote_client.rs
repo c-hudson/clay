@@ -1929,6 +1929,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
             None => clock_due = None,
         }
 
+        let shell_held = app.shell_cycle.due(app.chord_window).map(tokio::time::Instant::from_std);
         tokio::select! {
             maybe_event = event_stream.next() => {
                 if let Some(Ok(event)) = maybe_event {
@@ -2036,6 +2037,9 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                             if let Some(msg) = crate::input_handler::oversized_paste_message(&text) {
                                 app.add_output(&msg);
                             } else {
+                                if let Some(held) = app.shell_cycle.release() {
+                                    let _ = ws_tx.send(WsMessage::ShellInput { world_index: app.current_world_index, key: Some(held), text: None, paste: false });
+                                }
                                 let _ = ws_tx.send(WsMessage::ShellInput {
                                     world_index: app.current_world_index,
                                     key: None,
@@ -2303,6 +2307,12 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                     app.add_output(&crate::selfupdate::server_no_answer());
                     own_update_running = start_own_update(&mut app, &update_tx, want);
                     needs_redraw = true;
+                }
+            }
+            // A ^A held back from a shell world goes to it: no Space came (src/shell/cycle.rs).
+            _ = tokio::time::sleep_until(shell_held.unwrap_or_else(tokio::time::Instant::now)), if shell_held.is_some() => {
+                if let Some(key) = app.shell_cycle.release_due(std::time::Instant::now(), app.chord_window) {
+                    let _ = ws_tx.send(WsMessage::ShellInput { world_index: app.current_world_index, key: Some(key), text: None, paste: false });
                 }
             }
             // Text reveal: the next frame of a line being typed onto the screen.
@@ -2746,6 +2756,7 @@ pub(crate) fn handle_remote_client_key(
                 crate::WorldSelectorAction::Connect(name) => {
                     if let Some(idx) = app.find_world(&name) {
                         let previous_idx = app.current_world_index;
+                        app.leaving_for_shell_cycle();
                         app.current_world_index = idx;
                         app.send_remote_switch(ws_tx, idx, previous_idx, None);
                         if !app.worlds[idx].connected {
@@ -2906,6 +2917,7 @@ pub(crate) fn handle_remote_client_key(
                     // Nor Partial Magnify, the Android app's.
                     partial_magnify: None,
                     partial_magnify_mode: None,
+                    auto_size_profile: None,
                     keyboard_always_visible: app.settings.keyboard_always_visible,
                     tabs: app.settings.tabs.name().to_string(),
                     icon_bar: app.settings.icon_bar.name().to_string(),
@@ -3271,6 +3283,7 @@ pub(crate) fn handle_remote_client_key(
                     // it, as the selector's Connect does.
                     if connect {
                         let previous_idx = app.current_world_index;
+                        app.leaving_for_shell_cycle();
                         app.current_world_index = idx;
                         app.send_remote_switch(ws_tx, idx, previous_idx, None);
                         if !app.worlds[idx].connected {
@@ -3373,10 +3386,21 @@ pub(crate) fn handle_remote_client_key(
     }
 
     // A live shell world (src/shell): the keyboard goes to the PTY over the wire, except
-    // the ten world-switch actions. Mirrors input_handler::shell_key_intercept, but sends
+    // the world-switch actions. Mirrors input_handler::shell_key_intercept, but sends
     // ShellInput rather than calling the local (absent) session.
     let shell_idx = app.current_world_index;
     if app.shell_live(shell_idx) {
+        // ^A Space (src/shell/cycle.rs), as in shell_key_intercept.
+        let can = app.shell_cycle_target().is_some();
+        let (held, step) = app.shell_cycle.shell_step(&app.keybindings, key.code, key.modifiers, std::time::Instant::now(), app.chord_window, || can);
+        if let Some(held) = held {
+            let _ = ws_tx.send(WsMessage::ShellInput { world_index: shell_idx, key: Some(held), text: None, paste: false });
+        }
+        match step {
+            crate::shell::cycle::ShellStep::Switch => return dispatch_remote_action(crate::shell::cycle::ACTION, app, ws_tx),
+            crate::shell::cycle::ShellStep::Hold => return false,
+            crate::shell::cycle::ShellStep::Pass => {}
+        }
         if key.code == Esc && key.modifiers.is_empty() {
             let _ = ws_tx.send(WsMessage::ShellInput {
                 world_index: shell_idx,
@@ -3605,6 +3629,7 @@ pub(crate) fn run_remote_command(app: &mut App, cmd: &str, ws_tx: &mpsc::Unbound
             let no_login = matches!(parsed, Command::WorldConnectNoLogin { .. });
             if let Some(idx) = app.worlds.iter().position(|w| w.name.eq_ignore_ascii_case(name)) {
                 let previous_idx = app.current_world_index;
+                app.leaving_for_shell_cycle();
                 app.current_world_index = idx;
                 // Already shown (the server's WorldSwitched moved this console and marked
                 // it seen): no second claim for the same world.
@@ -4075,6 +4100,12 @@ pub(crate) fn dispatch_remote_action(
                 app.send_remote_switch(ws_tx, app.current_world_index, left, others);
             }
         }
+        // ^A Space: through the shell worlds and back (src/shell/cycle.rs).
+        "world_shell" => {
+            if let Some(idx) = app.shell_cycle_target() {
+                let _ = ws_tx.send(WsMessage::SwitchWorld { world_index: idx });
+            }
+        }
         "world_socket_prev" => {
             let n = app.input.take_kbnum() as i32;
             if let Some(idx) = cycle_connected_world_target(app, -n) {
@@ -4285,6 +4316,7 @@ fn send_global_settings_with(app: &mut App, ws_password: String, ssh_pipe: Optio
         taskbar_alert: None,
         partial_magnify: None,
         partial_magnify_mode: None,
+        auto_size_profile: None,
         keyboard_always_visible: app.settings.keyboard_always_visible,
         tabs: app.settings.tabs.name().to_string(),  // unchanged — this function only touches web settings
         icon_bar: app.settings.icon_bar.name().to_string(),  // unchanged — this function only touches web settings

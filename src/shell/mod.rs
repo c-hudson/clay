@@ -20,6 +20,7 @@
 //!   otherwise the exit status is lost and alacritty's loop spins on the dead PTY.
 
 pub mod app;
+pub mod cycle;
 pub mod keys;
 pub mod screen;
 /// The PTY and the emulator: only in a build with the `shell-worlds` feature.

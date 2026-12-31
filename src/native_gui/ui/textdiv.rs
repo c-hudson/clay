@@ -49,6 +49,13 @@ pub struct Textdiv {
 }
 
 impl Textdiv {
+    /// A world was renamed: its mark goes with it.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        if let Some(m) = self.seen.remove(old) {
+            self.seen.insert(new.to_string(), m);
+        }
+    }
+
     /// What a world holds when this client first sees it counts as shown, and so does
     /// what it catches up on (a cold start's gap fill after the disk cache, the server's
     /// resume replay: `Line::scrollback`) until the first switch to it. Only lines that
@@ -166,6 +173,19 @@ mod tests {
             })
             .collect();
         w
+    }
+
+    /// A renamed world keeps its mark, and the next world to get its old name starts afresh.
+    #[test]
+    fn a_rename_takes_the_mark_along() {
+        let mut t = Textdiv::default();
+        let mut w = world("Gom", 0..5);
+        t.note_worlds(std::slice::from_ref(&w));
+        t.leave(&w);
+        w.name = "Gom-God".into();
+        t.rename("Gom", "Gom-God");
+        assert!(t.seen.contains_key("Gom-God") && !t.seen.contains_key("Gom"));
+        assert_eq!(t.seen["Gom-God"].seq, Some(4));
     }
 
     #[test]

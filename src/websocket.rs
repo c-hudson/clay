@@ -1183,6 +1183,10 @@ pub enum WsMessage {
         /// older app) = unchanged; an older server ignores it.
         #[serde(default)]
         partial_magnify_mode: Option<String>,
+        /// This client's own AutoSize ("on"/"off"), under its interface key. `None` (an older
+        /// client, one with none of its own, or a server before it) = unchanged.
+        #[serde(default)]
+        auto_size_profile: Option<InterfaceChoice>,
         #[serde(default = "default_keyboard_always_visible")]
         keyboard_always_visible: bool,
         #[serde(default)]
@@ -1524,7 +1528,12 @@ pub enum WsMessage {
     KeybindFileSaved { success: bool, error: Option<String> },
 
     // Keybindings update (server -> all clients)
-    KeybindingsUpdated { bindings_json: String },
+    KeybindingsUpdated {
+        bindings_json: String,
+        /// As `GlobalSettingsMsg::shell_cycle_keys`.
+        #[serde(default)]
+        shell_cycle_keys: Option<Vec<String>>,
+    },
 
     // Note editor — opens as its own native OS window (webview-GUI) or a
     // separate browser tab (web), not a shell-out or an in-page modal. See
@@ -2463,6 +2472,8 @@ pub struct SettingsAdditions {
     /// and the choice by name, which wins.
     pub partial_magnify: Option<bool>,
     pub partial_magnify_mode: Option<String>,
+    /// The sender's own AutoSize (`Settings::auto_size_profiles`).
+    pub auto_size_profile: Option<InterfaceChoice>,
     /// `UpdateGlobalSettings.apply_all`: the settings the sender marked " [All]".
     pub apply_all: Vec<String>,
 }
@@ -2595,6 +2606,25 @@ impl GlobalSettingsMsg {
     pub fn color_offset_profile_update(&self, key: &str) -> Option<InterfaceChoice> {
         let percent = self.color_offset_profiles.as_ref()?.get(key)?;
         Some(InterfaceChoice { key: key.to_string(), value: percent.to_string() })
+    }
+
+    /// Whether interface `key` has AutoSize on: its own choice, else off.
+    pub fn auto_size_for(&self, key: &str) -> bool {
+        self.auto_size_profiles.as_ref().and_then(|p| p.get(key)).copied().unwrap_or(false)
+    }
+
+    /// Set interface `key`'s own AutoSize (nothing to set on a server before it).
+    pub fn set_auto_size_for(&mut self, key: &str, on: bool) {
+        if let Some(profiles) = &mut self.auto_size_profiles {
+            profiles.insert(key.to_string(), on);
+        }
+    }
+
+    /// The `UpdateGlobalSettings.auto_size_profile` for interface `key`: its own, once it has
+    /// one.
+    pub fn auto_size_profile_update(&self, key: &str) -> Option<InterfaceChoice> {
+        let on = self.auto_size_profiles.as_ref()?.get(key)?;
+        Some(InterfaceChoice { key: key.to_string(), value: if *on { "on" } else { "off" }.to_string() })
     }
 
     /// Whether interface `key` is in Screen Reader mode: its own choice, else off.
@@ -2771,6 +2801,11 @@ pub struct GlobalSettingsMsg {
     /// a server before the choice: the app keeps the choice on the phone then.
     #[serde(default)]
     pub partial_magnify_mode: Option<String>,
+    /// Each interface's own AutoSize, by its key; off until it chose one. `None` from a
+    /// server before it: the Android app then keeps its own on the device, and the native
+    /// GUI has none to show.
+    #[serde(default)]
+    pub auto_size_profiles: Option<std::collections::BTreeMap<String, bool>>,
     /// Force the on-screen keyboard visible on phone/tablet web clients (Android
     /// app included); ignored when a hardware keyboard is attached.
     #[serde(default = "default_keyboard_always_visible")]
@@ -2851,6 +2886,10 @@ pub struct GlobalSettingsMsg {
     /// Keyboard bindings (serialized as JSON object: key -> action)
     #[serde(default)]
     pub keybindings_json: String,
+    /// The keys bound to `world_shell` (^A Space), left out of `keybindings_json`
+    /// (`KeyBindings::for_clients` says why). `None` from a server before it.
+    #[serde(default)]
+    pub shell_cycle_keys: Option<Vec<String>>,
     /// TF-parity plan Job 22a/P2.7: canonical key names currently answered by a `/bind`/
     /// `-b`/`-B` or `key_<name>` macro (JSON array of strings, e.g. `["Esc-x","^X^R"]`) -
     /// see `App::tf_bound_keys_json`'s doc comment. Tells a web/GUI client which keystrokes

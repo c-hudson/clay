@@ -81,6 +81,7 @@ pub fn decorate(f: &LineFacts, palette: &Palette, style: &StyleOptions, opts: &D
         line.runs = runs;
         line.text = text + &line.text;
         line.breaks.iter_mut().for_each(|b| *b += shift);
+        line.body = shift;
     }
     match f.highlight {
         Some(h) => line.line_bg = Some(highlight_colour(h)),

@@ -716,6 +716,8 @@ function handleWsMessage(msg) {
     case 'KeybindingsUpdated':
       if (msg.bindings_json) {
         bindings = JSON.parse(msg.bindings_json);
+        // The keys of ^A Space travel apart (KeyBindings::for_clients).
+        (msg.shell_cycle_keys || []).forEach(k => { bindings[k] = 'world_shell'; });
         rebuildAll();
       }
       break;
@@ -985,7 +987,8 @@ function captureChordCancel() {
 // carve-out - only a dedicated "capture a binding" UI can safely offer it.
 function captureIsPrefix(candidateTokens) {
   if (candidateTokens.length === 1 && candidateTokens[0] === '^X') return true;
-  return isPrefixOfAnyKeys(Object.keys(bindings), candidateTokens);
+  // ^A Space doesn't make ^A wait (src/shell/cycle.rs), here either.
+  return isPrefixOfAnyKeys(Object.keys(bindings).filter(k => bindings[k] !== 'world_shell'), candidateTokens);
 }
 
 function captureChordPush(token, now) {

@@ -557,6 +557,7 @@ only checked on a machine that has it. Changing a default means changing all thr
 | `^-` | `zoom_out` |
 | `^0` | `zoom_reset` |
 | `^A` | `cursor_home` |
+| `^ASpace` | `world_shell` |
 | `^B` | `cursor_left` |
 | `^D` | `delete_forward` |
 | `^E` | `cursor_end` |

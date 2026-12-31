@@ -652,21 +652,21 @@ select:focus, button:focus { outline: 1px solid var(--editor-accent); outline-of
 .bar-head > button { margin-left: auto; }
 .bar-line-label { margin: 6px 0 3px; font-size: 10px; color: var(--editor-fg2); }
 .bar-strip {
-  position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
-  min-height: 36px; padding: 5px 6px; border: 1px solid var(--editor-border); border-radius: 5px; background: var(--theme-status-bar-bg, var(--editor-bg2));
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  min-height: 32px; padding: 4px; border: 1px solid var(--editor-border); border-radius: 5px; background: var(--theme-status-bar-bg, var(--editor-bg2));
 }
 .bar-chip {
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px; padding: 0 8px; max-width: 210px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px; height: 22px; padding: 0 6px; max-width: 210px;
   border: 1px solid var(--editor-border); border-radius: 5px; background: var(--editor-bg3); color: var(--editor-fg);
   font-size: 12px; white-space: nowrap; cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none;
 }
 .bar-chip > span:first-child { overflow: hidden; text-overflow: ellipsis; }
 .bar-chip.chosen, .bar-chip:focus-visible { border-color: var(--editor-accent); outline: none; }
-.bar-chip.spacer { flex: 1 1 0; min-width: 44px; max-width: none; border-style: dashed; }
+.bar-chip.spacer { flex: 1 1 0; min-width: 36px; max-width: none; border-style: dashed; }
 .bar-chip.dragged { opacity: 0.35; }
 .bar-x { color: var(--editor-fg2); cursor: pointer; padding: 0 2px; }
 .bar-x:hover { color: var(--editor-error); }
-.bar-mark { position: absolute; width: 3px; height: 30px; border-radius: 1.5px; background: var(--editor-warning); pointer-events: none; }
+.bar-mark { position: absolute; width: 3px; height: 28px; border-radius: 1.5px; background: var(--editor-warning); pointer-events: none; }
 .bar-ghost { position: fixed; z-index: 300; pointer-events: none; border-color: var(--editor-accent); opacity: 0.9; }
 .bar-ghost.leaving { border-color: var(--editor-error); color: var(--editor-error); }
 .bar-list {
@@ -680,7 +680,7 @@ select:focus, button:focus { outline: 1px solid var(--editor-accent); outline-of
 .bar-offer { display: flex; gap: 10px; align-items: baseline; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
 .bar-offer:hover { background: var(--editor-hover); }
 .bar-offer.picked { background: var(--editor-accent); color: var(--editor-bg); }
-.bar-offer b { flex: 0 0 200px; font-weight: normal; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.bar-offer b { flex: 0 0 160px; font-weight: normal; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .bar-offer span { flex: 1; min-width: 0; font-size: 11px; color: var(--editor-fg2); overflow: hidden; text-overflow: ellipsis; }
 .bar-offer.picked span { color: inherit; }
 .bar-hint { margin: 8px 0 6px; font-size: 11px; color: var(--editor-fg2); }
@@ -697,7 +697,7 @@ select:focus, button:focus { outline: 1px solid var(--editor-accent); outline-of
   .bar-section { flex: 1 0 auto; }
   .bar-list { flex: none; height: 45vh; }
   .bar-offer { padding: 9px 10px; }
-  .bar-offer b { flex-basis: 150px; }
+  .bar-offer b { flex-basis: 160px; }
 }
 
 /* Preview popup mockups - GUI style */
@@ -995,14 +995,14 @@ select:focus, button:focus { outline: 1px solid var(--editor-accent); outline-of
       <div class="bar-head">
         <div class="preview-label">Separator Bar</div>
         <select id="barInterface" aria-label="Whose separator bar"></select>
-        <button id="barDefault">Default Bar</button>
+        <button id="barDefault" title="Back to Clay's own bar">Default</button>
       </div>
       <div id="barStrips"></div>
-      <div class="bar-hint">Drag an item along the bar to move it. Press its &times; to take it off.</div>
+      <div class="bar-hint">Drag to move, &times; to remove</div>
       <div class="bar-options" id="barOptions" style="display:none"></div>
       <div id="barNotes"></div>
       <div class="bar-head" style="margin-top:8px">
-        <div class="preview-label">Items You Can Add</div>
+        <div class="preview-label">Items</div>
         <button id="barAdd" class="primary">Add</button>
       </div>
       <div class="bar-list" id="barList" role="listbox" tabindex="0" aria-label="Items you can add"></div>
@@ -2245,7 +2245,7 @@ function barStatLabel(key) {
 function barChipText(spec) {
   const kind = barKind(spec), arg = barArgOf(spec);
   if (!kind) return barIdOf(spec) + '?';
-  if (kind.arg === 'stat') return barStatLabel(arg) + ' 80/100';
+  if (kind.arg === 'stat') return barStatLabel(arg);
   if (kind.arg === 'menu') return (barInfo.menu.find(m => m[0] === arg) || [arg, arg])[1];
   return kind.arg === 'none' ? kind.sample : arg;
 }
@@ -2273,9 +2273,9 @@ function barOffers(layout) {
 function barNotes(layout) {
   const out = [];
   if (layout.length >= BAR_MAX_ITEMS) out.push('The bar is full.');
-  if (barInfo.tf_line) out.push('A TinyFugue script draws the separator bar now: it shows in place of this one.');
+  if (barInfo.tf_line) out.push('A TinyFugue script shows its own bar instead.');
   if (layout.some(s => barIdOf(s) === 'clock') && !barInfo.clock) {
-    out.push(barClockOn ? 'Save also turns on Show Clock (Settings > General).' : 'The clock is hidden: Show Clock is Off in Settings > General.');
+    out.push(barClockOn ? 'Save also turns on Show Clock.' : 'Clock hidden: Show Clock is Off in Settings.');
   }
   return out;
 }

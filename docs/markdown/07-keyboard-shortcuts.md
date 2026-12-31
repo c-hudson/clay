@@ -42,6 +42,7 @@ sequences like `^[[1;5A`) — see `/help bind`.
 | `Shift-Up` | Next world, cycling through all worlds (including disconnected) |
 | `Shift-Down` | Previous world, cycling through all worlds |
 | `Esc-w` | Switch to the world with activity, oldest first (held output, then unseen output); with none left, back to the last world you visited that is still connected — TinyFugue's `world-q.tf` ESC-w |
+| `^A` then `Space` | Your shell worlds, in alphabetical order, then back to the world you started from ([Shell worlds](23-shell-worlds.md)). Nothing without a shell world. `^A` alone still goes to the start of the line |
 | `^]` | Background all worlds (TF `/bg`) — a no-op in Clay's single-pane console, kept for scripting parity |
 | `Shift-Tab` | Split output (`/split`): move the focus to the other pane — the one that gets what you type, the commands and the keys. Nothing when the output isn't split; in a shell world, Shift-Tab goes to the shell then |
 
@@ -461,6 +462,7 @@ you change a default, update both.
 | `^-` | `zoom_out` |
 | `^0` | `zoom_reset` |
 | `^A` | `cursor_home` |
+| `^ASpace` | `world_shell` |
 | `^B` | `cursor_left` |
 | `^D` | `delete_forward` |
 | `^E` | `cursor_end` |

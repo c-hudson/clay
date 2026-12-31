@@ -360,7 +360,7 @@ mod tests {
 
     /// A row holding bytes `from..to` of line `id` (only the ends matter here).
     fn row(id: u64, from: usize, to: usize) -> HitRow {
-        HitRow { id, top: 0.0, stops: vec![(from, 0.0), (to, 100.0)] }
+        HitRow { id, top: 0.0, h: 10.0, stops: vec![(from, 0.0), (to, 100.0)] }
     }
 
     fn names(links: &[ScreenLink]) -> Vec<(u64, usize, &str)> {

@@ -20,7 +20,7 @@ use crate::telnet::{
     TELNET_OPT_EOR, TELNET_OPT_GMCP, TELNET_OPT_MCCP2, TELNET_OPT_MSDP, TELNET_OPT_MSP,
     TELNET_OPT_MSSP, TELNET_OPT_NAWS, TELNET_OPT_SGA, TELNET_OPT_TTYPE,
 };
-use crate::AppEvent;
+use crate::{AppEvent, WorldKey};
 
 /// How long `spawn_telnet_reader` waits after the most recent socket read
 /// before flushing a still-held-back `pending_text` line on its own,
@@ -51,7 +51,7 @@ const READ_BUFFER_SIZE: usize = 8192;
 
 /// Which `AppEvent` shape a `spawn_telnet_reader` instance should emit into.
 /// `App`'s single-user world events (`AppEvent::ServerData`,
-/// `AppEvent::Prompt`, ...) carry a world *name*; multiuser's per-connection
+/// `AppEvent::Prompt`, ...) carry a world's `WorldKey`; multiuser's per-connection
 /// events carry a world *index* plus the owning username instead. A third
 /// shape is not anticipated, but if one is ever added, every match on
 /// `TelnetTarget` in this file uses an explicit two-arm match with no
@@ -59,9 +59,9 @@ const READ_BUFFER_SIZE: usize = 8192;
 /// that needs to learn about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelnetTarget {
-    /// Single-user (or daemon direct-connect) world, identified by name —
-    /// mirrors `AppEvent::ServerData(String, ..)` and friends.
-    World(String),
+    /// Single-user (or daemon direct-connect) world, identified by its `WorldKey` (never
+    /// its name, which a rename changes) — mirrors `AppEvent::ServerData(WorldKey, ..)`.
+    World(WorldKey),
 }
 
 /// Build the `AppEvent` that carries plain server text for `target`. Not
@@ -70,8 +70,8 @@ pub enum TelnetTarget {
 /// per-target-shape branch, so it lives next to `to_app_event` rather than
 /// inline in the reader loop.
 fn make_server_data_event(target: &TelnetTarget, bytes: Vec<u8>) -> AppEvent {
-    let TelnetTarget::World(name) = target;
-    AppEvent::ServerData(name.clone(), bytes)
+    let TelnetTarget::World(world) = target;
+    AppEvent::ServerData(*world, bytes)
 }
 
 /// Why a connection ended - carried to the App so TF's DISCONNECT hook gets its reason
@@ -139,9 +139,9 @@ pub fn error_text(e: &std::io::Error) -> String {
 /// Multiuser has no TF hooks and no connection id: its message goes out as plain server
 /// text, as it always has, except when the writer stopped (a disconnect asked for).
 async fn report_close(event_tx: &mpsc::Sender<AppEvent>, target: &TelnetTarget, conn_id: u64, reason: CloseReason) {
-    let TelnetTarget::World(name) = target;
-    let _ = event_tx.send(AppEvent::CloseNotice(name.clone(), conn_id, reason.clone())).await;
-    let _ = event_tx.send(AppEvent::Disconnected(name.clone(), conn_id, reason)).await;
+    let TelnetTarget::World(world) = target;
+    let _ = event_tx.send(AppEvent::CloseNotice(*world, conn_id, reason.clone())).await;
+    let _ = event_tx.send(AppEvent::Disconnected(*world, conn_id, reason)).await;
 }
 
 /// Wrap `ev` as an `AppEvent::Telnet(target.clone(), ev)` - the "just forward it,
@@ -190,15 +190,15 @@ fn forward_via_telnet(target: &TelnetTarget, ev: TelnetEvent) -> Option<AppEvent
 /// The end of a read that brought a prompt (`AppEvent::PromptReadEnd`), sent after the
 /// read's text.
 fn prompt_read_end_event(target: &TelnetTarget) -> AppEvent {
-    let TelnetTarget::World(name) = target;
-    AppEvent::PromptReadEnd(name.clone())
+    let TelnetTarget::World(world) = target;
+    AppEvent::PromptReadEnd(*world)
 }
 
 pub fn to_app_event(target: &TelnetTarget, ev: TelnetEvent) -> Option<AppEvent> {
     match target {
-        TelnetTarget::World(name) => match ev {
+        TelnetTarget::World(world) => match ev {
             TelnetEvent::TelnetDetected => forward_via_telnet(target, TelnetEvent::TelnetDetected),
-            TelnetEvent::Prompt(bytes) => Some(AppEvent::Prompt(name.clone(), bytes)),
+            TelnetEvent::Prompt(bytes) => Some(AppEvent::Prompt(*world, bytes)),
             TelnetEvent::NawsRequested => forward_via_telnet(target, TelnetEvent::NawsRequested),
             TelnetEvent::TtypeRequested => forward_via_telnet(target, TelnetEvent::TtypeRequested),
             TelnetEvent::CharsetRequest(charsets) => {
@@ -511,6 +511,9 @@ mod tests {
     };
     use tokio::io::AsyncWriteExt;
 
+    /// The world every reader here belongs to.
+    const WORLD: WorldKey = WorldKey::test(7);
+
     /// Default test config. `spawn_telnet_reader` is fully reactive — it never sends
     /// anything unprompted — so every test in this module can safely use
     /// `TelnetConfig::default()` without racing an opening offer.
@@ -595,62 +598,62 @@ mod tests {
 
     #[test]
     fn to_app_event_world_target_mapping() {
-        let t = TelnetTarget::World("w".to_string());
+        let t = TelnetTarget::World(WORLD);
 
         assert!(matches!(
             to_app_event(&t, TelnetEvent::TelnetDetected),
-            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected)) if n == "w"
+            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected)) if n == WORLD
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::Prompt(vec![1, 2, 3])),
-            Some(AppEvent::Prompt(n, b)) if n == "w" && b == vec![1, 2, 3]
+            Some(AppEvent::Prompt(n, b)) if n == WORLD && b == vec![1, 2, 3]
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::NawsRequested),
-            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::NawsRequested)) if n == "w"
+            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::NawsRequested)) if n == WORLD
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::TtypeRequested),
-            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TtypeRequested)) if n == "w"
+            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TtypeRequested)) if n == WORLD
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::CharsetRequest(vec!["UTF-8".to_string()])),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CharsetRequest(cs)))
-                if n == "w" && cs == vec!["UTF-8".to_string()]
+                if n == WORLD && cs == vec!["UTF-8".to_string()]
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::GmcpMessage("Core.Hello".to_string(), "{}".to_string())),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::GmcpMessage(p, j)))
-                if n == "w" && p == "Core.Hello" && j == "{}"
+                if n == WORLD && p == "Core.Hello" && j == "{}"
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::MsdpVariable("HP".to_string(), "100".to_string())),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::MsdpVariable(v, val)))
-                if n == "w" && v == "HP" && val == "100"
+                if n == WORLD && v == "HP" && val == "100"
         ));
         // Job 12 (plan Phase 4, 4.2): MsspData forwards on World the same way
         // MsdpVariable does.
         assert!(matches!(
             to_app_event(&t, TelnetEvent::MsspData(vec![("NAME".to_string(), "Test MUD".to_string())])),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::MsspData(pairs)))
-                if n == "w" && pairs == vec![("NAME".to_string(), "Test MUD".to_string())]
+                if n == WORLD && pairs == vec![("NAME".to_string(), "Test MUD".to_string())]
         ));
         // Job 10a: these now forward like OptionEnabled/OptionDisabled do, so
         // App::handle_telnet_event can maintain World::mccp2_active.
         assert!(matches!(
             to_app_event(&t, TelnetEvent::CompressionStarted),
-            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionStarted)) if n == "w"
+            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionStarted)) if n == WORLD
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::CompressionEnded),
-            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionEnded)) if n == "w"
+            Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionEnded)) if n == WORLD
         ));
         // Plan Job 1, T1.1/T1.14/D1: forwards the same way, so
         // App::handle_telnet_event can clear World::mccp2_active.
         assert!(matches!(
             to_app_event(&t, TelnetEvent::CompressionFailed("corrupt".to_string())),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionFailed(r)))
-                if n == "w" && r == "corrupt"
+                if n == WORLD && r == "corrupt"
         ));
         // No AppEvent::Telnet payload built for ProtocolError.
         assert!(to_app_event(&t, TelnetEvent::ProtocolError("boom".to_string())).is_none());
@@ -662,12 +665,12 @@ mod tests {
         assert!(matches!(
             to_app_event(&t, TelnetEvent::OptionEnabled(TELNET_OPT_GMCP)),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionEnabled(opt)))
-                if n == "w" && opt == TELNET_OPT_GMCP
+                if n == WORLD && opt == TELNET_OPT_GMCP
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::OptionEnabled(TELNET_OPT_MSDP)),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionEnabled(opt)))
-                if n == "w" && opt == TELNET_OPT_MSDP
+                if n == WORLD && opt == TELNET_OPT_MSDP
         ));
         // Every other option Clay accepts negotiates with no AppEvent of its
         // own.
@@ -688,17 +691,17 @@ mod tests {
         assert!(matches!(
             to_app_event(&t, TelnetEvent::OptionDisabled(TELNET_OPT_GMCP)),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionDisabled(opt)))
-                if n == "w" && opt == TELNET_OPT_GMCP
+                if n == WORLD && opt == TELNET_OPT_GMCP
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::OptionDisabled(TELNET_OPT_MSDP)),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionDisabled(opt)))
-                if n == "w" && opt == TELNET_OPT_MSDP
+                if n == WORLD && opt == TELNET_OPT_MSDP
         ));
         assert!(matches!(
             to_app_event(&t, TelnetEvent::OptionDisabled(TELNET_OPT_NAWS)),
             Some(AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionDisabled(opt)))
-                if n == "w" && opt == TELNET_OPT_NAWS
+                if n == WORLD && opt == TELNET_OPT_NAWS
         ));
         // The rest still have no World mirror to clear.
         for opt in [
@@ -735,7 +738,7 @@ mod tests {
 
     #[tokio::test]
     async fn world_target_negotiates_and_emits_events() {
-        let mut h = Harness::spawn(TelnetTarget::World("myworld".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
         h.send(&canned_script()).await;
 
         // outcome.wire really does reach cmd_tx: negotiation is answered.
@@ -747,23 +750,23 @@ mod tests {
             _ => panic!("expected a Raw wire write"),
         }
 
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == "myworld"));
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::NawsRequested) if n == "myworld"));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == WORLD));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::NawsRequested) if n == WORLD));
         assert!(matches!(
             h.next_event().await,
-            AppEvent::Prompt(n, b) if n == "myworld" && b == b"Login: ".to_vec()
+            AppEvent::Prompt(n, b) if n == WORLD && b == b"Login: ".to_vec()
         ));
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "myworld" && b == b"Welcome\r\n".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Welcome\r\n".to_vec()
         ));
-        assert!(matches!(h.next_event().await, AppEvent::PromptReadEnd(n) if n == "myworld"));
+        assert!(matches!(h.next_event().await, AppEvent::PromptReadEnd(n) if n == WORLD));
 
         // A second, ordinary read still works after all that negotiation.
         h.send(b"MARKER\n").await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "myworld" && b == b"MARKER\n".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"MARKER\n".to_vec()
         ));
     }
 
@@ -773,14 +776,14 @@ mod tests {
     /// read with a prompt is marked.
     #[tokio::test]
     async fn a_read_with_a_prompt_ends_with_a_marker() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
         let mut read = b"Welcome!\r\nEst. 1993\r\nName: ".to_vec();
         read.extend_from_slice(&[TELNET_IAC, TELNET_GA]);
         h.send(&read).await;
         assert!(matches!(h.next_event().await, AppEvent::Telnet(_, TelnetEvent::TelnetDetected)));
-        assert!(matches!(h.next_event().await, AppEvent::Prompt(n, b) if n == "w" && b == b"Name: ".to_vec()));
+        assert!(matches!(h.next_event().await, AppEvent::Prompt(n, b) if n == WORLD && b == b"Name: ".to_vec()));
         assert!(matches!(h.next_event().await, AppEvent::ServerData(_, b) if b == b"Welcome!\r\nEst. 1993\r\n".to_vec()));
-        assert!(matches!(h.next_event().await, AppEvent::PromptReadEnd(n) if n == "w"));
+        assert!(matches!(h.next_event().await, AppEvent::PromptReadEnd(n) if n == WORLD));
 
         // A prompt alone in its read: the marker straight after it.
         h.send(&[b"Password: ".as_slice(), &[TELNET_IAC, TELNET_GA]].concat()).await;
@@ -806,7 +809,7 @@ mod tests {
 
     #[tokio::test]
     async fn will_gmcp_emits_gmcp_negotiated() {
-        let mut h = Harness::spawn(TelnetTarget::World("myworld".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
         h.send(&[TELNET_IAC, TELNET_WILL, TELNET_OPT_GMCP]).await;
 
         match h.next_cmd().await {
@@ -815,13 +818,13 @@ mod tests {
             }
             _ => panic!("expected a Raw wire write"),
         }
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == "myworld"));
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionEnabled(TELNET_OPT_GMCP)) if n == "myworld"));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == WORLD));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionEnabled(TELNET_OPT_GMCP)) if n == WORLD));
     }
 
     #[tokio::test]
     async fn will_msdp_emits_msdp_negotiated() {
-        let mut h = Harness::spawn(TelnetTarget::World("myworld".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
         h.send(&[TELNET_IAC, TELNET_WILL, TELNET_OPT_MSDP]).await;
 
         match h.next_cmd().await {
@@ -830,26 +833,26 @@ mod tests {
             }
             _ => panic!("expected a Raw wire write"),
         }
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == "myworld"));
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionEnabled(TELNET_OPT_MSDP)) if n == "myworld"));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == WORLD));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::OptionEnabled(TELNET_OPT_MSDP)) if n == WORLD));
     }
 
     #[tokio::test]
     async fn wont_echo_emits_echo_on_and_no_prompt() {
-        let mut h = Harness::spawn(TelnetTarget::World("myworld".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
         let mut data = b"Login: ".to_vec();
         data.extend_from_slice(&[TELNET_IAC, TELNET_WONT, TELNET_OPT_ECHO]);
         h.send(&data).await;
 
         // Job 10b (plan Phase 3, step 3.4, finding 7): WONT ECHO now gets a real `IAC
         // DONT ECHO` reply and an EchoOn event.
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == "myworld"));
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::EchoOn) if n == "myworld"));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == WORLD));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::EchoOn) if n == WORLD));
         // The line in front of it is not a prompt (only GA/EOR mark one): it is text,
         // released by the idle flush.
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "myworld" && b == b"Login: ".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Login: ".to_vec()
         ));
     }
 
@@ -866,7 +869,7 @@ mod tests {
     /// Verified against a real server sending one GMCP subnegotiation every 100ms.
     #[tokio::test(start_paused = true)]
     async fn protocol_only_reads_do_not_starve_the_idle_flush() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         // Held back: no newline, no GA.
         h.send(b"What be thy name? ").await;
@@ -886,7 +889,7 @@ mod tests {
         let mut saw_text = false;
         for _ in 0..6 {
             match h.event_rx.try_recv() {
-                Ok(AppEvent::ServerData(n, b)) if n == "w" && b == b"What be thy name? ".to_vec() => {
+                Ok(AppEvent::ServerData(n, b)) if n == WORLD && b == b"What be thy name? ".to_vec() => {
                     saw_text = true;
                     break;
                 }
@@ -899,7 +902,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_flush_releases_held_back_prompt_after_150ms() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         // No GA, no trailing newline: TelnetSession's text hold-back keeps
         // this in pending_text rather than flushing it immediately.
@@ -923,7 +926,7 @@ mod tests {
 
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"Login: ".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Login: ".to_vec()
         ));
 
         // The reader used to also emit a second, prompt-inference event right after
@@ -945,7 +948,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_flush_holds_back_incomplete_csi_across_two_sends() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         h.send(b"prompt> \x1b[3").await;
         for _ in 0..8 {
@@ -958,7 +961,7 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"prompt> ".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"prompt> ".to_vec()
         ), "the incomplete CSI must stay held while the prompt text in front of it is released");
 
         // The rest of the escape arrives on the next read; the idle timer was
@@ -970,13 +973,13 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"\x1b[31m".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"\x1b[31m".to_vec()
         ), "no stray '[3' - the completed escape sequence must come out as one whole unit");
     }
 
     #[tokio::test(start_paused = true)]
     async fn idle_flush_holds_back_incomplete_utf8_across_two_sends() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         h.send(b"caf\xc3").await;
         for _ in 0..8 {
@@ -986,7 +989,7 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"caf".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"caf".to_vec()
         ), "the truncated UTF-8 lead byte must stay held while 'caf' is released");
 
         h.send(b"\xa9").await;
@@ -996,7 +999,7 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"\xc3\xa9".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"\xc3\xa9".to_vec()
         ), "the completed code point must come out as one whole unit");
     }
 
@@ -1006,7 +1009,7 @@ mod tests {
     /// prompt it ended shown without it. An escape still held is not let go this way.
     #[tokio::test(start_paused = true)]
     async fn idle_flush_lets_an_unfinished_utf8_start_go_one_period_later() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         h.send(b"Votre nom, monsieur l'\xe9t\xe9").await;
         for _ in 0..8 {
@@ -1015,12 +1018,12 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"Votre nom, monsieur l'\xe9t".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Votre nom, monsieur l'\xe9t".to_vec()
         ), "the first idle period holds what may be a cut UTF-8 character");
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"\xe9".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"\xe9".to_vec()
         ), "nothing finished it: the second lets it go");
 
         // An unfinished escape is not a character's start: it stays.
@@ -1031,7 +1034,7 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"prompt> ".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"prompt> ".to_vec()
         ));
         tokio::time::advance(IDLE_FLUSH_INTERVAL * 4).await;
         for _ in 0..8 {
@@ -1043,7 +1046,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_flush_holds_back_open_msp_marker_across_two_sends() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         h.send(b"Look !!SOUND(bell").await;
         for _ in 0..8 {
@@ -1053,7 +1056,7 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"Look ".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Look ".to_vec()
         ), "the open marker (and 'bell', its in-progress filename) must stay held");
 
         // The rest of the trigger arrives on the next read: the marker
@@ -1064,11 +1067,11 @@ mod tests {
         assert!(matches!(
             h.next_event().await,
             AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::MspTrigger(t))
-                if n == "w" && t.name == "bell.wav" && !t.is_music
+                if n == WORLD && t.name == "bell.wav" && !t.is_music
         ));
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"\r\n".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"\r\n".to_vec()
         ));
     }
 
@@ -1079,7 +1082,7 @@ mod tests {
         // idle period with no such read coming, msp_holdback_start's
         // min_prefix of 2 lets it through so an ordinary prompt like this
         // isn't withheld forever.
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         h.send(b"Hello!").await;
         for _ in 0..8 {
@@ -1089,7 +1092,7 @@ mod tests {
         tokio::time::advance(IDLE_FLUSH_INTERVAL + Duration::from_millis(1)).await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"Hello!".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Hello!".to_vec()
         ));
     }
 
@@ -1101,19 +1104,19 @@ mod tests {
 
     #[tokio::test]
     async fn eof_emits_unified_close_message_then_disconnected() {
-        let mut h = Harness::spawn_with_conn_id(TelnetTarget::World("w".to_string()), 42);
+        let mut h = Harness::spawn_with_conn_id(TelnetTarget::World(WORLD), 42);
         h.close_server(); // peer gone => the reader's next read returns Ok(0)
 
         assert!(matches!(
             h.next_event().await,
-            AppEvent::CloseNotice(n, 42, CloseReason::ByServer) if n == "w"
+            AppEvent::CloseNotice(n, 42, CloseReason::ByServer) if n == WORLD
         ));
-        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, 42, CloseReason::ByServer) if n == "w"));
+        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, 42, CloseReason::ByServer) if n == WORLD));
     }
 
     #[tokio::test]
     async fn eof_flushes_held_back_text_before_the_close_message() {
-        let mut h = Harness::spawn(TelnetTarget::World("w".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
         // Held back (no trailing newline, no GA) right up until the peer
         // disconnects — flush_eof must still release it rather than lose it.
         h.send(b"half a line").await;
@@ -1124,13 +1127,13 @@ mod tests {
 
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"half a line".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"half a line".to_vec()
         ));
         assert!(matches!(
             h.next_event().await,
-            AppEvent::CloseNotice(n, _, CloseReason::ByServer) if n == "w"
+            AppEvent::CloseNotice(n, _, CloseReason::ByServer) if n == WORLD
         ));
-        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, _, _) if n == "w"));
+        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, _, _) if n == WORLD));
     }
 
     // ==================================================================
@@ -1172,7 +1175,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_shaped_reader_decompresses_mccp2_and_still_closes_cleanly() {
-        let mut h = Harness::spawn(TelnetTarget::World("proxyworld".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         // IAC WILL MCCP2 - the server offers compression; we accept.
         h.send(&[TELNET_IAC, TELNET_WILL, TELNET_OPT_MCCP2]).await;
@@ -1182,7 +1185,7 @@ mod tests {
             }
             _ => panic!("expected a Raw wire write"),
         }
-        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == "proxyworld"));
+        assert!(matches!(h.next_event().await, AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == WORLD));
 
         // IAC SB MCCP2 IAC SE (compression starts) immediately followed by a real
         // zlib-compressed payload, exactly as a live MCCP2 MUD sends it.
@@ -1202,11 +1205,11 @@ mod tests {
         // ahead of the decompressed text below.
         assert!(matches!(
             h.next_event().await,
-            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionStarted) if n == "proxyworld"
+            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionStarted) if n == WORLD
         ));
         assert!(matches!(
             h.next_event().await,
-            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionEnded) if n == "proxyworld"
+            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionEnded) if n == WORLD
         ));
 
         // Before Job 5 this proxy-shaped loop had no MCCP2 branch at all: these bytes
@@ -1214,7 +1217,7 @@ mod tests {
         // decompressed.
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "proxyworld" && b == plaintext.to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == plaintext.to_vec()
         ));
 
         // Job 4's close-message unification still fires after a compressed connection's
@@ -1222,9 +1225,9 @@ mod tests {
         h.close_server();
         assert!(matches!(
             h.next_event().await,
-            AppEvent::CloseNotice(n, _, CloseReason::ByServer) if n == "proxyworld"
+            AppEvent::CloseNotice(n, _, CloseReason::ByServer) if n == WORLD
         ));
-        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, _, _) if n == "proxyworld"));
+        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, _, _) if n == WORLD));
     }
 
     // ==================================================================
@@ -1237,7 +1240,7 @@ mod tests {
     async fn world_target_disconnects_on_mccp2_garbage_after_activation() {
         // D1: a poisoned zlib stream disconnects with one clear message - it never falls
         // back to parsing raw compressed bytes as telnet.
-        let mut h = Harness::spawn(TelnetTarget::World("corruptworld".to_string()));
+        let mut h = Harness::spawn(TelnetTarget::World(WORLD));
 
         h.send(&[TELNET_IAC, TELNET_WILL, TELNET_OPT_MCCP2]).await;
         match h.next_cmd().await {
@@ -1246,7 +1249,7 @@ mod tests {
         }
         assert!(matches!(
             h.next_event().await,
-            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == "corruptworld"
+            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == WORLD
         ));
 
         let mut activation = vec![TELNET_IAC, TELNET_SB, TELNET_OPT_MCCP2, TELNET_IAC, TELNET_SE];
@@ -1255,22 +1258,22 @@ mod tests {
 
         assert!(matches!(
             h.next_event().await,
-            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionStarted) if n == "corruptworld"
+            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionStarted) if n == WORLD
         ));
         assert!(matches!(
             h.next_event().await,
-            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionFailed(_)) if n == "corruptworld"
+            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::CompressionFailed(_)) if n == WORLD
         ));
         match h.next_event().await {
             AppEvent::CloseNotice(n, _, reason @ CloseReason::Compression(_)) => {
-                assert_eq!(n, "corruptworld");
+                assert_eq!(n, WORLD);
                 let text = reason.message();
                 assert!(text.contains("MCCP2 stream corrupt"), "got: {text}");
                 assert!(text.contains("disconnecting"), "got: {text}");
             }
             _ => panic!("expected the corruption CloseNotice"),
         }
-        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, _, CloseReason::Compression(_)) if n == "corruptworld"));
+        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, _, CloseReason::Compression(_)) if n == WORLD));
 
         // The reader task returned: the channel closes, nothing more is ever sent.
         assert!(h.event_rx.recv().await.is_none(), "reader task must have returned");
@@ -1296,7 +1299,7 @@ mod tests {
             StreamReader::Scripted(queue),
             cmd_tx,
             event_tx,
-            TelnetTarget::World("w".to_string()),
+            TelnetTarget::World(WORLD),
             1,
             test_cfg(),
         );
@@ -1310,18 +1313,18 @@ mod tests {
 
         assert!(matches!(
             next(&mut event_rx).await,
-            AppEvent::ServerData(n, b) if n == "w" && b == b"Login: ".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Login: ".to_vec()
         ));
         match next(&mut event_rx).await {
             AppEvent::CloseNotice(n, _, reason) => {
-                assert_eq!(n, "w");
+                assert_eq!(n, WORLD);
                 assert_eq!(reason, CloseReason::ReadError("connection reset".to_string()));
                 assert_eq!(reason.message(), "Read error: connection reset");
                 assert_eq!(reason.hook_args("w"), "w recv connection reset");
             }
             _ => panic!("expected the read-error CloseNotice"),
         }
-        assert!(matches!(next(&mut event_rx).await, AppEvent::Disconnected(n, _, CloseReason::ReadError(_)) if n == "w"));
+        assert!(matches!(next(&mut event_rx).await, AppEvent::Disconnected(n, _, CloseReason::ReadError(_)) if n == WORLD));
     }
 
     /// A TLS server that closes without close_notify reaches rustls as UnexpectedEof - an
@@ -1340,12 +1343,12 @@ mod tests {
             StreamReader::Scripted(queue),
             cmd_tx,
             event_tx,
-            TelnetTarget::World("w".to_string()),
+            TelnetTarget::World(WORLD),
             3,
             test_cfg(),
         );
-        assert!(matches!(event_rx.recv().await, Some(AppEvent::CloseNotice(n, 3, CloseReason::ByServer)) if n == "w"));
-        assert!(matches!(event_rx.recv().await, Some(AppEvent::Disconnected(n, 3, CloseReason::ByServer)) if n == "w"));
+        assert!(matches!(event_rx.recv().await, Some(AppEvent::CloseNotice(n, 3, CloseReason::ByServer)) if n == WORLD));
+        assert!(matches!(event_rx.recv().await, Some(AppEvent::Disconnected(n, 3, CloseReason::ByServer)) if n == WORLD));
     }
 
     /// When its writer stops (`/dc` shuts it down), the reader stops too - reporting the
@@ -1353,12 +1356,12 @@ mod tests {
     /// delivering the server's text to a disconnected world.
     #[tokio::test]
     async fn reader_stops_when_its_writer_is_gone() {
-        let mut h = Harness::spawn_with_conn_id(TelnetTarget::World("w".to_string()), 9);
+        let mut h = Harness::spawn_with_conn_id(TelnetTarget::World(WORLD), 9);
         h.send(b"before\n").await;
-        assert!(matches!(h.next_event().await, AppEvent::ServerData(n, _) if n == "w"));
+        assert!(matches!(h.next_event().await, AppEvent::ServerData(n, _) if n == WORLD));
         h.cmd_rx.close();
-        assert!(matches!(h.next_event().await, AppEvent::CloseNotice(n, 9, CloseReason::SendFailed) if n == "w"));
-        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, 9, CloseReason::SendFailed) if n == "w"));
+        assert!(matches!(h.next_event().await, AppEvent::CloseNotice(n, 9, CloseReason::SendFailed) if n == WORLD));
+        assert!(matches!(h.next_event().await, AppEvent::Disconnected(n, 9, CloseReason::SendFailed) if n == WORLD));
         // Gone for good: the reader returned (dropping its half of the socket), so nothing
         // the server sends afterwards is read.
         assert!(h.event_rx.recv().await.is_none(), "the reader task must have returned");
@@ -1395,7 +1398,7 @@ mod tests {
         // all. Confirm this by having the server speak first and checking that the
         // reply to *that* is the very first (and only) wire write.
         let mut h = Harness::spawn_with_cfg(
-            TelnetTarget::World("reactiveworld".to_string()),
+            TelnetTarget::World(WORLD),
             1,
             TelnetConfig::default(),
         );
@@ -1417,7 +1420,7 @@ mod tests {
         // for the plain text below.
         assert!(matches!(
             h.next_event().await,
-            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == "reactiveworld"
+            AppEvent::Telnet(TelnetTarget::World(n), TelnetEvent::TelnetDetected) if n == WORLD
         ));
 
         // The reader still works normally afterward - plain text with no IAC byte at
@@ -1425,7 +1428,7 @@ mod tests {
         h.send(b"Welcome\r\n").await;
         assert!(matches!(
             h.next_event().await,
-            AppEvent::ServerData(n, b) if n == "reactiveworld" && b == b"Welcome\r\n".to_vec()
+            AppEvent::ServerData(n, b) if n == WORLD && b == b"Welcome\r\n".to_vec()
         ));
     }
 
@@ -1436,7 +1439,7 @@ mod tests {
         use crate::protocol_state::{ConnDiag, NoteDir};
         let diag = std::sync::Arc::new(ConnDiag::default());
         let cfg = TelnetConfig { diag: Some(diag.clone()), ..test_cfg() };
-        let mut h = Harness::spawn_with_cfg(TelnetTarget::World("w".to_string()), 1, cfg);
+        let mut h = Harness::spawn_with_cfg(TelnetTarget::World(WORLD), 1, cfg);
         match h.next_cmd().await {
             WriteCommand::CountInto(d) => assert!(std::sync::Arc::ptr_eq(&d, &diag)),
             other => panic!("expected CountInto first, got {other:?}"),

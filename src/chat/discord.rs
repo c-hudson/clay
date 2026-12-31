@@ -1136,7 +1136,7 @@ mod tests {
     fn cfg(api: &str, gateway: Option<String>, target: &str) -> ChatConfig {
         ChatConfig {
             kind: ChatKind::Discord,
-            owner: ChatOwner::World("D".into()),
+            owner: ChatOwner::World(crate::WorldKey::test(1)),
             conn_id: 1,
             endpoints: Endpoints { api_base: api.to_string(), gateway_url: gateway },
             token: "tok".into(),

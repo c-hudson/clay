@@ -1615,17 +1615,17 @@ mod tests {
         app.worlds[0].connection_id = 7;
         app.tf_engine.execute("/def -hDISCONNECT ondc = /echo HOOK-DISCONNECT=[%*]");
         let reset = CloseReason::ReadError("Connection reset by peer".to_string());
-        match app.close_notice("Test", 7, &reset) {
+        match app.close_notice(app.key_of("Test"), 7, &reset) {
             Some(AppEvent::ServerData(name, bytes)) => {
-                assert_eq!(name, "Test");
+                assert_eq!(name, app.key_of("Test"));
                 assert_eq!(bytes, b"Read error: Connection reset by peer\n");
             }
             _ => panic!("expected the close message as server text"),
         }
-        assert!(app.close_notice("Test", 6, &reset).is_none(), "a stale connection says nothing");
+        assert!(app.close_notice(app.key_of("Test"), 6, &reset).is_none(), "a stale connection says nothing");
         // A partial line held for its trigger check is completed first.
         app.worlds[0].trigger_partial_line = "half a line".to_string();
-        match app.close_notice("Test", 7, &CloseReason::ByServer) {
+        match app.close_notice(app.key_of("Test"), 7, &CloseReason::ByServer) {
             Some(AppEvent::ServerData(_, bytes)) => assert_eq!(bytes, b"\nConnection closed by server.\n"),
             _ => panic!("expected the close message"),
         }
@@ -1640,7 +1640,7 @@ mod tests {
         app.worlds[0].connected = true;
         app.tf_engine.execute("/def -ag -hDISCONNECT ondc = /echo GAGGED-HOOK=[%*]");
         let id = app.worlds[0].connection_id;
-        assert!(app.close_notice("Test", id, &CloseReason::ByServer).is_none(), "gagged: no message");
+        assert!(app.close_notice(app.key_of("Test"), id, &CloseReason::ByServer).is_none(), "gagged: no message");
         app.handle_disconnected(0, &CloseReason::ByServer);
         let t = texts(&app);
         assert!(t.iter().any(|t| t == "GAGGED-HOOK=[Test]"), "{:?}", t);
@@ -1660,7 +1660,7 @@ mod tests {
         assert!(app.tf_hook_gagged_for(Some(1), crate::tf::TfHookEvent::Disconnect, "Other"));
         assert!(!app.tf_hook_gagged_for(Some(0), crate::tf::TfHookEvent::Disconnect, "Test"));
         let id = app.worlds[1].connection_id;
-        assert!(app.close_notice("Other", id, &CloseReason::ByServer).is_none());
+        assert!(app.close_notice(app.key_of("Other"), id, &CloseReason::ByServer).is_none());
     }
 
     /// /dc really closes the connection: its writer is told to shut down (which stops the
@@ -1679,7 +1679,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(crate::telnet::WriteCommand::Shutdown)));
         assert_ne!(app.worlds[0].connection_id, id);
         assert!(!app.worlds[0].connected);
-        assert!(app.close_notice("Test", id, &CloseReason::SendFailed).is_none(), "the old reader's report is stale");
+        assert!(app.close_notice(app.key_of("Test"), id, &CloseReason::SendFailed).is_none(), "the old reader's report is stale");
         let t = texts(&app);
         assert!(t.iter().any(|t| t == "Disconnected."), "{:?}", t);
         assert!(!t.iter().any(|t| t == "FIRED"), "/dc fires no DISCONNECT: {:?}", t);
@@ -1701,7 +1701,7 @@ mod tests {
             AddrFailure::new("::1", "4000", "Network is unreachable"),
         ] };
         let id = app.worlds[0].connection_id;
-        app.handle_world_connect_result("Test", id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Err(failure.clone()));
+        app.handle_world_connect_result(app.key_of("Test"), id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Err(failure.clone()));
         let t = texts(&app);
         let hooks: Vec<&String> = t.iter().filter(|t| t.contains("CONFAIL=")).collect();
         assert_eq!(hooks, ["ICONFAIL=[Test 127.0.0.1 4000: Connection refused]", "CONFAIL=[Test ::1 4000: Network is unreachable]"]);
@@ -1712,7 +1712,7 @@ mod tests {
         app.tf_engine.execute("/def -ag -hCONFAIL cf = /echo QUIET=[%*]");
         let refused = ConnectFailure::at("127.0.0.1", "1", "Connection refused");
         let id = app.worlds[0].connection_id;
-        app.handle_world_connect_result("Test", id, crate::ConnectOrigin::Console, Err(refused));
+        app.handle_world_connect_result(app.key_of("Test"), id, crate::ConnectOrigin::Console, Err(refused));
         let t = texts(&app);
         assert!(t.iter().any(|t| t == "QUIET=[Test 127.0.0.1 1: Connection refused]"), "{:?}", t);
         assert!(!t.iter().any(|t| t.starts_with("Connection failed")), "a gagged CONFAIL hides it: {:?}", t);
@@ -1721,8 +1721,8 @@ mod tests {
         app.tf_engine.execute("/def -hICONFAIL icf = /echo ICONFAIL=[%*]");
         let id = app.worlds[0].connection_id;
         let first = vec![AddrFailure::new("10.0.0.1", "23", "Connection timed out")];
-        assert!(app.preprocess_event(AppEvent::ConnectAttemptsFailed("Test".into(), id, first.clone())).is_none());
-        assert!(app.preprocess_event(AppEvent::ConnectAttemptsFailed("Test".into(), id + 1, first)).is_none());
+        assert!(app.preprocess_event(AppEvent::ConnectAttemptsFailed(app.key_of("Test"), id, first.clone())).is_none());
+        assert!(app.preprocess_event(AppEvent::ConnectAttemptsFailed(app.key_of("Test"), id + 1, first)).is_none());
         assert_eq!(texts(&app).iter().filter(|t| t.starts_with("ICONFAIL=")).count(), 1, "a stale attempt fires nothing");
     }
 

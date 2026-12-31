@@ -375,9 +375,9 @@ impl BarEditor {
         div()
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .h(px(24.0))
-            .px(px(8.0))
+            .gap(px(3.0))
+            .h(px(22.0))
+            .px(px(6.0))
             .rounded(px(5.0))
             .border_1()
             .border_color(if on { k.t.accent } else { k.t.border })
@@ -393,8 +393,8 @@ impl BarEditor {
     fn strip(&self, k: &Kit, layout: &Layout, n: usize, line: std::ops::Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let t = &k.t;
         let over = self.drag.as_ref().and_then(|d| d.over);
-        let mark = || div().w(px(0.0)).h(px(24.0)).relative().child(div().absolute().left(px(-1.5)).top(px(-3.0)).w(px(3.0)).h(px(30.0)).rounded(px(1.5)).bg(t.highlight));
-        let mut strip = div().relative().flex().flex_wrap().items_center().w_full().min_h(px(36.0)).px(px(3.0)).py(px(5.0)).gap_y(px(4.0)).rounded(px(5.0)).border_1().border_color(t.border).bg(t.bar);
+        let mark = || div().w(px(0.0)).h(px(22.0)).relative().child(div().absolute().left(px(-1.5)).top(px(-3.0)).w(px(3.0)).h(px(28.0)).rounded(px(1.5)).bg(t.highlight));
+        let mut strip = div().relative().flex().flex_wrap().items_center().w_full().min_h(px(32.0)).px(px(2.0)).py(px(4.0)).gap_y(px(4.0)).rounded(px(5.0)).border_1().border_color(t.border).bg(t.bar);
         for (i, item) in layout.iter().enumerate().take(line.end).skip(line.start) {
             if over == Some(i) {
                 strip = strip.child(mark());
@@ -403,9 +403,9 @@ impl BarEditor {
             let boxes = self.chips.clone();
             let mut chip = self
                 .chip(k, sepbar::chip_text(item), self.chosen == Some(At::Bar(i)))
-                .mx(px(3.0))
+                .mx(px(2.0))
                 .relative()
-                .when(item.id == "spacer", |d| d.flex_1().min_w(px(44.0)).justify_center().border_dashed())
+                .when(item.id == "spacer", |d| d.flex_1().min_w(px(36.0)).justify_center().border_dashed())
                 .when(dragged, |d| d.opacity(0.35))
                 .child(
                     canvas(
@@ -482,7 +482,7 @@ impl BarEditor {
                     .cursor_pointer()
                     .when(on, |d| d.bg(t.accent).text_color(k.field_bg))
                     .when(!on, |d| d.hover(move |s| s.bg(hover)))
-                    .child(div().w(px(190.0)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(o.label.clone()))
+                    .child(div().w(px(160.0)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(o.label.clone()))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).when(!on, |d| d.text_color(t.muted)).child(o.hint))
                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, w, cx| {
                         w.focus(&this.focus, cx);
@@ -639,7 +639,7 @@ impl Render for BarEditor {
                     .children(self.pick.as_ref().map(|p| div().w(px(170.0)).child(p.view())))
                     .child(div().flex_1())
                     .child(
-                        k.button("bar-default", "Default Bar", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| {
+                        k.button("bar-default", "Default", Btn::Plain, Some(Box::new(cx.listener(|this, _, w, cx| {
                             let usual = sepbar::default_layout(&this.key);
                             this.put(usual, cx);
                             this.choose(None, w, cx);
@@ -649,14 +649,14 @@ impl Render for BarEditor {
                     ),
             )
             .children(strips)
-            .child(div().text_size(px(11.5)).text_color(t.muted).child("Drag an item along the bar to move it. Press its × to take it off."))
+            .child(div().text_size(px(11.5)).text_color(t.muted).child("Drag to move, × to remove"))
             .children(self.options(&k, &layout, cx))
             .children(sepbar::notes(&layout, &info, self.clock_on).into_iter().map(|n| div().text_size(px(11.5)).text_color(t.muted).child(n)))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .child(label("ITEMS YOU CAN ADD"))
+                    .child(label("ITEMS"))
                     .child(div().flex_1())
                     .child(k.button("bar-add", "Add", if can_add { Btn::Primary } else { Btn::Plain }, add).px(px(16.0)).py(px(3.0))),
             )

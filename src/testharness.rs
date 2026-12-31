@@ -200,32 +200,32 @@ enum ReaderEvent {
 /// single-user world-shaped variants are relevant here - everything else is `None`
 /// deliberately (unlike `telnet_reader::to_app_event`, this is test-only glue code, not
 /// the anti-drift mapper, so a plain wildcard is fine).
-fn app_event_to_reader_event(ev: AppEvent) -> Option<ReaderEvent> {
+fn app_event_to_reader_event(world_name: &str, ev: AppEvent) -> Option<ReaderEvent> {
     match ev {
-        AppEvent::ServerData(world_name, bytes) => Some(ReaderEvent::Data(world_name, bytes)),
+        AppEvent::ServerData(_, bytes) => Some(ReaderEvent::Data(world_name.to_string(), bytes)),
         // The close message arrives as text, as the App's close_notice makes it (no TF
         // hooks run in this harness, so nothing gags it).
-        AppEvent::CloseNotice(world_name, _conn_id, reason) => {
-            Some(ReaderEvent::Data(world_name, format!("{}\n", reason.message()).into_bytes()))
+        AppEvent::CloseNotice(_, _conn_id, reason) => {
+            Some(ReaderEvent::Data(world_name.to_string(), format!("{}\n", reason.message()).into_bytes()))
         }
-        AppEvent::Disconnected(world_name, _conn_id, _reason) => Some(ReaderEvent::Disconnected(world_name)),
-        AppEvent::Prompt(world_name, bytes) => Some(ReaderEvent::Prompt(world_name, bytes)),
+        AppEvent::Disconnected(_, _conn_id, _reason) => Some(ReaderEvent::Disconnected(world_name.to_string())),
+        AppEvent::Prompt(_, bytes) => Some(ReaderEvent::Prompt(world_name.to_string(), bytes)),
         // AppEvent::Telnet (plan Phase 2, Step 2.7) replaced the nine formerly-separate
         // single-user telnet AppEvent variants this bridge used to match directly; unwrap
         // it here to the same TelnetTarget::World-only subset as before (a plain wildcard
         // covers the rest below, same as always).
-        AppEvent::Telnet(TelnetTarget::World(world_name), ev) => match ev {
-            TelnetEvent::TelnetDetected => Some(ReaderEvent::TelnetDetected(world_name)),
-            TelnetEvent::NawsRequested => Some(ReaderEvent::NawsRequested(world_name)),
-            TelnetEvent::TtypeRequested => Some(ReaderEvent::TtypeRequested(world_name)),
+        AppEvent::Telnet(TelnetTarget::World(_), ev) => match ev {
+            TelnetEvent::TelnetDetected => Some(ReaderEvent::TelnetDetected(world_name.to_string())),
+            TelnetEvent::NawsRequested => Some(ReaderEvent::NawsRequested(world_name.to_string())),
+            TelnetEvent::TtypeRequested => Some(ReaderEvent::TtypeRequested(world_name.to_string())),
             TelnetEvent::CharsetRequest(charsets) => {
-                Some(ReaderEvent::CharsetRequested(world_name, charsets))
+                Some(ReaderEvent::CharsetRequested(world_name.to_string(), charsets))
             }
             TelnetEvent::GmcpMessage(package, json) => {
-                Some(ReaderEvent::Gmcp(world_name, package, json))
+                Some(ReaderEvent::Gmcp(world_name.to_string(), package, json))
             }
             TelnetEvent::MsdpVariable(variable, value) => {
-                Some(ReaderEvent::Msdp(world_name, variable, value))
+                Some(ReaderEvent::Msdp(world_name.to_string(), variable, value))
             }
             _ => None,
         },
@@ -304,7 +304,7 @@ pub async fn run_test_scenario(
                 let bridge_tx = reader_tx.clone();
                 tokio::spawn(async move {
                     while let Some(ev) = app_event_rx.recv().await {
-                        if let Some(re) = app_event_to_reader_event(ev) {
+                        if let Some(re) = app_event_to_reader_event(&world_name, ev) {
                             let _ = bridge_tx.send(re);
                         }
                     }
@@ -318,7 +318,7 @@ pub async fn run_test_scenario(
                     StreamReader::Plain(read_half),
                     cmd_tx.clone(),
                     app_event_tx,
-                    TelnetTarget::World(world_name.clone()),
+                    TelnetTarget::World(app.worlds[idx].key),
                     1, // conn_id: the harness does not model reconnects today
                     wc.telnet_config.clone(),
                 );

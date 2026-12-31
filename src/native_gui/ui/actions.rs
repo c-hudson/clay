@@ -121,6 +121,12 @@ impl ClayView {
                 let rest = self.session.apply(fx);
                 self.after(rest, cx);
             }
+            // ^A Space: through the shell worlds and back (src/shell/cycle.rs).
+            "world_shell" if self.mode.lock.is_none() => {
+                let fx = self.session.core.cycle_shell(now);
+                let rest = self.session.apply(fx);
+                self.after(rest, cx);
+            }
             // TF's variables are the server's: it substitutes them into this input line and
             // sends it back (SetInputBuffer). An older server can't.
             "expand_line" => {

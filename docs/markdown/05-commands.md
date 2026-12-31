@@ -37,7 +37,7 @@ Split the output in two, one pane above the other, to watch two worlds at once (
 /split -n 10 rome # rome above, 10 lines high
 /split +3         # the top pane 3 lines higher (only while split)
 /split -3         # the top pane 3 lines lower (only while split)
-/unsplit          # close the pane without the focus
+/unsplit          # close the pane without the focus (the × on the bar between the panes)
 ```
 
 Shift+Tab moves the focus between the panes; in the GUI and the web client a click on a

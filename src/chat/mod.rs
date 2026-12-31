@@ -81,11 +81,11 @@ impl Endpoints {
     }
 }
 
-/// Who a session belongs to: a single-user world (by name), or one user's connection
+/// Who a session belongs to: a single-user world (by its `WorldKey`, which a rename keeps), or one user's connection
 /// to a world in `--multiuser` mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatOwner {
-    World(String),
+    World(crate::WorldKey),
 }
 
 /// Discord session resume data, kept across transient drops and hot reload.

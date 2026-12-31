@@ -755,6 +755,9 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                         // view: as `/world <name>`, the one form every client reads (TF's
                         // flags, `/world -q foo`, made them look for a world named "-q foo").
                         app.ws_send_to_client(client_id, WsMessage::ExecuteLocalCommand { command: format!("/world {}", app.worlds[idx].name) });
+                        if let Some(text) = app.nothing_to_connect(idx) {
+                            app.ws_tell(client_id, idx, &text);
+                        }
                         // Connect if not connected (or connecting: then it only switches)
                         // and has settings
                         if !app.worlds[idx].connected_or_pending()
@@ -898,7 +901,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 app.shell_mouse(world_index, &kind, button, col, row, ctrl, alt, shift);
             }
         }
-        WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all } => {
+        WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, auto_size_profile, apply_all } => {
             app.update_global_settings(
                 client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                 world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -909,7 +912,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                 zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                 log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                crate::websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all },
+                crate::websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, auto_size_profile, apply_all },
             );
         }
         WsMessage::ToggleWorldGmcp { world_index } => app.toggle_world_gmcp(world_index),
@@ -1023,9 +1026,8 @@ pub(crate) async fn handle_daemon_ws_message_impl(
         }
         WsMessage::UpdateKeybindEditorBindings { bindings_json } => {
             app.keybindings = keybindings::KeyBindings::from_json(&bindings_json);
-            app.ws_broadcast(WsMessage::KeybindingsUpdated {
-                bindings_json: app.keybindings.to_json(),
-            });
+            let update = app.keybindings_updated();
+            app.ws_broadcast(update);
         }
         WsMessage::SaveKeybindFile => {
             let path = clay_config_path("keybindings.dat");
@@ -1048,9 +1050,8 @@ pub(crate) async fn handle_daemon_ws_message_impl(
                 defaults_json,
                 actions_json,
             });
-            app.ws_broadcast(WsMessage::KeybindingsUpdated {
-                bindings_json: app.keybindings.to_json(),
-            });
+            let update = app.keybindings_updated();
+            app.ws_broadcast(update);
         }
         // Note editor (single-user daemon/--local-server: no ownership check
         // needed, same as the theme/keybind editors above; see
@@ -1327,6 +1328,7 @@ pub(crate) async fn handle_daemon_ws_message_impl(
 #[cfg(not(target_os = "android"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_via_tls_proxy(
+    world: WorldKey,
     world_name: &str,
     host: &str,
     port: &str,
@@ -1413,7 +1415,7 @@ pub(crate) async fn connect_via_tls_proxy(
         read_half,
         cmd_tx.clone(),
         event_tx,
-        TelnetTarget::World(world_name.to_string()),
+        TelnetTarget::World(world),
         connection_id,
         telnet_cfg,
     );
@@ -1520,7 +1522,7 @@ pub(crate) fn split_host_list(raw: &str) -> (String, Option<String>) {
 /// `world`'s output) on `port`: every address a name resolves to, in turn, IPv4 first, as
 /// TF does. On success the addresses that failed first come back too: TF's ICONFAILs.
 pub(crate) async fn connect_tcp(
-    world: &str,
+    world: WorldKey,
     host: &str,
     fallback: Option<&str>,
     port: &str,
@@ -1533,7 +1535,7 @@ pub(crate) async fn connect_tcp(
     if let Some(fallback) = fallback {
         let primary = ConnectFailure { attempts: failures.clone() };
         let _ = event_tx.send(AppEvent::ServerData(
-            world.to_string(),
+            world,
             format!("Primary host {} failed: {}, trying {}...\r\n", host, primary.reason(), fallback).into_bytes(),
         )).await;
         if let Some(stream) = connect_host(fallback, port, &mut failures).await {
@@ -1589,7 +1591,7 @@ pub type DaemonConnectResult = Result<(mpsc::Sender<WriteCommand>, Option<Socket
 
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_daemon_world(
-    _world_index: usize,
+    world: WorldKey,
     world_name: String,
     settings: &WorldSettings,
     event_tx: mpsc::Sender<AppEvent>,
@@ -1601,7 +1603,7 @@ pub async fn connect_daemon_world(
     diag: Option<Arc<crate::protocol_state::ConnDiag>>,
 ) -> DaemonConnectResult {
     #[cfg(target_os = "android")]
-    let _ = tls_proxy_enabled;
+    let _ = (tls_proxy_enabled, &world_name);
     let host = &settings.hostname;
     let port = &settings.port;
     let use_ssl = settings.use_ssl;
@@ -1615,19 +1617,19 @@ pub async fn connect_daemon_world(
     #[cfg(not(target_os = "android"))]
     if use_ssl && tls_proxy_enabled {
         if let Ok((cmd_tx, proxy_pid, proxy_path)) = connect_via_tls_proxy(
-            &world_name, host, port, settings, event_tx.clone(), connection_id, skip_auto_login, gmcp_enabled, diag.clone(),
+            world, &world_name, host, port, settings, event_tx.clone(), connection_id, skip_auto_login, gmcp_enabled, diag.clone(),
         ).await {
             return Ok((cmd_tx, None, true, Some(proxy_pid), Some(proxy_path)));
         }
     }
 
     let (host_name, fallback) = split_host_list(host);
-    match connect_tcp(&world_name, &host_name, fallback.as_deref(), port, &event_tx).await {
+    match connect_tcp(world, &host_name, fallback.as_deref(), port, &event_tx).await {
         Ok((tcp_stream, failed_first)) => {
             let _ = tcp_stream.set_nodelay(true);
             // Addresses that failed before this one: TF's ICONFAILs, before its CONNECT.
             if !failed_first.is_empty() {
-                let _ = event_tx.send(AppEvent::ConnectAttemptsFailed(world_name.clone(), connection_id, failed_first)).await;
+                let _ = event_tx.send(AppEvent::ConnectAttemptsFailed(world, connection_id, failed_first)).await;
             }
             // Where a TLS failure happened, for TF's CONFAIL text.
             let (peer_addr, peer_port) = match tcp_stream.peer_addr() {
@@ -1682,7 +1684,7 @@ pub async fn connect_daemon_world(
                         Ok(tls_stream) => {
                             // TF's CONNECT hook names the cipher.
                             if let Some(cipher) = tls_cipher_name(tls_stream.get_ref().1) {
-                                let _ = event_tx.send(AppEvent::TlsCipher(world_name.clone(), connection_id, cipher)).await;
+                                let _ = event_tx.send(AppEvent::TlsCipher(world, connection_id, cipher)).await;
                             }
                             if let (Some(d), Some(version)) = (&diag, tls_version_name(tls_stream.get_ref().1)) {
                                 d.set_tls_version(version);
@@ -1724,7 +1726,6 @@ pub async fn connect_daemon_world(
 
             // Clone for reader task
             let event_tx_read = event_tx.clone();
-            let world_name_read = world_name.clone();
             let reader_conn_id = connection_id;
 
             // Terminal type for TTYPE IS responses — as of Job 12 (plan Phase 4,
@@ -1750,7 +1751,7 @@ pub async fn connect_daemon_world(
                 read_half,
                 cmd_tx.clone(),
                 event_tx_read,
-                TelnetTarget::World(world_name_read),
+                TelnetTarget::World(world),
                 reader_conn_id,
                 telnet_cfg,
             );
@@ -1824,23 +1825,23 @@ mod telnet_reader_migration_tests {
     async fn connect_tcp_reports_each_address() {
         let (event_tx, mut event_rx) = mpsc::channel::<AppEvent>(8);
         // Port 1 (tcpmux) has no listener, and only root could bind one.
-        let failure = connect_tcp("w", "127.0.0.1", None, "1", &event_tx).await.expect_err("nothing listens on port 1");
+        let failure = connect_tcp(WorldKey::test(1), "127.0.0.1", None, "1", &event_tx).await.expect_err("nothing listens on port 1");
         assert_eq!(failure.attempts, vec![AddrFailure::new("127.0.0.1", "1", "Connection refused")]);
         assert_eq!(failure.last().tf_text(), "127.0.0.1 1: Connection refused");
 
-        let failure = connect_tcp("w", "nonexistent.invalid", None, "23", &event_tx).await.expect_err(".invalid never resolves");
+        let failure = connect_tcp(WorldKey::test(1), "nonexistent.invalid", None, "23", &event_tx).await.expect_err(".invalid never resolves");
         assert_eq!(failure.last().addr, "nonexistent.invalid");
         assert!(!failure.last().reason.starts_with("failed to lookup"), "{:?}", failure);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
-        let (_stream, failed_first) = connect_tcp("w", "nonexistent.invalid", Some("127.0.0.1"), &port, &event_tx)
+        let (_stream, failed_first) = connect_tcp(WorldKey::test(1), "nonexistent.invalid", Some("127.0.0.1"), &port, &event_tx)
             .await.expect("the fallback host answers");
         assert_eq!(failed_first.len(), 1);
         assert_eq!(failed_first[0].addr, "nonexistent.invalid");
         match event_rx.try_recv() {
             Ok(AppEvent::ServerData(world, bytes)) => {
-                assert_eq!(world, "w");
+                assert_eq!(world, WorldKey::test(1));
                 assert!(String::from_utf8_lossy(&bytes).starts_with("Primary host nonexistent.invalid failed: "));
             }
             _ => panic!("expected the note about trying the fallback host"),
@@ -1887,7 +1888,7 @@ mod telnet_reader_migration_tests {
 
         let (event_tx, mut event_rx) = mpsc::channel::<AppEvent>(32);
         let conn = connect_daemon_world(
-            0,
+            WorldKey::test(1),
             "gmcptest".to_string(),
             &settings,
             event_tx,
@@ -1908,12 +1909,12 @@ mod telnet_reader_migration_tests {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(remaining, event_rx.recv()).await {
                 Ok(Some(AppEvent::Telnet(TelnetTarget::World(name), TelnetEvent::OptionEnabled(opt))))
-                    if name == "gmcptest" && opt == TELNET_OPT_GMCP =>
+                    if name == WorldKey::test(1) && opt == TELNET_OPT_GMCP =>
                 {
                     saw_negotiated = true;
                 }
                 Ok(Some(AppEvent::Telnet(TelnetTarget::World(name), TelnetEvent::GmcpMessage(pkg, json))))
-                    if name == "gmcptest" =>
+                    if name == WorldKey::test(1) =>
                 {
                     saw_gmcp = Some((pkg, json));
                 }
@@ -2086,7 +2087,7 @@ mod client_parity_tests {
         let msgs = sent(&mut rx);
         assert!(msgs.iter().any(|m| matches!(m, WsMessage::WorldSettingsUpdated { world_index: 1, settings, .. } if !settings.connecting)), "{msgs:?}");
         let (wtx, mut wrx) = mpsc::channel::<WriteCommand>(4);
-        app.handle_world_connect_result("Down", id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Ok((wtx, None, false, None, None)));
+        app.handle_world_connect_result(app.key_of("Down"), id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Ok((wtx, None, false, None, None)));
         assert!(!app.worlds[1].connected, "a stopped attempt connects nothing");
         assert!(matches!(wrx.try_recv(), Ok(WriteCommand::Shutdown)), "its socket is closed");
 
@@ -2096,7 +2097,7 @@ mod client_parity_tests {
         assert_eq!(tries(&app), 2);
         let id = app.worlds[1].connection_id;
         let failure = ConnectFailure { attempts: vec![AddrFailure::new("127.0.0.1", "1", "Connection timed out")] };
-        app.handle_world_connect_result("Down", id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Err(failure));
+        app.handle_world_connect_result(app.key_of("Down"), id, crate::ConnectOrigin::Client { report_failure: true, client_id: 0 }, Err(failure));
         assert!(!app.worlds[1].connecting, "the attempt is over");
         assert!(in_world(&app, "Connection failed: Connection timed out"));
     }

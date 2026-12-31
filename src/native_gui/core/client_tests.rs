@@ -1627,7 +1627,7 @@ fn the_server_can_fill_the_input_and_change_the_keys() {
     h.drain();
     h.msg(WsMessage::SetInputBuffer { text: "say hi".into(), cursor_start: false });
     assert!(h.drain().iter().any(|e| matches!(e, Effect::Event(m) if matches!(**m, WsMessage::SetInputBuffer { .. }))));
-    h.msg(WsMessage::KeybindingsUpdated { bindings_json: r#"{"F3":"redraw"}"#.into() });
+    h.msg(WsMessage::KeybindingsUpdated { bindings_json: r#"{"F3":"redraw"}"#.into(), shell_cycle_keys: None });
     assert_eq!(h.core.settings.as_ref().unwrap().keybindings_json, r#"{"F3":"redraw"}"#);
 }
 
@@ -2496,6 +2496,22 @@ fn a_world_still_connecting_is_known_until_the_attempt_ends() {
         "gmcp_packages": "", "has_password": false, "auto_reconnect_secs": "0", "has_notes": false,
     })).expect("an older server's settings");
     assert!(!older.connecting, "a server before it: never pending");
+}
+
+/// A rename reaches the window (what it keeps by name goes along), and only a rename does;
+/// a new world with the old name is another world.
+#[test]
+fn a_renamed_world_is_followed_by_name() {
+    let mut t = H::password();
+    t.connect_and_login();
+    t.initial(vec![world_msg(0, "Gom", 0..1, 7), world_msg(1, "b", 0..1, 7)]);
+    let settings = world_msg(0, "Gom", 0..1, 7).settings;
+    t.msg(WsMessage::WorldSettingsUpdated { world_index: 0, settings: settings.clone(), name: "Gom".into() });
+    assert!(t.core.take_renames().is_empty(), "a save under the same name is no rename");
+    t.msg(WsMessage::WorldSettingsUpdated { world_index: 0, settings, name: "Gom-God".into() });
+    assert_eq!(t.core.take_renames(), [("Gom".to_string(), "Gom-God".to_string())]);
+    assert!(t.core.take_renames().is_empty(), "told once");
+    assert_eq!(t.core.worlds[0].name, "Gom-God");
 }
 
 /// `/pause -w` (main.rs `World::activity_paused`): the native core reads it from the

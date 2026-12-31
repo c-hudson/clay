@@ -1137,6 +1137,7 @@ impl ClayView {
         if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
             // A live shell world (src/shell): the paste goes to the PTY, not the input box.
             if self.session.core.current_is_live_shell() {
+                self.release_held_key(cx);
                 let fx = self.session.core.shell_paste(text);
                 self.after(fx, cx);
                 return;
@@ -1561,6 +1562,7 @@ impl EntityInputHandler for ClayView {
                 self.editor.cursor = m.start;
                 self.editor.anchor = None;
             }
+            self.release_held_key(cx);
             let fx = self.session.core.shell_text(text.to_string());
             self.after(fx, cx);
             return;

@@ -75,7 +75,7 @@ impl crate::App {
         let command = (!command.is_empty()).then(|| command.to_string());
         let start_in = self.worlds[idx].settings.start_in.clone();
         let size = self.shell_dimensions(idx);
-        match ShellSession::start(&name, conn_id, command.as_deref(), &start_in, size, events) {
+        match ShellSession::start(&name, self.worlds[idx].key, conn_id, command.as_deref(), &start_in, size, events) {
             Ok(session) => {
                 self.worlds[idx].shell = Some(session);
                 self.worlds[idx].shell_screen = Some(ShellScreen::new(size.cols, size.rows));
@@ -105,8 +105,8 @@ impl crate::App {
     }
 
     /// A shell session reported something (`AppEvent::Shell`). Always fully handled.
-    pub(crate) fn handle_shell_event(&mut self, world_name: String, conn_id: u64, ev: ShellEvent) -> Option<AppEvent> {
-        let idx = self.find_world_index(&world_name)?;
+    pub(crate) fn handle_shell_event(&mut self, world: crate::WorldKey, conn_id: u64, ev: ShellEvent) -> Option<AppEvent> {
+        let idx = self.world_by_key(world)?;
         if self.worlds[idx].connection_id != conn_id {
             return None; // a session already replaced or shut down
         }
@@ -309,7 +309,7 @@ impl crate::App {
         self.add_output_to_world(idx, shell::NOT_IN_THIS_BUILD);
     }
 
-    pub(crate) fn handle_shell_event(&mut self, _world_name: String, _conn_id: u64, _ev: ShellEvent) -> Option<AppEvent> {
+    pub(crate) fn handle_shell_event(&mut self, _world: crate::WorldKey, _conn_id: u64, _ev: ShellEvent) -> Option<AppEvent> {
         None
     }
 

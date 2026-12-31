@@ -129,6 +129,9 @@ pub struct StyledLine {
     pub new_glow: bool,
     /// Where the line's marked links go, in the order they open (`Run::target`).
     pub targets: Vec<Target>,
+    /// The byte the line's own text starts at: what is before it Clay put there (F2's time,
+    /// ▶, 🛢️).
+    pub body: usize,
 }
 
 impl StyledLine {

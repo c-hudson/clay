@@ -2392,6 +2392,11 @@ pub struct Settings {
     /// Landscape Only or Portrait Only since 2026-12-19 (`interface_settings::PartialMagnify`).
     /// Shown only in the Android app's Settings, the only place it acts. Default Off.
     pub partial_magnify: interface_settings::PartialMagnify,
+    /// AutoSize, each interface's own by its key (user requests 2026-12-31): a table, frame
+    /// or picture too wide for the output is drawn smaller to fit, and a rule is shortened
+    /// (app.js `autoSizeLines`, native_gui/core/autosize.rs; the text is never changed). Off
+    /// until chosen. The consoles have none: a terminal has one font size.
+    pub auto_size_profiles: std::collections::BTreeMap<String, bool>,
     // Number of visible (non-gagged) lines of scrollback sent to a remote/web/GUI
     // client per world on initial connect. Older history is backfilled on demand
     // via RequestScrollback. See build_initial_state().
@@ -2564,6 +2569,7 @@ impl Default for Settings {
             clear_input_on_send: false,
             taskbar_alert: false,
             partial_magnify: interface_settings::PartialMagnify::Off,
+            auto_size_profiles: std::collections::BTreeMap::new(),
             remote_initial_lines: 100,
             keyboard_always_visible: true,
             url_shorteners: encoding::UrlShortener::default_order(),
@@ -4645,6 +4651,29 @@ impl CachedNow {
     }
 }
 
+/// What a connection, a chat session or a shell calls its world in everything it reports
+/// (`AppEvent`): made when the `World` is, unique in this process, never saved or sent.
+///
+/// It used to be the world's name as it was at the connect. After a rename those reports
+/// found no world, and once another world took the old name they went to that one: its
+/// output, prompts and close (user report 2026-12-30, "Gom" renamed to "Gom-God" and a
+/// second "Gom" made). A `connection_id` can't tell two worlds apart - each counts its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldKey(u64);
+
+impl WorldKey {
+    fn mint() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        WorldKey(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// A key for a reader or session tested without its App.
+    #[cfg(test)]
+    pub(crate) const fn test(n: u64) -> Self {
+        WorldKey(n)
+    }
+}
+
 pub struct World {
     pub name: String,
     pub output_lines: Vec<OutputLine>,
@@ -4926,7 +4955,8 @@ pub struct World {
     /// `record_user_input` at all, so it needs no interaction with this guard - this only
     /// protects manually-typed input during that same window.
     pub(crate) login_capture_guard: u8,
-    reader_name: Option<String>, // Name used by active reader task (for lookup after rename)
+    /// What this world's connections, chat and shell sessions call it (see `WorldKey`).
+    pub(crate) key: WorldKey,
     /// Stable identity for this world, independent of `name`.
     ///
     /// The scrollback archive keys rows by this rather than by name, because a
@@ -5205,7 +5235,7 @@ impl World {
             broadcast_ledger: std::sync::Mutex::new(Vec::new()),
             ledger_audited_upto: None,
             login_capture_guard: 6,
-            reader_name: None,
+            key: WorldKey::mint(),
             world_id: String::new(),
             map: Default::default(),
             mirrored_map: Default::default(),
@@ -5365,7 +5395,6 @@ impl World {
         // per-field rationale this used to carry inline here (finding 4's paired App-side
         // fix, Job 10a/10b, Job 12, mud-status-display.md Jobs 1/2).
         self.protocol.clear();
-        self.reader_name = None;
         // Job 4 (plan D3): the fixed-height console status line latches on the first
         // time this connection ever showed one, specifically so mid-connection
         // GMCP/MSDP churn can never toggle it (see `stats_line_shown`'s own doc
@@ -6703,7 +6732,8 @@ pub struct App {
     pub current_world_index: usize,
     /// The console's visited worlds by name, most recent first and never the current one:
     /// Esc-w's last tier (TinyFugue's `prev_worlds`). Names, so a world added or removed
-    /// needs no index fix-up; a renamed or deleted world simply no longer resolves.
+    /// needs no index fix-up; a rename carries it (`carry_world_views`), a deleted world
+    /// simply no longer resolves.
     pub world_history: Vec<String>,
     /// Kokoro was asked for without its files and the user has been told (once per run;
     /// `note_kokoro_missing`).
@@ -6757,6 +6787,10 @@ pub struct App {
     /// A shell world (src/shell): a bare Escape was sent to the PTY and we are waiting one
     /// chord window for a possible `Esc-<key>` world switch. None otherwise.
     pub shell_esc_armed_at: Option<std::time::Instant>,
+    /// ^A Space, half pressed (src/shell/cycle.rs), and the world it comes back to: the
+    /// last one on this console that isn't a shell world, by name.
+    pub shell_cycle: shell::cycle::Cycle,
+    pub shell_from: Option<String>,
     pub show_tags: bool, // F2 toggles - false = hide tags (default), true = show tags
     pub highlight_actions: bool, // F8 toggles - highlight lines matching action patterns
     // WebSocket server (TLS for a remote client, plain on loopback: D8)
@@ -7262,6 +7296,8 @@ impl App {
             chord_window: chords::DEFAULT_CHORD_WINDOW,
             literal_next: false,
             shell_esc_armed_at: None,
+            shell_cycle: Default::default(),
+            shell_from: None,
             show_tags: false, // Default: hide tags
             highlight_actions: false, // Default: don't highlight action matches
             ws_server: None,
@@ -7586,6 +7622,7 @@ impl App {
             taskbar_alert: self.settings.taskbar_alert,
             partial_magnify: Some(self.settings.partial_magnify.any()),
             partial_magnify_mode: Some(self.settings.partial_magnify.name().to_string()),
+            auto_size_profiles: Some(self.settings.auto_size_profiles.clone()),
             keyboard_always_visible: self.settings.keyboard_always_visible,
             tabs: self.settings.tabs.name().to_string(),
             icon_bar: self.settings.icon_bar.name().to_string(),
@@ -7605,7 +7642,8 @@ impl App {
             ssh_pipe: self.ssh_pipe_shown(),
             show_clock: Some(self.settings.show_clock.name()),
             theme_colors_json: self.gui_theme_colors().to_json(),
-            keybindings_json: self.keybindings.to_json(),
+            keybindings_json: self.keybindings.for_clients().0,
+            shell_cycle_keys: Some(self.keybindings.for_clients().1),
             tf_bound_keys_json: self.tf_bound_keys_json(),
             auth_key: self.settings.websocket_auth_key.as_ref().map(|ak| ak.key.clone()).unwrap_or_default(),
             ws_password_set: !self.settings.websocket_password.is_empty(),
@@ -7770,10 +7808,11 @@ impl App {
         self.settings.partial_magnify = settings.partial_magnify_mode.as_deref()
             .and_then(interface_settings::PartialMagnify::parse)
             .unwrap_or(interface_settings::PartialMagnify::Off.from_switch(settings.partial_magnify == Some(true)));
+        self.settings.auto_size_profiles = settings.auto_size_profiles.clone().unwrap_or_default();
         self.settings.keyboard_always_visible = settings.keyboard_always_visible;
         // Sync keybindings from master
         if !settings.keybindings_json.is_empty() {
-            self.keybindings = keybindings::KeyBindings::from_json(&settings.keybindings_json);
+            self.keybindings = keybindings::KeyBindings::from_server(&settings.keybindings_json, settings.shell_cycle_keys.as_deref());
         }
         // TF-parity plan Job 22c: sync the SSH remote console's own local mirror of the
         // server's `/bind`/`-b`/`-B`/`key_<name>`-bound keys (see `App::tf_bound_keys`'s
@@ -8551,6 +8590,15 @@ impl App {
         self.sync_tf_world_info();
         let expanded = tf::variables::substitute_commands(&mut self.tf_engine, text);
         self.ws_send_to_client(client_id, WsMessage::SetInputBuffer { text: expanded, cursor_start: false });
+    }
+
+    /// What `/world <name>` says when it can only show world `idx`, there being nothing to
+    /// connect to (user report 2026-12-30: a new world saved without its host looked dead -
+    /// `/world gom` did nothing, and the bar names no world that never connected).
+    pub(crate) fn nothing_to_connect(&self, idx: usize) -> Option<String> {
+        let w = &self.worlds[idx];
+        (!w.is_activity && !w.connected_or_pending() && !w.settings.has_connection_settings())
+            .then(|| format!("World '{0}' has no connection settings; set them with /worlds -e {0}", w.name))
     }
 
     /// Why `/worlds -b <name>` won't connect world `idx`, as the console says it.
@@ -9858,6 +9906,7 @@ impl App {
                 // Server calculated next/prev world for us - switch to it
                 if idx < self.worlds.len() {
                     let previous_idx = self.current_world_index;
+                    self.leaving_for_shell_cycle();
                     self.current_world_index = idx;
                     // Clear unseen for the world we're switching to
                     if let Some(world) = self.worlds.get_mut(idx) {
@@ -10019,6 +10068,7 @@ impl App {
             WsMessage::WorldSwitchResult { world_index, world_name: _, pending_count, paused } => {
                 // Response to CycleWorld - update local world index and state
                 if world_index < self.worlds.len() {
+                    self.leaving_for_shell_cycle();
                     self.current_world_index = world_index;
                     if let Some(world) = self.worlds.get_mut(world_index) {
                         world.pending_count = pending_count;
@@ -10334,6 +10384,9 @@ impl App {
                 // settings save made elsewhere doesn't leave this mirror stale until the
                 // next reconnect. Password is deliberately never touched here, same as
                 // `world_from_state_msg` — this message always carries an empty one.
+                if let Some(old) = self.worlds.get(world_index).map(|w| w.name.clone()).filter(|old| *old != name) {
+                    self.carry_world_views(&old, &name);
+                }
                 if let Some(w) = self.worlds.get_mut(world_index) {
                     w.name = name;
                     w.mirrored_has_notes = settings.has_notes;
@@ -10492,8 +10545,8 @@ impl App {
             }
             // Key bindings changed on the server (the keybind editor, another client): live
             // here too, not only at the next settings broadcast.
-            WsMessage::KeybindingsUpdated { bindings_json } => {
-                self.keybindings = keybindings::KeyBindings::from_json(&bindings_json);
+            WsMessage::KeybindingsUpdated { bindings_json, shell_cycle_keys } => {
+                self.keybindings = keybindings::KeyBindings::from_server(&bindings_json, shell_cycle_keys.as_deref());
             }
             // Sound and speech the server sends this console play on this console's machine,
             // as the master console plays its own: ANSI music, the MUD's GMCP media (for the
@@ -10948,12 +11001,22 @@ impl App {
         !self.backfill_queue.is_empty()
     }
 
-    /// Find world index by name (case-insensitive), also checks reader_name for renamed worlds
+    /// Find a world by the name a user or a script gave it (case-insensitive). Never for a
+    /// connection's event: those carry a `WorldKey` (`world_by_key`).
     pub fn find_world_index(&self, name: &str) -> Option<usize> {
-        self.worlds.iter().position(|w| {
-            w.name.eq_ignore_ascii_case(name) ||
-            w.reader_name.as_ref().is_some_and(|rn| rn.eq_ignore_ascii_case(name))
-        })
+        self.worlds.iter().position(|w| w.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The world a connection, chat or shell session's event belongs to; `None` once that
+    /// world is gone, and the event is then dropped.
+    pub(crate) fn world_by_key(&self, key: WorldKey) -> Option<usize> {
+        self.worlds.iter().position(|w| w.key == key)
+    }
+
+    /// The key of the world a test calls `name`, for an event as its connection sends it.
+    #[cfg(test)]
+    pub(crate) fn key_of(&self, name: &str) -> WorldKey {
+        self.worlds[self.find_world(name).expect("the world")].key
     }
 
     /// Where a search of a world's archive stops so that what its live buffer `live`
@@ -11144,6 +11207,7 @@ impl App {
             // keys raw.
             self.chord.cancel();
             self.shell_esc_armed_at = None;
+            self.leaving_for_shell_cycle();
             // Stop media for old world (audio only plays for current world)
             self.stop_world_media(self.current_world_index);
             // Reset lines_since_pause for the old world if more-mode hasn't triggered
@@ -11290,6 +11354,7 @@ impl App {
         // A half-entered chord or a shell world's armed Escape belongs to the pane left.
         self.chord.cancel();
         self.shell_esc_armed_at = None;
+        self.leaving_for_shell_cycle();
         self.current_world_index = other;
         self.needs_output_redraw = true;
         if other != current && self.is_master {
@@ -11445,6 +11510,35 @@ impl App {
         Some(target)
     }
 
+    /// Where ^A Space goes from here (`shell::cycle::next`), the console's and the SSH
+    /// console's.
+    pub(crate) fn shell_cycle_target(&self) -> Option<usize> {
+        let places: Vec<shell::cycle::Place> = self.worlds.iter()
+            .map(|w| shell::cycle::Place {
+                name: &w.name,
+                shell: w.settings.world_type == WorldType::Shell,
+                connected: w.connected,
+                activity: w.is_activity,
+            })
+            .collect();
+        shell::cycle::next(&places, self.current_world_index, self.shell_from.as_deref(), &self.split_exclude())
+    }
+
+    /// Before the console's world changes: a half-pressed ^A Space ends, and the world left
+    /// is the one it comes back to, unless that is a shell world.
+    pub(crate) fn leaving_for_shell_cycle(&mut self) {
+        self.shell_cycle.cancel();
+        if let Some(w) = self.worlds.get(self.current_world_index).filter(|w| w.settings.world_type != WorldType::Shell) {
+            self.shell_from = Some(w.name.clone());
+        }
+    }
+
+    /// The key table as clients are told it changed.
+    pub(crate) fn keybindings_updated(&self) -> WsMessage {
+        let (bindings_json, keys) = self.keybindings.for_clients();
+        WsMessage::KeybindingsUpdated { bindings_json, shell_cycle_keys: Some(keys) }
+    }
+
     fn find_world(&self, name: &str) -> Option<usize> {
         self.worlds.iter().position(|w| w.name.eq_ignore_ascii_case(name))
     }
@@ -11454,7 +11548,7 @@ impl App {
         self.worlds.iter().position(|w| w.is_activity)
     }
 
-    /// A world named in `/world <name>` or `/split <name>`: by name or reader name (any
+    /// A world named in `/world <name>` or `/split <name>`: by name (any
     /// case), else `act` for the Activity world - a real world of either name wins.
     pub(crate) fn find_world_typed(&self, name: &str) -> Option<usize> {
         self.find_world_index(name)
@@ -11479,9 +11573,20 @@ impl App {
 
     /// Why `name` can't be a world's name here: `util::world_name_problem` (one word, user
     /// ruling 2026-11-19), then the Activity world's; `None` when it can. Every place that
-    /// makes or renames a world asks it.
+    /// makes a world asks it; a rename asks `world_rename_refusal`.
     pub(crate) fn world_name_refusal(&self, name: &str) -> Option<String> {
         crate::util::world_name_refusal(name, self.activity_world().is_some())
+    }
+
+    /// Why world `idx` can't be renamed `name`: `world_name_refusal`, or another world has
+    /// it (`util::world_name_taken`). Its own name always saves.
+    pub(crate) fn world_rename_refusal(&self, idx: usize, name: &str) -> Option<String> {
+        if self.worlds.get(idx).is_some_and(|w| w.name == name) {
+            return None;
+        }
+        self.world_name_refusal(name).or_else(|| {
+            crate::util::world_name_taken(name, self.worlds.iter().enumerate().filter(|&(i, _)| i != idx).map(|(_, w)| w.name.as_str()))
+        })
     }
 
     /// Worlds saved before world names were one word (user ruling 2026-11-19): each name
@@ -11535,16 +11640,28 @@ impl App {
                 self.tf_engine.watchdog_overrides.insert(new.to_string(), config);
             }
         }
-        // A connect attempt in flight reports back under the old name, which finds no
-        // world: it is stopped here, or the world would stay pending (World::connecting)
-        // with nothing left to end it.
-        if let Some(idx) = self.find_world_index(new).filter(|&i| self.worlds[i].connecting && !self.worlds[i].connected) {
-            self.worlds[idx].connection_id += 1;
-            self.worlds[idx].chat = None;
-            self.set_world_connecting(idx, false);
-            self.add_output_to_world(idx, "Connection attempt stopped: the world was renamed.");
+        // A running /repeat or /quote for this world (-w<world>) stays with it: under the
+        // old name it would send to the world on screen, or to the name's next owner.
+        for process in &mut self.tf_engine.processes {
+            if let Some(world) = process.world.as_mut().filter(|w| w.eq_ignore_ascii_case(old)) {
+                *world = new.to_string();
+            }
         }
+        self.carry_world_views(old, new);
         actions_changed
+    }
+
+    /// The views' half of a rename (`carry_world_rename`, and an attached console's mirror of
+    /// one): what remembers a world on screen by its name - the visit histories (Esc-w), the
+    /// world ^A Space comes back to, the worlds the console drew last. A connection needs
+    /// nothing: it knows its world by `WorldKey`.
+    pub(crate) fn carry_world_views(&mut self, old: &str, new: &str) {
+        let histories = std::iter::once(&mut self.world_history).chain(self.ws_client_worlds.values_mut().map(|v| &mut v.history));
+        for name in histories.flatten().chain(&mut self.shell_from).chain(&mut self.console_drawn_world).chain(&mut self.console_drawn_top) {
+            if name == old {
+                *name = new.to_string();
+            }
+        }
     }
 
     /// A rename moved actions' World fields (`carry_world_rename`): every client's list.
@@ -13118,7 +13235,9 @@ impl App {
         // One word, not the Activity world's (world_name_refusal): an older client's Add
         // or /worlds -e can still send "New World 2".
         let name = name.trim();
-        if let Some(refusal) = self.world_name_refusal(name) {
+        let refusal = self.world_name_refusal(name)
+            .or_else(|| crate::util::world_name_taken(name, self.worlds.iter().map(|w| w.name.as_str())));
+        if let Some(refusal) = refusal {
             let at = self.ws_client_worlds.get(&client_id).map(|v| v.world_index).unwrap_or(self.current_world_index);
             self.ws_tell(client_id, at, &refusal);
             return;
@@ -13703,11 +13822,10 @@ impl App {
         if world_index >= self.worlds.len() || self.worlds[world_index].is_activity {
             return None;
         }
-        // A rename to a name that isn't one word, or to the Activity world's, keeps the
-        // world's own name (`world_name_refusal`, which `/addworld` and a new world ask
-        // too); the rest of the save applies, and the caller tells the client why.
+        // A rename to a name that isn't one word, or that another world has, keeps the
+        // world's own name (`world_rename_refusal`); the rest of the save applies, and the caller tells the client why.
         let name = name.trim().to_string();
-        let refusal = if name == self.worlds[world_index].name { None } else { self.world_name_refusal(&name) };
+        let refusal = self.world_rename_refusal(world_index, &name);
         let name = if refusal.is_some() { self.worlds[world_index].name.clone() } else { name };
         // A rename carries the actions naming the world with it (saved below).
         let old_name = std::mem::replace(&mut self.worlds[world_index].name, name.clone());
@@ -13950,7 +14068,7 @@ impl App {
         [self.clock_tick_due(), self.bar_minute_due()].into_iter().flatten().min()
     }
 
-    /// How long until an arranged bar's Connected For or Idle For next reads differently,
+    /// How long until an arranged bar's Uptime or Idle next reads differently,
     /// while it has one (src/sepbar.rs).
     fn bar_minute_due(&self) -> Option<Duration> {
         let layout = sepbar::custom(&self.settings.separator_bars, sepbar::CONSOLE)?;
@@ -14043,7 +14161,7 @@ impl App {
         taskbar_alert: Option<bool>,
         more: websocket::SettingsAdditions,
     ) {
-        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all } = more;
+        let websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, auto_size_profile, apply_all } = more;
         self.settings.more_mode_enabled = more_mode_enabled;
         self.settings.spell_check_enabled = spell_check_enabled;
         self.settings.temp_convert_enabled = temp_convert_enabled;
@@ -14259,6 +14377,11 @@ impl App {
         } else if let Some(on) = partial_magnify {
             self.settings.partial_magnify = self.settings.partial_magnify.from_switch(on);
         }
+        if let Some(choice) = auto_size_profile {
+            if font_profile::valid_key(&choice.key) {
+                self.settings.auto_size_profiles.insert(choice.key, choice.value == "on");
+            }
+        }
         self.settings.keyboard_always_visible = keyboard_always_visible;
         // Settings' " [All]": what the sender marked takes its value in every interface. Only
         // from a client that named its interface (an older one sends none of these).
@@ -14380,6 +14503,7 @@ impl App {
         known.extend(s.tabs_profiles.keys().cloned());
         known.extend(s.icon_bar_profiles.keys().cloned());
         known.extend(s.color_offset_profiles.keys().cloned());
+        known.extend(s.auto_size_profiles.keys().cloned());
         known.extend(s.font_profiles.keys().cloned());
         known.extend(self.ws_client_interface.values().cloned());
         known.retain(|k| valid_interface_key(k));
@@ -14470,6 +14594,15 @@ impl App {
                     }
                     for v2 in self.settings.color_offset_profiles.values_mut() {
                         *v2 = v;
+                    }
+                }
+                // The consoles have none of their own to spread, and none to take.
+                is::AUTO_SIZE => {
+                    if let Some(k) = from {
+                        let on = self.settings.auto_size_profiles.get(k).copied().unwrap_or(false);
+                        for k in known.iter().filter(|k| font_profile::valid_key(k)) {
+                            self.settings.auto_size_profiles.insert(k.clone(), on);
+                        }
                     }
                 }
                 is::FONT => {
@@ -18085,7 +18218,7 @@ impl App {
         let (session_target, resume) = self.worlds[idx].chat_restore.take().unwrap_or_default();
         let cfg = chat::ChatConfig::from_settings(
             kind,
-            chat::ChatOwner::World(self.worlds[idx].name.clone()),
+            chat::ChatOwner::World(self.worlds[idx].key),
             conn_id,
             &self.worlds[idx].settings,
             &session_target,
@@ -18187,7 +18320,7 @@ impl App {
             let size = self.shell_dimensions(idx);
             self.worlds[idx].connection_id += 1;
             let conn_id = self.worlds[idx].connection_id;
-            match shell::ShellSession::adopt(&name, conn_id, fd, pid, size, events.clone()) {
+            match shell::ShellSession::adopt(&name, self.worlds[idx].key, conn_id, fd, pid, size, events.clone()) {
                 Ok(session) => {
                     session.inject(b"\r\n[Clay reloaded]\r\n");
                     let mut screen = shell::ShellScreen::new(size.cols, size.rows);
@@ -18254,29 +18387,29 @@ impl App {
         match event {
             AppEvent::Chat(owner, conn_id, ev) => self.handle_chat_event(owner, conn_id, ev),
             AppEvent::Shell(world, conn_id, ev) => self.handle_shell_event(world, conn_id, ev),
-            AppEvent::CloseNotice(world_name, conn_id, reason) => self.close_notice(&world_name, conn_id, &reason),
-            AppEvent::ReleaseHeldBlanks(world_name) => {
-                let idx = self.find_world_index(&world_name)?;
-                (!self.worlds[idx].held_blanks.is_empty()).then(|| AppEvent::ServerData(world_name, Vec::new()))
+            AppEvent::CloseNotice(world, conn_id, reason) => self.close_notice(world, conn_id, &reason),
+            AppEvent::ReleaseHeldBlanks(world) => {
+                let idx = self.world_by_key(world)?;
+                (!self.worlds[idx].held_blanks.is_empty()).then(|| AppEvent::ServerData(world, Vec::new()))
             }
-            AppEvent::PromptReadEnd(world_name) => {
-                if let Some(watch) = self.find_world_index(&world_name)
+            AppEvent::PromptReadEnd(world) => {
+                if let Some(watch) = self.world_by_key(world)
                     .and_then(|idx| self.worlds[idx].login_watch.as_mut())
                 {
                     watch.read_ended();
                 }
                 None
             }
-            AppEvent::TlsCipher(world_name, conn_id, cipher) => {
-                if let Some(idx) = self.find_world_index(&world_name) {
+            AppEvent::TlsCipher(world, conn_id, cipher) => {
+                if let Some(idx) = self.world_by_key(world) {
                     if self.worlds[idx].connection_id == conn_id {
                         self.worlds[idx].tls_cipher = Some(cipher);
                     }
                 }
                 None
             }
-            AppEvent::ConnectAttemptsFailed(world_name, conn_id, failures) => {
-                if let Some(idx) = self.find_world_index(&world_name) {
+            AppEvent::ConnectAttemptsFailed(world, conn_id, failures) => {
+                if let Some(idx) = self.world_by_key(world) {
                     if self.worlds[idx].connection_id == conn_id {
                         self.fire_iconfails(idx, &failures);
                     }
@@ -18316,12 +18449,12 @@ impl App {
     /// have - unless TF's DISCONNECT hook is gagged, which hides it. A partial line still
     /// held for its trigger check is completed first, so neither glues onto the other.
     /// Nothing for a stale connection (one `/dc` or a reconnect already replaced).
-    fn close_notice(&mut self, world_name: &str, conn_id: u64, reason: &telnet_reader::CloseReason) -> Option<AppEvent> {
-        let idx = self.find_world_index(world_name)?;
+    fn close_notice(&mut self, world: WorldKey, conn_id: u64, reason: &telnet_reader::CloseReason) -> Option<AppEvent> {
+        let idx = self.world_by_key(world)?;
         if self.worlds[idx].connection_id != conn_id || !self.worlds[idx].connected {
             return None;
         }
-        let gagged = self.tf_hook_gagged_for(Some(idx), tf::TfHookEvent::Disconnect, &reason.hook_args(world_name));
+        let gagged = self.tf_hook_gagged_for(Some(idx), tf::TfHookEvent::Disconnect, &reason.hook_args(&self.worlds[idx].name.clone()));
         let mut text = String::new();
         if !self.worlds[idx].trigger_partial_line.is_empty() {
             text.push('\n');
@@ -18337,7 +18470,7 @@ impl App {
         if text.is_empty() && self.worlds[idx].answered_prompt.is_empty() && self.worlds[idx].held_blanks.is_empty() {
             return None;
         }
-        Some(AppEvent::ServerData(world_name.to_string(), text.into_bytes()))
+        Some(AppEvent::ServerData(world, text.into_bytes()))
     }
 
     /// The one consumer of `AppEvent::Chat`, shared by every event loop. Returns an
@@ -18346,8 +18479,8 @@ impl App {
     /// more-mode and the broadcast rules for free), a non-fatal close becomes
     /// `Disconnected` (so the loop re-arms its reconnect timer).
     pub(crate) fn handle_chat_event(&mut self, owner: chat::ChatOwner, conn_id: u64, ev: chat::ChatEvent) -> Option<AppEvent> {
-        let chat::ChatOwner::World(world_name) = owner;
-        let idx = self.find_world_index(&world_name)?;
+        let chat::ChatOwner::World(world) = owner;
+        let idx = self.world_by_key(world)?;
         if self.worlds[idx].connection_id != conn_id {
             return None; // a session we already replaced or shut down
         }
@@ -18359,8 +18492,8 @@ impl App {
             }
             chat::ChatEvent::Ready { cmd_tx, summary } => {
                 let label = summary.target.as_ref().map(|t| t.label.clone());
-                self.handle_connection_success(&world_name, cmd_tx, None, true);
-                let idx = self.find_world_index(&world_name)?;
+                self.handle_connection_success(world, cmd_tx, None, true);
+                let idx = self.world_by_key(world)?;
                 let kind = chat::ChatKind::from_world_type(&self.worlds[idx].settings.world_type).map(|k| k.name()).unwrap_or("chat");
                 let mut msg = format!("Connected to {} {} as {}", kind, summary.server_name, summary.bot_name);
                 msg.push_str(&format!(" ({} channels).", summary.channel_count));
@@ -18380,7 +18513,7 @@ impl App {
                 }
                 let mut data = lines.join("\n");
                 data.push('\n');
-                Some(AppEvent::ServerData(world_name, data.into_bytes()))
+                Some(AppEvent::ServerData(world, data.into_bytes()))
             }
             chat::ChatEvent::SelfLines(lines) => {
                 if connected && !lines.is_empty() {
@@ -18399,7 +18532,7 @@ impl App {
             chat::ChatEvent::Closed { reason, fatal } => {
                 let close = telnet_reader::CloseReason::Chat(reason.clone());
                 // A gagged DISCONNECT hook hides the reason line, as for a MUD world.
-                if !(connected && self.tf_hook_gagged_for(Some(idx), tf::TfHookEvent::Disconnect, &close.hook_args(&world_name))) {
+                if !(connected && self.tf_hook_gagged_for(Some(idx), tf::TfHookEvent::Disconnect, &close.hook_args(&self.worlds[idx].name.clone()))) {
                     self.add_output_to_world(idx, &reason);
                 }
                 if connected {
@@ -18408,7 +18541,7 @@ impl App {
                         self.worlds[idx].reconnect_at = None;
                         None
                     } else {
-                        Some(AppEvent::Disconnected(world_name, conn_id, close))
+                        Some(AppEvent::Disconnected(world, conn_id, close))
                     }
                 } else {
                     // Never got as far as connected: a failed connect.
@@ -18473,6 +18606,7 @@ impl App {
         if std::mem::take(&mut self.worlds[idx].force_ssl_once) {
             settings.use_ssl = true;
         }
+        let world = self.worlds[idx].key;
         let world_name = self.worlds[idx].name.clone();
         self.worlds[idx].connection_id += 1;
         let connection_id = self.worlds[idx].connection_id;
@@ -18485,10 +18619,10 @@ impl App {
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
             let result = daemon::connect_daemon_world(
-                idx, world_name.clone(), &settings, event_tx.clone(), connection_id, true,
+                world, world_name, &settings, event_tx.clone(), connection_id, true,
                 tls_proxy_enabled, gmcp_enabled, Some(diag),
             ).await;
-            let _ = event_tx.send(AppEvent::WorldConnectResult(world_name, connection_id, origin, result)).await;
+            let _ = event_tx.send(AppEvent::WorldConnectResult(world, connection_id, origin, result)).await;
         });
     }
 
@@ -18544,8 +18678,8 @@ impl App {
 
     /// Apply the outcome of a `spawn_world_connect`. The caller must re-arm its reconnect
     /// timer afterwards (a failed auto-reconnect schedules the next try in `reconnect_at`).
-    pub(crate) fn handle_world_connect_result(&mut self, world_name: &str, connection_id: u64, origin: ConnectOrigin, result: daemon::DaemonConnectResult) {
-        let idx = self.find_world_index(world_name);
+    pub(crate) fn handle_world_connect_result(&mut self, world: WorldKey, connection_id: u64, origin: ConnectOrigin, result: daemon::DaemonConnectResult) {
+        let idx = self.world_by_key(world);
         // The world moved on while the connect was in flight (deleted, a newer connect
         // bumped connection_id, or it is already connected): the result is stale.
         let stale = match idx {
@@ -18573,8 +18707,8 @@ impl App {
             // (no CLIENT WEBCLIENT2, and a login sent before it), the log file and the TF
             // CONNECT hook.
             (ConnectOrigin::AutoReconnect | ConnectOrigin::Console | ConnectOrigin::Client { .. }, Ok((cmd_tx, socket_fd, is_tls, proxy_pid, proxy_socket_path))) => {
-                self.handle_connection_success(world_name, cmd_tx, socket_fd, is_tls);
-                if let Some(new_idx) = self.find_world_index(world_name) {
+                self.handle_connection_success(world, cmd_tx, socket_fd, is_tls);
+                if let Some(new_idx) = self.world_by_key(world) {
                     self.worlds[new_idx].proxy_pid = proxy_pid;
                     self.worlds[new_idx].proxy_socket_path = proxy_socket_path;
                 }
@@ -19446,7 +19580,7 @@ impl App {
             if world.held_blanks_until.is_some_and(|until| until <= now) {
                 world.held_blanks_until = None;
                 world.held_blanks_due = true;
-                let _ = tx.try_send(AppEvent::ReleaseHeldBlanks(world.name.clone()));
+                let _ = tx.try_send(AppEvent::ReleaseHeldBlanks(world.key));
             }
         }
     }
@@ -20853,14 +20987,14 @@ impl App {
     /// `AppEvent::ConnectionSuccess`, in every loop's arm. An attempt the world has moved
     /// on from - cancelled by `/dc` while it was pending, or replaced - connects nothing:
     /// its socket is closed (the reader's events carry the old id and are ignored).
-    pub(crate) fn handle_console_connect_success(&mut self, world_name: &str, conn_id: u64, cmd_tx: mpsc::Sender<WriteCommand>, socket_fd: Option<SocketFd>, is_tls: bool) {
-        let current = self.find_world_index(world_name)
+    pub(crate) fn handle_console_connect_success(&mut self, world: WorldKey, conn_id: u64, cmd_tx: mpsc::Sender<WriteCommand>, socket_fd: Option<SocketFd>, is_tls: bool) {
+        let current = self.world_by_key(world)
             .is_some_and(|i| self.worlds[i].connection_id == conn_id && !self.worlds[i].connected);
         if !current {
             let _ = cmd_tx.try_send(WriteCommand::Shutdown);
             return;
         }
-        self.handle_connection_success(world_name, cmd_tx, socket_fd, is_tls);
+        self.handle_connection_success(world, cmd_tx, socket_fd, is_tls);
     }
 
     /// A world's connection is made: the one function every connect path ends in (the
@@ -20869,8 +21003,8 @@ impl App {
     /// connect, and a chat world's `Ready`). What a connection always does - the log, TF's
     /// CONNECT hook, the First Command, the login, `WorldConnected` and `CONNECTED_LINE` -
     /// belongs here, never in a caller.
-    fn handle_connection_success(&mut self, world_name: &str, cmd_tx: mpsc::Sender<WriteCommand>, socket_fd: Option<SocketFd>, is_tls: bool) {
-        if let Some(world_idx) = self.find_world_index(world_name) {
+    fn handle_connection_success(&mut self, world: WorldKey, cmd_tx: mpsc::Sender<WriteCommand>, socket_fd: Option<SocketFd>, is_tls: bool) {
+        if let Some(world_idx) = self.world_by_key(world) {
             // The attempt is over (clients also drop it at WorldConnected).
             self.set_world_connecting(world_idx, false);
             self.worlds[world_idx].connected = true;
@@ -20894,7 +21028,7 @@ impl App {
             // Discard any unused initial world (may shift indices)
             self.discard_initial_world();
             // Re-find world index since discard may have shifted the vec
-            let world_idx = match self.find_world_index(world_name) {
+            let world_idx = match self.world_by_key(world) {
                 Some(idx) => idx,
                 None => return,
             };
@@ -21534,6 +21668,9 @@ impl App {
                     // as `/world <name>`, the one form every client reads (TF's flags,
                     // `/world -q foo`, made them look for a world named "-q foo").
                     self.ws_send_to_client(client_id, WsMessage::ExecuteLocalCommand { command: format!("/world {}", self.worlds[idx].name) });
+                    if let Some(text) = self.nothing_to_connect(idx) {
+                        self.ws_tell(client_id, idx, &text);
+                    }
                     // Connect if not connected (or connecting: then it only switches)
                     // and has settings
                     if !self.worlds[idx].connected_or_pending()
@@ -21983,7 +22120,7 @@ impl App {
                     self.ws_tell(client_id, world_index, &format!("World name not changed: {refusal}"));
                 }
             }
-            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all } => {
+            WsMessage::UpdateGlobalSettings { more_mode_enabled, spell_check_enabled, temp_convert_enabled, world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme, gui_theme, gui_transparency, color_offset_percent, wrapspace, remote_initial_lines, input_height, input_height_phone, input_height_tablet, input_height_desktop, font_name, font_size, web_font_size_phone, web_font_size_tablet, web_font_size_desktop, web_font_weight, web_font_line_height, web_font_letter_spacing, web_font_word_spacing, ws_allow_list, web_secure, http_enabled, http_port, web_path, ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled, mouse_enabled: _, zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled, log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert, tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, update_newest: _, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, auto_size_profile, apply_all } => {
                 self.update_global_settings(
                     client_id, more_mode_enabled, spell_check_enabled, temp_convert_enabled,
                     world_switch_mode, show_tags, debug_enabled, ansi_music_enabled, console_theme,
@@ -21994,7 +22131,7 @@ impl App {
                     ws_cert_file, ws_key_file, ws_password, tls_proxy_enabled,
                     zwj_enabled, new_line_indicator, new_indicator, tts_mode, tts_speak_mode, tts_voice, scrollback_enabled,
                     log_input_enabled, clear_input_on_send, keyboard_always_visible, tabs, icon_bar, picture_host, separator_style, text_reveal_profile, font_profile, tts_profile, taskbar_alert,
-                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, apply_all },
+                    websocket::SettingsAdditions { tabs_profile, screen_reader_profile, announce_screen_reader, status_panel, icon_bar_profile, color_offset_profile, ssh_pipe, show_clock, partial_magnify, partial_magnify_mode, auto_size_profile, apply_all },
                 );
             }
             WsMessage::CheckAction { request_id, action } => self.ws_check_action(client_id, request_id, action),
@@ -22122,9 +22259,8 @@ impl App {
             WsMessage::UpdateKeybindEditorBindings { bindings_json } => {
                 self.keybindings = keybindings::KeyBindings::from_json(&bindings_json);
                 // Broadcast to all clients so web/GUI clients update live
-                self.ws_broadcast(WsMessage::KeybindingsUpdated {
-                    bindings_json: self.keybindings.to_json(),
-                });
+                let update = self.keybindings_updated();
+                self.ws_broadcast(update);
             }
             WsMessage::SaveKeybindFile => {
                 let path = clay_config_path("keybindings.dat");
@@ -22147,9 +22283,8 @@ impl App {
                     defaults_json,
                     actions_json,
                 });
-                self.ws_broadcast(WsMessage::KeybindingsUpdated {
-                    bindings_json: self.keybindings.to_json(),
-                });
+                let update = self.keybindings_updated();
+                self.ws_broadcast(update);
             }
             // Note editor (opens as its own native window / browser tab, see
             // WvEvent::NoteWindow in webview_gui.rs and NOTE_MODE in web/app.js).
@@ -23751,25 +23886,26 @@ pub enum ConnectOrigin {
 }
 
 pub enum AppEvent {
-    ServerData(String, Vec<u8>),  // world_name, raw bytes
-    /// A world's connection ended: world_name, connection_id, why. Preceded by a
+    // Whatever a connection or a session reports names its world by `WorldKey`, never by name.
+    ServerData(WorldKey, Vec<u8>),  // world, raw bytes
+    /// A world's connection ended: world, connection_id, why. Preceded by a
     /// `CloseNotice` from the same reader.
-    Disconnected(String, u64, telnet_reader::CloseReason),
+    Disconnected(WorldKey, u64, telnet_reader::CloseReason),
     /// What to say about a connection ending (`App::close_notice` turns it into the
-    /// world's message, unless TF's DISCONNECT hook gags it): world_name,
+    /// world's message, unless TF's DISCONNECT hook gags it): world,
     /// connection_id, why. Handled before each loop's match (`App::preprocess_event`).
-    CloseNotice(String, u64, telnet_reader::CloseReason),
+    CloseNotice(WorldKey, u64, telnet_reader::CloseReason),
     /// A world's held blank lines (`World::held_blanks`) have waited `HELD_BLANKS_WAIT`:
     /// `App::preprocess_event` makes it an empty read of that world, which lets them out,
     /// or nothing when a read has taken them since. Sent by `App::release_due_held_blanks`.
-    ReleaseHeldBlanks(String),
-    Prompt(String, Vec<u8>),      // world_name, prompt bytes (from telnet GA/EOR; empty: the parked line)
+    ReleaseHeldBlanks(WorldKey),
+    Prompt(WorldKey, Vec<u8>),      // world, prompt bytes (from telnet GA/EOR; empty: the parked line)
     /// The read that brought a `Prompt` has been sent whole: its text, which came before
     /// the prompt on the wire, reaches the App after the prompt (the reader's order), and
     /// a login that answered the prompt must not count it as the MUD's reply
     /// (`LoginWatch::read_ended`). Sent once per prompt, never per packet; handled in
     /// `App::preprocess_event`.
-    PromptReadEnd(String),
+    PromptReadEnd(WorldKey),
     /// One telnet negotiation/data event for a single-user world (plan Phase 2, Step 2.7).
     /// Replaces the nine formerly-separate variants (`TelnetDetected`, `WontEchoSeen`,
     /// `NawsRequested`, `TtypeRequested`, `CharsetRequested`, `GmcpNegotiated`,
@@ -23785,16 +23921,16 @@ pub enum AppEvent {
     /// `handle_telnet_event`'s `world_idx`-shaped signature doesn't fit).
     Telnet(TelnetTarget, TelnetEvent),
     SystemMessage(String),       // message to display in current world's output
-    /// A client-side status line for one world, by name (e.g. progress from a background
+    /// A client-side status line for one world (e.g. progress from a background
     /// connect task). Unlike `ServerData` it is not MUD text: no triggers, not archived.
-    WorldNotice(String, String),  // world_name, text
+    WorldNotice(WorldKey, String),  // world, text
     /// Everything a Slack/Discord session reports (see `crate::chat`): who it belongs
     /// to, the connection_id it was started under, and what happened. Every event loop
     /// hands these to `App::handle_chat_event` before its own `match`.
     Chat(chat::ChatOwner, u64, chat::ChatEvent),
-    /// A shell world's session reported something (see `crate::shell`): the world name,
+    /// A shell world's session reported something (see `crate::shell`): the world,
     /// the connection_id it started under, and the event. `App::handle_shell_event`.
-    Shell(String, u64, shell::ShellEvent),
+    Shell(WorldKey, u64, shell::ShellEvent),
     /// A world editor Fetch finished (`App::spawn_chat_lookup`): requesting client id
     /// (0 = the console), request id, world index, result.
     ChatLookupResult(u64, u64, usize, websocket::ChatDirectoryMsg),
@@ -23811,19 +23947,19 @@ pub enum AppEvent {
     /// That command ended (its process id); the quote ends once its lines are done.
     TfQuoteEnded(u32),
     // Background connection events
-    ConnectionSuccess(String, u64, mpsc::Sender<WriteCommand>, Option<SocketFd>, bool),  // world_name, connection_id, cmd_tx, socket_fd, is_tls
-    /// A connect attempt failed: world_name, connection_id, every address tried.
-    ConnectionFailed(String, u64, daemon::ConnectFailure),
+    ConnectionSuccess(WorldKey, u64, mpsc::Sender<WriteCommand>, Option<SocketFd>, bool),  // world, connection_id, cmd_tx, socket_fd, is_tls
+    /// A connect attempt failed: world, connection_id, every address tried.
+    ConnectionFailed(WorldKey, u64, daemon::ConnectFailure),
     /// The cipher a world's TLS connection settled on (TF's CONNECT hook names it):
-    /// world_name, connection_id, the cipher. Handled in `App::preprocess_event`.
-    TlsCipher(String, u64, String),
+    /// world, connection_id, the cipher. Handled in `App::preprocess_event`.
+    TlsCipher(WorldKey, u64, String),
     /// A connect that went on to succeed (or is still trying) failed on these addresses
-    /// first: TF's ICONFAIL for each. world_name, connection_id. Handled in
+    /// first: TF's ICONFAIL for each. world, connection_id. Handled in
     /// `App::preprocess_event`.
-    ConnectAttemptsFailed(String, u64, Vec<daemon::AddrFailure>),
-    /// Outcome of a background world connect (`App::spawn_world_connect`): world_name,
+    ConnectAttemptsFailed(WorldKey, u64, Vec<daemon::AddrFailure>),
+    /// Outcome of a background world connect (`App::spawn_world_connect`): world,
     /// the connection_id it was started under, who asked, and the connect result.
-    WorldConnectResult(String, u64, ConnectOrigin, daemon::DaemonConnectResult),
+    WorldConnectResult(WorldKey, u64, ConnectOrigin, daemon::DaemonConnectResult),
     // WebSocket events
     WsClientConnected(u64),                    // client_id
     WsClientDisconnected(u64),                 // client_id
@@ -24391,12 +24527,13 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
     // The world editor's Save asks util::world_name_refusal, which needs these from the
     // App the popup state borrows.
     let activity_exists = app.activity_world().is_some();
-    let world_current_name = app.popup_manager.current()
+    let edited_world = app.popup_manager.current()
         .filter(|s| s.definition.id == popup::PopupId("world_editor"))
         .and_then(|s| s.get_custom("world_index"))
-        .and_then(|i| i.parse::<usize>().ok())
-        .and_then(|i| app.worlds.get(i))
-        .map(|w| w.name.clone())
+        .and_then(|i| i.parse::<usize>().ok());
+    let world_current_name = edited_world.and_then(|i| app.worlds.get(i)).map(|w| w.name.clone()).unwrap_or_default();
+    let other_world_names: Vec<String> = edited_world
+        .map(|at| app.worlds.iter().enumerate().filter(|&(i, _)| i != at).map(|(_, w)| w.name.clone()).collect())
         .unwrap_or_default();
     // Clear mouse highlight on any keyboard interaction
     if let Some(state) = app.popup_manager.current_mut() {
@@ -26384,11 +26521,15 @@ pub(crate) fn handle_new_popup_key(app: &mut App, key: KeyEvent) -> NewPopupActi
 
         // World editor popup handling
         if is_world_editor {
-            // Save refuses a name that isn't one word (util::world_name_refusal); the
+            // Save refuses a name that isn't one word or that another world has; the
             // world's own name is what it had, so an unchanged one always saves.
             let name_refusal = |state: &popup::PopupState, current: &str| -> Option<String> {
                 let name = state.get_text(WORLD_FIELD_NAME).unwrap_or("").trim().to_string();
-                if name == current { None } else { crate::util::world_name_refusal(&name, activity_exists) }
+                if name == current {
+                    return None;
+                }
+                crate::util::world_name_refusal(&name, activity_exists)
+                    .or_else(|| crate::util::world_name_taken(&name, other_world_names.iter().map(String::as_str)))
             };
             // Get world index from custom state
             let world_index: usize = state.get_custom("world_index")
@@ -28116,10 +28257,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 // Re-open log file if enabled
                 app.worlds[world_idx].open_log_file();
 
-                // Capture world name for the reader task (stable across world deletions)
-                let world_name = app.worlds[world_idx].name.clone();
                 app.worlds[world_idx].connection_id += 1;
-                app.worlds[world_idx].reader_name = Some(world_name.clone());
                 let reader_conn_id = app.worlds[world_idx].connection_id;
 
                 // Spawn reader task.
@@ -28149,7 +28287,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     read_half,
                     cmd_tx,
                     event_tx_read,
-                    TelnetTarget::World(world_name),
+                    TelnetTarget::World(app.worlds[world_idx].key),
                     reader_conn_id,
                     telnet_cfg,
                 );
@@ -28234,9 +28372,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                         // Re-open log file if enabled
                         app.worlds[world_idx].open_log_file();
 
-                        let world_name = app.worlds[world_idx].name.clone();
                         app.worlds[world_idx].connection_id += 1;
-                        app.worlds[world_idx].reader_name = Some(world_name.clone());
                         let reader_conn_id = app.worlds[world_idx].connection_id;
 
                         // Spawn reader task with telnet processing.
@@ -28262,7 +28398,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             read_half,
                             cmd_tx,
                             event_tx_read,
-                            TelnetTarget::World(world_name),
+                            TelnetTarget::World(app.worlds[world_idx].key),
                             reader_conn_id,
                             telnet_cfg,
                         );
@@ -28327,9 +28463,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                         app.worlds[world_idx].resume_mccp2_after_reload();
                         app.worlds[world_idx].open_log_file();
 
-                        let world_name = app.worlds[world_idx].name.clone();
                         app.worlds[world_idx].connection_id += 1;
-                        app.worlds[world_idx].reader_name = Some(world_name.clone());
                         let reader_conn_id = app.worlds[world_idx].connection_id;
 
                         // Plan Job 7, Part B (investigate-differences-between-tinyfugu-
@@ -28353,7 +28487,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             read_half,
                             cmd_tx,
                             event_tx_read,
-                            TelnetTarget::World(world_name),
+                            TelnetTarget::World(app.worlds[world_idx].key),
                             reader_conn_id,
                             telnet_cfg,
                         );
@@ -28687,8 +28821,16 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
             None => clock_armed = None,
         }
 
+        // A ^A held back from a shell world (src/shell/cycle.rs) goes to it when no Space came.
+        let shell_held = app.shell_cycle.due(app.chord_window).map(tokio::time::Instant::from_std);
+
         // Use tokio::select! to efficiently wait for events without busy-polling
         tokio::select! {
+            _ = tokio::time::sleep_until(shell_held.unwrap_or_else(tokio::time::Instant::now)), if shell_held.is_some() => {
+                if let Some(key) = app.shell_cycle.release_due(std::time::Instant::now(), app.chord_window) {
+                    app.shell_input(app.current_world_index, Some(key), None, false);
+                }
+            }
             // Terminal events (keyboard and mouse input)
             maybe_event = event_stream.next() => {
                 urgent_draw = true;
@@ -29073,8 +29215,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 // behind.
                 if let Some(event) = app.preprocess_event(event) {
                 match event {
-                    AppEvent::ServerData(ref world_name, bytes) => {
-                        if let Some(world_idx) = app.find_world_index(world_name) {
+                    AppEvent::ServerData(ref world, bytes) => {
+                        if let Some(world_idx) = app.world_by_key(*world) {
                             // Use shared server data processing
                             let console_height = app.output_height;
                             let console_width = app.output_width;
@@ -29137,20 +29279,20 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                         app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                     }
-                    AppEvent::WorldNotice(world_name, text) => {
-                        if let Some(world_idx) = app.find_world_index(&world_name) {
+                    AppEvent::WorldNotice(world, text) => {
+                        if let Some(world_idx) = app.world_by_key(world) {
                             app.add_output_to_world(world_idx, &text);
                         }
                     }
-                    AppEvent::WorldConnectResult(world_name, connection_id, origin, result) => {
-                        app.handle_world_connect_result(&world_name, connection_id, origin, result);
+                    AppEvent::WorldConnectResult(world, connection_id, origin, result) => {
+                        app.handle_world_connect_result(world, connection_id, origin, result);
                         if let Some(next) = app.next_reconnect_instant() {
                             let dur = next.saturating_duration_since(std::time::Instant::now());
                             reconnect_sleep.as_mut().reset(tokio::time::Instant::now() + dur);
                         }
                     }
-                    AppEvent::Disconnected(ref world_name, conn_id, ref reason) => {
-                        if let Some(world_idx) = app.find_world_index(world_name) {
+                    AppEvent::Disconnected(ref world, conn_id, ref reason) => {
+                        if let Some(world_idx) = app.world_by_key(*world) {
                             if conn_id != app.worlds[world_idx].connection_id { continue; }
                             app.handle_disconnected(world_idx, reason);
                             if let Some(next) = app.next_reconnect_instant() {
@@ -29163,15 +29305,15 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                     // matching arm in run_app_headless above for context.
                     AppEvent::Telnet(ref target, ref ev) => {
                         match target {
-                            TelnetTarget::World(world_name) => {
-                                if let Some(world_idx) = app.find_world_index(world_name) {
+                            TelnetTarget::World(world) => {
+                                if let Some(world_idx) = app.world_by_key(*world) {
                                     app.handle_telnet_event(world_idx, ev);
                                 }
                             }
                         }
                     }
-                    AppEvent::Prompt(ref world_name, prompt_bytes) => {
-                        if let Some(world_idx) = app.find_world_index(world_name) {
+                    AppEvent::Prompt(ref world, prompt_bytes) => {
+                        if let Some(world_idx) = app.world_by_key(*world) {
                             app.handle_prompt(world_idx, &prompt_bytes, PromptSource::Marker);
                         }
                     }
@@ -29307,11 +29449,11 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                             WsAsyncAction::Done => {}
                         }
                     }
-                    AppEvent::ConnectionSuccess(world_name, conn_id, cmd_tx, socket_fd, is_tls) => {
-                        app.handle_console_connect_success(&world_name, conn_id, cmd_tx, socket_fd, is_tls);
+                    AppEvent::ConnectionSuccess(world, conn_id, cmd_tx, socket_fd, is_tls) => {
+                        app.handle_console_connect_success(world, conn_id, cmd_tx, socket_fd, is_tls);
                     }
-                    AppEvent::ConnectionFailed(world_name, conn_id, failure) => {
-                        if let Some(world_idx) = app.find_world_index(&world_name) {
+                    AppEvent::ConnectionFailed(world, conn_id, failure) => {
+                        if let Some(world_idx) = app.world_by_key(world) {
                             if app.worlds[world_idx].connection_id == conn_id {
                                 if let Some(mismatch) = app.report_connect_failure(world_idx, &failure, true, true) {
                                     // Don't clobber a popup the user already has open; the
@@ -29642,8 +29784,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 None => continue,
             };
             match event {
-                AppEvent::ServerData(ref world_name, bytes) => {
-                    if let Some(world_idx) = app.find_world_index(world_name) {
+                AppEvent::ServerData(ref world, bytes) => {
+                    if let Some(world_idx) = app.world_by_key(*world) {
                         // Use shared server data processing
                         let console_height = app.output_height;
                         let console_width = app.output_width;
@@ -29694,20 +29836,20 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                     app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                 }
-                AppEvent::WorldNotice(world_name, text) => {
-                    if let Some(world_idx) = app.find_world_index(&world_name) {
+                AppEvent::WorldNotice(world, text) => {
+                    if let Some(world_idx) = app.world_by_key(world) {
                         app.add_output_to_world(world_idx, &text);
                     }
                 }
-                AppEvent::WorldConnectResult(world_name, connection_id, origin, result) => {
-                    app.handle_world_connect_result(&world_name, connection_id, origin, result);
+                AppEvent::WorldConnectResult(world, connection_id, origin, result) => {
+                    app.handle_world_connect_result(world, connection_id, origin, result);
                     if let Some(next) = app.next_reconnect_instant() {
                         let dur = next.saturating_duration_since(std::time::Instant::now());
                         reconnect_sleep.as_mut().reset(tokio::time::Instant::now() + dur);
                     }
                 }
-                AppEvent::Disconnected(ref world_name, conn_id, ref reason) => {
-                    if let Some(world_idx) = app.find_world_index(world_name) {
+                AppEvent::Disconnected(ref world, conn_id, ref reason) => {
+                    if let Some(world_idx) = app.world_by_key(*world) {
                         if conn_id != app.worlds[world_idx].connection_id { continue; }
                         app.handle_disconnected(world_idx, reason);
                         if let Some(next) = app.next_reconnect_instant() {
@@ -29724,15 +29866,15 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                 // so both TelnetTarget shapes must be spelled out here too.
                 AppEvent::Telnet(ref target, ref ev) => {
                     match target {
-                        TelnetTarget::World(world_name) => {
-                            if let Some(world_idx) = app.find_world_index(world_name) {
+                        TelnetTarget::World(world) => {
+                            if let Some(world_idx) = app.world_by_key(*world) {
                                 app.handle_telnet_event(world_idx, ev);
                             }
                         }
                     }
                 }
-                AppEvent::Prompt(ref world_name, prompt_bytes) => {
-                    if let Some(world_idx) = app.find_world_index(world_name) {
+                AppEvent::Prompt(ref world, prompt_bytes) => {
+                    if let Some(world_idx) = app.world_by_key(*world) {
                         app.handle_prompt(world_idx, &prompt_bytes, PromptSource::Marker);
                     }
                 }
@@ -29861,13 +30003,13 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
                         WsAsyncAction::Done => {}
                     }
                 }
-                AppEvent::ConnectionSuccess(world_name, conn_id, cmd_tx, socket_fd, is_tls) => {
-                    app.handle_console_connect_success(&world_name, conn_id, cmd_tx, socket_fd, is_tls);
+                AppEvent::ConnectionSuccess(world, conn_id, cmd_tx, socket_fd, is_tls) => {
+                    app.handle_console_connect_success(world, conn_id, cmd_tx, socket_fd, is_tls);
                 }
                 // Background connection failed
-                AppEvent::ConnectionFailed(world_name, conn_id, failure) => {
+                AppEvent::ConnectionFailed(world, conn_id, failure) => {
                     // Same as the main arm: this copy used to skip the reconnect.
-                    if let Some(world_idx) = app.find_world_index(&world_name) {
+                    if let Some(world_idx) = app.world_by_key(world) {
                         if app.worlds[world_idx].connection_id == conn_id {
                             if let Some(mismatch) = app.report_connect_failure(world_idx, &failure, true, true) {
                                 if app.popup_manager.current().is_none() {

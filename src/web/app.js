@@ -763,6 +763,7 @@
         setupScreenReaderSelect: document.getElementById('setup-screen-reader-select'),
         setupStatusPanelToggle: document.getElementById('setup-status-panel-toggle'),
         setupTaskbarAlertToggle: document.getElementById('setup-taskbar-alert-toggle'),
+        setupAutoSizeToggle: document.getElementById('setup-auto-size-toggle'),
         setupPartialMagnifySelect: document.getElementById('setup-partial-magnify-select'),
         setupTtsSelect: document.getElementById('setup-tts-select'),
         setupTtsSpeakModeSelect: document.getElementById('setup-tts-speak-mode-select'),
@@ -1750,6 +1751,7 @@
     let setupStatusPanel = true;
     let setupTaskbarAlert = false;
     let setupPartialMagnify = 'off';
+    let setupAutoSize = false;
     // TTS Engine's value (tts::engine: 'off', 'local', 'edge', 'kokoro:<voice>') and the
     // voice its Custom entry carries.
     let setupTtsEngine = 'off';
@@ -2360,6 +2362,11 @@
     // The server keeps the choice; a server before it doesn't, and the app keeps it on the
     // phone (PARTIAL_MAGNIFY_KEPT_KEY).
     let partialMagnifyOnServer = false;
+    // This interface's own AutoSize (autoSizeLines), and every interface's, by its key; null
+    // = a server before it, under which the Android app keeps its own on the device
+    // (AUTO_SIZE_KEPT_KEY).
+    let autoSize = false;
+    let autoSizeProfiles = null;
     // This interface's own text-to-speech (user request 2026-10-28: each interface keeps
     // its own, set only there), under fontProfileKey - which every AuthRequest names, so
     // the server sends this page speech by it. From a server before the split, the one
@@ -3683,6 +3690,9 @@
         const device = detectDeviceType();
         setFontSize(device.fontSize);
         setupToolbars(device.mode);
+
+        // AutoSize is a phone's in portrait only, any other device's always.
+        schedulePartialMagnify();
 
         // Re-init custom dropdowns if mobile mode
         if (device.mode === 'phone' || device.mode === 'tablet') {
@@ -5119,7 +5129,7 @@
                         if (!w) return;
                         const ago = [w.last_recv_secs, w.last_send_secs].filter(v => typeof v === 'number');
                         if (ago.length) w._lastActivityMs = nowMs - Math.min.apply(null, ago) * 1000;
-                        // The separator bar's Idle For and Connected For.
+                        // The separator bar's Idle and Uptime.
                         if (typeof w.last_recv_secs === 'number') w._lastRecvMs = nowMs - w.last_recv_secs * 1000;
                         if (typeof w.connected_secs === 'number') w._connectedAtMs = nowMs - w.connected_secs * 1000;
                     });
@@ -5526,6 +5536,7 @@
                     }
                     taskbarAlert = !!msg.settings.taskbar_alert;
                     receivePartialMagnify(msg.settings);
+                    receiveAutoSize(msg.settings);
                     applyTtsSettings(msg.settings);
                     receiveTabs(msg.settings);
                     receiveScreenReader(msg.settings);
@@ -5659,7 +5670,7 @@
                     // This page's fonts: its own on this OS, or the shared ones.
                     receiveFontSettings(msg.settings);
                     if (msg.settings.keybindings_json) {
-                        try { keybindings = JSON.parse(msg.settings.keybindings_json); } catch(e) {}
+                        receiveKeybindings(msg.settings.keybindings_json, msg.settings.shell_cycle_keys);
                     }
                     // TF-parity plan Job 22b/P2.7: canonical key names this server
                     // currently answers via /bind or a key_<name> macro - checked before
@@ -6299,7 +6310,11 @@
                 // keep this client's copy current (name in the status bar, world menus).
                 if (msg.world_index !== undefined && worlds[msg.world_index]) {
                     const w = worlds[msg.world_index];
-                    if (msg.name) w.name = msg.name;
+                    if (msg.name && msg.name !== w.name) {
+                        const oldName = w.name;
+                        w.name = msg.name;
+                        followWorldRename(oldName, msg.name);
+                    }
                     const wasPaused = worldActivityPaused(w);
                     if (msg.settings) w.settings = Object.assign(w.settings || {}, msg.settings);
                     if (!wasPaused && worldActivityPaused(w)) releasePausedWorldHolds(msg.world_index);
@@ -6465,6 +6480,7 @@
                     }
                     taskbarAlert = !!msg.settings.taskbar_alert;
                     receivePartialMagnify(msg.settings);
+                    receiveAutoSize(msg.settings);
                     applyTtsSettings(msg.settings);
                     receiveTabs(msg.settings);
                     receiveScreenReader(msg.settings);
@@ -6653,7 +6669,7 @@
                     // This page's fonts: its own on this OS, or the shared ones.
                     receiveFontSettings(msg.settings);
                     if (msg.settings.keybindings_json) {
-                        try { keybindings = JSON.parse(msg.settings.keybindings_json); } catch(e) {}
+                        receiveKeybindings(msg.settings.keybindings_json, msg.settings.shell_cycle_keys);
                     }
                     // TF-parity plan Job 22b/P2.7: canonical key names this server
                     // currently answers via /bind or a key_<name> macro - checked before
@@ -6671,7 +6687,7 @@
 
             case 'KeybindingsUpdated':
                 if (msg.bindings_json) {
-                    try { keybindings = JSON.parse(msg.bindings_json); } catch(e) {}
+                    receiveKeybindings(msg.bindings_json, msg.shell_cycle_keys);
                 }
                 break;
 
@@ -7187,6 +7203,7 @@
                 // Response to CycleWorld - update local world index and state
                 if (msg.world_index !== undefined) {
                     const previousWorldIndex = currentWorldIndex;
+                    if (msg.world_index !== previousWorldIndex) leavingForShellCycle();
                     const leftAtBottom = followBottom;
                     // Clear new line indicators on the world we're LEAVING - previously only
                     // switchWorldLocal did this, so cycling worlds (Escape+w/Alt+w, which
@@ -8667,7 +8684,7 @@
         const touch = touchLayout();
         const rows = [
             ['Typing', 'Everything you type goes to the game as it is. Up and Down recall what you typed before' + (touch ? '; hold the arrow buttons for history' : '') + '.'],
-            ['Catching up', (touch ? 'PgUp and PgDn scroll; when output is held back, PgDn releases a screenful.' : 'Page Up and Page Down scroll; Tab or Page Down releases held-back output.')],
+            ['Catching up', (touch ? 'PgUp and PgDn scroll; when output is held back, PgDn releases a screenful. Hold PgDn to jump to the end.' : 'Page Up and Page Down scroll; Tab or Page Down releases held-back output.')],
             ['Find', 'Find (F4) shows only the lines that match; with Jump to on (F5) it goes to a matching line instead, Enter to an older one.'],
             ['Tags and emoji', 'Toggle Tags (F2) shows or hides tagged lines; Emoji Picker inserts an emoji into what you are typing.'],
             ['Theme', 'Light Theme / Dark Theme in the menu switches the page\'s colours; the choice is remembered here.'],
@@ -10028,11 +10045,47 @@
         return target === currentWorldIndex ? null : target;
     }
 
+    // ^A Space (world_shell, src/shell/cycle.rs `next`): the shell worlds by name (hidden
+    // ones too), then the last world on this page that isn't one; with that unknown or gone,
+    // a connected world, else any. null: nowhere to go.
+    let shellFrom = null;
+    function nextShellWorld() {
+        if (lockedWorld) return null;
+        const skip = splitExclude();
+        const isShell = w => !!(w && w.settings && w.settings.world_type === 'shell');
+        const name = i => (worlds[i].name || '').toLowerCase();
+        const byName = (a, b) => name(a) < name(b) ? -1 : name(a) > name(b) ? 1 : a - b;
+        const all = worlds.map((w, i) => i).filter(i => !skip.includes(i));
+        const shells = all.filter(i => isShell(worlds[i])).sort(byName);
+        const others = all.filter(i => !isShell(worlds[i]));
+        const at = shells.indexOf(currentWorldIndex);
+        let target = shells[at + 1];
+        if (at !== -1 && target === undefined) {
+            target = others.find(i => worlds[i].name === shellFrom);
+            if (target === undefined) {
+                target = others.filter(i => !worlds[i].is_activity)
+                    .sort((a, b) => (!!worlds[b].connected - !!worlds[a].connected) || byName(a, b))[0];
+            }
+            if (target === undefined) target = shells[0];
+        }
+        return target === undefined || target === currentWorldIndex ? null : target;
+    }
+
+    // Before the page's world changes: a half-pressed ^A Space ends, and the world left is
+    // the one it comes back to, unless that is a shell world.
+    function leavingForShellCycle() {
+        releaseShellHeld();
+        shellCycleArmed = null;
+        const w = worlds[currentWorldIndex];
+        if (w && !(w.settings && w.settings.world_type === 'shell')) shellFrom = w.name;
+    }
+
     function switchWorldLocal(index) {
         if (lockedWorld) return; // Don't switch worlds in locked windows
         if (window.CLAY_CRASH_NOTICES) setTimeout(showCrashNotices, 0);
         if (index >= 0 && index < worlds.length && index !== currentWorldIndex) {
             mcmpStopAll();
+            leavingForShellCycle();
             const previousWorldIndex = currentWorldIndex;
             const leftAtBottom = followBottom;
             // Clear new line indicators on the world we're LEAVING (matches console behavior),
@@ -10741,9 +10794,9 @@
 
     // A press on the pane bar moves the focus to a grey bar's pane, as before, and a drag
     // from it (attachBarDrag) moves the bar a line at a time, leaving each pane a line at
-    // least. Its More/History badge is a button of its own.
+    // least. Its More/History badge and its × are buttons of their own.
     const splitResizeDrag = {
-        canStart: (e) => !!splitPane && !(e.target.closest && e.target.closest('.status-more')),
+        canStart: (e) => !!splitPane && !(e.target.closest && e.target.closest('.status-more, .pane-bar-close')),
         claimPress: true,
         begin: () => {
             if (splitPane.onTop) splitFocusSwap();
@@ -10815,7 +10868,8 @@
         bar.className = 'pane-bar';
         bar.innerHTML = '<div class="status-btn pane-bar-spacer"><svg width="16" height="16" viewBox="0 0 16 16"></svg></div>' +
             '<div class="status-item"><div class="status-dot"></div><span class="status-world"></span></div>' +
-            '<div class="status-more" style="display:none"><span class="more-label"></span><span class="more-count"></span></div>';
+            '<div class="status-more" style="display:none"><span class="more-label"></span><span class="more-count"></span></div>' +
+            '<button type="button" class="pane-bar-close" title="Unsplit" aria-label="Unsplit">&times;</button>';
         const pane = { container, output, bar, followBottom: true, lastRenderedWorld: null, userScrollAt: 0, observer: null };
         // Only the user un-pins a pane from its newest lines (followBottom's rule).
         const intent = () => { pane.userScrollAt = Date.now(); };
@@ -10860,6 +10914,17 @@
             if (splitPane.onTop) splitFocusSwap();
             releaseScreenful();
         }));
+        // Its × is `/unsplit` (user request 2026-12-29): the pane without the focus closes, so
+        // a press on it moves no focus, neither the panes' nor the input's.
+        const close = bar.querySelector('.pane-bar-close');
+        close.addEventListener('mousedown', (e) => e.preventDefault());
+        close.addEventListener('click', guard('paneClose', (e) => {
+            e.stopPropagation();
+            if (splitPane !== pane) return;
+            const byKey = document.activeElement === close;
+            splitCommand('/unsplit');
+            if (byKey && elements.input) elements.input.focus();
+        }));
         // Its size goes to the server (paging, a shell world's PTY); following, it stays
         // at the bottom as it grows or shrinks.
         if (typeof ResizeObserver !== 'undefined') {
@@ -10877,6 +10942,7 @@
         // Its images and its links, as the focused pane's.
         watchOutputImages(output);
         watchOutputLinks(container);
+        watchAutoSizeTaps(container);
         return pane;
     }
 
@@ -10893,6 +10959,18 @@
         const key = JSON.stringify([list, dims]);
         if (!force && key === lastOtherViewsSent) return;
         if (send({ type: 'OtherViews', worlds: list, dims: dims })) lastOtherViewsSent = key;
+    }
+
+    // A world was renamed: what this page keeps by its name goes with it. Another world may
+    // take the old name right after.
+    function followWorldRename(oldName, newName) {
+        if (shellFrom === oldName) shellFrom = newName;
+        if (splitPane && splitPane.name === oldName) {
+            splitPane.name = newName;
+            saveSplitState();
+        }
+        if (pendingReconnectWorldName === oldName) pendingReconnectWorldName = newName;
+        persistLastActiveWorld();
     }
 
     function splitStorageKey() {
@@ -11033,6 +11111,7 @@
         const other = splitWorldIndex();
         if (!splitPane || other < 0 || lockedWorld) return;
         const left = currentWorldIndex;
+        leavingForShellCycle();
         // Each pane's place in its scrollback goes with its world.
         const mainFollow = followBottom;
         const mainAnchor = followBottom ? null : viewAnchor();
@@ -13058,12 +13137,13 @@
     };
     const APPLY_ALL_STEPPERS = {
         'setup-color-offset': 'color_offset', 'setup-height': 'input_height',
+        'setup-auto-size-toggle': 'auto_size', 'setup-auto-size-label': 'auto_size',
         'font-weight': 'font', 'font-phone': 'font', 'font-tablet': 'font', 'font-desktop': 'font',
         'font-lineheight': 'font', 'font-letterspacing': 'font', 'font-wordspacing': 'font'
     };
     // The value each stepper shows.
     const APPLY_ALL_VALUES = {
-        color_offset: ['setup-color-offset-value'], input_height: ['setup-input-height-value'],
+        color_offset: ['setup-color-offset-value'], auto_size: ['setup-auto-size-label'], input_height: ['setup-input-height-value'],
         font: ['font-weight-value', 'font-phone-value', 'font-tablet-value', 'font-desktop-value',
             'font-lineheight-value', 'font-letterspacing-value', 'font-wordspacing-value', 'font-family-list']
     };
@@ -13438,6 +13518,7 @@
                 revealing.delete(el);
             }
             el.innerHTML = sanitizeHtml(html);
+            if (el._asCut) autoSizeCut(el, el._asCut);
         }
         revealSchedule();
     }
@@ -13534,11 +13615,11 @@
 
     // `glow`: New Indicator's background style on this line (newGlow): the class puts the
     // green glow behind the first cells of every row of the block (style.css .new-glow).
-    function lineSpanHtml(html, idx, lineObj, glow) {
+    function lineSpanHtml(html, idx, lineObj, glow, facts) {
         const seq = lineObj && typeof lineObj === 'object' && typeof lineObj.seq === 'number'
             && lineObj._has_real_seq !== false ? lineObj.seq : null;
         const lid = lineId(lineObj);
-        return `<span class="line${glow ? ' new-glow' : ''}" data-line-idx="${idx}"${lid !== null ? ` data-lid="${lid}"` : ''}${seq !== null ? ` data-seq="${seq}"` : ''}>${html}</span>`;
+        return `<span class="line${glow ? ' new-glow' : ''}" data-line-idx="${idx}"${lid !== null ? ` data-lid="${lid}"` : ''}${seq !== null ? ` data-seq="${seq}"` : ''}${facts || ''}>${html}</span>`;
     }
 
     // The line at the top of the view and how far its top sits from the view's, so a rebuild
@@ -13588,7 +13669,7 @@
     let shellEscArmedAt = 0;
     const SHELL_SWITCH_ACTIONS = new Set([
         'world_next', 'world_prev', 'world_all_next', 'world_all_prev', 'world_activity',
-        'world_previous', 'world_forward', 'recent_worlds', 'world_socket_prev', 'world_socket_next',
+        'world_previous', 'world_forward', 'recent_worlds', 'world_socket_prev', 'world_socket_next', 'world_shell',
     ]);
 
     // The current world is a shell world (src/shell) whose session the server reports live.
@@ -13670,6 +13751,12 @@
     // handled the keystroke (the caller then stops).
     function handleShellKeydown(e) {
         if (e.metaKey && e.key.toLowerCase() === 'v') return false; // let paste through
+        // A modifier on its way down (the Shift of Escape, }) is no key of its own.
+        if (isBareModifier(e)) return false;
+        // ^A Space (src/shell/cycle.rs): the ^A waits here for its Space.
+        const cycle = shellCycleHeldStep(e);
+        if (cycle === 'switch') { e.preventDefault(); dispatchAction('world_shell'); return true; }
+        if (cycle === 'hold') { e.preventDefault(); return true; }
         // A bare Escape goes to the PTY now and arms the Esc chord window.
         if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
             send({ type: 'ShellInput', world_index: currentWorldIndex, key: { key: 'Escape', ctrl: false, alt: false, shift: false } });
@@ -13698,6 +13785,7 @@
     // Typed/IME/pasted text to the PTY, and clear the (hidden) input line.
     function shellSendText(text, paste) {
         if (!text) return;
+        releaseShellHeld();
         send({ type: 'ShellInput', world_index: currentWorldIndex, text: text, paste: !!paste });
         elements.input.value = '';
     }
@@ -13712,6 +13800,7 @@
         return deviceMode === 'phone' || deviceMode === 'tablet';
     }
     function shellSendComposition(text) {
+        releaseShellHeld();
         const was = Array.from(shellComposeSent);
         const now = Array.from(text);
         let same = 0;
@@ -13919,7 +14008,7 @@
                 htmlParts.push(textdivHtml(divider.mode));
                 dividerPlaced = true;
             }
-            htmlParts.push(lineSpanHtml(html, i, lineObj, newGlow(o)));
+            htmlParts.push(lineSpanHtml(html, i, lineObj, newGlow(o), autoSizeFacts(cleanLine, o)));
         }
         if (divider && !dividerPlaced && divider.mode !== 'on' && !slid) {
             htmlParts.push(textdivHtml(divider.mode));
@@ -14075,7 +14164,7 @@
         // hanging-indent CSS work; see renderOutput()'s comment).
         // Defense-in-depth: strip any event handler attributes that slipped through
         // (e.g. from MUD-supplied text) before it ever reaches the DOM.
-        const spanHtml = sanitizeHtml(lineSpanHtml(html, lineIndex, lineObj, newGlow(o)));
+        const spanHtml = sanitizeHtml(lineSpanHtml(html, lineIndex, lineObj, newGlow(o), autoSizeFacts(cleanText, o)));
         const track = revealFrameNext !== null;
         // Screen Reader mode: read out, once, as it's shown (the focused pane's lines).
         const announce = screenReader && !drawingSplit && !gagged;
@@ -14186,6 +14275,11 @@
     // costs no layout.
     function partialMagnifyWalk(out, container) {
         if (!out || !container) return;
+        autoSizeLines(out, container);
+        partialMagnifyZone(out, container);
+        autoSizeDraw(out, container);
+    }
+    function partialMagnifyZone(out, container) {
         const on = partialMagnifyOn();
         const sized = out._pmSized || [];
         out.classList.toggle('partial-magnify', on);
@@ -14208,6 +14302,7 @@
             let size = big;
             if (el.classList.contains('line')) {
                 size = partialMagnifySize(fromFoot, height, big);
+                if (el._asFit && el._asFit < size) size = el._asFit;
                 const px = size + 'px';
                 if (el.style.fontSize !== px) el.style.fontSize = px;
                 now.push(el);
@@ -14243,12 +14338,17 @@
     let partialMagnifyFramePending = false;
     function schedulePartialMagnify() {
         if (partialMagnifyFramePending) return;
-        if (!partialMagnifyOn() && !elements.output.classList.contains('partial-magnify')
+        if (!partialMagnifyOn() && !autoSizeOn() && !elements.output._asOn && !(splitPane && splitPane.output._asOn)
+            && !elements.output.classList.contains('partial-magnify')
             && !(splitPane && splitPane.output.classList.contains('partial-magnify'))) return;
         partialMagnifyFramePending = true;
         requestAnimationFrame(function() {
             partialMagnifyFramePending = false;
+            // Scrolled back, the reader keeps their place whatever changes size above it.
+            const anchor = !followBottom && autoSizeOn() ? viewAnchor() : null;
+            const tall = anchor ? elements.output.offsetHeight : 0;
             partialMagnifyPanes();
+            if (anchor && elements.output.offsetHeight !== tall) restoreViewAnchor(anchor);
         });
     }
     // A server from before the choice sends none (partial_magnify_mode): the app keeps it on
@@ -14275,6 +14375,343 @@
         partialMagnify = v;
         schedulePartialMagnify();
     }
+
+    // ===== AutoSize (Settings::auto_size_profiles; each interface's own) =====
+    // User requests 2026-12-31. Games lay tables and pictures out for about 80 columns; a
+    // phone shows about 45 and a narrow window or pane fewer than 80, and wrapping ruins them.
+    // On a phone it acts while it is held upright. The rules are native_gui/core/autosize.rs's
+    // too, and the two must agree. Each drawn line is one of:
+    //   a sentence     wraps at the text size, whatever its length
+    //   laid out       a table, a frame, a picture: with the laid-out lines around it a
+    //                  block, whose lines all take the size its widest needs to fit. A block
+    //                  wider than AUTO_SIZE_MAX_COLS wraps
+    //   a rule         a line of one repeated character, perhaps with a label: shortened to
+    //                  the screen, unless it is part of a block
+    // Only how lines are drawn: the text stays whole, for copying too. A tap on a block (with
+    // a mouse, Ctrl+click or Cmd+click) shows it at the text size, and the next makes it fit.
+    const AUTO_SIZE_MAX_COLS = 100;
+    // A sentence or a blank between a block's lines belongs to it while its words take no
+    // more than this, and at most so many of them in a row.
+    const AUTO_SIZE_LOOSE_COLS = 40;
+    const AUTO_SIZE_LOOSE_LINES = 3;
+    const AUTO_SIZE_RUN = 6;       // a repeated character counts as a rule's from here
+    const AUTO_SIZE_SPARE = 0.985; // of the width: a glyph's advance is rounded at some sizes
+    const AS_BLANK = 0, AS_TEXT = 1, AS_RULE = 2, AS_LAID = 3, AS_FRAMED = 4;
+    const AUTO_SIZE_KEPT_KEY = 'clay_auto_size';
+
+    // A phone, however it is turned: a page opened with the phone on its side is wide enough
+    // for deviceMode to say tablet. A device mode picked by hand is taken at its word, and a
+    // narrow window on a computer is no phone.
+    function isPhoneScreen() {
+        if (window.WEBVIEW_MODE) return false;
+        if (deviceModeOverride) return deviceModeOverride === 'phone';
+        if (!('ontouchstart' in window || navigator.maxTouchPoints > 0)) return false;
+        return deviceMode === 'phone' || (window.screen && Math.min(screen.width, screen.height) < 600);
+    }
+    function autoSizeOn() {
+        return autoSize && (!isPhoneScreen() || screenTurned() === 'portrait');
+    }
+    function setAutoSize(on) {
+        if (on === autoSize) return;
+        autoSize = on;
+        // Drawn again: what a line is goes on its element as it is drawn (autoSizeFacts).
+        if (worlds.length) renderOutput();
+    }
+    function receiveAutoSize(settings) {
+        autoSizeProfiles = settings.auto_size_profiles ? Object.assign({}, settings.auto_size_profiles) : null;
+        let on = autoSizeProfiles ? autoSizeProfiles[fontProfileKey] : undefined;
+        // Kept on the device by the app under an older server: used until a server has one.
+        if (on === undefined && window.Android) {
+            try { on = localStorage.getItem(AUTO_SIZE_KEPT_KEY) === 'true'; } catch (e) { on = false; }
+        }
+        setAutoSize(on === true);
+    }
+
+    // What a line is, and the cells it takes: {kind, width, ink}, `ink` without the blanks at
+    // both ends. `text` without escape codes.
+    function autoSizeKind(text) {
+        // One entry per cell-taking character: its place and whether it is a blank.
+        const chars = [];
+        let col = 0;
+        let tabbed = false;
+        for (const ch of text) {
+            if (ch === '\t') {
+                if (chars.length) tabbed = true;
+                col += 8 - col % 8;
+                continue;
+            }
+            const w = charCells(ch.codePointAt(0));
+            if (w && ch.trim() !== '') chars.push({ ch: ch, at: col, w: w });
+            col += w;
+        }
+        if (!chars.length) return { kind: AS_BLANK, width: 0, ink: 0 };
+        const first = chars[0], last = chars[chars.length - 1];
+        const width = last.at + last.w;
+        const as = (kind) => ({ kind: kind, width: width, ink: width - first.at });
+
+        // The blanks between words, the characters in long runs, and the drawing ones.
+        let wide = 0, pairs = 0, dashed = 0, inRuns = 0, run = 1, marks = 0, boxes = 0, blocks = 0;
+        for (let i = 0; i < chars.length; i++) {
+            const c = chars[i], next = chars[i + 1];
+            const code = c.ch.codePointAt(0);
+            if (code >= 0x2500 && code < 0x2580) boxes++;
+            else if (code >= 0x2580 && code < 0x25a0) blocks++;
+            else if ('/\\|_<>()[]{}=+*#^`~-@$%&'.indexOf(c.ch) !== -1) marks++;
+            const gap = next ? next.at - c.at - c.w : 0;
+            if (gap >= 3) wide++;
+            // Two blanks end a sentence as often as they part two columns.
+            else if (gap === 2 && '.!?:;,"\')'.indexOf(c.ch) === -1) pairs++;
+            // "---- ----- ----": the line under a table's headings.
+            if (gap && run > 1 && next.ch === c.ch && !/[\p{L}\p{N}]/u.test(c.ch)) dashed++;
+            if (next && gap === 0 && next.ch === c.ch) { run++; continue; }
+            if (run >= AUTO_SIZE_RUN && !/[\p{L}\p{N}]/u.test(c.ch) && !(code >= 0x2580 && code < 0x25a0)) inRuns += run;
+            run = 1;
+        }
+        const bar = (ch) => '|¦│┃║'.indexOf(ch) !== -1;
+        if (chars.length > 1 && bar(first.ch) && bar(last.ch)) return as(AS_FRAMED);
+        if (inRuns >= 10 && !wide && dashed < 2 && inRuns * 2 >= chars.length) {
+            // A frame's top or foot begins and ends with a corner; a rule with its own character.
+            const corner = (ch) => "+.,'`/\\:".indexOf(ch) !== -1 || (ch >= '┌' && ch <= '╿' && '═║'.indexOf(ch) === -1);
+            const own = chars[1].ch;
+            return as(corner(first.ch) && corner(last.ch) && first.ch !== own ? AS_FRAMED : AS_RULE);
+        }
+        if (wide || tabbed || pairs >= 2 || dashed >= 2 || boxes + blocks >= 3) return as(AS_LAID);
+        return as(chars.length >= 3 && marks * 5 >= chars.length * 2 ? AS_LAID : AS_TEXT);
+    }
+
+    // What lineHtml's text for this line is, as the attribute autoSizeLines reads: kind, cells
+    // (with what Clay puts in front) and ink. Only where AutoSize is switched on.
+    function autoSizeFacts(cleanLine, o) {
+        if (!autoSize) return '';
+        // A picture has its own size, a Discord emoji is drawn from a tag far longer than it.
+        if (linePicture(cleanLine) || (!showTags && /<a?:\w+:\d+>/.test(cleanLine))) return '';
+        const text = applyClientPrefix(showTags ? cleanLine : stripMudTag(cleanLine), o.fromServer, o.archiveSourced);
+        const f = autoSizeKind(stripAnsiForFilter(text));
+        const front = (showTags && o.ts ? TIMESTAMP_CELLS : 0)
+            + (newIndicator === 'character' && nliDrawn() && o.markedNew ? 2 : 0)
+            + (o.fromArchive || o.archiveSourced ? 3 : 0);
+        return ` data-as="${f.kind},${f.width ? f.width + front : 0},${f.ink}"`;
+    }
+
+    // The blocks in a list of facts, in order: {from, to, width}. Once through the list: a
+    // block opens at a laid-out line, and what is loose after it (blanks, short lines, a rule
+    // between its rows) joins when another laid-out line follows. A rule touching a framed row
+    // is the frame's. A rule wider than AUTO_SIZE_MAX_COLS is nobody's: it would make a table
+    // that fits wrap with it, and is shortened instead.
+    function autoSizeBlocks(facts) {
+        const found = [];
+        const joins = (f) => f.kind === AS_RULE && f.width <= AUTO_SIZE_MAX_COLS;
+        let open = null;     // {from, to, width}, `to` its last laid-out line
+        let loose = 0, looseWidth = 0;
+        for (let i = 0; i < facts.length; i++) {
+            const f = facts[i];
+            if (f && f.kind >= AS_LAID) {
+                if (!open) {
+                    open = { from: i, to: i, width: 0 };
+                    found.push(open);
+                    const above = facts[i - 1];
+                    if (f.kind === AS_FRAMED && above && joins(above)) {
+                        open.from = i - 1;
+                        open.width = above.width;
+                    }
+                }
+                open.to = i;
+                open.width = Math.max(open.width, looseWidth, f.width);
+                loose = looseWidth = 0;
+                continue;
+            }
+            if (!open) continue;
+            if (f && joins(f) && open.to === i - 1 && facts[i - 1].kind === AS_FRAMED) {
+                open.to = i;
+                open.width = Math.max(open.width, f.width);
+                continue;
+            }
+            if (f && (joins(f) || (f.kind !== AS_RULE && f.ink <= AUTO_SIZE_LOOSE_COLS)) && ++loose <= AUTO_SIZE_LOOSE_LINES) {
+                looseWidth = Math.max(looseWidth, f.width);
+                continue;
+            }
+            open = null;
+            loose = looseWidth = 0;
+        }
+        return found;
+    }
+
+    // The lines (by id) of the blocks a tap showed at the text size.
+    const autoSizeOpened = new Set();
+
+    // Before the sizes are set: each line's size to fit (el._asFit, 0 for none) and whether it
+    // is a rule to shorten (el._asRule), and the classes that keep such a line on one row.
+    function autoSizeLines(out, container) {
+        const on = autoSizeOn();
+        if (!on && !out._asOn) return;
+        const els = out.querySelectorAll(':scope > .line');
+        const cs = on ? getComputedStyle(container) : null;
+        const room = on ? container.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) : 0;
+        if (on && !(room > 0)) return;  // hidden: sized when it shows (the ResizeObserver)
+        out._asOn = on;
+        const big = shownFontPx();
+        const cell = measuredCharWidth();
+        // A cell without the font setting's letter spacing, which a line made to fit has not.
+        const perPx = Math.max(0.1, (cell - (webFontLetterSpacing || 0)) / big);
+        const cols = Math.floor(room / cell);
+        const facts = [];
+        for (const el of els) {
+            if (el._as === undefined) {
+                const a = el.getAttribute('data-as');
+                const n = a ? a.split(',') : null;
+                el._as = n ? { kind: +n[0], width: +n[1], ink: +n[2] } : null;
+            }
+            facts.push(on ? el._as : null);
+            el._asWant = 0;
+            el._asRule = !!(on && el._as && el._as.kind === AS_RULE && el._as.width > cols);
+            el._asBlock = null;
+        }
+        for (const b of autoSizeBlocks(facts)) {
+            const fits = b.width <= cols;
+            const wraps = b.width > AUTO_SIZE_MAX_COLS;
+            const lids = [];
+            let opened = false;
+            for (let i = b.from; i <= b.to; i++) {
+                const lid = els[i].getAttribute('data-lid');
+                if (lid !== null) lids.push(lid);
+                if (lid !== null && autoSizeOpened.has(lid)) opened = true;
+            }
+            const px = fits || wraps || opened ? 0 : Math.min(big, Math.floor(room * AUTO_SIZE_SPARE / (b.width * perPx) * 100) / 100);
+            for (let i = b.from; i <= b.to; i++) {
+                els[i]._asWant = px;
+                if (!wraps) els[i]._asRule = false;
+                if (!fits && !wraps) els[i]._asBlock = lids;
+            }
+        }
+        for (const el of els) {
+            el._asFit = el._asWant;
+            if (!!el._asFit !== el.classList.contains('as-fit')) el.classList.toggle('as-fit', !!el._asFit);
+            if (el._asRule !== el.classList.contains('as-rule')) el.classList.toggle('as-rule', el._asRule);
+        }
+    }
+
+    // After Partial Magnify has sized its lines (el._asFit included): the sizes of all the
+    // others, and the rules cut to the columns their size leaves.
+    function autoSizeDraw(out, container) {
+        if (!out._asOn && !out._asDrawn) return;
+        out._asDrawn = !!out._asOn;
+        const magnified = new Set(out._pmSized || []);
+        const big = shownFontPx();
+        const rest = out.classList.contains('partial-magnify') ? Math.min(PARTIAL_MAGNIFY_MIN_PX, big) : big;
+        const cs = getComputedStyle(container);
+        const room = container.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+        const spacing = webFontLetterSpacing || 0;
+        const perPx = (measuredCharWidth() - spacing) / big;
+        for (const el of out.querySelectorAll(':scope > .line')) {
+            let size = parseFloat(el.style.fontSize) || rest;
+            if (!magnified.has(el)) {
+                const px = el._asFit && el._asFit < rest ? el._asFit + 'px' : '';
+                if (el.style.fontSize !== px) el.style.fontSize = px;
+                size = px ? el._asFit : rest;
+            }
+            const over = el._asRule ? Math.max(0, el._as.width - Math.floor(room / (perPx * size + spacing))) : 0;
+            if (over !== (el._asCut || 0)) {
+                autoSizeUncut(el);
+                el._asCut = over;
+                if (over) autoSizeCut(el, over);
+            }
+        }
+    }
+
+    // Take `over` characters of a rule's runs out of sight, from each run by its length, so a
+    // label keeps its place. They stay in the page: selecting and copying still get them.
+    function autoSizeCut(el, over) {
+        const runs = [];
+        const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let run = null;
+        for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+            for (let i = 0; i < node.data.length; i++) {
+                const ch = node.data[i];
+                if (ch === '\u200B') continue;  // insertWordBreaks' own
+                if (!run || run.ch !== ch) runs.push(run = { ch: ch, at: [] });
+                run.at.push({ node: node, i: i });
+            }
+        }
+        const long = runs.filter(r => r.at.length >= AUTO_SIZE_RUN && !/[\p{L}\p{N}\s]/u.test(r.ch));
+        const spare = long.reduce((n, r) => n + r.at.length - 2, 0);
+        let left = Math.min(over, spare), pool = spare;
+        const cuts = new Map();  // text node -> [first, last] of what goes in it
+        for (const r of long) {
+            const has = r.at.length - 2;
+            const take = Math.round(left * has / pool);
+            left -= take;
+            pool -= has;
+            for (const c of r.at.slice(1, 1 + take)) {
+                if (!cuts.has(c.node)) cuts.set(c.node, []);
+                const list = cuts.get(c.node), end = list[list.length - 1];
+                if (end && end[1] >= c.i - 2) end[1] = c.i; else list.push([c.i, c.i]);
+            }
+        }
+        for (const [node, list] of cuts) {
+            // A cell (box drawing, a fitted symbol) is one character in a box of its own.
+            const box = node.parentElement.closest('.blk, .gfit');
+            if (box) { box.classList.add('as-cut'); continue; }
+            for (const [a, b] of list.reverse()) {
+                node.splitText(b + 1);
+                const gone = document.createElement('span');
+                gone.className = 'as-cut as-own';
+                const part = node.splitText(a);
+                part.replaceWith(gone);
+                gone.appendChild(part);
+            }
+        }
+    }
+    function autoSizeUncut(el) {
+        for (const c of el.querySelectorAll('.as-cut')) {
+            if (!c.classList.contains('as-own')) { c.classList.remove('as-cut'); continue; }
+            const parent = c.parentNode;
+            c.replaceWith(...c.childNodes);
+            parent.normalize();
+        }
+    }
+
+    // The line of a block that doesn't fit at this element, or null.
+    function autoSizeLineAt(target) {
+        const el = autoSizeOn() && target && target.closest ? target.closest('.line') : null;
+        return el && el._asBlock ? el : null;
+    }
+    // Show a line's block at the text size, wrapped, or make it fit again.
+    function autoSizeToggle(el) {
+        const container = el.closest('#split-output-container') || elements.outputContainer;
+        const opened = el._asBlock.some(lid => autoSizeOpened.has(lid));
+        for (const lid of el._asBlock) {
+            if (opened) autoSizeOpened.delete(lid); else autoSizeOpened.add(lid);
+        }
+        const top = el.getBoundingClientRect().top;
+        const follows = splitPane && container === splitPane.container ? splitPane.followBottom : followBottom;
+        partialMagnifyPanes();
+        if (follows) container.scrollTop = container.scrollHeight;
+        else container.scrollTop += el.getBoundingClientRect().top - top;
+    }
+    // A tap does it; with a mouse, whose clicks select words and focus windows, Ctrl+click
+    // (Cmd on a Mac).
+    function watchAutoSizeTaps(container) {
+        let touched = false;
+        container.addEventListener('pointerdown', function(e) { touched = e.pointerType === 'touch'; }, { passive: true });
+        container.addEventListener('click', guard('autoSizeTap', function(e) {
+            if (!touched && !e.ctrlKey && !e.metaKey) return;
+            const el = autoSizeLineAt(e.target);
+            if (!el || e.target.closest('a, button, img, input')) return;
+            const sel = window.getSelection();
+            if (sel && sel.toString().length > 0) return;
+            autoSizeToggle(el);
+        }));
+    }
+    // For the WebView GUI's own output menu (webview_gui.rs): what its item says for the
+    // block at `target`, null where there is none, and doing it.
+    window.clayAutoSizeLabel = function(target) {
+        const el = autoSizeLineAt(target);
+        return el ? (el._asBlock.some(lid => autoSizeOpened.has(lid)) ? 'Shrink to Fit' : 'Full Size') : null;
+    };
+    window.clayAutoSizeToggle = function(target) {
+        const el = autoSizeLineAt(target);
+        if (el) autoSizeToggle(el);
+    };
 
     // ===== Link marks (src/linkmark.rs; a test pins these to it) =====
     // A link the game sent (Pueblo, src/pueblo.rs) travels inside its line's text as a
@@ -19482,6 +19919,7 @@
         setupStatusPanel = statusPanelSetting !== false;
         setupTaskbarAlert = taskbarAlert;
         setupPartialMagnify = partialMagnify || 'off';
+        setupAutoSize = autoSize;
         setupTtsVoice = normalizeKokoroVoice(ttsVoice);
         setupTtsEngine = ttsEngineValue(ttsMode, ttsVoice);
         // Where only Local is offered, any engine reads as Local (the device's voice spoke).
@@ -19599,6 +20037,9 @@
         }
         if (elements.setupTaskbarAlertToggle) {
             elements.setupTaskbarAlertToggle.classList.toggle('active', setupTaskbarAlert);
+        }
+        if (elements.setupAutoSizeToggle) {
+            elements.setupAutoSizeToggle.classList.toggle('active', setupAutoSize);
         }
         if (elements.setupPartialMagnifySelect) {
             elements.setupPartialMagnifySelect.value = setupPartialMagnify;
@@ -19720,6 +20161,8 @@
             // not update.
             ['setup-taskbar-alert-toggle', !!window.WEBVIEW_MODE],
             ['setup-partial-magnify-select', !!window.Android],
+            // Under a server from before AutoSize only the app has somewhere to keep it.
+            ['setup-auto-size-toggle', autoSizeProfiles !== null || !!window.Android],
             ['font-phone-minus', !window.WEBVIEW_MODE],
             ['font-tablet-minus', !window.WEBVIEW_MODE],
         ];
@@ -19792,6 +20235,8 @@
             // switch is an older app's.
             partial_magnify: null,
             partial_magnify_mode: window.Android && partialMagnifyOnServer ? partialMagnify : null,
+            // A phone's alone.
+            auto_size_profile: (autoSizeProfiles && fontProfileKey in autoSizeProfiles) ? { key: fontProfileKey, value: autoSizeProfiles[fontProfileKey] ? 'on' : 'off' } : null,
             // The console's own for an older server (the one shared setting then); a
             // server that keeps them per interface ignores these from this page and takes
             // tts_profile.
@@ -20009,6 +20454,13 @@
             }
             schedulePartialMagnify();
         }
+        if (autoSizeProfiles) {
+            // (Merely saving Settings doesn't make a choice of its own, a kept one does.)
+            if (fontProfileKey in autoSizeProfiles || setupAutoSize || applyAllMarks.has('auto_size')) autoSizeProfiles[fontProfileKey] = setupAutoSize;
+        } else if (window.Android && autoSize !== setupAutoSize) {
+            try { localStorage.setItem(AUTO_SIZE_KEPT_KEY, String(setupAutoSize)); } catch (e) { /* not kept */ }
+        }
+        setAutoSize(setupAutoSize);
         // TTS Engine: the mode, and the chosen entry's voice or the one the Custom entry
         // carries (so a chosen voice outlives a switch to another engine).
         const engine = parseTtsEngine(setupTtsEngine);
@@ -20821,15 +21273,18 @@
     }
 
     // A world's name is one word (user ruling 2026-11-19): util::world_name_problem and
-    // util::world_name_refusal ported step for step (pinned by
+    // util::world_name_refusal and util::world_name_taken ported step for step (pinned by
     // app_js_checks_world_names_by_the_same_rule). The server checks too.
-    function validateWorldName(name) {
+    // `renamed`: the index of the world being renamed, which its own name never blocks.
+    function validateWorldName(name, renamed) {
         if (name === '') return "A world name can't be empty.";
         if (FILLER_SPACE.test(name)) return 'A world name is one word: no spaces.';
         if (name.startsWith('(')) return "A world name can't start with '('.";
         if (worlds.some(w => w.is_activity) && name.trim().toLowerCase() === 'activity') {
             return "Activity is the Activity world's name; pick another.";
         }
+        const taken = worlds.find((w, i) => i !== renamed && (w.name || '').toLowerCase() === name.trim().toLowerCase());
+        if (taken) return 'There is already a world named ' + taken.name + '; pick another.';
         return null;
     }
 
@@ -21283,7 +21738,7 @@
     function saveWorldEditor() {
         if (worldEditorIndex < 0 || worldEditorIndex >= worlds.length) return false;
         const worldName = elements.worldEditName.value.trim();
-        const nameProblem = worldName === worlds[worldEditorIndex].name ? null : validateWorldName(worldName);
+        const nameProblem = worldName === worlds[worldEditorIndex].name ? null : validateWorldName(worldName, worldEditorIndex);
         if (nameProblem) {
             elements.worldEditError.textContent = nameProblem;
             elements.worldEditName.focus();
@@ -21841,7 +22296,7 @@
     // local action map (`keybindings`) and the server's `tf_bound_keys_json` list -
     // exactly the two chords::resolve_key_name consults.
     function chordIsPrefix(candidateTokens) {
-        return isPrefixOfAnyKeys(Object.keys(keybindings), candidateTokens)
+        return isPrefixOfAnyKeys(Object.keys(keybindings).filter(shellCycleWaits), candidateTokens)
             || isPrefixOfAnyKeys(tfBoundKeys, candidateTokens);
     }
 
@@ -21906,11 +22361,96 @@
         return chordHasBinding(seq) ? seq.join('') : null;
     }
 
+    // ^A Space (world_shell): src/shell/cycle.rs in JS. ^A has an action of its own, so in
+    // an ordinary world it acts at once and a Space right after it switches; in a live
+    // shell, which can't give a ^A back, it is held until the next key or the window's end.
+    let shellCycleArmed = null;  // { first, at, start, end, len }: ^A has acted
+    let shellCycleHeld = null;   // { key, first, at, timer }: ^A kept from the shell
+
+    // `shell_cycle_keys` stands apart because a page from before it would make every ^A
+    // wait. A server before it sends none: the switch is the page's own, on its default key.
+    function receiveKeybindings(json, shellKeys) {
+        try { keybindings = JSON.parse(json); } catch (e) { return; }
+        if (Array.isArray(shellKeys)) shellKeys.forEach(k => { keybindings[k] = 'world_shell'; });
+        else if (!keybindings['^ASpace']) keybindings['^ASpace'] = 'world_shell';
+    }
+
+    function isBareModifier(e) {
+        return ['Shift', 'Control', 'Alt', 'AltGraph', 'Meta'].includes(e.key);
+    }
+
+    function shellCycleKey(first, second) {
+        return Object.keys(keybindings).find(k => {
+            if (keybindings[k] !== 'world_shell') return false;
+            const t = tokenizeCanonical(k);
+            return t.length === 2 && t[0] === first && (second === undefined || t[1] === second);
+        });
+    }
+
+    // cycle.rs `waits`: whether this binding's first key waits as any chord's does.
+    function shellCycleWaits(key) {
+        if (keybindings[key] !== 'world_shell') return true;
+        return !chordHasBinding(tokenizeCanonical(key).slice(0, 1)) && nextShellWorld() !== null;
+    }
+
+    // In an ordinary world: the chord's name once complete, the cursor put back where ^A
+    // found it.
+    function shellCycleStep(e, now) {
+        const armed = shellCycleArmed;
+        shellCycleArmed = null;
+        const input = elements.input;
+        if (armed && now - armed.at < CHORD_WINDOW_MS) {
+            const second = escapeKeyToToken(e);
+            const name = second && shellCycleKey(armed.first, second);
+            if (name) {
+                if (input.value.length === armed.len) input.setSelectionRange(armed.start, armed.end);
+                return name;
+            }
+        }
+        const first = keyEventToToken(e);
+        if (first && shellCycleKey(first) && chordHasBinding([first]) && nextShellWorld() !== null) {
+            shellCycleArmed = { first: first, at: now, start: input.selectionStart, end: input.selectionEnd, len: input.value.length };
+        }
+        return null;
+    }
+
+    // In a live shell: 'switch', 'hold', or null for any other key. A key held back goes to
+    // the shell before the one that came instead of the Space.
+    function shellCycleHeldStep(e) {
+        const held = shellCycleHeld;
+        const second = held && Date.now() - held.at < CHORD_WINDOW_MS && escapeKeyToToken(e);
+        if (second && shellCycleKey(held.first, second)) {
+            clearTimeout(held.timer);
+            shellCycleHeld = null;
+            return 'switch';
+        }
+        releaseShellHeld();
+        const first = keyEventToToken(e);
+        const key = first && shellCycleKey(first) && nextShellWorld() !== null && shellKeyFromEvent(e);
+        if (!key) return null;
+        shellCycleHeld = { key: key, first: first, at: Date.now(), timer: setTimeout(releaseShellHeld, CHORD_WINDOW_MS) };
+        return 'hold';
+    }
+
+    function releaseShellHeld() {
+        const held = shellCycleHeld;
+        if (!held) return;
+        clearTimeout(held.timer);
+        shellCycleHeld = null;
+        if (shellActive()) send({ type: 'ShellInput', world_index: currentWorldIndex, key: held.key });
+    }
+
     // Resolve one physical keydown event against the buffered chord state. Mirrors
     // chords::resolve_key_name exactly (its KeyResolution enum: Pending/Dispatch/NotAKey
     // becomes {type:'pending'} / {type:'dispatch', name} / {type:'notakey'} here).
     function resolveKeyName(e) {
         const now = Date.now();
+        if (chordIsPending()) {
+            shellCycleArmed = null;
+        } else if (!isBareModifier(e)) {
+            const cycle = shellCycleStep(e, now);
+            if (cycle) return { type: 'dispatch', name: cycle };
+        }
 
         if (chordIsPending()) {
             const fired = chordExpired(now, CHORD_WINDOW_MS);
@@ -22742,6 +23282,12 @@
             case 'world_socket_next': {
                 const n = takeKbnum();
                 const target = cycleConnectedWorldLocal(n);
+                if (target !== null) switchWorldLocal(target);
+                return true;
+            }
+            // ^A Space: through the shell worlds and back (src/shell/cycle.rs).
+            case 'world_shell': {
+                const target = nextShellWorld();
                 if (target !== null) switchWorldLocal(target);
                 return true;
             }
@@ -23986,17 +24532,44 @@
             }));
         }
 
+        // PgDn - short press: a page (or a held screenful), long press (1s, as the world
+        // arrows'): the end of the output with everything held released, Esc-j's action. In a
+        // live shell world a hold is a press: the shell has no such key.
+        let pgDnTimer = null;
+        let pgDnLongPressed = false;
+        function pgDnCancel() {
+            if (pgDnTimer) {
+                clearTimeout(pgDnTimer);
+                pgDnTimer = null;
+            }
+        }
+        function pgDnStart(e) {
+            if (e.type === 'mousedown' && e.button !== 0) return;
+            e.preventDefault();
+            elements.input.focus();
+            pgDnCancel();
+            pgDnLongPressed = false;
+            pgDnTimer = setTimeout(guard('navPgDn/hold', function() {
+                pgDnTimer = null;
+                if (shellActive()) return;
+                pgDnLongPressed = true;
+                dispatchAction('flush_output');
+            }), 1000);
+        }
+        function pgDnEnd(e) {
+            e.preventDefault();
+            pgDnCancel();
+            if (!pgDnLongPressed) handlePgDn();
+            pgDnLongPressed = false;
+        }
         if (elements.navPgDnBtn) {
-            elements.navPgDnBtn.addEventListener('touchstart', function(e) {
-                elements.input.focus();
-            }, { passive: true });
-            elements.navPgDnBtn.addEventListener('touchend', guard('navPgDn', function(e) {
-                e.preventDefault();
-                handlePgDn();
-            }), { passive: false });
-            elements.navPgDnBtn.addEventListener('click', guard('navPgDn', function(e) {
-                handlePgDn();
-            }));
+            elements.navPgDnBtn.addEventListener('touchstart', guard('navPgDn/start', pgDnStart), { passive: false });
+            elements.navPgDnBtn.addEventListener('touchend', guard('navPgDn', pgDnEnd), { passive: false });
+            elements.navPgDnBtn.addEventListener('touchcancel', pgDnCancel);
+            // A mouse's press ends in a click, and so does a key's or a screen reader's.
+            elements.navPgDnBtn.addEventListener('mousedown', guard('navPgDn/start', pgDnStart));
+            elements.navPgDnBtn.addEventListener('mouseleave', pgDnCancel);
+            elements.navPgDnBtn.addEventListener('click', guard('navPgDn', pgDnEnd));
         }
 
         // Click on More/History indicator to release pending lines
@@ -24276,6 +24849,7 @@
         // The game's command links: a click on one, and link mode's keys ahead of the
         // input's own (capture phase). A press anywhere but on a link leaves link mode.
         watchOutputLinks(elements.outputContainer);
+        watchAutoSizeTaps(elements.outputContainer);
         document.addEventListener('keydown', guard('linkModeKey', linkModeKey), true);
         document.addEventListener('pointerdown', function(e) {
             if (linkMode && !(e.target && e.target.closest && e.target.closest('a.cmd-link'))) leaveLinkMode();
@@ -25683,6 +26257,12 @@
         if (elements.setupTaskbarAlertToggle) {
             elements.setupTaskbarAlertToggle.onclick = function() {
                 setupTaskbarAlert = !setupTaskbarAlert;
+                updateSetupPopupUI();
+            };
+        }
+        if (elements.setupAutoSizeToggle) {
+            elements.setupAutoSizeToggle.onclick = function() {
+                setupAutoSize = !setupAutoSize;
                 updateSetupPopupUI();
             };
         }

@@ -50,7 +50,7 @@ For each TLS connection:
 2. Child establishes TLS connection to MUD - the same way a direct connection does: each
    of the host's addresses (IPv4 first), then the fallback host after a comma in the
    world's Host, if it has one
-3. Child creates Unix socket at `/tmp/clay-tls-<pid>-<world_name>.sock`
+3. Child creates Unix socket at `/tmp/clay-tls-<pid>-<world_name>-<time>-<n>.sock`
 4. Main client connects to Unix socket
 5. Child relays: TLS ↔ Unix socket
 
@@ -95,9 +95,10 @@ During reload, per-world:
 
 ## Socket Path
 
-Format: `/tmp/clay-tls-<main_pid>-<world_name>.sock`
+Format: `/tmp/clay-tls-<main_pid>-<world_name>-<time>-<n>.sock`. The time and count give every
+connection a socket of its own, whatever its world is called. A long name is cut short.
 
-Example: `/tmp/clay-tls-12345-MyMUD.sock`
+Example: `/tmp/clay-tls-12345-MyMUD-19b6f0a1c2d-1.sock`
 
 ## Health Monitoring
 

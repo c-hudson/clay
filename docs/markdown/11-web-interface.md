@@ -85,8 +85,10 @@ the Interface chapter).
 
 On a phone or tablet, a row of buttons sits under the separator bar:
 
-- **PgUp** / **PgDn**: scroll the output
-- **▲** next world, **▼** previous world (as Ctrl+Up and Ctrl+Down)
+- **PgUp** / **PgDn**: scroll the output. Hold **PgDn** for a second to jump to the end of it,
+  releasing everything held by More (as `Esc-j`)
+- **▲** next world, **▼** previous world (as Ctrl+Up and Ctrl+Down). Hold one for a second to
+  recall what you typed before
 - On a phone, the hamburger menu (☰) and the font slider move into this row too
 
 On a phone, that row is the second line of its separator bar, and you can arrange both lines
@@ -309,6 +311,31 @@ The web interface is optimized for mobile devices:
 - Tap toolbar buttons for common actions
 - Swipe to scroll output
 - Long-press for text selection
+
+### AutoSize
+
+Games lay their tables out for about 80 columns. A phone held upright shows about half of
+that, and a narrow window or a large font shows fewer than 80 too. Settings > General >
+**AutoSize** (off by default) decides for each line whether to shrink it or wrap it:
+
+- **A sentence** wraps at your font size, however long it is.
+- **A table, a frame or a picture** that is too wide is drawn smaller, just enough to fit.
+  All its lines get the same size, so the columns stay lined up. One wider than 100 columns
+  wraps instead.
+- **A long line of `====` or `----`** is shortened to the output's width, and a title in it
+  stays. Selecting and copying it still gives the whole line.
+
+Every interface has it and **each has its own setting**: the GUI, the web page, the Android
+app. Ctrl+click it (Cmd+click on a Mac) to set them all. The console doesn't have it, because
+a terminal draws all its text in one size. On a phone it acts only while the phone is upright.
+Shell worlds are never changed.
+
+To see a shrunk table at your font size, tap it, or with a mouse Ctrl+click it (Cmd+click on a
+Mac); do it again to shrink it. In the GUIs the right-click menu has **Full Size** and **Shrink
+to Fit** as well. Clay judges what is a table by its spacing and its characters, so it is
+sometimes wrong, and this helps there too. More mode still counts lines at your font size, so
+it can pause a little early after a shrunk table. With Partial Magnify on as well, a line gets
+the smaller of the two sizes.
 
 ### Partial Magnify (Android app)
 

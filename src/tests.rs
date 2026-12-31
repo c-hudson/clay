@@ -4526,7 +4526,6 @@
         world.protocol.negotiated_encoding = Some(Encoding::Utf8);
         world.protocol.naws_enabled = true;
         world.protocol.naws_sent_size = Some((80, 24));
-        world.reader_name = Some("test-reader".to_string());
         world.skip_auto_login = true;
         world.fansi_detect_until = Some(std::time::Instant::now());
         world.fansi_login_pending = Some("login".to_string());
@@ -4548,7 +4547,6 @@
         assert_eq!(world.protocol.negotiated_encoding, None);
         assert!(!world.protocol.naws_enabled);
         assert_eq!(world.protocol.naws_sent_size, None);
-        assert_eq!(world.reader_name, None);
         assert!(!world.skip_auto_login, "skip_auto_login must reset so the next connect auto-logs in");
         assert_eq!(world.fansi_detect_until, None);
         assert_eq!(world.fansi_login_pending, None);
@@ -9131,7 +9129,7 @@ third
         let Ok(event) = rx.try_recv() else { return false };
         match app.preprocess_event(event) {
             Some(AppEvent::ServerData(name, bytes)) => {
-                let idx = app.find_world_index(&name).expect("the world");
+                let idx = app.world_by_key(name).expect("the world");
                 app.process_server_data(idx, &bytes, 24, 80, false);
                 true
             }
@@ -9266,7 +9264,7 @@ third
         let id = app.worlds[0].connection_id;
         app.process_server_data(0, b"a\r\n\r\n", 24, 80, false);
         app.tf_engine.execute("/def -ag -hDISCONNECT quiet = /echo x");
-        match app.close_notice("test", id, &CloseReason::ByServer) {
+        match app.close_notice(app.key_of("test"), id, &CloseReason::ByServer) {
             Some(AppEvent::ServerData(_, bytes)) => {
                 assert!(bytes.is_empty(), "the message is gagged, the lines still go");
                 app.process_server_data(0, &bytes, 24, 80, false);
@@ -12762,11 +12760,11 @@ third
             "let foot_thickness = (ul.thickness * scale).round().max(1.0) / scale;",
             "(snap(top + m.row) - foot_thickness, foot_thickness)",
             "(baseline + ul.offset, ul.thickness)",
-            "let (y, thickness) = underline_at(run.link, vr.top, baseline);",
+            "let (y, thickness) = underline_at(m, run.link, vr.top, baseline);",
         ] {
             assert!(native.contains(part), "output.rs no longer has {part:?}");
         }
-        assert_eq!(native.matches("let (y, thickness) = underline_at(run.link, vr.top, baseline);").count(), 2, "the text and the cells' underlines are drawn in one place");
+        assert_eq!(native.matches("let (y, thickness) = underline_at(m, run.link, vr.top, baseline);").count(), 2, "the text and the cells' underlines are drawn in one place");
         assert!(!native.contains("px(baseline + ul.offset)"), "an underline is drawn at the font's place again");
         let css = include_str!("web/style.css");
         let rule = css.split("    #output .ansi-underline, #split-output .ansi-underline {").nth(1).expect("style.css lost the foot underline");
@@ -16597,6 +16595,22 @@ third
     /// The top pane's bar shows its world's More/Hist indicator, as the main bar does for
     /// its own (user request 2026-11-01): More while the top world holds lines, Hist while it
     /// is scrolled back (Hist wins), the bar's fill otherwise.
+    /// The × on the bar between the panes (user request 2026-12-29) is `/unsplit`: a press on
+    /// it must never start the bar's drag, which moves the focus and so closes the other pane.
+    #[test]
+    fn test_split_bar_close_is_unsplit() {
+        let js = include_str!("web/app.js");
+        assert!(js.contains("class=\"pane-bar-close\" title=\"Unsplit\""));
+        assert!(js.contains("e.target.closest('.status-more, .pane-bar-close')"));
+        let click = js.split("close.addEventListener('click'").nth(1).unwrap();
+        assert!(click[..400].contains("splitCommand('/unsplit');"));
+        assert!(!click[..400].contains("splitFocusSwap"));
+        let chrome = include_str!("native_gui/ui/chrome.rs");
+        let close = chrome.split(".id(\"pane-close\")").nth(1).unwrap();
+        let close = &close[..close.find("\"/unsplit\"").unwrap()];
+        assert!(close.contains("on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())"));
+    }
+
     #[test]
     fn test_split_top_bar_shows_more_and_hist() {
         use ratatui::{backend::TestBackend, layout::Rect, Terminal};
@@ -21775,6 +21789,86 @@ third
         assert!(matches!(action, KeyAction::SwitchedWorld(1)));
     }
 
+    /// ^A Space (user request 2026-12-29): the shell worlds by name, then back. ^A still
+    /// goes home at once, and on the way to a switch the cursor stays where it was.
+    #[test]
+    fn test_ctrl_a_space_goes_round_the_shell_worlds_and_back() {
+        let mut app = make_key_test_app();
+        app.worlds[0].name = "alpha".to_string();
+        for (name, shell) in [("zsh", true), ("beta", false), ("Bash", true)] {
+            let mut w = World::new(name);
+            if shell { w.settings.world_type = WorldType::Shell; }
+            app.worlds.push(w);
+        }
+        app.worlds[3].settings.hidden = true; // Hide doesn't keep this key away
+        app.current_world_index = 2;
+        app.input.buffer = "hello".into();
+        app.input.cursor_position = 3;
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        for expect in [3, 1, 2, 3] {
+            handle_key_event(ctrl_a, &mut app);
+            assert_eq!(app.input.cursor_position, 0, "^A acts at once");
+            handle_key_event(space, &mut app);
+            assert_eq!(app.current_world_index, expect);
+            assert_eq!((app.input.buffer.as_str(), app.input.cursor_position), ("hello", 3));
+        }
+        // The key after a ^A is never lost, nor a Space that comes late.
+        handle_key_event(ctrl_a, &mut app);
+        handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &mut app);
+        assert_eq!(app.input.buffer, "xhello");
+        app.chord_window = std::time::Duration::ZERO;
+        handle_key_event(ctrl_a, &mut app);
+        handle_key_event(space, &mut app);
+        assert_eq!((app.input.buffer.as_str(), app.current_world_index), (" xhello", 3));
+        // No shell world: ^A Space is home and a space.
+        app.chord_window = crate::chords::DEFAULT_CHORD_WINDOW;
+        app.worlds.truncate(1);
+        app.current_world_index = 0;
+        handle_key_event(ctrl_a, &mut app);
+        handle_key_event(space, &mut app);
+        assert_eq!(app.input.buffer, "  xhello");
+    }
+
+    /// The web page's copy of src/shell/cycle.rs.
+    #[test]
+    fn app_js_goes_round_the_shell_worlds_like_the_server() {
+        let js = include_str!("web/app.js");
+        for part in [
+            "function nextShellWorld() {",
+            "let target = shells[at + 1];",
+            "target = others.find(i => worlds[i].name === shellFrom);",
+            "return isPrefixOfAnyKeys(Object.keys(keybindings).filter(shellCycleWaits), candidateTokens)",
+            "receiveKeybindings(msg.bindings_json, msg.shell_cycle_keys);",
+            "timer: setTimeout(releaseShellHeld, CHORD_WINDOW_MS)",
+        ] {
+            assert!(js.contains(part), "app.js no longer has {part:?}");
+        }
+        let set = js.split("const SHELL_SWITCH_ACTIONS = new Set([").nth(1).and_then(|s| s.split("]);").next()).expect("the set");
+        for action in crate::shell::keys::WORLD_SWITCH_ACTIONS {
+            assert!(set.contains(&format!("'{action}'")), "app.js keeps {action} from a shell world");
+        }
+    }
+
+    /// An older client would make every ^A wait for `^ASpace` and lose the next key, so the
+    /// table it reads doesn't have it; a newer one gets it back, moved or removed as set.
+    #[test]
+    fn test_the_shell_cycle_key_reaches_clients_apart() {
+        let mut app = make_key_test_app();
+        let msg = app.build_global_settings_msg();
+        assert!(!msg.keybindings_json.contains("world_shell"));
+        assert_eq!(msg.shell_cycle_keys, Some(vec!["^ASpace".to_string()]));
+        let client = |m: &GlobalSettingsMsg| crate::keybindings::KeyBindings::from_server(&m.keybindings_json, m.shell_cycle_keys.as_deref());
+        assert_eq!(client(&msg).get_action("^ASpace"), Some("world_shell"));
+        app.keybindings.remove_binding("^ASpace");
+        assert!(client(&app.build_global_settings_msg()).keys_for_action("world_shell").is_empty());
+        app.keybindings.set_binding("F7", "world_shell");
+        assert_eq!(client(&app.build_global_settings_msg()).keys_for_action("world_shell"), ["F7"]);
+        // A server before it.
+        let old = GlobalSettingsMsg { shell_cycle_keys: None, ..app.build_global_settings_msg() };
+        assert_eq!(client(&old).get_action("^ASpace"), Some("world_shell"));
+    }
+
     #[test]
     fn test_action_world_socket_prev_next_noop_when_nothing_to_cycle_to() {
         // Only the current world is connected - nothing else to cycle to.
@@ -23463,7 +23557,7 @@ third
             StreamReader::Duplex(read_half),
             cmd_tx,
             event_tx,
-            TelnetTarget::World("reloadedworld".to_string()),
+            TelnetTarget::World(WorldKey::test(1)),
             7, // conn_id
             job7_reader_test_cfg(),
         );
@@ -23512,12 +23606,12 @@ third
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(remaining, event_rx.recv()).await {
                 Ok(Some(AppEvent::Telnet(TelnetTarget::World(name), TelnetEvent::OptionEnabled(opt))))
-                    if name == "reloadedworld" && opt == TELNET_OPT_GMCP =>
+                    if name == WorldKey::test(1) && opt == TELNET_OPT_GMCP =>
                 {
                     saw_negotiated = true;
                 }
                 Ok(Some(AppEvent::Telnet(TelnetTarget::World(name), TelnetEvent::GmcpMessage(pkg, json))))
-                    if name == "reloadedworld" =>
+                    if name == WorldKey::test(1) =>
                 {
                     saw_gmcp = Some((pkg, json));
                 }
@@ -23553,7 +23647,7 @@ third
             StreamReader::Duplex(read_half),
             cmd_tx,
             event_tx,
-            TelnetTarget::World("consoleworld".to_string()),
+            TelnetTarget::World(WorldKey::test(1)),
             1,
             job7_reader_test_cfg(),
         );
@@ -23572,7 +23666,7 @@ third
             .expect("event channel closed");
         assert!(matches!(
             first,
-            AppEvent::Telnet(TelnetTarget::World(ref n), crate::telnet::TelnetEvent::TelnetDetected) if n == "consoleworld"
+            AppEvent::Telnet(TelnetTarget::World(ref n), crate::telnet::TelnetEvent::TelnetDetected) if *n == WorldKey::test(1)
         ));
 
         let second = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
@@ -23580,7 +23674,7 @@ third
             .expect("timed out waiting for the prompt event")
             .expect("event channel closed");
         assert!(
-            matches!(second, AppEvent::Prompt(ref n, ref b) if n == "consoleworld" && b == b"Login: "),
+            matches!(second, AppEvent::Prompt(ref n, ref b) if *n == WorldKey::test(1) && b == b"Login: "),
             "GA-terminated prompt must still be extracted as AppEvent::Prompt"
         );
 
@@ -23589,7 +23683,7 @@ third
             .expect("timed out waiting for the preceding text")
             .expect("event channel closed");
         assert!(
-            matches!(third, AppEvent::ServerData(ref n, ref b) if n == "consoleworld" && b == b"Welcome back!\r\n"),
+            matches!(third, AppEvent::ServerData(ref n, ref b) if *n == WorldKey::test(1) && b == b"Welcome back!\r\n"),
             "text preceding the prompt must still arrive"
         );
     }
@@ -23620,25 +23714,20 @@ third
 
     /// The exact two-line resolution every one of the five `AppEvent::Telnet`
     /// dispatch arms now performs (see main.rs's run_app_headless, run_app's
-    /// two arms, and daemon.rs's run_daemon_server) — `find_world_index` then
+    /// two arms, and daemon.rs's run_daemon_server) — `world_by_key` then
     /// `handle_telnet_event`. Driving an event through this helper is proof
     /// for all five sites at once, not just one, since after Job 8 they no
     /// longer have any behaviour of their own beyond this resolution.
-    fn dispatch_telnet_event(app: &mut App, target: &TelnetTarget, ev: &TelnetEvent) {
-        match target {
-            TelnetTarget::World(world_name) => {
-                if let Some(world_idx) = app.find_world_index(world_name) {
-                    app.handle_telnet_event(world_idx, ev);
-                }
-            }
-        }
+    fn dispatch_telnet_event(app: &mut App, world: &str, ev: &TelnetEvent) {
+        let world_idx = app.world_by_key(app.key_of(world)).expect("the world");
+        app.handle_telnet_event(world_idx, ev);
     }
 
     #[test]
     fn handle_telnet_event_telnet_detected_sets_telnet_mode() {
         let mut app = telnet_event_test_app("w");
         assert!(!app.worlds[0].telnet_mode);
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::TelnetDetected);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::TelnetDetected);
         assert!(app.worlds[0].telnet_mode);
     }
 
@@ -23646,7 +23735,7 @@ third
     fn handle_telnet_event_naws_requested_sets_naws_enabled() {
         let mut app = telnet_event_test_app("w");
         assert!(!app.worlds[0].protocol.naws_enabled);
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::NawsRequested);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::NawsRequested);
         assert!(app.worlds[0].protocol.naws_enabled);
     }
 
@@ -23664,7 +23753,7 @@ third
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WriteCommand>(4);
         app.worlds[0].command_tx = Some(cmd_tx);
 
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::TtypeRequested);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::TtypeRequested);
 
         assert!(
             cmd_rx.try_recv().is_err(),
@@ -23681,7 +23770,7 @@ third
 
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::CharsetRequest(vec!["UTF-8".to_string()]),
         );
 
@@ -23725,7 +23814,7 @@ third
         // preferred unconditionally) and the user's own ISO-8859-1 choice.
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::CharsetRequest(vec!["UTF-8".to_string(), "ISO-8859-1".to_string()]),
         );
 
@@ -23760,7 +23849,7 @@ third
 
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::CharsetRequest(vec!["UTF-8".to_string(), "ISO-8859-1".to_string()]),
         );
 
@@ -23784,7 +23873,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("Core.Hello".to_string(), "{}".to_string()),
         );
         assert_eq!(app.worlds[0].protocol.gmcp_data.get("Core.Hello"), Some(&"{}".to_string()));
@@ -23795,7 +23884,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::MsdpVariable("HP".to_string(), "100".to_string()),
         );
         assert_eq!(app.worlds[0].protocol.msdp_variables.get("HP"), Some(&"100".to_string()));
@@ -23814,7 +23903,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), r#"{"hp":"80","maxhp":"100"}"#.to_string()),
         );
         let entries = app.worlds[0].protocol.stats.entries();
@@ -23831,7 +23920,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("cHAR.Vitals".to_string(), r#"{"hp":"80"}"#.to_string()),
         );
         assert!(!app.worlds[0].protocol.stats.is_empty(), "Char.* must feed World::stats regardless of case");
@@ -23847,7 +23936,7 @@ third
         ] {
             dispatch_telnet_event(
                 &mut app,
-                &TelnetTarget::World("w".to_string()),
+                "w",
                 &TelnetEvent::GmcpMessage(pkg.to_string(), json.to_string()),
             );
         }
@@ -23873,7 +23962,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage(
                 "client.media.default".to_string(),
                 r#"{"url":"https://lower.example.com"}"#.to_string(),
@@ -23890,7 +23979,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::MsdpVariable("HEALTH".to_string(), "\"100\"".to_string()),
         );
         let entries = app.worlds[0].protocol.stats.entries();
@@ -23906,12 +23995,12 @@ third
 
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("alpha".to_string()),
+            "alpha",
             &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), r#"{"hp":"80"}"#.to_string()),
         );
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("beta".to_string()),
+            "beta",
             &TelnetEvent::MsdpVariable("MANA".to_string(), "\"40\"".to_string()),
         );
 
@@ -23942,7 +24031,7 @@ third
 
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), r#"{"hp":"80","maxhp":"100"}"#.to_string()),
         );
         assert!(app.worlds[0].protocol.stats_dirty, "a Char.* update must mark the world dirty");
@@ -23974,7 +24063,7 @@ third
         app.worlds.push(World::new("untouched"));
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("Room.Info".to_string(), r#"{"name":"The Temple"}"#.to_string()),
         );
         assert!(!app.worlds[0].protocol.stats_dirty, "a non-Char.* package must not mark the world dirty");
@@ -23997,7 +24086,7 @@ third
         for hp in 0..50 {
             dispatch_telnet_event(
                 &mut app,
-                &TelnetTarget::World("w".to_string()),
+                "w",
                 &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), format!(r#"{{"hp":"{hp}"}}"#)),
             );
         }
@@ -24021,7 +24110,7 @@ third
         for hp in [80, 60, 40, 20, 1] {
             dispatch_telnet_event(
                 &mut app,
-                &TelnetTarget::World("w".to_string()),
+                "w",
                 &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), format!(r#"{{"hp":"{hp}"}}"#)),
             );
         }
@@ -24053,7 +24142,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), r#"{"hp":"80"}"#.to_string()),
         );
         let WsMessage::InitialState { worlds, .. } = app.build_initial_state(0) else {
@@ -24079,7 +24168,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), r#"{"hp":"80"}"#.to_string()),
         );
         let WsMessage::InitialState { worlds, .. } = app.build_initial_state(0) else {
@@ -24099,7 +24188,7 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::GmcpMessage("Char.Vitals".to_string(), r#"{"hp":"80"}"#.to_string()),
         );
         app.flush_dirty_stats();
@@ -24124,14 +24213,14 @@ third
         let mut app = telnet_event_test_app("w");
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::MsspData(vec![("NAME".to_string(), "Old MUD".to_string())]),
         );
         assert_eq!(app.worlds[0].protocol.mssp_data, vec![("NAME".to_string(), "Old MUD".to_string())]);
 
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::MsspData(vec![
                 ("NAME".to_string(), "New MUD".to_string()),
                 ("PLAYERS".to_string(), "5".to_string()),
@@ -24150,7 +24239,7 @@ third
         assert!(!app.worlds[0].protocol.gmcp_enabled);
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::OptionEnabled(TELNET_OPT_GMCP),
         );
         assert!(app.worlds[0].protocol.gmcp_enabled);
@@ -24162,7 +24251,7 @@ third
         assert!(!app.worlds[0].protocol.msdp_enabled);
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::OptionEnabled(TELNET_OPT_MSDP),
         );
         assert!(app.worlds[0].protocol.msdp_enabled);
@@ -24199,7 +24288,7 @@ third
             TelnetEvent::ProtocolError("boom".to_string()),
             TelnetEvent::Prompt(vec![1, 2, 3]),
         ] {
-            dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &ev);
+            dispatch_telnet_event(&mut app, "w", &ev);
         }
 
         assert_eq!(app.worlds[0].protocol.gmcp_enabled, before_gmcp);
@@ -24216,7 +24305,7 @@ third
     fn handle_telnet_event_compression_started_sets_mccp2_active() {
         let mut app = telnet_event_test_app("w");
         assert!(!app.worlds[0].protocol.mccp2_active);
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::CompressionStarted);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::CompressionStarted);
         assert!(app.worlds[0].protocol.mccp2_active);
     }
 
@@ -24227,7 +24316,7 @@ third
     fn handle_telnet_event_compression_ended_clears_mccp2_active() {
         let mut app = telnet_event_test_app("w");
         app.worlds[0].protocol.mccp2_active = true;
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::CompressionEnded);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::CompressionEnded);
         assert!(!app.worlds[0].protocol.mccp2_active);
     }
 
@@ -24242,7 +24331,7 @@ third
         app.worlds[0].protocol.mccp2_active = true;
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::CompressionFailed("corrupt".to_string()),
         );
         assert!(!app.worlds[0].protocol.mccp2_active);
@@ -24256,7 +24345,7 @@ third
         app.worlds[0].protocol.gmcp_enabled = true;
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::OptionDisabled(TELNET_OPT_GMCP),
         );
         assert!(!app.worlds[0].protocol.gmcp_enabled);
@@ -24268,7 +24357,7 @@ third
         app.worlds[0].protocol.msdp_enabled = true;
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::OptionDisabled(TELNET_OPT_MSDP),
         );
         assert!(!app.worlds[0].protocol.msdp_enabled);
@@ -24280,7 +24369,7 @@ third
         app.worlds[0].protocol.naws_enabled = true;
         dispatch_telnet_event(
             &mut app,
-            &TelnetTarget::World("w".to_string()),
+            "w",
             &TelnetEvent::OptionDisabled(crate::telnet::TELNET_OPT_NAWS),
         );
         assert!(!app.worlds[0].protocol.naws_enabled);
@@ -24292,7 +24381,7 @@ third
     fn handle_telnet_event_echo_off_sets_echo_masked() {
         let mut app = telnet_event_test_app("w");
         assert!(!app.worlds[0].protocol.echo_masked);
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::EchoOff);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::EchoOff);
         assert!(app.worlds[0].protocol.echo_masked);
     }
 
@@ -24301,7 +24390,7 @@ third
     fn handle_telnet_event_echo_on_clears_echo_masked() {
         let mut app = telnet_event_test_app("w");
         app.worlds[0].protocol.echo_masked = true;
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::EchoOn);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::EchoOn);
         assert!(!app.worlds[0].protocol.echo_masked);
     }
 
@@ -24310,7 +24399,7 @@ third
     #[test]
     fn handle_telnet_event_echo_off_broadcasts_only_on_change() {
         let mut app = telnet_event_test_app("w");
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::EchoOff);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::EchoOff);
         let count_after_first = app.ws_broadcast_log.lock().unwrap()
             .iter().filter(|m| matches!(m, WsMessage::EchoMaskChanged { .. })).count();
         assert_eq!(count_after_first, 1);
@@ -24318,12 +24407,12 @@ third
         // Repeat WILL ECHO on an already-masked world - ECHO answers unconditionally
         // every time on the wire (no Q-method dedup), but the App-level broadcast must
         // still only fire once per real transition.
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::EchoOff);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::EchoOff);
         let count_after_second = app.ws_broadcast_log.lock().unwrap()
             .iter().filter(|m| matches!(m, WsMessage::EchoMaskChanged { .. })).count();
         assert_eq!(count_after_second, 1, "a repeat EchoOff on an already-masked world must not broadcast again");
 
-        dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), &TelnetEvent::EchoOn);
+        dispatch_telnet_event(&mut app, "w", &TelnetEvent::EchoOn);
         let log = app.ws_broadcast_log.lock().unwrap();
         let masks: Vec<bool> = log.iter().filter_map(|m| match m {
             WsMessage::EchoMaskChanged { masked, .. } => Some(*masked),
@@ -24355,15 +24444,15 @@ third
         // The exact AppEvent value run_app_headless's event loop receives on
         // its channel for a real `IAC SB CHARSET REQUEST ";UTF-8" IAC SE`.
         let event = AppEvent::Telnet(
-            TelnetTarget::World("consoleworld".to_string()),
+            TelnetTarget::World(app.key_of("consoleworld")),
             TelnetEvent::CharsetRequest(vec!["UTF-8".to_string()]),
         );
 
         // run_app_headless's own dispatch arm, verbatim.
         match event {
             AppEvent::Telnet(ref target, ref ev) => match target {
-                TelnetTarget::World(world_name) => {
-                    if let Some(world_idx) = app.find_world_index(world_name) {
+                TelnetTarget::World(world) => {
+                    if let Some(world_idx) = app.world_by_key(*world) {
                         app.handle_telnet_event(world_idx, ev);
                     }
                 }
@@ -24406,7 +24495,7 @@ third
 
         let will_outcome = session.feed(&[TELNET_IAC, TELNET_WILL, TELNET_OPT_GMCP]);
         for ev in &will_outcome.events {
-            dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), ev);
+            dispatch_telnet_event(&mut app, "w", ev);
         }
         assert!(app.worlds[0].protocol.gmcp_enabled, "WILL GMCP must have enabled the mirror");
 
@@ -24416,7 +24505,7 @@ third
             "WONT GMCP after an enabled WILL GMCP must emit OptionDisabled"
         );
         for ev in &wont_outcome.events {
-            dispatch_telnet_event(&mut app, &TelnetTarget::World("w".to_string()), ev);
+            dispatch_telnet_event(&mut app, "w", ev);
         }
         assert!(!app.worlds[0].protocol.gmcp_enabled, "WONT GMCP must clear gmcp_enabled");
     }
@@ -25494,7 +25583,7 @@ third
     fn test_chat_ready_connects_and_shows_target_as_prompt() {
         let (mut app, _rx) = chat_app();
         let (tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
-        let owner = chat::ChatOwner::World("Disc".into());
+        let owner = chat::ChatOwner::World(app.key_of("Disc"));
         assert!(app.handle_chat_event(owner.clone(), 5, ready(tx)).is_none());
         assert!(app.worlds[0].connected);
         assert!(app.worlds[0].was_connected);
@@ -25511,7 +25600,7 @@ third
     fn test_chat_events_from_a_stale_session_are_dropped() {
         let (mut app, _rx) = chat_app();
         let (tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
-        let owner = chat::ChatOwner::World("Disc".into());
+        let owner = chat::ChatOwner::World(app.key_of("Disc"));
         // conn_id 4 != 5: an old session's Ready must not connect the world.
         assert!(app.handle_chat_event(owner.clone(), 4, ready(tx)).is_none());
         assert!(!app.worlds[0].connected);
@@ -25523,11 +25612,11 @@ third
     fn test_chat_lines_become_server_data_and_closes_route_correctly() {
         let (mut app, _rx) = chat_app();
         let (tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
-        let owner = chat::ChatOwner::World("Disc".into());
+        let owner = chat::ChatOwner::World(app.key_of("Disc"));
         app.handle_chat_event(owner.clone(), 5, ready(tx));
         match app.handle_chat_event(owner.clone(), 5, chat::ChatEvent::Lines(vec!["#g <a> one".into(), "  two".into()])) {
             Some(AppEvent::ServerData(name, bytes)) => {
-                assert_eq!(name, "Disc");
+                assert_eq!(name, app.key_of("Disc"));
                 assert_eq!(String::from_utf8(bytes).unwrap(), "#g <a> one\n  two\n");
             }
             _ => panic!("chat lines must be re-dispatched as ServerData"),
@@ -25539,7 +25628,7 @@ third
         // Non-fatal close while connected: handed back as Disconnected for the loop.
         assert!(matches!(
             app.handle_chat_event(owner.clone(), 5, chat::ChatEvent::Closed { reason: "lost".into(), fatal: false }),
-            Some(AppEvent::Disconnected(ref n, 5, crate::telnet_reader::CloseReason::Chat(ref r))) if n == "Disc" && r == "lost"
+            Some(AppEvent::Disconnected(ref n, 5, crate::telnet_reader::CloseReason::Chat(ref r))) if *n == app.worlds[0].key && r == "lost"
         ));
         // Fatal close: disconnected here, and auto-reconnect is suppressed.
         app.worlds[0].settings.auto_reconnect_secs = 10;
@@ -25593,7 +25682,7 @@ third
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(16);
         let name = app.worlds[0].name.clone();
         let id = app.worlds[0].connection_id;
-        app.handle_world_connect_result(&name, id, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of(&name), id, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         // A connect-time login waits a moment for a Pueblo banner (`pueblo::LOGIN_HOLD_*`):
         // the wait is over, as the loop's timer would find.
@@ -25718,7 +25807,7 @@ third
         let mut app = client_connect_app(Encoding::Fansi);
         app.worlds[0].settings.login_command = "look".to_string();
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(16);
-        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of("Fansi"), 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         assert!(rx.try_recv().is_err(), "nothing yet");
         app.finish_due_fansi_logins(std::time::Instant::now() + Duration::from_secs(5));
@@ -25882,7 +25971,7 @@ third
         // answered "Detecting client..." with CLIENT WEBCLIENT2, while --console did.
         let mut app = client_connect_app(Encoding::Fansi);
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of("Fansi"), 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         assert!(app.worlds[0].connected);
         assert!(app.worlds[0].fansi_detect_until.is_some(), "detection window opened");
@@ -25905,7 +25994,7 @@ third
         let mut app = client_connect_app(Encoding::Utf8);
         assert!(!app.worlds[0].settings.pueblo_enabled, "Pueblo is off by default");
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of("Fansi"), 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         match rx.try_recv() {
             Ok(WriteCommand::Text(t)) => assert_eq!(t, "connect bob pw"),
@@ -25918,7 +26007,7 @@ third
         let mut app = client_connect_app(Encoding::Utf8);
         app.worlds[0].settings.pueblo_enabled = true;
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of("Fansi"), 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         assert!(rx.try_recv().is_err(), "the login waits for the game's first words");
         app.finish_due_fansi_logins(std::time::Instant::now() + crate::pueblo::LOGIN_HOLD_MAX);
@@ -25932,7 +26021,7 @@ third
         let mut app = client_connect_app(Encoding::Utf8);
         app.worlds[0].skip_auto_login = true;
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of("Fansi"), 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         assert!(rx.try_recv().is_err(), "no login with -l");
     }
@@ -25955,7 +26044,7 @@ third
                        ConnectOrigin::Client { report_failure: true, client_id: 0 }] {
             let mut app = client_connect_app(Encoding::Utf8);
             let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
-            app.handle_world_connect_result("Fansi", 3, origin, Ok((tx, None, false, None, None)));
+            app.handle_world_connect_result(app.key_of("Fansi"), 3, origin, Ok((tx, None, false, None, None)));
             assert!(app.worlds[0].connected, "{origin:?}");
             assert_eq!(connected_lines(&app, 0), 1, "{origin:?}");
         }
@@ -25964,7 +26053,7 @@ third
         // console loop's two and the headless loop's) call exactly this.
         let mut app = client_connect_app(Encoding::Utf8);
         let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_connection_success("Fansi", tx, None, false);
+        app.handle_connection_success(app.key_of("Fansi"), tx, None, false);
         assert_eq!(connected_lines(&app, 0), 1);
 
         // A world connected in the background: said there, and no activity for it (the
@@ -25973,7 +26062,7 @@ third
         app.worlds.push(World::new("Front"));
         app.current_world_index = 1;
         let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_world_connect_result("Fansi", 3, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
+        app.handle_world_connect_result(app.key_of("Fansi"), 3, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
         assert_eq!(connected_lines(&app, 0), 1);
         assert_eq!(connected_lines(&app, 1), 0);
         assert_eq!(app.worlds[0].unseen_lines, 0, "the line announces nothing");
@@ -25982,7 +26071,7 @@ third
         // says nothing.
         let mut app = client_connect_app(Encoding::Utf8);
         let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_world_connect_result("Fansi", 2, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
+        app.handle_world_connect_result(app.key_of("Fansi"), 2, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
         assert!(!app.worlds[0].connected);
         assert_eq!(connected_lines(&app, 0), 0);
 
@@ -25990,7 +26079,7 @@ third
         let mut app = client_connect_app(Encoding::Utf8);
         app.worlds[0].settings.world_type = WorldType::Slack;
         let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_connection_success("Fansi", tx, None, true);
+        app.handle_connection_success(app.key_of("Fansi"), tx, None, true);
         assert!(app.worlds[0].connected);
         assert_eq!(connected_lines(&app, 0), 0);
     }
@@ -26003,7 +26092,7 @@ third
         fn connect(app: &mut App) {
             let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
             let id = app.worlds[0].connection_id;
-            app.handle_world_connect_result("Fansi", id, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
+            app.handle_world_connect_result(app.key_of("Fansi"), id, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
             assert!(app.worlds[0].connected);
         }
         fn said(app: &App, text: &str) -> bool {
@@ -26021,7 +26110,7 @@ third
         let mut app = client_connect_app(Encoding::Utf8);
         app.tf_engine.execute("/def -ag -hCONNECT quiet_connect = /echo HOOK-RAN");
         let (tx, _rx) = mpsc::channel::<WriteCommand>(8);
-        app.handle_connection_success("Fansi", tx, None, false);
+        app.handle_connection_success(app.key_of("Fansi"), tx, None, false);
         assert_eq!(connected_lines(&app, 0), 0);
 
         // A hook without the gag attribute hides nothing.
@@ -27408,6 +27497,94 @@ async fn partial_magnify_is_saved_through_both_handlers() {
     }
 }
 
+/// AutoSize is each interface's own (user request 2026-12-31): a client's save sets its key's
+/// alone, through both server handlers, and one without it leaves every interface's.
+#[tokio::test]
+async fn auto_size_is_each_interfaces_own_through_both_handlers() {
+    let (phone, gui) = ("app-android", "native-linux");
+    for handler_b in [false, true] {
+        let mut app = App::new();
+        let msg = app.build_global_settings_msg();
+        assert_eq!(msg.auto_size_profiles, Some(Default::default()));
+        assert!(!msg.auto_size_for(phone) && msg.auto_size_profile_update(phone).is_none(), "off, and nothing of its own to send");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<AppEvent>(100);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+        crate::remote_client::send_global_settings(&mut app, String::new(), &ws_tx);
+        let console = ws_rx.try_recv().expect("an UpdateGlobalSettings");
+        assert!(matches!(console, WsMessage::UpdateGlobalSettings { auto_size_profile: None, .. }), "a console has none");
+        let json = serde_json::to_string(&console).unwrap();
+        for (key, value) in [(phone, "on"), (gui, "off"), (gui, "on"), (phone, "off")] {
+            let save = json.replace("\"auto_size_profile\":null", &format!("\"auto_size_profile\":{{\"key\":\"{key}\",\"value\":\"{value}\"}}"));
+            assert_ne!(save, json);
+            let other = if key == phone { gui } else { phone };
+            let was = app.build_global_settings_msg().auto_size_for(other);
+            send_to_handler(&mut app, handler_b, serde_json::from_str(&save).unwrap(), &event_tx).await;
+            // Unchanged by a save without it, null or missing (an older client's).
+            for none in [json.clone(), json.replace("\"auto_size_profile\":null,", "")] {
+                send_to_handler(&mut app, handler_b, serde_json::from_str(&none).unwrap(), &event_tx).await;
+                let msg = app.build_global_settings_msg();
+                assert_eq!(msg.auto_size_for(key), value == "on", "handler_b={handler_b} {key}");
+                assert_eq!(msg.auto_size_for(other), was, "handler_b={handler_b} {other}");
+                assert_eq!(msg.auto_size_profile_update(key).map(|c| c.value).as_deref(), Some(value));
+            }
+        }
+        // A key that is no interface's, and the remote console's, which has no font size.
+        for key in ["nonsense", crate::REMOTE_CONSOLE_REVEAL_KEY] {
+            let save = json.replace("\"auto_size_profile\":null", &format!("\"auto_size_profile\":{{\"key\":\"{key}\",\"value\":\"on\"}}"));
+            send_to_handler(&mut app, handler_b, serde_json::from_str(&save).unwrap(), &event_tx).await;
+            assert!(!app.settings.auto_size_profiles.contains_key(key));
+        }
+        // " [All]": every interface Clay knows of, and never from a console.
+        app.settings.auto_size_profiles.insert(gui.to_string(), true);
+        app.settings.tabs_profiles.insert("browser-windows".to_string(), TabsMode::from_name("left"));
+        let all = [crate::interface_settings::AUTO_SIZE.to_string()];
+        app.apply_to_all_interfaces(&all, None);
+        assert!(!app.build_global_settings_msg().auto_size_for(phone));
+        app.apply_to_all_interfaces(&all, Some(gui));
+        let msg = app.build_global_settings_msg();
+        for key in [phone, gui, "browser-windows"] {
+            assert!(msg.auto_size_for(key), "{key}");
+        }
+    }
+    let mut v = serde_json::to_value(App::new().build_global_settings_msg()).unwrap();
+    v.as_object_mut().unwrap().remove("auto_size_profiles");
+    let mut older: crate::websocket::GlobalSettingsMsg = serde_json::from_value(v).unwrap();
+    assert_eq!(older.auto_size_profiles, None, "a server before it");
+    older.set_auto_size_for(gui, true);
+    assert!(!older.auto_size_for(gui) && older.auto_size_profile_update(gui).is_none(), "nowhere to keep it");
+}
+
+/// The page's AutoSize (user requests 2026-12-31): on any device, a phone's only while it is
+/// held upright, under the page's own interface key; it runs wherever lines are sized, inside
+/// the walk every drawing path already calls. What it does to real lines was checked in
+/// headless Firefox (`.claude/rules/auto-size.md`).
+#[test]
+fn app_js_auto_size_is_the_pages_own() {
+    let js = include_str!("web/app.js");
+    for part in [
+        "return autoSize && (!isPhoneScreen() || screenTurned() === 'portrait');",
+        "if (window.WEBVIEW_MODE) return false;\n        if (deviceModeOverride) return deviceModeOverride === 'phone';",
+        "['setup-auto-size-toggle', autoSizeProfiles !== null || !!window.Android],",
+        "auto_size_profile: (autoSizeProfiles && fontProfileKey in autoSizeProfiles) ? { key: fontProfileKey, value: autoSizeProfiles[fontProfileKey] ? 'on' : 'off' } : null,",
+        "let on = autoSizeProfiles ? autoSizeProfiles[fontProfileKey] : undefined;",
+        "'setup-auto-size-toggle': 'auto_size', 'setup-auto-size-label': 'auto_size',",
+        "const AUTO_SIZE_MAX_COLS = 100;",
+        "autoSizeLines(out, container);\n        partialMagnifyZone(out, container);\n        autoSizeDraw(out, container);",
+        "if (el._asFit && el._asFit < size) size = el._asFit;",
+        "if (el._asCut) autoSizeCut(el, el._asCut);",
+        "if (!touched && !e.ctrlKey && !e.metaKey) return;",
+    ] {
+        assert!(js.contains(part), "app.js no longer has {part:?}");
+    }
+    assert_eq!(js.matches("receiveAutoSize(msg.settings);").count(), 2, "InitialState and GlobalSettingsUpdated");
+    assert_eq!(js.matches(", autoSizeFacts(").count(), 2, "both ways a line is drawn");
+    assert_eq!(js.matches("watchAutoSizeTaps(").count(), 3, "defined, and called for both panes");
+    let html = include_str!("web/index.html");
+    assert!(html.contains(r#"<span class="setting-label" id="setup-auto-size-label">AutoSize</span>"#));
+    let css = include_str!("web/style.css");
+    assert!(css.contains("#output > .line.as-fit, #split-output > .line.as-fit {\n    white-space: pre;"));
+}
+
 /// Separator Style (the console's bar) is one global setting, set from any interface's
 /// Settings through both server handlers and redrawn at once; `None` (an older client, or
 /// the web popup's save) leaves it. User ruling 2026-10-27: every interface's Settings
@@ -28377,7 +28554,9 @@ fn app_js_checks_world_names_by_the_same_rule() {
         "if (!taken('NewWorld')) return 'NewWorld';".to_string(),
         "if (!taken('NewWorld' + i)) return 'NewWorld' + i;".to_string(),
         "const name = newWorldName(worlds);".to_string(),
-        "const nameProblem = worldName === worlds[worldEditorIndex].name ? null : validateWorldName(worldName);".to_string(),
+        "const nameProblem = worldName === worlds[worldEditorIndex].name ? null : validateWorldName(worldName, worldEditorIndex);".to_string(),
+        "const taken = worlds.find((w, i) => i !== renamed && (w.name || '').toLowerCase() === name.trim().toLowerCase());".to_string(),
+        format!("if (taken) return '{}';", crate::util::world_name_taken("x", ["X"].into_iter()).unwrap().replace("named X", "named ' + taken.name + '")),
         "if (!saveWorldEditor()) return;".to_string(),
         "} else if (validateWorldName(name)) {".to_string(),
     ];
@@ -28853,6 +29032,20 @@ fn app_js_sends_the_page_keys_to_a_shell_from_the_button_row() {
     // The key names are the ones the shell's key encoder takes (shell/keys.rs), as
     // shellKeyFromEvent sends them.
     assert!(js.contains("Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',"));
+}
+
+/// Holding the phone's PgDn button for as long as the Up button's history hold is Esc-j: the
+/// end of the output, everything held released (user request 2026-12-31). The release then
+/// pages no further, and a live shell world gets its key as from a tap.
+#[test]
+fn app_js_holding_pgdn_goes_to_the_end() {
+    let js = include_str!("web/app.js");
+    let part = |from: &str| js.split(from).nth(1).and_then(|r| r.split("\n        }\n").next()).unwrap_or_else(|| panic!("{from}"));
+    let start = part("function pgDnStart(e) {");
+    assert!(start.contains("if (shellActive()) return;\n                pgDnLongPressed = true;\n                dispatchAction('flush_output');\n            }), 1000);"), "{start}");
+    assert!(part("function upBtnStart(e) {").trim_end().ends_with("}, 1000);"));
+    assert!(part("function pgDnEnd(e) {").contains("if (!pgDnLongPressed) handlePgDn();"));
+    assert!(crate::keybindings::KeyBindings::tf_defaults().get_action("Esc-j") == Some("flush_output"));
 }
 
 /// The command box's autocomplete="off" reaches an Android keyboard as "no suggestions", and
@@ -30364,7 +30557,7 @@ mod login_types {
         app.worlds.push(w);
         app.current_world_index = 0;
         let (tx, rx) = mpsc::channel::<WriteCommand>(64);
-        app.handle_world_connect_result("Game", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of("Game"), 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         (app, rx)
     }
@@ -30479,7 +30672,7 @@ mod login_types {
         let (mut app, mut rx) = connected(AutoConnectType::Prompt);
         app.handle_prompt(0, b"Name: ", crate::PromptSource::Marker);
         // The name prompt's read ends (the reader's `PromptReadEnd`); the lines are the reply.
-        let _ = app.preprocess_event(AppEvent::PromptReadEnd("Game".to_string()));
+        let _ = app.preprocess_event(AppEvent::PromptReadEnd(app.key_of("Game")));
         assert_eq!(sent(&mut rx), vec!["bob"]);
         says(&mut app, "One.\r\nTwo.\r\nThree.\r\n");
         app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
@@ -30504,7 +30697,7 @@ mod login_types {
             app.handle_prompt(0, b"What is your character name? ", crate::PromptSource::Marker);
             assert_eq!(sent(&mut rx), vec!["bob"], "{auto:?}");
             says(&mut app, "Welcome to the Game!\r\nEst. 1993\r\nPlayers online: 12\r\nNews: none\r\nHave fun.\r\n");
-            assert!(app.preprocess_event(AppEvent::PromptReadEnd("Game".to_string())).is_none(), "consumed");
+            assert!(app.preprocess_event(AppEvent::PromptReadEnd(app.key_of("Game"))).is_none(), "consumed");
             says(&mut app, "Welcome back.\r\n");
             app.handle_prompt(0, b"Password: ", crate::PromptSource::Marker);
             assert_eq!(sent(&mut rx), vec!["pw", "look"], "{auto:?}: the banner came before the name prompt");
@@ -30522,7 +30715,7 @@ mod login_types {
         w.connection_id = 3;
         app.worlds.push(w);
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(16);
-        app.handle_world_connect_result("Game", 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
+        app.handle_world_connect_result(app.key_of("Game"), 3, ConnectOrigin::Client { report_failure: true, client_id: 0 },
             Ok((tx, None, false, None, None)));
         assert!(app.worlds[0].login_watch.is_none(), "no password: Clay doesn't log in");
         app.process_server_data(0, b"Username: ", 24, 80, false);
@@ -30744,7 +30937,7 @@ mod connect_pending {
         let (bar, _) = separator_bar(&app, 80, "(Pending)");
         assert!(!bar.contains("Pending") && !bar.contains("Down"), "no longer pending, never connected: {bar:?}");
         let (wtx, mut wrx) = mpsc::channel::<WriteCommand>(4);
-        app.handle_console_connect_success("Down", id, wtx, None, false);
+        app.handle_console_connect_success(app.key_of("Down"), id, wtx, None, false);
         assert!(!app.worlds[1].connected, "a stopped attempt connects nothing");
         assert!(matches!(wrx.try_recv(), Ok(WriteCommand::Shutdown)), "its socket is closed");
 
@@ -30762,7 +30955,7 @@ mod connect_pending {
         commands::handle_command("/worlds Down", &mut app, event_tx.clone()).await;
         let id = app.worlds[1].connection_id;
         let (wtx, _wrx) = mpsc::channel::<WriteCommand>(4);
-        app.handle_console_connect_success("Down", id, wtx, None, false);
+        app.handle_console_connect_success(app.key_of("Down"), id, wtx, None, false);
         assert!(app.worlds[1].connected && !app.worlds[1].connecting);
         let (bar, _) = separator_bar(&app, 80, "(Pending)");
         assert!(!bar.contains("Pending") && bar.contains("Down"), "{bar:?}");
@@ -31077,6 +31270,173 @@ mod separator_bar {
         assert!(editor.contains("if (!barInfo) return;") && editor.contains("if (!barsModified()) return;"), "nothing goes to a server without bars");
         for note in sepbar::notes(&vec![BarItem::new("clock", ""); sepbar::MAX_ITEMS], &sepbar::EditorState { tf_line: true, ..Default::default() }, true) {
             assert!(editor.contains(note), "{note}");
+        }
+    }
+}
+
+/// A connection knows its world by `WorldKey`, whatever the world is called (user report
+/// 2026-12-30: "Gom" connected, was renamed "Gom-God", and a second "Gom" was made).
+mod renamed_world {
+    use super::*;
+    use crate::telnet_reader::CloseReason;
+    use tokio::sync::mpsc;
+
+    /// "Gom", connected and renamed "Gom-God", then a new "Gom", never connected. Both have
+    /// the same connection id, as each world counts its own.
+    fn app() -> (App, WorldKey, mpsc::Receiver<AppEvent>) {
+        let mut app = App::new();
+        app.worlds = vec![World::new("Gom"), World::new("Other")];
+        for w in &mut app.worlds {
+            w.showing_splash = false;
+        }
+        app.worlds[0].connected = true;
+        app.worlds[0].was_connected = true;
+        app.worlds[0].connection_id = 1;
+        let key = app.key_of("Gom");
+        rename(&mut app, 0, "Gom-God");
+        app.create_world(1, "Gom");
+        assert_eq!(app.worlds[2].name, "Gom");
+        app.worlds[2].showing_splash = false;
+        app.worlds[2].connection_id = 1;
+        let (tx, rx) = mpsc::channel(8);
+        app.event_tx = Some(tx);
+        (app, key, rx)
+    }
+
+    fn rename(app: &mut App, idx: usize, name: &str) -> Option<String> {
+        let refusal = app.world_rename_refusal(idx, name);
+        if refusal.is_none() {
+            let old = std::mem::replace(&mut app.worlds[idx].name, name.to_string());
+            app.carry_world_rename(&old, name);
+        }
+        refusal
+    }
+
+    #[test]
+    fn a_connection_keeps_its_world_through_a_rename() {
+        let (mut app, key, mut rx) = app();
+        assert_eq!(app.world_by_key(key), Some(0), "text, prompts and telnet go to the renamed world");
+        assert_ne!(app.worlds[2].key, key);
+        assert_eq!(app.find_world_index("gom"), Some(2), "a typed name means the world that has it now");
+        assert_eq!(app.find_world_typed("gom"), Some(2));
+
+        // Held blank lines come back as a read of their own world.
+        app.worlds[0].held_blanks_until = Some(std::time::Instant::now());
+        app.worlds[0].held_blanks = vec![Default::default()];
+        app.release_due_held_blanks(std::time::Instant::now() + Duration::from_secs(5));
+        let event = rx.try_recv().expect("the held lines are let out");
+        assert!(matches!(app.preprocess_event(event), Some(AppEvent::ServerData(k, _)) if k == key));
+
+        // The close is the renamed world's, and TF's hook is told its name of today.
+        app.tf_engine.execute("/def -hDISCONNECT ondc = /set closed=%*");
+        assert!(app.close_notice(app.key_of("Gom"), 1, &CloseReason::ByServer).is_none(), "the new Gom isn't connected");
+        assert!(matches!(app.close_notice(key, 1, &CloseReason::ByServer), Some(AppEvent::ServerData(k, _)) if k == key));
+        app.handle_disconnected(0, &CloseReason::ByServer);
+        assert_eq!(app.tf_engine.get_var("closed").map(|v| v.to_string_value()).as_deref(), Some("Gom-God"));
+    }
+
+    #[test]
+    fn a_connect_result_reaches_the_world_that_asked() {
+        let (mut app, key, _rx) = app();
+        // The new Gom connects while Gom-God is up.
+        app.set_world_connecting(2, true);
+        let (tx, mut cmds) = mpsc::channel(8);
+        app.handle_world_connect_result(app.key_of("Gom"), 1, ConnectOrigin::Console, Ok((tx, None, false, None, None)));
+        assert!(app.worlds[2].connected && !app.worlds[2].connecting, "Gom is connected, and no longer pending");
+        assert!(!matches!(cmds.try_recv(), Ok(WriteCommand::Shutdown)), "its socket is kept");
+        assert_eq!(app.world_by_key(key), Some(0));
+
+        // A rename while the attempt is in flight doesn't stop it.
+        app.set_world_connecting(1, true);
+        let other = app.key_of("Other");
+        let id = app.worlds[1].connection_id;
+        assert_eq!(rename(&mut app, 1, "Another"), None);
+        assert!(app.worlds[1].connecting);
+        let (tx, _cmds) = mpsc::channel(8);
+        app.handle_console_connect_success(other, id, tx, None, false);
+        assert!(app.worlds[1].connected);
+    }
+
+    #[test]
+    fn events_for_a_deleted_world_are_dropped() {
+        let (mut app, key, _rx) = app();
+        app.worlds.remove(0);
+        app.fixup_indices_after_remove(0);
+        assert_eq!(app.world_by_key(key), None);
+        assert!(app.close_notice(key, 1, &CloseReason::ByServer).is_none());
+        let (tx, mut cmds) = mpsc::channel(8);
+        app.handle_console_connect_success(key, 1, tx, None, false);
+        assert!(matches!(cmds.try_recv(), Ok(WriteCommand::Shutdown)), "a late connect is closed");
+    }
+
+    #[test]
+    fn two_worlds_never_have_one_name() {
+        let (mut app, ..) = app();
+        assert_eq!(rename(&mut app, 0, "gom").as_deref(), Some("There is already a world named Gom; pick another."));
+        assert_eq!(app.worlds[0].name, "Gom-God");
+        assert_eq!(rename(&mut app, 2, "GOM"), None, "a world's own name in another case");
+        assert_eq!(rename(&mut app, 2, "GOM"), None, "and its own name as it is");
+        let before = app.worlds.len();
+        app.create_world(1, "gom-god");
+        assert_eq!(app.worlds.len(), before, "nor by a new world");
+        // Worlds that already share a name (made before this rule) still save.
+        app.worlds[1].name = "GOM".to_string();
+        assert_eq!(app.world_rename_refusal(1, "GOM"), None);
+    }
+
+    #[test]
+    fn a_rename_carries_what_is_kept_by_name() {
+        let mut app = App::new();
+        app.worlds = vec![World::new("Gom"), World::new("Other")];
+        app.world_history = vec!["Other".into(), "Gom".into()];
+        app.shell_from = Some("Gom".into());
+        app.console_drawn_world = Some("Gom".into());
+        app.console_drawn_top = Some("Other".into());
+        for effect in app.run_tf_in_world(0, "/repeat -wGom -60 1 look") {
+            if let crate::tf::effects::TfEffect::StartProcess(p) = effect {
+                app.tf_engine.processes.push(p);
+            }
+        }
+        assert_eq!(app.tf_engine.processes[0].world.as_deref(), Some("Gom"));
+        app.ws_client_worlds.insert(4, ClientViewState { world_index: 1, history: vec!["Gom".into()], visible_lines: 20, visible_columns: 80, dimensions: None, paused: false, visible: true, disconnected_at: None });
+        assert_eq!(rename(&mut app, 0, "Gom-God"), None);
+        assert_eq!(app.world_history, ["Other", "Gom-God"]);
+        assert_eq!(app.ws_client_worlds[&4].history, ["Gom-God"]);
+        assert_eq!(app.shell_from.as_deref(), Some("Gom-God"));
+        assert_eq!(app.console_drawn_world.as_deref(), Some("Gom-God"));
+        assert_eq!(app.console_drawn_top.as_deref(), Some("Other"));
+        assert_eq!(app.tf_engine.processes[0].world.as_deref(), Some("Gom-God"), "its /repeat stays its own");
+    }
+
+    /// Each TLS proxy has a socket (or pipe) of its own, whatever its world was called.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn no_two_tls_proxies_share_a_path() {
+        let (a, b) = (crate::platform::get_proxy_socket_path("Gom"), crate::platform::get_proxy_socket_path("Gom"));
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains("-Gom-"), "{a:?}");
+        let long = crate::platform::get_proxy_socket_path(&"é".repeat(200));
+        assert!(long.file_name().unwrap().len() < 80, "a socket path has room for about 100 bytes: {long:?}");
+    }
+
+    /// `/world <name>` on a world saved without its host says why nothing connects, on the
+    /// console and in both server handlers.
+    #[tokio::test]
+    async fn world_command_says_when_there_is_nothing_to_connect() {
+        const SAID: &str = "World 'Gom' has no connection settings; set them with /worlds -e Gom";
+        let (mut app, _, _rx) = app();
+        let (tx, _erx) = mpsc::channel(8);
+        handle_command("/world gom", &mut app, tx.clone()).await;
+        assert_eq!(app.current_world_index, 2);
+        assert_eq!(app.worlds[2].output_lines.iter().filter(|l| l.text.contains(SAID)).count(), 1);
+        assert_eq!(app.nothing_to_connect(0), None, "connected");
+        app.worlds[1].settings.hostname = "h".into();
+        app.worlds[1].settings.port = "1".into();
+        assert_eq!(app.nothing_to_connect(1), None, "it has a host");
+        app.worlds[2].connecting = true;
+        assert_eq!(app.nothing_to_connect(2), None, "connecting");
+        for (file, call) in [(include_str!("main.rs"), "self.nothing_to_connect(idx)"), (include_str!("daemon.rs"), "app.nothing_to_connect(idx)")] {
+            assert_eq!(file.matches(call).count(), 1, "a server handler lost {call}");
         }
     }
 }

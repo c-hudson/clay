@@ -823,7 +823,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
         let cfg = ChatConfig {
             kind: ChatKind::Slack,
-            owner: ChatOwner::World("S".into()),
+            owner: ChatOwner::World(crate::WorldKey::test(1)),
             conn_id: 1,
             endpoints: Endpoints { api_base: rest.base.clone(), gateway_url: None },
             token: "xoxb-1".into(),
@@ -897,7 +897,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let cfg = ChatConfig {
             kind: ChatKind::Slack,
-            owner: ChatOwner::World("S".into()),
+            owner: ChatOwner::World(crate::WorldKey::test(1)),
             conn_id: 1,
             endpoints: Endpoints { api_base: "http://127.0.0.1:9".into(), gateway_url: None },
             token: "xoxb-1".into(),

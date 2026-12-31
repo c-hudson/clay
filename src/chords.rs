@@ -255,19 +255,37 @@ pub fn resolve_key_name(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -
     let macro_names: std::collections::HashSet<String> =
         app.tf_engine.macros.iter().map(|m| m.name.to_ascii_lowercase()).collect();
 
+    let bound = |name: &str| {
+        let is = |keys: &[String]| keys.iter().any(|k| k == name);
+        is(&tf_keys) || is(&action_keys) || is(&server_bound_keys)
+            || keynames::key_macro_names(name).into_iter().any(|macro_name| macro_names.contains(&macro_name))
+    };
+    let has_binding = |candidate: &KeySeq| bound(&candidate.canonical());
+
+    // ^A Space (src/shell/cycle.rs): its ^A acts at once rather than waiting.
+    let can_cycle = app.shell_cycle_target().is_some();
+    let waiting_keys: Vec<String> = app.keybindings.bindings.iter()
+        .filter(|(key, action)| crate::shell::cycle::waits(key, action, bound, can_cycle))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if app.chord.is_pending() {
+        app.shell_cycle.cancel();
+    } else {
+        let input = (app.input.cursor_position, app.input.buffer.len());
+        if let Some((name, (cursor, len))) = app.shell_cycle.step(&app.keybindings, code, modifiers, now, window, input, bound, || can_cycle) {
+            // ^A went to the start of the line on the way.
+            if app.input.buffer.len() == len {
+                app.input.cursor_position = cursor;
+                app.input.adjust_viewport();
+            }
+            return KeyResolution::Dispatch(name);
+        }
+    }
+
     let is_prefix = |candidate: &KeySeq| {
         keynames::is_prefix_of_any(tf_keys.iter().map(String::as_str), candidate)
-            || keynames::is_prefix_of_any(action_keys.iter().map(String::as_str), candidate)
+            || keynames::is_prefix_of_any(waiting_keys.iter().map(String::as_str), candidate)
             || keynames::is_prefix_of_any(server_bound_keys.iter().map(String::as_str), candidate)
-    };
-    let has_binding = |candidate: &KeySeq| {
-        let name = candidate.canonical();
-        if tf_keys.contains(&name) || action_keys.contains(&name) || server_bound_keys.contains(&name) {
-            return true;
-        }
-        keynames::key_macro_names(&name)
-            .into_iter()
-            .any(|macro_name| macro_names.contains(&macro_name))
     };
 
     if app.chord.is_pending() {

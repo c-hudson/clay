@@ -1257,16 +1257,30 @@ pub fn reap_zombie_children() {
     }
 }
 
-/// Generate a unique socket path for the TLS proxy.
+/// What tells one TLS proxy's socket or pipe from every other's: this process, the world's
+/// name (for whoever looks at the files; cut short, as a socket path has about 100 bytes)
+/// and a stamp no other proxy has. It was the process and the name alone, and starting a
+/// proxy removes the file at its path: a world given the name a renamed one had when it
+/// connected took over that one's socket, and the renamed world was lost at the next reload.
+/// The time is in it because a reload keeps the process id and starts the count again.
+#[cfg(not(target_os = "android"))]
+fn proxy_link_name(world_name: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let name: String = world_name
+        .chars()
+        .take(24)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("clay-tls-{}-{}-{:x}-{}", std::process::id(), name, millis, n)
+}
+
+/// A socket path for a new TLS proxy, never one used before (`proxy_link_name`).
 /// Uses $XDG_RUNTIME_DIR (typically /run/user/<uid> with mode 0700) for security,
 /// falling back to /tmp if not available.
 #[cfg(all(unix, not(target_os = "android")))]
 pub(crate) fn get_proxy_socket_path(world_name: &str) -> PathBuf {
-    let sanitized_name = world_name
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect::<String>();
-
     // Prefer XDG_RUNTIME_DIR for security (typically /run/user/<uid> with mode 0700)
     let base_dir = std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -1274,11 +1288,7 @@ pub(crate) fn get_proxy_socket_path(world_name: &str) -> PathBuf {
         .filter(|p| p.exists())
         .unwrap_or_else(|| PathBuf::from("/tmp"));
 
-    base_dir.join(format!(
-        "clay-tls-{}-{}.sock",
-        std::process::id(),
-        sanitized_name
-    ))
+    base_dir.join(format!("{}.sock", proxy_link_name(world_name)))
 }
 
 /// Get the config file path for a TLS proxy (derived from socket path)
@@ -1585,14 +1595,10 @@ pub(crate) async fn run_tls_proxy_async(config: &TlsProxyConfig) {
 }
 
 /// Windows: generate a Named Pipe path for the TLS proxy.
-/// Format: \\.\pipe\clay-tls-<pid>-<sanitized_worldname>
+/// Format: \\.\pipe\clay-tls-<pid>-<worldname>-<time>-<n>
 #[cfg(windows)]
 pub(crate) fn get_proxy_socket_path(world_name: &str) -> PathBuf {
-    let sanitized_name = world_name
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect::<String>();
-    PathBuf::from(format!(r"\\.\pipe\clay-tls-{}-{}", std::process::id(), sanitized_name))
+    PathBuf::from(format!(r"\\.\pipe\{}", proxy_link_name(world_name)))
 }
 
 /// Windows: get config file path for a TLS proxy (stored in %TEMP%).

@@ -245,7 +245,7 @@ pub struct Chrome {
     pub slider: Rc<Cell<Bounds<Pixels>>>,
     pub slider_drag: bool,
     pub clock: String,
-    /// The bar's Connected For and Idle For as last drawn (`ClayView::bar_times`).
+    /// The bar's Uptime and Idle as last drawn (`ClayView::bar_times`).
     pub bar_times: String,
     pub stats_collapsed: bool,
     /// The TF status rows' width in columns, as last measured.
@@ -343,7 +343,8 @@ impl ClayView {
     /// The bar between a split's panes (`/split`): the top pane's world - the current one
     /// here, `in_other_pane` when that pane hasn't the focus - showing only its connection
     /// ball and name (user request 2026-10-30), its dot under the full bar's. A press on it
-    /// moves the focus to that pane, and dragging it resizes the panes (split.rs).
+    /// moves the focus to that pane, and dragging it resizes the panes (split.rs); its ×
+    /// closes the split.
     pub(super) fn pane_bar(&mut self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.chrome.tokens.clone();
         let tinyfugue = self.session.core.settings.as_ref().is_some_and(|s| s.separator_style == "tinyfugue");
@@ -366,6 +367,31 @@ impl ClayView {
         // 2026-11-01). Drawn inside `in_other_pane` for an unfocused top pane, so the scroll
         // and holds read here are that pane's.
         row = row.children(self.more_badge("pane-more", cx));
+        // The × at the right end is `/unsplit` (user request 2026-12-29): the pane without the
+        // focus closes, so a press on it must not move the focus as one on the bar does.
+        let (hover, fg) = (t.hover, t.fg);
+        row = row.child(
+            div()
+                .id("pane-close")
+                .role(gpui::accesskit::Role::Button)
+                .aria_label("Unsplit")
+                .ml_auto()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .w(px(26.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(px(16.0))
+                .text_color(if focused { t.fg2 } else { t.muted })
+                .hover(move |s| s.bg(hover).text_color(fg))
+                .child("×")
+                .tooltip(|w, cx| Tooltip::new("Unsplit").build(w, cx))
+                .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _w, cx| this.split_command("/unsplit", cx))),
+        );
         // TinyFugue's look has no colour of its own: its bar is the output's background.
         let bg = if tinyfugue { hsla(self.palette.bg) } else { self.bar_colour(focused) };
         div()

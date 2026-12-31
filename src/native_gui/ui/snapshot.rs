@@ -623,6 +623,27 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                     });
                     Vec::new()
                 }
+                // AutoSize: every line of the world with what it is and how it is drawn, then
+                // the painted rows' places (`autosize:<label>`).
+                "autosize" => {
+                    cx.run_until_parked();
+                    let _ = cx.update_window(window.into(), |_, w, app| {
+                        let _ = w.draw(app);
+                    });
+                    cx.update(|app| {
+                        let v = view.read(app);
+                        let s = v.scroll.borrow();
+                        for line in v.session.core.current_world().into_iter().flat_map(|w| &w.lines) {
+                            let Some(styled) = v.styled.get(&line.id).map(|(_, s)| s) else { continue };
+                            let f = crate::native_gui::core::autosize::facts(styled).map_or("-".to_string(), |f| format!("{},{},{}", f.kind as u8, f.width, f.ink));
+                            println!("snapshot-autosize: {arg}\t{f}\t{}\t{}", s.fit_text(line.id), styled.text);
+                        }
+                        for h in &s.hits {
+                            println!("snapshot-row: {arg}\ttop={:.2}\th={:.2}\tright={:.1}\tid={}", h.top, h.h, h.stops.last().map_or(0.0, |s| s.1), h.id);
+                        }
+                    });
+                    Vec::new()
+                }
                 // The world each window shows (the main one, then each `/window`), and
                 // each world's unseen count as that window knows it.
                 "worlds" => {

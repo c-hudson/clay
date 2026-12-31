@@ -135,6 +135,7 @@ impl ShellSession {
     /// nudges the size so a full-screen program repaints.
     pub fn adopt(
         world: &str,
+        key: crate::WorldKey,
         conn_id: u64,
         fd: RawFd,
         pid: u32,
@@ -144,7 +145,7 @@ impl ShellSession {
         super::session::install_logger();
         let size = size.clamped();
         let pty = AdoptedPty::new(fd, pid)?;
-        let mut session = spawn_loop(world, conn_id, pty, size, events, Some(pid))?;
+        let mut session = spawn_loop(world, key, conn_id, pty, size, events, Some(pid))?;
         session.master_fd = fd;
         // Make the kernel's window size match (and jolt a repaint): the successor's view
         // may differ from the predecessor's, and a full-screen program only redraws on a

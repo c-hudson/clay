@@ -106,29 +106,29 @@ const fn phone_button(id: &'static str, label: &'static str, sample: &'static st
 
 /// Every item there is, in the order the editors list them.
 pub const KINDS: &[Kind] = &[
-    kind("menu", "Menu", "☰", "The main menu. It can be moved, not removed.", Arg::None, false, false),
-    kind("world", "World", "● MudWorld", "The world's connection dot and name.", Arg::None, false, true),
-    kind("pending", "Pending", "Pending", "Shown while the world is connecting.", Arg::None, false, true),
-    kind("more", "More / History", "More 12", "Lines waiting, or how far back you have scrolled.", Arg::None, false, true),
-    kind("activity", "Activity", "ACT 2", "How many other worlds have something new.", Arg::None, false, true),
-    kind("paused", "Paused", "PAUSED", "Shown while this interface is paused.", Arg::None, false, true),
-    kind("notes", "Notes", "📝", "Shown when the world has notes.", Arg::None, false, true),
-    kind("font", "Font Slider", "A ─●─ 14", "The text size.", Arg::None, false, false),
-    kind("scrollback", "Scrollback", "Scrollback 40%", "Shown while history is being fetched.", Arg::None, false, false),
-    kind("clock", "Clock", "12:34", "The time, as Settings > Show Clock has it.", Arg::None, false, true),
-    phone_button("pgup", "Page Up", "PgUp", "Scrolls back a page."),
-    phone_button("pgdn", "Page Down", "PgDn", "Scrolls on a page, or shows the lines waiting."),
-    phone_button("next_world", "Next World", "▲", "Goes to the next world."),
-    phone_button("prev_world", "Previous World", "▼", "Goes to the previous world."),
-    kind("vital", "Vital", "HP 80/100", "One of the values the game sends (GMCP or MSDP).", Arg::Stat, true, true),
-    kind("room", "Room", "The Tavern [n s e]", "The room you are in and its exits, on a world with a map.", Arg::None, false, true),
-    kind("uptime", "Connected For", "up 2h14m", "How long the world has been connected.", Arg::None, false, true),
-    kind("idle", "Idle For", "idle 3m", "How long the game has sent nothing, from one minute up.", Arg::None, false, true),
-    kind("lights", "Status Lights", "TLS LOG TAG", "Secure connection, logging and tags shown: each only while it is so.", Arg::None, false, true),
-    kind("button", "Menu Button", "Find", "A button for one of the main menu's items.", Arg::Menu, true, false),
-    kind("action", "Action Button", "my_action", "A button that runs one of your actions.", Arg::Action, true, false),
-    kind("text", "Text", "HP: %{hp}", "Your own text. %{name} shows a variable.", Arg::Text, true, true),
-    kind("spacer", "Spacer", "↔", "An empty stretch that takes the room left over.", Arg::None, true, true),
+    kind("menu", "Menu", "☰", "The main menu. Always on the bar.", Arg::None, false, false),
+    kind("world", "Name", "Name", "The world's name and connection dot.", Arg::None, false, true),
+    kind("pending", "Pending", "Pending", "While connecting.", Arg::None, false, true),
+    kind("more", "More", "More", "Lines waiting or scrolled back.", Arg::None, false, true),
+    kind("activity", "Activity", "ACT", "Other worlds with something new.", Arg::None, false, true),
+    kind("paused", "Paused", "Paused", "While paused.", Arg::None, false, true),
+    kind("notes", "Notes", "📝", "When the world has notes.", Arg::None, false, true),
+    kind("font", "Font", "Font", "The text size slider.", Arg::None, false, false),
+    kind("scrollback", "Scrollback", "Scrollback", "While history loads.", Arg::None, false, false),
+    kind("clock", "Clock", "Clock", "The time.", Arg::None, false, true),
+    phone_button("pgup", "Page Up", "PgUp", "Back a page."),
+    phone_button("pgdn", "Page Down", "PgDn", "On a page."),
+    phone_button("next_world", "Next World", "▲", "To the next world."),
+    phone_button("prev_world", "Previous World", "▼", "To the previous world."),
+    kind("vital", "Vital", "HP", "A value the game sends.", Arg::Stat, true, true),
+    kind("room", "Room", "Room", "The room and its exits.", Arg::None, false, true),
+    kind("uptime", "Uptime", "Up", "Time connected.", Arg::None, false, true),
+    kind("idle", "Idle", "Idle", "Time since the game sent anything.", Arg::None, false, true),
+    kind("lights", "Lights", "Lights", "TLS, logging and tags, while on.", Arg::None, false, true),
+    kind("button", "Menu", "Find", "Opens this menu item.", Arg::Menu, true, false),
+    kind("action", "Action", "Action", "Runs this action.", Arg::Action, true, false),
+    kind("text", "Text", "Text", "Your text. %{name} shows a variable.", Arg::Text, true, true),
+    kind("spacer", "Spacer", "↔", "Takes the space left over.", Arg::None, true, true),
     kind("divider", "Divider", "|", "A thin line.", Arg::None, true, true),
 ];
 
@@ -253,12 +253,13 @@ pub fn changes(saved: &Bars, bars: &Bars) -> Vec<(String, Layout)> {
     INTERFACES.iter().filter(|(k, _)| saved.get(*k) != bars.get(*k)).map(|(k, _)| (k.to_string(), layout_for(bars, k))).collect()
 }
 
-/// What an editor's chip reads for `item`.
+/// What an editor's chip reads for `item`: its name, as short as it goes, with no sample
+/// numbers (user request 2026-12-29).
 pub fn chip_text(item: &BarItem) -> String {
     let Some(kind) = item.kind() else { return format!("{}?", item.id) };
     match kind.arg {
         Arg::None => kind.sample.to_string(),
-        Arg::Stat => format!("{} 80/100", crate::stats::stat_label(&item.arg)),
+        Arg::Stat => crate::stats::stat_label(&item.arg),
         Arg::Menu => MENU_ITEMS.iter().find(|(a, _)| *a == item.arg).map_or(item.arg.as_str(), |(_, l)| l).to_string(),
         Arg::Action | Arg::Text => item.arg.clone(),
     }
@@ -317,10 +318,10 @@ pub fn notes(layout: &[BarItem], info: &EditorState, clock_on: bool) -> Vec<&'st
         out.push("The bar is full.");
     }
     if info.tf_line {
-        out.push("A TinyFugue script draws the separator bar now: it shows in place of this one.");
+        out.push("A TinyFugue script shows its own bar instead.");
     }
     if layout.iter().any(|i| i.id == "clock") && !info.clock {
-        out.push(if clock_on { "Save also turns on Show Clock (Settings > General)." } else { "The clock is hidden: Show Clock is Off in Settings > General." });
+        out.push(if clock_on { "Save also turns on Show Clock." } else { "Clock hidden: Show Clock is Off in Settings." });
     }
     out
 }
@@ -612,10 +613,10 @@ mod tests {
         bar.extend(["text:Text", "spacer", "divider"].map(|s| BarItem::parse(s).unwrap()));
         assert_eq!(listed(GUI, &bar), before, "these can be there many times");
         let label = |spec: &str| available(GUI, &[], &info).into_iter().find(|o| o.item.spec() == spec).unwrap().label;
-        assert_eq!([label("room"), label("vital:mana"), label("button:filter")], ["Room", "Vital: Mana", "Menu Button: Find"]);
+        assert_eq!([label("room"), label("vital:mana"), label("button:filter")], ["Room", "Vital: Mana", "Menu: Find"]);
         assert!(available(GUI, &[], &EditorState::default()).iter().any(|o| o.item.spec() == "vital:hp"), "to type a name over");
         assert_eq!(clean_arg(&format!("a\tb{}", "x".repeat(200))).chars().count(), MAX_ARG);
-        assert_eq!(chip_text(&BarItem::new("vital", "mana")), "Mana 80/100");
+        assert_eq!(chip_text(&BarItem::new("vital", "mana")), "Mana");
         assert_eq!(chip_text(&BarItem::new("button", "filter")), "Find");
         assert_eq!(chip_text(&BarItem::new("later", "x")), "later?");
     }

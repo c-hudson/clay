@@ -18,6 +18,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::chords::{ChordResult, ChordState, DEFAULT_CHORD_WINDOW};
 use crate::keybindings::{KeyBindings, escape_key_to_token, key_event_to_token};
 use crate::keynames::{self, KeySeq};
+use crate::shell::cycle::Cycle;
 use crate::websocket::GlobalSettingsMsg;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,9 +37,17 @@ pub struct Keys {
     bindings: KeyBindings,
     server_bound: HashSet<String>,
     chord: ChordState,
+    /// ^A Space (src/shell/cycle.rs), half pressed.
+    pub cycle: Cycle,
+    /// For `cycle`, set before each `resolve`: there is a shell world to go to, and the
+    /// input's cursor and length.
+    pub can_cycle: bool,
+    pub input: (usize, usize),
+    /// `resolve` finished a ^A Space: the cursor to put back while the text is that long.
+    pub put_back: Option<(usize, usize)>,
     window: Duration,
     /// What the tables were built from, to rebuild only on a change.
-    source: (String, String),
+    source: (String, String, Option<Vec<String>>),
 }
 
 impl Default for Keys {
@@ -47,8 +56,12 @@ impl Default for Keys {
             bindings: KeyBindings::defaults(),
             server_bound: HashSet::new(),
             chord: ChordState::new(),
+            cycle: Cycle::default(),
+            can_cycle: false,
+            input: (0, 0),
+            put_back: None,
             window: DEFAULT_CHORD_WINDOW,
-            source: (String::new(), String::new()),
+            source: (String::new(), String::new(), None),
         }
     }
 }
@@ -56,15 +69,19 @@ impl Default for Keys {
 impl Keys {
     /// Take the server's tables from its settings (when they've changed).
     pub fn update(&mut self, settings: &GlobalSettingsMsg) {
-        let source = (settings.keybindings_json.clone(), settings.tf_bound_keys_json.clone());
+        let source = (settings.keybindings_json.clone(), settings.tf_bound_keys_json.clone(), settings.shell_cycle_keys.clone());
         if source == self.source {
             return;
         }
         if !source.0.is_empty() {
-            self.bindings = KeyBindings::from_json(&source.0);
+            self.bindings = KeyBindings::from_server(&source.0, source.2.as_deref());
         }
         self.server_bound = serde_json::from_str::<Vec<String>>(&source.1).unwrap_or_default().into_iter().collect();
         self.source = source;
+    }
+
+    pub fn window(&self) -> Duration {
+        self.window
     }
 
     pub fn action_for(&self, key: &str) -> Option<&str> {
@@ -90,8 +107,20 @@ impl Keys {
     pub fn resolve(&mut self, code: KeyCode, mods: KeyModifiers, now: Instant) -> Resolved {
         let action_keys: Vec<String> = self.bindings.bindings.keys().cloned().collect();
         let server_keys: Vec<String> = self.server_bound.iter().cloned().collect();
+        let bound = |name: &str| action_keys.iter().chain(&server_keys).any(|k| k == name);
+        let waiting_keys: Vec<&str> = self.bindings.bindings.iter()
+            .filter(|(key, action)| crate::shell::cycle::waits(key, action, bound, self.can_cycle))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        self.put_back = None;
+        if self.chord.is_pending() {
+            self.cycle.cancel();
+        } else if let Some((name, before)) = self.cycle.step(&self.bindings, code, mods, now, self.window, self.input, bound, || self.can_cycle) {
+            self.put_back = Some(before);
+            return self.lookup(name);
+        }
         let is_prefix = |c: &KeySeq| {
-            keynames::is_prefix_of_any(action_keys.iter().map(String::as_str), c)
+            keynames::is_prefix_of_any(waiting_keys.iter().copied(), c)
                 || keynames::is_prefix_of_any(server_keys.iter().map(String::as_str), c)
         };
         let has_binding = |c: &KeySeq| {
@@ -196,6 +225,25 @@ mod tests {
         assert_eq!(k.resolve(KeyCode::F(2), KeyModifiers::NONE, now), Resolved::Server("F2".into()));
         assert_eq!(k.resolve(KeyCode::Esc, KeyModifiers::NONE, now), Resolved::Pending);
         assert_eq!(k.resolve(KeyCode::Char('x'), KeyModifiers::NONE, now), Resolved::Server("Esc-x".into()));
+    }
+
+    #[test]
+    fn ctrl_a_space_switches_and_ctrl_a_never_waits() {
+        let mut k = Keys::default();
+        let now = Instant::now();
+        let (ctrl, none) = (KeyModifiers::CONTROL, KeyModifiers::NONE);
+        k.can_cycle = true;
+        k.input = (4, 9);
+        assert_eq!(act(k.resolve(KeyCode::Char('a'), ctrl, now)), "cursor_home");
+        assert_eq!(act(k.resolve(KeyCode::Char(' '), none, now)), "world_shell");
+        assert_eq!(k.put_back.take(), Some((4, 9)));
+        // Another key is itself; and with no shell world a Space is a space.
+        k.resolve(KeyCode::Char('a'), ctrl, now);
+        assert_eq!(k.resolve(KeyCode::Char('x'), none, now), Resolved::NotBound);
+        k.can_cycle = false;
+        assert_eq!(act(k.resolve(KeyCode::Char('a'), ctrl, now)), "cursor_home");
+        assert_eq!(k.resolve(KeyCode::Char(' '), none, now), Resolved::NotBound);
+        assert!(!k.chord_pending());
     }
 
     #[test]

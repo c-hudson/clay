@@ -103,7 +103,7 @@ struct Editor {
     /// The Login Command card's three lines (`WorldSettings::login_command`).
     login_command: Entity<TextareaState>,
     chat: ChatPicker,
-    /// Why Save refused the name (`util::world_name_refusal`: one word), under the Name.
+    /// Why Save refused the name (`util::world_name_refusal`, `util::world_name_taken`), under the Name.
     error: Option<String>,
     /// A shell world's Hide (`WorldSettingsMsg::hidden`); None from a server before it,
     /// which shows no Hide row.
@@ -343,11 +343,14 @@ impl WorldsView {
             return;
         }
         let t = |n: &str| ed.text(n, cx);
-        // A world's name is one word (util::world_name_refusal); its own name always saves.
+        // A world's name is one word and no other world's; its own name always saves.
         let name = t("name").trim().to_string();
         let worlds = self.worlds(cx);
         if worlds.get(ed.index).is_none_or(|w| w.name != name) {
-            if let Some(refusal) = crate::util::world_name_refusal(&name, worlds.iter().any(|w| w.is_activity)) {
+            let others = worlds.iter().enumerate().filter(|&(i, _)| i != ed.index).map(|(_, w)| w.name.as_str());
+            let refusal = crate::util::world_name_refusal(&name, worlds.iter().any(|w| w.is_activity))
+                .or_else(|| crate::util::world_name_taken(&name, others));
+            if let Some(refusal) = refusal {
                 if let Some(ed) = &mut self.editor {
                     ed.error = Some(refusal);
                 }

@@ -908,12 +908,24 @@ impl SettingsView {
         if let Some(on) = e.status_panel {
             switches.push(("Status Panel", on, |s| s.status_panel = s.status_panel.map(|on| !on)));
         }
+        // This GUI's own AutoSize: Ctrl+click for every interface's, as the other settings each
+        // interface has its own of. None from a server before it.
+        let auto_size = e.auto_size_profiles.is_some().then(|| {
+            use crate::interface_settings::{ALL_SUFFIX, AUTO_SIZE};
+            let on = e.auto_size_for(crate::font_profile::native_key());
+            let label = if self.marks.contains(AUTO_SIZE) { format!("AutoSize{ALL_SUFFIX}") } else { "AutoSize".to_string() };
+            row(k, label, k.toggle("AutoSize", on, cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
+                this.note_all(Some(AUTO_SIZE), ev.modifiers());
+                this.edit.set_auto_size_for(crate::font_profile::native_key(), !on);
+                cx.notify();
+            })).into_any_element())
+        });
         let left = div().flex_none().flex().flex_col().children(switches.into_iter().map(|(label, on, flip)| {
             row(k, label, k.toggle(label, on, cx.listener(move |this, _, _w, cx| {
                 flip(&mut this.edit);
                 cx.notify();
             })).into_any_element())
-        }));
+        })).children(auto_size);
         let mut right = div()
             .flex_1()
             .min_w_0()
@@ -1190,12 +1202,12 @@ fn sample_line(text: &'static str, letter: f32, word: f32) -> gpui::Div {
 }
 
 /// `.setting-row`: a right-aligned label and its control.
-fn row(k: &Kit, label: &'static str, value: gpui::AnyElement) -> gpui::Div {
+fn row(k: &Kit, label: impl Into<gpui::SharedString>, value: gpui::AnyElement) -> gpui::Div {
     div()
         .flex()
         .items_center()
         .py(px(2.0))
-        .child(div().w(px(90.0)).flex_shrink_0().pr(px(8.0)).text_right().text_size(px(12.0)).text_color(k.t.fg2).child(label))
+        .child(div().w(px(90.0)).flex_shrink_0().pr(px(8.0)).text_right().text_size(px(12.0)).text_color(k.t.fg2).child(label.into()))
         .child(div().flex_1().min_w_0().child(value))
 }
 

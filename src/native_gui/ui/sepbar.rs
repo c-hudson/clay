@@ -28,7 +28,7 @@ impl ClayView {
         }
     }
 
-    /// What the bar's Connected For and Idle For read now, for the clock's tick: the window
+    /// What the bar's Uptime and Idle read now, for the clock's tick: the window
     /// is drawn again when this changes. Empty while the bar has neither.
     pub(super) fn bar_times(&self) -> String {
         if self.session.core.settings.as_ref().and_then(|s| s.separator_bars.as_ref()).is_none_or(|b| b.is_empty()) {

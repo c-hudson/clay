@@ -385,9 +385,10 @@ pub const SCREEN_READER: &str = "screen_reader";
 pub const TABS: &str = "tabs";
 pub const ICON_BAR: &str = "icon_bar";
 pub const COLOR_OFFSET: &str = "color_offset";
+pub const AUTO_SIZE: &str = "auto_size";
 pub const FONT: &str = "font";
 pub const INPUT_HEIGHT: &str = "input_height";
-pub const ALL: [&str; 8] = [TEXT_REVEAL, TTS, SCREEN_READER, TABS, ICON_BAR, COLOR_OFFSET, FONT, INPUT_HEIGHT];
+pub const ALL: [&str; 9] = [TEXT_REVEAL, TTS, SCREEN_READER, TABS, ICON_BAR, COLOR_OFFSET, AUTO_SIZE, FONT, INPUT_HEIGHT];
 
 /// A bar the GUIs let the user drag to another edge of the window (user request
 /// 2026-12-07): the world tabs or the icon bar. Dropping it saves that interface's own

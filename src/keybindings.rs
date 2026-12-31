@@ -126,6 +126,8 @@ pub const ACTIONS: &[ActionInfo] = &[
     // or with unseen/pending output) using world_switch_mode's alphabetical/unseen-first rules.
     ActionInfo { id: "world_socket_prev", name: "Previous Connected World", category: "World" },
     ActionInfo { id: "world_socket_next", name: "Next Connected World", category: "World" },
+    // Through the shell worlds and back (src/shell/cycle.rs).
+    ActionInfo { id: "world_shell", name: "Shell Worlds and Back", category: "World" },
     // `/split`: the focus moves to the other pane (Shift-Tab); nothing when not split.
     ActionInfo { id: "split_focus", name: "Switch Split Pane", category: "World" },
     // TF /bg (= /fg -n): background every world / no foreground. A no-op in Clay's
@@ -334,6 +336,8 @@ impl KeyBindings {
         b.insert("Esc-w".into(), "world_activity".into());
         b.insert("Esc-Left".into(), "world_socket_prev".into());
         b.insert("Esc-Right".into(), "world_socket_next".into());
+        // Clay's own: ^A keeps its own action too (src/shell/cycle.rs).
+        b.insert(crate::shell::cycle::DEFAULT_KEY.into(), crate::shell::cycle::ACTION.into());
         b.insert("Esc-{".into(), "world_prev".into());
         b.insert("Esc-}".into(), "world_next".into());
         // TF /bg (= /fg -n).
@@ -497,6 +501,32 @@ impl KeyBindings {
         }
 
         Self { bindings }
+    }
+
+    /// The table as clients get it: the JSON without `world_shell`'s keys, and those keys
+    /// apart. A client from before them would take `^ASpace` for an ordinary chord: its
+    /// ^A waited half a second, and the next key was lost.
+    pub fn for_clients(&self) -> (String, Vec<String>) {
+        let (cycle, rest): (HashMap<_, _>, HashMap<_, _>) = self.bindings.clone().into_iter()
+            .partition(|(_, action)| action == crate::shell::cycle::ACTION);
+        let mut keys: Vec<String> = cycle.into_keys().collect();
+        keys.sort();
+        (Self { bindings: rest }.to_json(), keys)
+    }
+
+    /// A client's half of `for_clients`. `None`: a server before `world_shell`; the switch is
+    /// the client's own doing, so its default key works there too.
+    pub fn from_server(json: &str, shell_keys: Option<&[String]>) -> Self {
+        let mut kb = Self::from_json(json);
+        match shell_keys {
+            Some(keys) => for key in keys {
+                kb.set_binding(key, crate::shell::cycle::ACTION);
+            },
+            None => {
+                kb.bindings.entry(crate::shell::cycle::DEFAULT_KEY.into()).or_insert_with(|| crate::shell::cycle::ACTION.into());
+            }
+        }
+        kb
     }
 
     /// Load from INI file, merging with TF defaults.
@@ -975,6 +1005,7 @@ mod tests {
         ("Esc-w", "world_activity"),
         ("Esc-Left", "world_socket_prev"),
         ("Esc-Right", "world_socket_next"),
+        ("^ASpace", "world_shell"),
         ("Esc-{", "world_prev"),
         ("Esc-}", "world_next"),
         ("^]", "bg_all_worlds"),

@@ -1081,6 +1081,14 @@ pub fn world_name_refusal(name: &str, activity_world_exists: bool) -> Option<Str
         .then(|| format!("{ACTIVITY_WORLD_NAME} is the Activity world's name; pick another."))
 }
 
+/// Why `name` can't be a new or renamed world's because another world has it (any case);
+/// `others` leaves out the world being renamed, so `Gom` can become `GOM`. Two worlds of one
+/// name would share a `[world:name]` section of settings.dat and come back as one. Asked
+/// after `world_name_refusal`, where that is; app.js `validateWorldName` does both.
+pub fn world_name_taken<'a>(name: &str, mut others: impl Iterator<Item = &'a str>) -> Option<String> {
+    others.find(|other| other.eq_ignore_ascii_case(name.trim())).map(|other| format!("There is already a world named {other}; pick another."))
+}
+
 /// `name` made into a world name `world_name_problem` takes: trimmed, each run of
 /// whitespace one `_`, a leading `(` dropped, `World` when nothing is left. For names Clay
 /// didn't get to refuse: one saved before the rule, a BAMF portal's, the program's own.

@@ -577,9 +577,32 @@ impl ClayView {
         self.media_gate = now;
     }
 
+    /// A world was renamed: what this window keeps by its name goes with it - the text it
+    /// holds back, its divider's mark, the other pane, the world to open on next time.
+    fn follow_rename(&mut self, old: &str, new: &str) {
+        if let Some(m) = self.more.remove(old) {
+            self.more.insert(new.to_string(), m);
+        }
+        if let Some(at) = self.reveal_shown.remove(old) {
+            self.reveal_shown.insert(new.to_string(), at);
+        }
+        self.textdiv.rename(old, new);
+        if let Some(pane) = self.split.as_mut().filter(|p| p.world == old) {
+            pane.world = new.to_string();
+        }
+        let shown = self.shown_world.and_then(|i| self.session.core.worlds.get(i)).is_some_and(|w| w.name == new);
+        if shown && !self.is_follower() {
+            crate::native_gui::core::store::set_last_world(&self.session.target.key(), new);
+        }
+    }
+
     /// After any change: a world switch starts the output over; new lines at the tail go
     /// through more-mode.
     fn follow_world(&mut self) {
+        // First of all: a world just added may have the name a renamed one gave up.
+        for (old, new) in self.session.core.take_renames() {
+            self.follow_rename(&old, &new);
+        }
         // A split's other pane: its world switched or went (split.rs).
         self.follow_other_pane();
         let current = self.session.core.current_world().map(|_| self.session.core.current);
@@ -898,10 +921,29 @@ impl ClayView {
         if code == crossterm::event::KeyCode::Esc && mods.is_empty() {
             self.map_stop_walk(cx);
         }
-        // A live shell world (src/shell) captures the keyboard: only the ten world-switch
+        // A live shell world (src/shell) captures the keyboard: only the world-switch
         // actions run; everything else goes to the PTY. Clipboard shortcuts above still win.
         if self.session.core.current_is_live_shell() {
             use crossterm::event::KeyCode;
+            // ^A Space (src/shell/cycle.rs): the ^A waits here for its Space.
+            let can = self.can_cycle_shells();
+            let bindings = self.keys.bindings().clone();
+            let window_len = self.keys.window();
+            let (held, step) = self.keys.cycle.shell_step(&bindings, code, mods, Instant::now(), window_len, || can);
+            if let Some(held) = held {
+                self.send_shell_key(held, cx);
+            }
+            match step {
+                crate::shell::cycle::ShellStep::Switch => {
+                    self.run_action(crate::shell::cycle::ACTION, window, cx);
+                    return true;
+                }
+                crate::shell::cycle::ShellStep::Hold => {
+                    self.release_held_later(window_len, cx);
+                    return true;
+                }
+                crate::shell::cycle::ShellStep::Pass => {}
+            }
             if code == KeyCode::Esc && mods.is_empty() {
                 let fx = self.session.core.shell_key(crate::websocket::ShellKey { key: "Escape".into(), ..Default::default() });
                 self.after(fx, cx);
@@ -929,7 +971,14 @@ impl ClayView {
                 }
             }
         }
+        self.keys.can_cycle = self.can_cycle_shells();
+        self.keys.input = (self.editor.cursor, self.editor.text.len());
         let resolved = self.keys.resolve(code, mods, Instant::now());
+        // ^A went to the start of the line on the way to its Space.
+        if let Some((cursor, _)) = self.keys.put_back.take().filter(|&(_, len)| len == self.editor.text.len()) {
+            self.editor.set_cursor(cursor, false);
+            self.input_touched(cx);
+        }
         // A history search ends at any key but its own.
         match &resolved {
             Resolved::Pending => {}
@@ -981,6 +1030,40 @@ impl ClayView {
                 false
             }
         }
+    }
+
+    fn can_cycle_shells(&self) -> bool {
+        self.mode.lock.is_none() && self.session.core.shell_cycle_target().is_some()
+    }
+
+    fn send_shell_key(&mut self, key: crate::websocket::ShellKey, cx: &mut Context<Self>) {
+        let fx = self.session.core.shell_key(key);
+        self.after(fx, cx);
+    }
+
+    /// Text going to the shell without a key (a paste, an input method): a ^A held back
+    /// goes first.
+    pub(super) fn release_held_key(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.keys.cycle.release() {
+            self.send_shell_key(key, cx);
+        }
+    }
+
+    /// The ^A just held back goes to the shell when no Space comes in time - unless the
+    /// window has moved on to another world.
+    fn release_held_later(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        let world = self.session.core.current;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(key) = v.keys.cycle.release_due(Instant::now(), wait) {
+                    if v.session.core.current == world && v.session.core.current_is_live_shell() {
+                        v.send_shell_key(key, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1422,6 +1505,7 @@ impl ClayView {
             bar_hot: self.select.bar_hot(),
             shell_cursor,
             reveal,
+            auto_size: !is_shell && self.session.core.settings.as_ref().is_some_and(|s| s.auto_size_for(crate::font_profile::native_key())),
         };
         let link = self.select.hover_link.is_some();
         let bar = self.select.bar_hot();

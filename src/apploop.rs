@@ -467,9 +467,7 @@ async fn reconstruct_connections(app: &mut App, event_tx: &mpsc::Sender<AppEvent
             // the exec - see resume_mccp2_after_reload's doc comment.
             app.worlds[world_idx].resume_mccp2_after_reload();
             app.worlds[world_idx].open_log_file();
-            let world_name = app.worlds[world_idx].name.clone();
             app.worlds[world_idx].connection_id += 1;
-            app.worlds[world_idx].reader_name = Some(world_name.clone());
             spawn_reconstructed_reader(app, world_idx, read_half, cmd_tx, event_tx);
         }
 
@@ -490,9 +488,7 @@ async fn reconstruct_connections(app: &mut App, event_tx: &mpsc::Sender<AppEvent
                             app.worlds[world_idx].skip_auto_login = true;
                             app.worlds[world_idx].resume_mccp2_after_reload();
                             app.worlds[world_idx].open_log_file();
-                            let world_name = app.worlds[world_idx].name.clone();
                             app.worlds[world_idx].connection_id += 1;
-                            app.worlds[world_idx].reader_name = Some(world_name.clone());
                             spawn_reconstructed_reader(app, world_idx, read_half, cmd_tx, event_tx);
                         }
                         Err(e) => {
@@ -535,9 +531,7 @@ async fn reconstruct_connections(app: &mut App, event_tx: &mpsc::Sender<AppEvent
                             app.worlds[world_idx].skip_auto_login = true;
                             app.worlds[world_idx].resume_mccp2_after_reload();
                             app.worlds[world_idx].open_log_file();
-                            let world_name = app.worlds[world_idx].name.clone();
                             app.worlds[world_idx].connection_id += 1;
-                            app.worlds[world_idx].reader_name = Some(world_name.clone());
                             spawn_reconstructed_reader(app, world_idx, read_half, cmd_tx, event_tx);
                         }
                         None => {
@@ -599,7 +593,7 @@ async fn reconstruct_connections(app: &mut App, event_tx: &mpsc::Sender<AppEvent
 /// pipe raw bytes with no telnet processing at all after a reload.
 #[cfg(any(unix, windows))]
 fn spawn_reconstructed_reader(app: &mut App, world_idx: usize, read_half: StreamReader, cmd_tx: mpsc::Sender<WriteCommand>, event_tx: &mpsc::Sender<AppEvent>) {
-    let world_name = app.worlds[world_idx].name.clone();
+    let world = app.worlds[world_idx].key;
     let reader_conn_id = app.worlds[world_idx].connection_id;
     let telnet_cfg = TelnetConfig {
         term_type: std::env::var("TERM").unwrap_or_else(|_| "ANSI".to_string()),
@@ -614,7 +608,7 @@ fn spawn_reconstructed_reader(app: &mut App, world_idx: usize, read_half: Stream
         read_half,
         cmd_tx,
         event_tx.clone(),
-        TelnetTarget::World(world_name),
+        TelnetTarget::World(world),
         reader_conn_id,
         telnet_cfg,
     );
@@ -726,8 +720,8 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                 // its frame is flushed to clients below, which `continue` would skip.
                 if let Some(event) = app.preprocess_event(event) {
                 match event {
-                    AppEvent::ServerData(ref world_name, ref bytes) => {
-                        if let Some(world_idx) = app.find_world_index(world_name) {
+                    AppEvent::ServerData(ref world, ref bytes) => {
+                        if let Some(world_idx) = app.world_by_key(*world) {
                             // Use large width in daemon mode so text is not pre-wrapped -
                             // GUI/web clients handle wrapping via CSS
                             let commands = app.process_server_data(
@@ -764,20 +758,20 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                     AppEvent::ChatLookupResult(client_id, request_id, world_index, result) => {
                         app.apply_chat_lookup_result(client_id, request_id, world_index, result);
                     }
-                    AppEvent::WorldNotice(world_name, text) => {
-                        if let Some(world_idx) = app.find_world_index(&world_name) {
+                    AppEvent::WorldNotice(world, text) => {
+                        if let Some(world_idx) = app.world_by_key(world) {
                             app.add_output_to_world(world_idx, &text);
                         }
                     }
-                    AppEvent::WorldConnectResult(world_name, connection_id, origin, result) => {
-                        app.handle_world_connect_result(&world_name, connection_id, origin, result);
+                    AppEvent::WorldConnectResult(world, connection_id, origin, result) => {
+                        app.handle_world_connect_result(world, connection_id, origin, result);
                         if let Some(next) = app.next_reconnect_instant() {
                             let dur = next.saturating_duration_since(std::time::Instant::now());
                             reconnect_sleep.as_mut().reset(tokio::time::Instant::now() + dur);
                         }
                     }
-                    AppEvent::Disconnected(ref world_name, conn_id, ref reason) => {
-                        if let Some(world_idx) = app.find_world_index(world_name) {
+                    AppEvent::Disconnected(ref world, conn_id, ref reason) => {
+                        if let Some(world_idx) = app.world_by_key(*world) {
                             if conn_id != app.worlds[world_idx].connection_id { continue; }
                             app.handle_disconnected(world_idx, reason);
                             if let Some(next) = app.next_reconnect_instant() {
@@ -898,14 +892,14 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                             }
                         }
                     }
-                    AppEvent::ConnectionSuccess(world_name, conn_id, cmd_tx, socket_fd, is_tls) => {
-                        app.handle_console_connect_success(&world_name, conn_id, cmd_tx, socket_fd, is_tls);
+                    AppEvent::ConnectionSuccess(world, conn_id, cmd_tx, socket_fd, is_tls) => {
+                        app.handle_console_connect_success(world, conn_id, cmd_tx, socket_fd, is_tls);
                     }
-                    AppEvent::ConnectionFailed(world_name, conn_id, failure) => {
+                    AppEvent::ConnectionFailed(world, conn_id, failure) => {
                         // CONFAIL (and ICONFAIL) hooks, the message and the reconnect; a
                         // certificate mismatch is offered through the CertMismatch dialog
                         // report_connect_failure broadcasts.
-                        if let Some(world_idx) = app.find_world_index(&world_name) {
+                        if let Some(world_idx) = app.world_by_key(world) {
                             if app.worlds[world_idx].connection_id == conn_id {
                                 app.report_connect_failure(world_idx, &failure, true, true);
                             }
@@ -915,8 +909,8 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                     // TelnetEvent, so no event kind can be left out here.
                     AppEvent::Telnet(ref target, ref ev) => {
                         match target {
-                            TelnetTarget::World(world_name) => {
-                                if let Some(world_idx) = app.find_world_index(world_name) {
+                            TelnetTarget::World(world) => {
+                                if let Some(world_idx) = app.world_by_key(*world) {
                                     app.handle_telnet_event(world_idx, ev);
                                 }
                             }
@@ -993,8 +987,8 @@ pub(crate) async fn run_app_loop(app: &mut App, mut event_rx: mpsc::Receiver<App
                     AppEvent::ImportResult(client_id, addr, result) => {
                         app.handle_import_result(client_id, addr, result);
                     }
-                    AppEvent::Prompt(ref world_name, ref prompt_bytes) => {
-                        if let Some(world_idx) = app.find_world_index(world_name) {
+                    AppEvent::Prompt(ref world, ref prompt_bytes) => {
+                        if let Some(world_idx) = app.world_by_key(*world) {
                             app.handle_prompt(world_idx, prompt_bytes, crate::PromptSource::Marker);
                         }
                     }

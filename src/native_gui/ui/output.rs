@@ -39,6 +39,7 @@ use super::emoji::{self, Look};
 use super::fonts::{FontClass, Fonts, class_of};
 use super::gamepic;
 use super::ink;
+use crate::native_gui::core::autosize::{self, Fit};
 use crate::native_gui::core::style::{Cell, DiscordEmoji, GlyphFit, Rgb, Run, StyledLine, glyph_fit, glyph_fit_candidate};
 use crate::native_gui::core::wrap::{rows_in_columns, wrap_rows};
 
@@ -92,6 +93,8 @@ pub struct OutputSnapshot {
     pub shell_cursor: Option<ShellCursor>,
     /// The text-reveal effect (src/reveal.rs), when it is on, with the lines it applies to.
     pub reveal: Option<RevealSnapshot>,
+    /// This GUI's AutoSize (`core::autosize`); never a shell world's.
+    pub auto_size: bool,
 }
 
 /// The text-reveal effect for one frame: how it looks, and when each line's reveal started
@@ -139,6 +142,8 @@ const THUMB_MIN: f32 = 20.0;
 pub struct HitRow {
     pub id: u64,
     pub top: f32,
+    /// The row's height: a line drawn smaller to fit (AutoSize) has shorter rows.
+    pub h: f32,
     /// Each character boundary in the row (byte offset in the line, window x), in order,
     /// the row's end included.
     pub stops: Vec<(usize, f32)>,
@@ -170,6 +175,10 @@ pub struct Scroll {
     pub rows_above: usize,
     /// After the last layout: whole rows the view holds.
     pub view_rows: usize,
+    /// After the last layout: the rows in view when it is on the bottom - `view_rows`, or
+    /// more when lines there are drawn smaller to fit. The scroll bar goes by these: how
+    /// many are shown elsewhere changes as the view moves, and the thumb with it.
+    pub last_rows: usize,
     /// After the last layout: whole cells of the font across the view.
     pub view_cols: usize,
     /// After the last layout: the width rows are laid out in, and a cell's.
@@ -200,6 +209,11 @@ pub struct Scroll {
     /// Validated like `rows` (the styled line's identity) and, for a line with a Discord
     /// emoji, by the emoji store's generation (an image arriving changes its width).
     laid: HashMap<u64, LaidEntry>,
+    /// How AutoSize draws the lines, and the lines (by id) of the blocks shown at the text
+    /// size on request (`toggle_block`).
+    auto: AutoSizePlan,
+    opened: std::collections::HashSet<u64>,
+    opened_rev: u64,
     /// Counts the layouts (`prepare` calls); `laid` entries are stamped with it for pruning.
     frame: u64,
     /// After the last layout: the rows painted, top to bottom, and their height.
@@ -335,6 +349,7 @@ impl Default for Scroll {
             rows_below: 0,
             rows_above: 0,
             view_rows: 24,
+            last_rows: 24,
             view_cols: 80,
             view_w: 0.0,
             ch: 0.0,
@@ -344,6 +359,9 @@ impl Default for Scroll {
             rows: HashMap::new(),
             estimates: HashMap::new(),
             laid: HashMap::new(),
+            auto: AutoSizePlan::default(),
+            opened: std::collections::HashSet::new(),
+            opened_rev: 0,
             frame: 0,
             hits: Vec::new(),
             row_h: 16.0,
@@ -408,13 +426,13 @@ impl Scroll {
     /// measured from the same last layout, and adding them went twice as far.
     pub fn drag_thumb_to(&mut self, thumb_top: f32) -> isize {
         let Some(b) = self.bar else { return 0 };
-        if b.total <= self.view_rows {
+        if b.total <= self.last_rows {
             return 0;
         }
         let travel = (b.height - b.thumb_h).max(1.0);
         let ratio = ((thumb_top - b.top) / travel).clamp(0.0, 1.0);
-        let scrollable = b.total - self.view_rows;
-        let above_now = scrollable.saturating_sub(self.rows_below) as isize;
+        let scrollable = b.total - self.last_rows;
+        let above_now = self.rows_above as isize;
         let above = (ratio * scrollable as f32).round() as isize;
         self.pending = above - above_now;
         self.pending
@@ -428,7 +446,7 @@ impl Scroll {
         let last = self.hits.last()?;
         let row = if y < first.top {
             return first.stops.first().map(|&(b, _)| Pos { id: first.id, byte: b });
-        } else if y >= last.top + self.row_h {
+        } else if y >= last.top + last.h {
             return last.stops.last().map(|&(b, _)| Pos { id: last.id, byte: b });
         } else {
             self.hits.iter().rev().find(|r| y >= r.top).unwrap_or(first)
@@ -439,7 +457,7 @@ impl Scroll {
 
     /// The byte under window point (x, y), if it's on a character (for links).
     pub fn byte_at(&self, x: f32, y: f32) -> Option<Pos> {
-        let row = self.hits.iter().find(|r| y >= r.top && y < r.top + self.row_h)?;
+        let row = self.hits.iter().find(|r| y >= r.top && y < r.top + r.h)?;
         let k = row.stops.windows(2).position(|w| x >= w[0].1 && x < w[1].1)?;
         Some(Pos { id: row.id, byte: row.stops[k].0 })
     }
@@ -470,6 +488,13 @@ impl Scroll {
         self.rows.get(&id).map(|c| c.rows)
     }
 
+    /// How AutoSize draws line `id`, for the offscreen harness's reports: "size,cut".
+    #[cfg(feature = "native-gui-snapshot")]
+    pub fn fit_text(&self, id: u64) -> String {
+        let f = self.fit_of(id);
+        format!("{},{}", f.size, f.cut)
+    }
+
     /// What a picture line not laid out is measured against in this pane (`PicView`).
     /// Before the first layout: a guess from the cells.
     pub fn pic_view(&self) -> PicView {
@@ -479,6 +504,7 @@ impl Scroll {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Metrics {
     font_size: Pixels,
     row: f32,
@@ -489,6 +515,8 @@ struct Metrics {
 
 /// A line shaped and wrapped at the current width.
 struct LaidLine {
+    /// The font's measures at the size it is drawn in: the output's, or AutoSize's.
+    m: Metrics,
     styled: Arc<StyledLine>,
     layout: Arc<LineLayout>,
     /// The text runs it was shaped with (for reshaping a right-to-left row on its own).
@@ -636,7 +664,7 @@ fn is_rtl(c: char) -> bool {
 /// CSS `tab-size: 8`.
 const TAB_COLUMNS: f32 = 8.0;
 
-fn lay_out(styled: Arc<StyledLine>, snapshot: &OutputSnapshot, m: &Metrics, width: f32, window: &Window) -> LaidLine {
+fn lay_out(styled: Arc<StyledLine>, snapshot: &OutputSnapshot, m: &Metrics, width: f32, fit_to: Fit, window: &Window) -> LaidLine {
     let text = &styled.text;
     let n = text.len();
     let text_runs = text_runs(&styled, &snapshot.fonts, window);
@@ -690,6 +718,15 @@ fn lay_out(styled: Arc<StyledLine>, snapshot: &OutputSnapshot, m: &Metrics, widt
         }
     }
 
+    // What AutoSize leaves out of a rule takes no room and isn't drawn; it is still there to
+    // select and copy.
+    if fit_to.cut > 0 {
+        for span in autosize::cut(text, fit_to.cut) {
+            no_glyph[span.clone()].fill(true);
+            fixed[span].fill(Some(0.0));
+        }
+    }
+
     // A symbol whose glyph isn't one cell wide - a fallback font's, as FANSI's ■ and ☼
     // were on Android - is one cell all the same, its glyph drawn into it (app.js's
     // glyphFitStyle). Never a colour emoji's glyph.
@@ -708,7 +745,7 @@ fn lay_out(styled: Arc<StyledLine>, snapshot: &OutputSnapshot, m: &Metrics, widt
 
     // Letter spacing goes after each cluster (the last character of each), word spacing
     // after each space; neither for cells and emoji, as `#output span` has none there.
-    let spaced = snapshot.letter_spacing != 0.0 || snapshot.word_spacing != 0.0;
+    let spaced = fit_to.size == 0.0 && (snapshot.letter_spacing != 0.0 || snapshot.word_spacing != 0.0);
     let mut cluster_end = vec![false; n];
     if snapshot.letter_spacing != 0.0 {
         for (i, g) in text.grapheme_indices(true) {
@@ -751,7 +788,8 @@ fn lay_out(styled: Arc<StyledLine>, snapshot: &OutputSnapshot, m: &Metrics, widt
     // `max-width: (wrap-columns - wrapspace) ch` plus the wrapspace padding: rows are at
     // most wrap-columns wide.
     let width = if snapshot.wrap_columns > 0 { width.min(snapshot.wrap_columns as f32 * m.ch) } else { width };
-    let mut rows = wrap_rows(text, &styled.breaks, width, indent, &|i| x[i]);
+    // A line AutoSize made fit is one row, whatever its last cell came to.
+    let mut rows = if fit_to == Fit::default() { wrap_rows(text, &styled.breaks, width, indent, &|i| x[i]) } else { std::iter::once(0..n).collect() };
     // A picture line: the rows its picture takes, by the one size rule, as the picture
     // stands now. The first row holds the line's text (the prefix is drawn; the picture's
     // own words are not, while the picture or its room is there), the rest hold nothing.
@@ -766,7 +804,7 @@ fn lay_out(styled: Arc<StyledLine>, snapshot: &OutputSnapshot, m: &Metrics, widt
             pic = Some(LaidPic { url: span.url.to_string(), start: span.start, left, text_w: x[n] - left, place });
         }
     }
-    LaidLine { styled, layout, text_runs, x, cluster_origin, rows, no_glyph, fit, rtl, pic, pic_gen }
+    LaidLine { m: *m, styled, layout, text_runs, x, cluster_origin, rows, no_glyph, fit, rtl, pic, pic_gen }
 }
 
 /// A picture line's rows: as many as its picture is placed over, the first holding all of
@@ -800,41 +838,61 @@ fn emoji_width(e: &DiscordEmoji, m: &Metrics) -> f32 {
 }
 
 /// Where the view lands: `top` is the first row shown (line, row within it), or `None`
-/// when the view sits on the bottom; `below` is how many rows are under the view.
+/// when the view sits on the bottom; `below` is how many rows are under the view, `shown`
+/// how many whole ones are in it.
 #[derive(Debug, PartialEq, Eq)]
 struct ViewPlan {
     top: Option<(usize, usize)>,
     below: usize,
+    shown: usize,
 }
 
-/// Resolve a scroll against the lines' row counts (`rows(i)`, at least 1 each): start
-/// from the anchor (or from the bottom when following), move `pending` rows, and see
-/// whether what follows fills the view — if it doesn't, the view is at the bottom.
-fn plan_view(
+/// A hair, for sums of row heights.
+const EPS: f32 = 1e-3;
+
+/// The lines a view is worked out against: how many, each one's rows (at least 1), and how
+/// tall those are, in rows of the text size (1, or less for a line AutoSize drew smaller).
+struct Lines<'a> {
     n: usize,
-    rows: &mut dyn FnMut(usize) -> usize,
-    follow: bool,
-    anchored: Option<(usize, usize)>,
-    pending: isize,
-    view_rows: usize,
-) -> ViewPlan {
+    rows: &'a mut dyn FnMut(usize) -> usize,
+    height: &'a dyn Fn(usize) -> f32,
+}
+
+impl Lines<'_> {
+    /// How many of line `i`'s rows fit in `room`.
+    fn fitting(&self, i: usize, room: f32) -> usize {
+        ((room + EPS) / (self.height)(i)).max(0.0) as usize
+    }
+
+    /// The top row with the last one on the view's foot, and the rows shown then.
+    fn last_screen(&mut self, view: f32) -> ((usize, usize), usize) {
+        let (mut used, mut shown) = (0.0, 0);
+        for i in (0..self.n).rev() {
+            let r = (self.rows)(i);
+            let fits = self.fitting(i, view - used);
+            if fits < r {
+                // (Nothing of this one: the top is the next line's first row.)
+                return (if fits == 0 && i + 1 < self.n { (i + 1, 0) } else { (i, r - fits.max(1)) }, shown + fits);
+            }
+            used += r as f32 * (self.height)(i);
+            shown += r;
+        }
+        ((0, 0), shown)
+    }
+}
+
+/// Resolve a scroll against the lines' row counts: start from the anchor (or from the
+/// bottom when following), move `pending` rows, and see whether what follows fills the view
+/// — if it doesn't, the view is at the bottom.
+fn plan_view(mut lines: Lines, follow: bool, anchored: Option<(usize, usize)>, pending: isize, view_rows: usize) -> ViewPlan {
+    let (n, view) = (lines.n, view_rows as f32);
+    let (last, last_shown) = if n == 0 || follow || anchored.is_none() { lines.last_screen(view) } else { ((0, 0), 0) };
     if n == 0 || (follow && pending >= 0) {
-        return ViewPlan { top: None, below: 0 };
+        return ViewPlan { top: None, below: 0, shown: last_shown };
     }
     let mut pos = match anchored {
-        Some((i, r)) => (i, r.min(rows(i) - 1)),
-        None => {
-            // A screenful up from the end.
-            let (mut i, mut need) = (n - 1, view_rows);
-            loop {
-                let r = rows(i);
-                if r >= need || i == 0 {
-                    break (i, r.saturating_sub(need));
-                }
-                need -= r;
-                i -= 1;
-            }
-        }
+        Some((i, r)) => (i, r.min((lines.rows)(i) - 1)),
+        None => last,
     };
     let mut delta = pending;
     while delta < 0 {
@@ -842,14 +900,14 @@ fn plan_view(
             pos.1 -= 1;
         } else if pos.0 > 0 {
             pos.0 -= 1;
-            pos.1 = rows(pos.0) - 1;
+            pos.1 = (lines.rows)(pos.0) - 1;
         } else {
             break;
         }
         delta += 1;
     }
     while delta > 0 {
-        if pos.1 + 1 < rows(pos.0) {
+        if pos.1 + 1 < (lines.rows)(pos.0) {
             pos.1 += 1;
         } else if pos.0 + 1 < n {
             pos = (pos.0 + 1, 0);
@@ -858,20 +916,114 @@ fn plan_view(
         }
         delta -= 1;
     }
-    let mut have = rows(pos.0) - pos.1;
-    let mut i = pos.0;
-    while have < view_rows && i + 1 < n {
-        i += 1;
-        have += rows(i);
+    let (mut used, mut shown) = (0.0, 0);
+    for i in pos.0..n {
+        let r = (lines.rows)(i) - if i == pos.0 { pos.1 } else { 0 };
+        let fits = lines.fitting(i, view - used);
+        if fits < r {
+            let below = r - fits + (i + 1..n).map(|j| (lines.rows)(j)).sum::<usize>();
+            return ViewPlan { top: Some(pos), below, shown: shown + fits };
+        }
+        used += r as f32 * (lines.height)(i);
+        shown += r;
     }
-    if have <= view_rows && i + 1 >= n {
-        return ViewPlan { top: None, below: 0 };
+    let shown = lines.last_screen(view).1;
+    ViewPlan { top: None, below: 0, shown }
+}
+
+/// How AutoSize draws the lines of the last layout. Worked out again only when a line, the
+/// width, the font or a block's own choice changed: laying out a frame with nothing new
+/// only compares the list.
+#[derive(Default)]
+struct AutoSizePlan {
+    /// `None` while AutoSize is off.
+    room: Option<autosize::Room>,
+    /// The lines it was made from, each with its styled line (as `RowCount` keeps it).
+    of: Vec<(u64, std::sync::Weak<StyledLine>)>,
+    /// What each of those is (`autosize::facts`), in the same order: an arrival looks only at
+    /// the lines that are new.
+    facts: Vec<Option<autosize::Facts>>,
+    /// `Scroll::opened_rev` then.
+    opened: u64,
+    /// Each line's font size (0: the text size), in order; empty when none has its own.
+    sizes: Vec<f32>,
+    /// The lines drawn any other way than usual.
+    fits: HashMap<u64, Fit>,
+    /// The blocks too wide for the view, each the ids of its lines.
+    blocks: Vec<Vec<u64>>,
+}
+
+impl Scroll {
+    /// Bring `auto` up to date with these lines, and forget the layouts of those now drawn
+    /// another way.
+    fn plan_auto_size(&mut self, lines: &[(u64, Arc<StyledLine>)], room: Option<autosize::Room>) {
+        let a = &self.auto;
+        let same = a.room == room
+            && (room.is_none()
+                || (a.opened == self.opened_rev
+                    && a.of.len() == lines.len()
+                    && a.of.iter().zip(lines).all(|((id, w), (lid, l))| id == lid && std::ptr::eq(w.as_ptr(), Arc::as_ptr(l)))));
+        if same {
+            return;
+        }
+        let mut next = AutoSizePlan { room, opened: self.opened_rev, ..Default::default() };
+        if let Some(room) = &room {
+            let known: HashMap<u64, usize> = a.of.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+            let facts: Vec<_> = lines
+                .iter()
+                .map(|(id, l)| match known.get(id) {
+                    Some(&i) if std::ptr::eq(a.of[i].1.as_ptr(), Arc::as_ptr(l)) => a.facts[i],
+                    _ => autosize::facts(l),
+                })
+                .collect();
+            let (fits, blocks) = autosize::plan(&facts, room, &|i| self.opened.contains(&lines[i].0));
+            next.of = lines.iter().map(|(id, l)| (*id, Arc::downgrade(l))).collect();
+            if fits.iter().any(|f| f.size > 0.0) {
+                next.sizes = fits.iter().map(|f| f.size).collect();
+            }
+            next.fits = fits.into_iter().zip(lines).filter(|(f, _)| *f != Fit::default()).map(|(f, l)| (l.0, f)).collect();
+            next.facts = facts;
+            next.blocks = blocks.iter().map(|b| lines[b.from..=b.to].iter().map(|l| l.0).collect()).collect();
+        }
+        let was = std::mem::replace(&mut self.auto, next);
+        let changed: Vec<u64> = was.fits.keys().chain(self.auto.fits.keys()).copied().filter(|id| was.fits.get(id) != self.auto.fits.get(id)).collect();
+        for id in changed {
+            self.rows.remove(&id);
+            self.estimates.remove(&id);
+            self.laid.remove(&id);
+        }
     }
-    let mut below = have - view_rows;
-    for j in i + 1..n {
-        below += rows(j);
+
+    fn fit_of(&self, id: u64) -> Fit {
+        self.auto.fits.get(&id).copied().unwrap_or_default()
     }
-    ViewPlan { top: Some(pos), below }
+
+    /// Whether the row at window y is in a block AutoSize fits to the view, and then
+    /// whether it is shown at the text size.
+    pub fn block_at(&self, y: f32) -> Option<bool> {
+        self.block_of(y).map(|b| b.iter().any(|id| self.opened.contains(id)))
+    }
+
+    fn block_of(&self, y: f32) -> Option<&Vec<u64>> {
+        let row = self.hits.iter().find(|r| y >= r.top && y < r.top + r.h)?;
+        self.auto.blocks.iter().find(|b| b.contains(&row.id))
+    }
+
+    /// Show the block at window y at the text size, or make it fit again. False when there
+    /// is none there.
+    pub fn toggle_block(&mut self, y: f32) -> bool {
+        let Some(ids) = self.block_of(y).cloned() else { return false };
+        let open = ids.iter().any(|id| self.opened.contains(id));
+        for id in ids {
+            if open {
+                self.opened.remove(&id);
+            } else {
+                self.opened.insert(id);
+            }
+        }
+        self.opened_rev += 1;
+        true
+    }
 }
 
 /// The text runs for part of a line (a right-to-left row reshaped on its own).
@@ -997,6 +1149,25 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
         st.estimates.clear();
         st.laid.clear();
     }
+    // AutoSize: which lines are drawn smaller to fit, and which rules shortened.
+    let room = snapshot.auto_size.then(|| autosize::Room {
+        width: if snapshot.wrap_columns > 0 { width.min(snapshot.wrap_columns as f32 * metrics.ch) } else { width },
+        font_size: snapshot.font_size,
+        ch: metrics.ch,
+        letter_spacing: snapshot.letter_spacing,
+    });
+    st.plan_auto_size(&snapshot.lines, room);
+    let sizes: HashMap<u32, Metrics> = {
+        let mut sizes = HashMap::new();
+        for f in st.auto.fits.values().filter(|f| f.size > 0.0) {
+            sizes.entry(f.size.to_bits()).or_insert_with(|| metrics_for(f.size, &snapshot.fonts, window));
+        }
+        sizes
+    };
+    let metrics_of = |fit: Fit| sizes.get(&fit.size.to_bits()).unwrap_or(&metrics);
+    // Each line's row height, in rows of the text size.
+    let heights: Vec<f32> = st.auto.sizes.iter().map(|size| if *size > 0.0 { sizes.get(&size.to_bits()).map_or(1.0, |m| m.row / metrics.row) } else { 1.0 }).collect();
+    let height_of = |i: usize| heights.get(i).copied().unwrap_or(1.0);
     // Lines that left the buffer (or belong to another world) needn't be remembered
     // forever: past a margin, keep only what this snapshot shows.
     if st.rows.len() + st.estimates.len() > 4 * n + 8192 {
@@ -1013,7 +1184,8 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
             return l.clone();
         }
         let (id, line) = &snapshot.lines[i];
-        let l = st.laid_line(*id, line, || lay_out(line.clone(), &snapshot, &metrics, width, window));
+        let fit = st.fit_of(*id);
+        let l = st.laid_line(*id, line, || lay_out(line.clone(), &snapshot, metrics_of(fit), width, fit, window));
         laid.insert(i, l.clone());
         l
     };
@@ -1051,9 +1223,14 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
     let (follow, pending) = (st.follow, st.pending);
     let plan = {
         let mut rows = |i: usize| rows_of(i, &mut st, &mut laid);
-        plan_view(n, &mut rows, follow, anchored, pending, view_rows)
+        plan_view(Lines { n, rows: &mut rows, height: &height_of }, follow, anchored, pending, view_rows)
     };
-    let (top, below) = (plan.top, plan.below);
+    let (top, below, shown) = (plan.top, plan.below, plan.shown);
+    let last = if heights.is_empty() {
+        view_rows
+    } else {
+        Lines { n, rows: &mut |i| rows_of(i, &mut st, &mut laid), height: &height_of }.last_screen(view_rows as f32).1
+    };
     st.pending = 0;
     match top {
         Some((ti, tr)) => {
@@ -1066,6 +1243,7 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
         }
     }
     st.rows_below = below;
+    st.last_rows = last;
     st.set_view(view_rows, view_cols, window);
     // What a picture line is measured against, here and in more-mode's count.
     let pic_view = PicView { width: if snapshot.wrap_columns > 0 { width.min(snapshot.wrap_columns as f32 * metrics.ch) } else { width }, row_h: metrics.row, ch: metrics.ch };
@@ -1076,12 +1254,13 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
     // its count in columns at the wrap the layout uses.
     let cols = if snapshot.wrap_columns > 0 { view_cols.min(snapshot.wrap_columns) } else { view_cols };
     let total: usize = {
-        let Scroll { rows, estimates, .. } = &mut *st;
+        let Scroll { rows, estimates, auto, .. } = &mut *st;
         snapshot
             .lines
             .iter()
             .map(|(id, line)| match rows.get(id).and_then(|c| c.for_line(line)) {
                 Some(r) => r,
+                None if auto.fits.contains_key(id) => 1,
                 None => cached_rows(estimates, *id, line, || estimated_rows(line, cols, snapshot.wrapspace, pic_view)),
             })
             .sum()
@@ -1089,14 +1268,14 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
     // The scroll bar runs the output's height at its right edge; the thumb is the view's
     // share of the rows and sits where the view is among them.
     let (bar_top, bar_h) = (f32::from(bounds.origin.y), f32::from(bounds.size.height));
-    let thumb = (total > view_rows).then(|| {
-        let thumb_h = (view_rows as f32 / total as f32 * bar_h).max(THUMB_MIN).min(bar_h);
-        let above = total.saturating_sub(below + view_rows);
-        let ratio = (above as f32 / (total - view_rows) as f32).clamp(0.0, 1.0);
+    let thumb = (total > last).then(|| {
+        let thumb_h = (last as f32 / total as f32 * bar_h).max(THUMB_MIN).min(bar_h);
+        let above = total.saturating_sub(below + shown);
+        let ratio = (above as f32 / (total - last) as f32).clamp(0.0, 1.0);
         (bar_top + ratio * (bar_h - thumb_h), thumb_h)
     });
     let (thumb_top, thumb_h) = thumb.unwrap_or((bar_top, bar_h));
-    st.rows_above = total.saturating_sub(below + view_rows);
+    st.rows_above = total.saturating_sub(below + shown);
     let left = f32::from(bounds.origin.x + bounds.size.width) - BAR_W - BAR_GAP;
     st.bar = Some(Bar { left, top: bar_top, height: bar_h, thumb_top, thumb_h, total });
     drop(st);
@@ -1116,14 +1295,16 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
     };
     match top {
         Some((ti, tr)) => {
-            let (mut i, mut r, mut k) = (ti, tr, 0usize);
-            while k <= view_rows && i < n {
+            // (`used`: the height above the next row, in rows of the text size.)
+            let (mut i, mut r, mut used) = (ti, tr, 0.0f32);
+            let view = view_rows as f32 + EPS;
+            while used <= view && i < n {
                 let li = place(i, &mut scroll.borrow_mut(), &mut laid, &mut order);
                 let count = laid[&i].rows.len().max(1);
-                while r < count && k <= view_rows {
-                    rows.push(VisibleRow { line: li, row: r, top: f32::from(content.origin.y) + k as f32 * metrics.row });
+                while r < count && used <= view {
+                    rows.push(VisibleRow { line: li, row: r, top: f32::from(content.origin.y) + used * metrics.row });
                     r += 1;
-                    k += 1;
+                    used += height_of(i);
                 }
                 i += 1;
                 r = 0;
@@ -1131,30 +1312,29 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
         }
         None if n > 0 => {
             // Bottom-anchored: the newest row on the bottom edge; with less than a
-            // screenful, rows start at the top as in the browser.
+            // screenful, rows start at the top as in the browser. From the last row up, as
+            // far as the first one that passes the view's top.
+            let view = view_rows as f32 + EPS;
             let mut stack: Vec<(usize, usize)> = Vec::new();
+            let mut used = 0.0f32;
             let mut i = n;
-            while i > 0 && stack.len() <= view_rows {
+            while i > 0 && used <= view {
                 i -= 1;
                 let count = rows_of(i, &mut scroll.borrow_mut(), &mut laid);
                 for r in (0..count).rev() {
+                    if used > view {
+                        break;
+                    }
                     stack.push((i, r));
+                    used += height_of(i);
                 }
             }
             stack.reverse();
-            let fits = stack.len() <= view_rows;
-            let skip = stack.len().saturating_sub(view_rows + 1);
-            let bottom = f32::from(content.origin.y + content.size.height);
-            let shown: Vec<(usize, usize)> = stack[skip..].to_vec();
-            let count = shown.len();
-            for (k, (i, r)) in shown.into_iter().enumerate() {
+            let mut top = if used <= view { f32::from(content.origin.y) } else { f32::from(content.origin.y + content.size.height) - used * metrics.row };
+            for (i, r) in stack {
                 let li = place(i, &mut scroll.borrow_mut(), &mut laid, &mut order);
-                let top = if fits {
-                    f32::from(content.origin.y) + k as f32 * metrics.row
-                } else {
-                    bottom - (count - k) as f32 * metrics.row
-                };
                 rows.push(VisibleRow { line: li, row: r, top });
+                top += height_of(i) * metrics.row;
             }
         }
         None => {}
@@ -1181,14 +1361,14 @@ fn prepare_lines(snapshot: OutputSnapshot, bounds: Bounds<Pixels>, window: &mut 
             let text = &line.styled.text;
             if let Some(pic) = &line.pic {
                 let stops = picture_stops(pic, vr.row, text, &line.x, f32::from(content.origin.x));
-                return HitRow { id: ids[vr.line], top: vr.top, stops };
+                return HitRow { id: ids[vr.line], top: vr.top, h: line.m.row, stops };
             }
             let left = f32::from(content.origin.x) + if vr.row > 0 { indent } else { 0.0 };
             let x0 = line.x[range.start];
             let mut stops: Vec<(usize, f32)> =
                 text[range.clone()].char_indices().map(|(o, _)| (range.start + o, left + line.x[range.start + o] - x0)).collect();
             stops.push((range.end, left + line.x[range.end] - x0));
-            HitRow { id: ids[vr.line], top: vr.top, stops }
+            HitRow { id: ids[vr.line], top: vr.top, h: line.m.row, stops }
         })
         .collect();
     {
@@ -1261,14 +1441,13 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
     window.paint_quad(fill(bounds, hsla(p.snapshot.background)));
     let m = &p.metrics;
     let indent = p.snapshot.wrapspace as f32 * m.ch;
-    // Where the font's own content area starts within a row (CSS half-leading).
-    let half_leading = (m.row - (m.ascent + m.descent)) / 2.0;
-    let ul = Underline::new(m);
     // A box `w` wide at `x` and the whole row at `top`, its edges on device pixels so the
     // rows and runs next to it meet without a seam (a row is the font's height, rarely a
     // whole number of pixels).
     let scale = window.scale_factor();
     let snap = |v: f32| (v * scale).round() / scale;
+    // Where the font's own content area starts within a row (CSS half-leading).
+    let half_leading_of = |m: &Metrics| (m.row - (m.ascent + m.descent)) / 2.0;
     let row_box = |x: f32, w: f32, top: f32, h: f32| {
         let (x0, y0, x1, y1) = (snap(x), snap(top), snap(x + w), snap(top + h));
         Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0)))
@@ -1276,8 +1455,9 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
     // Where a run's underline goes in the row at `top` (baseline `baseline`), and how thick:
     // a link's under its text, where the font puts it; the game's (SGR 4) on the row's last
     // pixels, whole device pixels thick, as the 8bit client draws it (`Underline::foot`).
-    let foot_thickness = (ul.thickness * scale).round().max(1.0) / scale;
-    let underline_at = |link: bool, top: f32, baseline: f32| -> (f32, f32) {
+    let underline_at = |m: &Metrics, link: bool, top: f32, baseline: f32| -> (f32, f32) {
+        let ul = Underline::new(m);
+        let foot_thickness = (ul.thickness * scale).round().max(1.0) / scale;
         if link {
             (baseline + ul.offset, ul.thickness)
         } else {
@@ -1292,10 +1472,14 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         for vr in &p.rows {
             let line = &p.lines[vr.line];
+            // (Its own measures: a line AutoSize drew smaller has smaller cells and rows.)
+            let m = &line.m;
+            let half_leading = half_leading_of(m);
             let range = line.rows[vr.row].clone();
             let left = f32::from(p.content.origin.x) + if vr.row > 0 { indent } else { 0.0 };
             let x0 = line.x[range.start];
             let baseline = vr.top + half_leading + m.ascent;
+            let ul = Underline::new(m);
             // A picture's own text isn't drawn while the picture (or its room) is: of its
             // line, only the prefix is text.
             let text_end = line.pic.as_ref().map_or(usize::MAX, |p| p.start);
@@ -1518,7 +1702,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 // Revealing: no underline under a hidden character.
                 for (from, to) in shown_spans(&line.styled.text, s, e, frame.is_some(), &hidden) {
                     let (sx, ex) = (left + line.x[from] - x0, left + line.x[to] - x0);
-                    let (y, thickness) = underline_at(run.link, vr.top, baseline);
+                    let (y, thickness) = underline_at(m, run.link, vr.top, baseline);
                     for (a, b) in ink::cut(sx, ex, &gaps) {
                         if b - a >= 0.5 {
                             window.paint_underline(
@@ -1535,6 +1719,9 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
         // Cells last, over every row's text and backgrounds.
         for vr in &p.rows {
             let line = &p.lines[vr.line];
+            // (Its own measures: a line AutoSize drew smaller has smaller cells and rows.)
+            let m = &line.m;
+            let half_leading = half_leading_of(m);
             let range = line.rows[vr.row].clone();
             let left = f32::from(p.content.origin.x) + if vr.row > 0 { indent } else { 0.0 };
             let x0 = line.x[range.start];
@@ -1551,6 +1738,10 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 }
                 for (off, c) in line.styled.text[s..e].char_indices() {
                     let i = s + off;
+                    // Left out of a shortened rule.
+                    if line.x[i + c.len_utf8()] <= line.x[i] {
+                        continue;
+                    }
                     // A picture cell reveals like a glyph: left out while hidden, glitched over.
                     let draw = reveal_draw(frame, line, vr.row, &range, i);
                     if frame.is_some() && matches!(draw, Draw::Hide) {
@@ -1571,7 +1762,7 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
                 // `no_underline_on_blocks` is the console's half).
                 if run.underline && matches!(cell, Cell::Space | Cell::Box(_)) {
                     let hidden = |i: usize| matches!(reveal_draw(frame, line, vr.row, &range, i), Draw::Hide);
-                    let (y, thickness) = underline_at(run.link, vr.top, baseline);
+                    let (y, thickness) = underline_at(m, run.link, vr.top, baseline);
                     for (a, b) in shown_spans(&line.styled.text, s, e, frame.is_some(), &hidden) {
                         let (sx, ex) = (left + line.x[a] - x0, left + line.x[b] - x0);
                         window.paint_underline(
@@ -1587,10 +1778,13 @@ fn paint_lines(bounds: Bounds<Pixels>, p: Prepared, window: &mut Window, _cx: &m
         // Discord emoji last: an image reaches past its row.
         let now = Instant::now();
         let mut next_frame: Option<Instant> = p.reveal_next.map(|d| now + d);
-        let height = emoji::HEIGHT_EM * f32::from(m.font_size);
-        let middle = ink::x_height_em() * f32::from(m.font_size) / 2.0;
+        let height = emoji::HEIGHT_EM * f32::from(p.metrics.font_size);
+        let middle = ink::x_height_em() * f32::from(p.metrics.font_size) / 2.0;
         for vr in &p.rows {
             let line = &p.lines[vr.line];
+            // (Its own measures: a line AutoSize drew smaller has smaller cells and rows.)
+            let m = &line.m;
+            let half_leading = half_leading_of(m);
             let range = line.rows[vr.row].clone();
             let left = f32::from(p.content.origin.x) + if vr.row > 0 { indent } else { 0.0 };
             let x0 = line.x[range.start];
@@ -1737,11 +1931,11 @@ fn paint_glitch(
     let glyph = frame.glitch_glyph(row, ord).to_string();
     let font = p.snapshot.fonts.font(FontClass::Primary, true, false);
     let runs = [TextRun { len: glyph.len(), font, color: Hsla::default(), ..Default::default() }];
-    let lay = window.text_system().layout_line(&glyph, p.metrics.font_size, &runs, None);
+    let lay = window.text_system().layout_line(&glyph, line.m.font_size, &runs, None);
     let color = hsla(frame.accent().array());
     for run in &lay.runs {
         for g in &run.glyphs {
-            let _ = window.paint_glyph(point(x + g.position.x, px(baseline) + g.position.y), run.font_id, g.id, p.metrics.font_size, color);
+            let _ = window.paint_glyph(point(x + g.position.x, px(baseline) + g.position.y), run.font_id, g.id, line.m.font_size, color);
         }
     }
     true
@@ -1966,8 +2160,20 @@ mod tests {
         if i == 5 { 3 } else { 1 }
     }
 
-    fn plan(follow: bool, anchored: Option<(usize, usize)>, pending: isize, view: usize) -> ViewPlan {
-        plan_view(10, &mut rows, follow, anchored, pending, view)
+    /// The plan with rows of one height, as without AutoSize: (top, below).
+    fn plan_of(n: usize, rows: &mut dyn FnMut(usize) -> usize, follow: bool, anchored: Option<(usize, usize)>, pending: isize, view: usize) -> Seen {
+        let p = plan_view(Lines { n, rows, height: &|_| 1.0 }, follow, anchored, pending, view);
+        Seen { top: p.top, below: p.below }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        top: Option<(usize, usize)>,
+        below: usize,
+    }
+
+    fn plan(follow: bool, anchored: Option<(usize, usize)>, pending: isize, view: usize) -> Seen {
+        plan_of(10, &mut rows, follow, anchored, pending, view)
     }
 
     #[test]
@@ -1975,8 +2181,8 @@ mod tests {
         let s = Scroll {
             row_h: 10.0,
             hits: vec![
-                HitRow { id: 1, top: 0.0, stops: vec![(0, 4.0), (1, 12.0), (2, 20.0)] },
-                HitRow { id: 2, top: 10.0, stops: vec![(0, 4.0), (3, 20.0), (4, 28.0)] },
+                HitRow { id: 1, top: 0.0, h: 10.0, stops: vec![(0, 4.0), (1, 12.0), (2, 20.0)] },
+                HitRow { id: 2, top: 10.0, h: 10.0, stops: vec![(0, 4.0), (3, 20.0), (4, 28.0)] },
             ],
             ..Default::default()
         };
@@ -1992,41 +2198,55 @@ mod tests {
 
     #[test]
     fn following_stays_on_the_bottom() {
-        assert_eq!(plan(true, None, 0, 4), ViewPlan { top: None, below: 0 });
-        assert_eq!(plan(true, None, 3, 4), ViewPlan { top: None, below: 0 }, "down at the bottom stays there");
+        assert_eq!(plan(true, None, 0, 4), Seen { top: None, below: 0 });
+        assert_eq!(plan(true, None, 3, 4), Seen { top: None, below: 0 }, "down at the bottom stays there");
     }
 
     #[test]
     fn scrolling_up_from_the_bottom_anchors_by_rows() {
         // 12 rows in all (line 5 is rows 5-7), 4 shown: following, the top is row 8 =
         // line 6. Up 2 rows: the top is row 6, line 5's middle row; 2 rows under the view.
-        assert_eq!(plan(true, None, -2, 4), ViewPlan { top: Some((5, 1)), below: 2 });
+        assert_eq!(plan(true, None, -2, 4), Seen { top: Some((5, 1)), below: 2 });
         // Up 4: row 4, line 4; rows 8-11 under the view.
-        assert_eq!(plan(true, None, -4, 4), ViewPlan { top: Some((4, 0)), below: 4 });
+        assert_eq!(plan(true, None, -4, 4), Seen { top: Some((4, 0)), below: 4 });
     }
 
     #[test]
     fn an_anchor_holds_and_clamps_at_the_top() {
-        assert_eq!(plan(false, Some((2, 0)), 0, 4), ViewPlan { top: Some((2, 0)), below: 6 });
-        assert_eq!(plan(false, Some((1, 0)), -5, 4), ViewPlan { top: Some((0, 0)), below: 8 });
+        assert_eq!(plan(false, Some((2, 0)), 0, 4), Seen { top: Some((2, 0)), below: 6 });
+        assert_eq!(plan(false, Some((1, 0)), -5, 4), Seen { top: Some((0, 0)), below: 8 });
     }
 
     #[test]
     fn reaching_the_bottom_follows_again() {
-        assert_eq!(plan(false, Some((2, 0)), 6, 4), ViewPlan { top: None, below: 0 });
+        assert_eq!(plan(false, Some((2, 0)), 6, 4), Seen { top: None, below: 0 });
         // Row 2 down 5 is row 7, line 5's last row: rows 7-10 shown, row 11 under.
-        assert_eq!(plan(false, Some((2, 0)), 5, 4), ViewPlan { top: Some((5, 2)), below: 1 });
+        assert_eq!(plan(false, Some((2, 0)), 5, 4), Seen { top: Some((5, 2)), below: 1 });
     }
 
     #[test]
     fn less_than_a_screenful_is_always_at_the_bottom() {
-        assert_eq!(plan_view(2, &mut |_| 1, false, Some((0, 0)), -3, 10), ViewPlan { top: None, below: 0 });
+        assert_eq!(plan_of(2, &mut |_| 1, false, Some((0, 0)), -3, 10), Seen { top: None, below: 0 });
+    }
+
+    /// Ten one-row lines, 3 to 6 drawn half as tall (AutoSize), in a view of 4 text rows.
+    #[test]
+    fn shorter_rows_put_more_of_them_in_the_view() {
+        let at = |follow, anchored, pending| {
+            plan_view(Lines { n: 10, rows: &mut |_| 1, height: &|i| if (3..=6).contains(&i) { 0.5 } else { 1.0 } }, follow, anchored, pending, 4)
+        };
+        // On the bottom: 7, 8, 9 and two short ones.
+        assert_eq!(at(true, None, 0), ViewPlan { top: None, below: 0, shown: 5 });
+        assert_eq!(at(true, None, -2), ViewPlan { top: Some((3, 0)), below: 1, shown: 6 });
+        assert_eq!(at(false, Some((2, 0)), 0), ViewPlan { top: Some((2, 0)), below: 2, shown: 6 });
+        assert_eq!(at(false, Some((2, 0)), 3), ViewPlan { top: None, below: 0, shown: 5 });
+        assert_eq!(at(false, Some((0, 0)), 0), ViewPlan { top: Some((0, 0)), below: 5, shown: 5 });
     }
 
     /// 100 rows in a 20-row view, on the bottom: a bar 400px tall from y=50 with an 80px
     /// thumb, so the thumb travels 320px over the 80 rows above the view.
     fn on_the_bottom() -> Scroll {
-        let mut s = Scroll { view_rows: 20, rows_below: 0, ..Scroll::default() };
+        let mut s = Scroll { view_rows: 20, last_rows: 20, rows_above: 80, rows_below: 0, ..Scroll::default() };
         s.bar = Some(Bar { left: 500.0, top: 50.0, height: 400.0, thumb_top: 370.0, thumb_h: 80.0, total: 100 });
         s
     }
@@ -2039,7 +2259,7 @@ mod tests {
         assert_eq!(s.drag_thumb_to(-500.0), -80, "past the top stops there");
         assert_eq!(s.drag_thumb_to(900.0), 0, "past the bottom stops there");
         // Scrolled 30 rows up (50 above the view): the thumb's place is still absolute.
-        s.rows_below = 30;
+        (s.rows_above, s.rows_below) = (50, 30);
         assert_eq!(s.drag_thumb_to(50.0), -50);
         assert_eq!(s.drag_thumb_to(370.0), 30);
     }
@@ -2164,12 +2384,12 @@ mod tests {
     fn a_view_anchored_in_a_picture_follows_its_rows() {
         // Ten lines, line 5 the picture: 16 rows while it loads, 3 once it is here.
         let mut loading = |i: usize| if i == 5 { 16 } else { 1 };
-        assert_eq!(plan_view(10, &mut loading, false, Some((5, 12)), 0, 4), ViewPlan { top: Some((5, 12)), below: 4 });
+        assert_eq!(plan_of(10, &mut loading, false, Some((5, 12)), 0, 4), Seen { top: Some((5, 12)), below: 4 });
         let mut loaded = |i: usize| if i == 5 { 3 } else { 1 };
-        assert_eq!(plan_view(10, &mut loaded, false, Some((5, 12)), 0, 4), ViewPlan { top: Some((5, 2)), below: 1 });
+        assert_eq!(plan_of(10, &mut loaded, false, Some((5, 12)), 0, 4), Seen { top: Some((5, 2)), below: 1 });
         // One row up from the bottom of a 7-row view: the line before the picture, its
         // three rows and three of the lines after it; one row under the view.
-        assert_eq!(plan_view(10, &mut loaded, true, None, -1, 7), ViewPlan { top: Some((4, 0)), below: 1 });
+        assert_eq!(plan_of(10, &mut loaded, true, None, -1, 7), Seen { top: Some((4, 0)), below: 1 });
     }
 
     /// The mouse finds a picture anywhere on it: every one of its rows is one step from
@@ -2184,7 +2404,7 @@ mod tests {
         assert_eq!(b.rows, 3);
         let pic = LaidPic { url: String::new(), start: 3, left: 30.0, text_w: 70.0, place: gamepic::Place::Box(b) };
         assert_eq!(picture_rows(text.len(), pic.place), vec![0..10, 10..10, 10..10]);
-        let hits: Vec<HitRow> = (0..3).map(|row| HitRow { id: 9, top: 100.0 + row as f32 * 20.0, stops: picture_stops(&pic, row, text, &x, 4.0) }).collect();
+        let hits: Vec<HitRow> = (0..3).map(|row| HitRow { id: 9, top: 100.0 + row as f32 * 20.0, h: 20.0, stops: picture_stops(&pic, row, text, &x, 4.0) }).collect();
         assert_eq!(hits[0].stops, vec![(0, 4.0), (1, 14.0), (2, 24.0), (3, 34.0), (10, 234.0)]);
         assert_eq!(hits[2].stops, vec![(3, 34.0), (10, 234.0)]);
         let s = Scroll { row_h: 20.0, hits, ..Default::default() };
@@ -2214,9 +2434,9 @@ mod tests {
         let s = Scroll {
             row_h: 10.0,
             hits: vec![
-                HitRow { id: 1, top: 0.0, stops: (0..=7).map(|i| (i, 4.0 + i as f32 * 8.0)).collect() },
-                HitRow { id: 1, top: 10.0, stops: (7..=10).map(|i| (i, 4.0 + (i - 7) as f32 * 8.0)).collect() },
-                HitRow { id: 2, top: 20.0, stops: vec![(0, 4.0), (5, 44.0)] },
+                HitRow { id: 1, top: 0.0, h: 10.0, stops: (0..=7).map(|i| (i, 4.0 + i as f32 * 8.0)).collect() },
+                HitRow { id: 1, top: 10.0, h: 10.0, stops: (7..=10).map(|i| (i, 4.0 + (i - 7) as f32 * 8.0)).collect() },
+                HitRow { id: 2, top: 20.0, h: 10.0, stops: vec![(0, 4.0), (5, 44.0)] },
             ],
             ..Default::default()
         };

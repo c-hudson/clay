@@ -41,7 +41,7 @@ Turn **Hide** on to keep a shell world out of the way:
 - **Activity:** new text in it never counts. No ACT, no unseen count, no Taskbar Alert,
   and no ACTIVITY hook.
 
-`/sh` and `/shell` still go to it. They go to the world named `shell`, or, when there is
+**`Ctrl+A` then `Space`** still goes to it (see Keys below), as do `/sh` and `/shell`. Those two go to the world named `shell`, or, when there is
 none, to a hidden shell world. Its name (`/world <name>`) and the World Selector still
 reach it too, and that is where you edit it to turn Hide off again.
 
@@ -86,6 +86,7 @@ exception is the keys bound to **switching between worlds**:
 - The world with activity (`Esc-w`)
 - Next / previous connected world (`Esc-Left` / `Esc-Right`, `Alt-Left` / `Alt-Right`)
 - The recent-worlds list, and switch-to-previous / switch-forward
+- Shell worlds and back (`Ctrl+A` then `Space`)
 
 Those still switch worlds. Everything else — all other TinyFugue keys, triggers, Actions
 and macros — does not apply inside a shell world; the terminal gets the keystrokes raw.
@@ -93,6 +94,16 @@ On a phone or a tablet, the **PgUp** and **PgDn** buttons send Page Up and Page 
 the terminal too, and the **▲**/**▼** buttons still switch worlds.
 Pressing **Escape** sends Escape to the terminal immediately (so `vi` works), and still
 begins a world-switch chord, so a slow "Escape then `}`" also switches.
+
+**`Ctrl+A` then `Space`** steps through your shell worlds. From any other world it goes to
+the first one, in alphabetical order; pressed again, to the next; and after the last, back
+to the world you started from. It includes hidden shell worlds and ones that aren't running
+(it doesn't start them). Press Space within half a second of Ctrl+A, or it is an ordinary
+space.
+
+Ctrl+A still works in the shell: Clay holds it until your next key, or for half a second,
+and then sends it. To give Ctrl+A straight to the shell, move the shortcut to another key in
+the keybind editor ("Shell Worlds and Back"), or remove it.
 
 Because Clay's own commands are keystrokes to the shell, to run a Clay command (or quit
 Clay) from a shell world, switch to another world first.

@@ -37,6 +37,12 @@ Disconnected worlds without unseen lines are skipped.
 
 `Shift+Up` and `Shift+Down` cycle through ALL worlds, including disconnected ones without unseen output.
 
+### Shell Worlds and Back (Ctrl+A, Space)
+
+`Ctrl+A` then `Space` goes from the world you are in to your first
+[shell world](23-shell-worlds.md), then to the next in alphabetical order, and after the last
+one back to the world you started from.
+
 ### Activity-Based Switching (Escape+w or Alt+w)
 
 Switches to the world with activity, using this priority:
@@ -59,6 +65,19 @@ Configure in `/setup`:
 A shell world with **Hide** on is never one of these switches' targets, and its text never
 counts as activity. `/sh`, its name and the World Selector still reach it (see the Shell
 Worlds chapter).
+
+## Renaming a World
+
+Change the **Name** in the world editor. You can do it while the world is connected: it stays
+connected, and its text, its triggers' worlds and its running `/repeat`s go with the new name.
+The old name is then free for another world.
+
+Two worlds can't have the same name, whatever the case (`Gom` and `gom`): the editor says so
+and stays open.
+
+A world saved without a host has nothing to connect to: `/world <name>` shows it and says
+so. In the console's editor press `Enter` on a field before typing in it, and `Enter` again
+when done; only the Name is ready to type in when the editor opens.
 
 ## Activity Indicators
 

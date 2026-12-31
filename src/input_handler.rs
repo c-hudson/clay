@@ -1296,7 +1296,7 @@ pub(crate) fn handle_key_event(key: KeyEvent, app: &mut App) -> KeyAction {
         app.console_esc_stops_walk();
     }
 
-    // A live shell world (src/shell) captures the keyboard: only the ten world-switch
+    // A live shell world (src/shell) captures the keyboard: only the world-switch
     // actions still run; everything else goes to the PTY. Overlays (confirm/editor/popup/
     // F4/F5) were handled above and returned, so reaching here means ordinary input.
     if let Some(action) = shell_key_intercept(key, app) {
@@ -1566,6 +1566,9 @@ pub(crate) fn handle_paste(app: &mut App, text: &str) {
             app.add_tf_output(&msg);
             return;
         }
+        if let Some(held) = app.shell_cycle.release() {
+            app.shell_input(app.current_world_index, Some(held), None, false);
+        }
         app.shell_input(app.current_world_index, None, Some(text.to_string()), true);
         return;
     }
@@ -1594,6 +1597,17 @@ fn shell_key_intercept(key: KeyEvent, app: &mut App) -> Option<KeyAction> {
     if !app.shell_live(idx) {
         app.shell_esc_armed_at = None;
         return None;
+    }
+    // ^A Space (src/shell/cycle.rs): the ^A waits here for its Space.
+    let can = app.shell_cycle_target().is_some();
+    let (held, step) = app.shell_cycle.shell_step(&app.keybindings, key.code, key.modifiers, std::time::Instant::now(), app.chord_window, || can);
+    if let Some(held) = held {
+        app.shell_input(idx, Some(held), None, false);
+    }
+    match step {
+        crate::shell::cycle::ShellStep::Switch => return Some(dispatch_action(crate::shell::cycle::ACTION, app)),
+        crate::shell::cycle::ShellStep::Hold => return Some(KeyAction::None),
+        crate::shell::cycle::ShellStep::Pass => {}
     }
     // A bare Escape goes to the PTY now (vi needs it) and opens the chord window, so a
     // slow "Esc, }" still switches worlds.
@@ -2348,6 +2362,14 @@ fn dispatch_action_impl(action: &str, app: &mut App) -> Option<KeyAction> {
                 None => KeyAction::None,
             }
         }
+        // ^A Space: through the shell worlds and back (src/shell/cycle.rs).
+        "world_shell" => match app.shell_cycle_target() {
+            Some(idx) => {
+                app.switch_world(idx);
+                KeyAction::SwitchedWorld(idx)
+            }
+            None => KeyAction::None,
+        },
         // TF /bg (= /fg -n): background every world / no foreground - a no-op in Clay's
         // single-pane console, exactly like cmd_fg's own -n handling (tf/parser.rs).
         "bg_all_worlds" => KeyAction::None,

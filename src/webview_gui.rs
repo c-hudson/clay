@@ -1313,6 +1313,19 @@ document.addEventListener('DOMContentLoaded', function() {
             });
             ctxMenu.appendChild(translateItem);
         }
+        /* Full Size / Shrink to Fit - on a table AutoSize made fit (app.js) */
+        var sizeLabel = window.clayAutoSizeLabel ? window.clayAutoSizeLabel(e.target) : null;
+        if (sizeLabel) {
+            var sizeItem = document.createElement('div');
+            var sizeTarget = e.target;
+            sizeItem.textContent = sizeLabel;
+            sizeItem.addEventListener('mousedown', function(ev) {
+                ev.stopPropagation();
+                closeCtxMenu();
+                window.clayAutoSizeToggle(sizeTarget);
+            });
+            ctxMenu.appendChild(sizeItem);
+        }
         /* Paste - into the input, as the input's own Paste (app.js clayPasteIntoInput) */
         var pasteItem = document.createElement('div');
         pasteItem.textContent = 'Paste';

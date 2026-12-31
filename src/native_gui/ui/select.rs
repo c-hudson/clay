@@ -399,6 +399,10 @@ impl ClayView {
                     }
                 }
             }
+            // Ctrl+click (Cmd on a Mac) on a table AutoSize made fit: the text size, and back.
+            if plain && (ev.modifiers.control || ev.modifiers.platform) && self.scroll.borrow_mut().toggle_block(y) {
+                plain = false;
+            }
         } else {
             // As a browser on Linux does, a selection is also the primary selection.
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -421,7 +425,7 @@ impl ClayView {
         }
         let (first, last) = {
             let s = self.scroll.borrow();
-            (s.hits.first().map(|r| r.top), s.hits.last().map(|r| r.top + s.row_h))
+            (s.hits.first().map(|r| r.top), s.hits.last().map(|r| r.top + r.h))
         };
         let y = f32::from(at.y);
         let step = match (first, last) {
@@ -442,7 +446,8 @@ impl ClayView {
     }
 
     /// The right-click menu: Open Link (on a link), Copy (the link, or the selection when
-    /// the click was on it), Translate (the selection, into English), Paste (into the input, as the input's own menu pastes), Debug
+    /// the click was on it), Translate (the selection, into English), Full Size or Shrink to Fit (on a table AutoSize made
+    /// fit), Paste (into the input, as the input's own menu pastes), Debug
     /// Selection. On one of the game's command links: Send Command and Copy Command, and
     /// Copy is the selection's alone.
     pub(super) fn context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -510,6 +515,8 @@ impl ClayView {
         }
         let can_copy = selected || copy_link.is_some();
         let can_translate = self.can_translate();
+        // On a table AutoSize fits to the window.
+        let block = self.scroll.borrow().block_at(f32::from(at.y));
         panel = panel
             .child(item("ctx-copy", "Copy", can_copy).on_click(cx.listener(move |this, _, _w, cx| {
                 this.select.menu = None;
@@ -527,6 +534,11 @@ impl ClayView {
                 if !text.is_empty() {
                     this.translate(text, cx);
                 }
+                cx.notify();
+            }))))
+            .when_some(block, |p, open| p.child(item("ctx-autosize", if open { "Shrink to Fit" } else { "Full Size" }, true).on_click(cx.listener(move |this, _, _w, cx| {
+                this.select.menu = None;
+                this.scroll.borrow_mut().toggle_block(f32::from(at.y));
                 cx.notify();
             }))))
             .child(item("ctx-paste", "Paste", true).on_click(cx.listener(|this, _, _w, cx| {

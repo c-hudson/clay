@@ -42,7 +42,7 @@ impl Dimensions for Size {
 /// event loop. See the module doc for why it never blocks.
 #[derive(Clone)]
 pub struct Proxy {
-    world: String,
+    world: crate::WorldKey,
     conn_id: u64,
     events: tokio::sync::mpsc::Sender<crate::AppEvent>,
     /// Set once the event loop exists; the terminal's answers (DA, DSR, ...) go back
@@ -57,7 +57,7 @@ pub struct Proxy {
 
 impl Proxy {
     fn nudge(&self, ev: ShellEvent) {
-        let _ = self.events.try_send(crate::AppEvent::Shell(self.world.clone(), self.conn_id, ev));
+        let _ = self.events.try_send(crate::AppEvent::Shell(self.world, self.conn_id, ev));
     }
 
     fn write(&self, bytes: Vec<u8>) {
@@ -145,9 +145,10 @@ pub struct ShellSession {
 impl ShellSession {
     /// Start `command` (or the login shell) in a PTY of `size` for world `world`, in the
     /// folder `start_in` (`start_dir`: blank is the home directory).
-    /// Everything the session has to say arrives as `AppEvent::Shell(world, conn_id, ..)`.
+    /// Everything the session has to say arrives as `AppEvent::Shell(key, conn_id, ..)`.
     pub fn start(
         world: &str,
+        key: crate::WorldKey,
         conn_id: u64,
         command: Option<&str>,
         start_in: &str,
@@ -181,13 +182,13 @@ impl ShellSession {
         #[cfg(windows)]
         let pid = pty.child_watcher().pid().map(|p| p.get());
         #[cfg(unix)]
-        let mut session = spawn_loop(world, conn_id, pty, size, events, pid)?;
+        let mut session = spawn_loop(world, key, conn_id, pty, size, events, pid)?;
         #[cfg(unix)]
         {
             session.master_fd = master_fd;
         }
         #[cfg(not(unix))]
-        let session = spawn_loop(world, conn_id, pty, size, events, pid)?;
+        let session = spawn_loop(world, key, conn_id, pty, size, events, pid)?;
         Ok(session)
     }
 
@@ -273,6 +274,7 @@ impl Drop for ShellSession {
 /// Shared by `start` (a fresh `tty::Pty`) and `adopt` (an `AdoptedPty` across a reload).
 pub(super) fn spawn_loop<P>(
     world: &str,
+    key: crate::WorldKey,
     conn_id: u64,
     pty: P,
     size: Size,
@@ -286,7 +288,7 @@ where
     let exit_code = Arc::new(Mutex::new(None));
     let size_cell = Arc::new(Mutex::new(size));
     let proxy = Proxy {
-        world: world.to_string(),
+        world: key,
         conn_id,
         events: events.clone(),
         pty: Arc::new(OnceLock::new()),
@@ -303,7 +305,6 @@ where
     let loop_thread = event_loop.spawn();
 
     let wrapper = {
-        let world = world.to_string();
         let live = live.clone();
         let exit_code = exit_code.clone();
         std::thread::Builder::new().name(format!("clay-shell-{world}")).spawn(move || {
@@ -323,7 +324,7 @@ where
                 }
                 Err(_) => code,
             };
-            let _ = events.blocking_send(crate::AppEvent::Shell(world, conn_id, ShellEvent::Exited(code)));
+            let _ = events.blocking_send(crate::AppEvent::Shell(key, conn_id, ShellEvent::Exited(code)));
         })
     };
     if let Err(e) = wrapper {

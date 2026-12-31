@@ -546,6 +546,9 @@ fn write_settings_dat(app: &App, w: &mut impl IoWrite, plaintext_secrets: bool) 
     writeln!(file, "clear_input_on_send={}", app.settings.clear_input_on_send)?;
     writeln!(file, "taskbar_alert={}", app.settings.taskbar_alert)?;
     writeln!(file, "partial_magnify={}", app.settings.partial_magnify.name())?;
+    for (key, on) in &app.settings.auto_size_profiles {
+        writeln!(file, "auto_size.{key}={on}")?;
+    }
     writeln!(file, "tabs={}", app.settings.tabs.name())?;
     for (key, mode) in &app.settings.tabs_profiles {
         writeln!(file, "tabs.{key}={}", mode.name())?;
@@ -1368,6 +1371,11 @@ pub fn load_settings_from_str_reporting(app: &mut App, content: &str) -> Vec<Str
                     "taskbar_alert" => {
                         app.settings.taskbar_alert = value == "true";
                     }
+                    k if k.starts_with("auto_size.") => {
+                        if let Some(key) = k.strip_prefix("auto_size.") {
+                            app.settings.auto_size_profiles.insert(key.to_string(), value == "true");
+                        }
+                    }
                     "partial_magnify" => {
                         // A name, or true/false from before the choice.
                         if let Some(m) = crate::interface_settings::PartialMagnify::parse(value) {
@@ -1889,6 +1897,9 @@ pub fn save_reload_state_to(app: &App, file: &mut impl std::io::Write) -> io::Re
     writeln!(file, "clear_input_on_send={}", app.settings.clear_input_on_send)?;
     writeln!(file, "taskbar_alert={}", app.settings.taskbar_alert)?;
     writeln!(file, "partial_magnify={}", app.settings.partial_magnify.name())?;
+    for (key, on) in &app.settings.auto_size_profiles {
+        writeln!(file, "auto_size.{key}={on}")?;
+    }
     writeln!(file, "tabs={}", app.settings.tabs.name())?;
     for (key, mode) in &app.settings.tabs_profiles {
         writeln!(file, "tabs.{key}={}", mode.name())?;
@@ -3047,6 +3058,11 @@ pub fn load_reload_state_from_str(app: &mut App, content: &str) -> io::Result<bo
                     "taskbar_alert" => {
                         app.settings.taskbar_alert = value == "true";
                     }
+                    k if k.starts_with("auto_size.") => {
+                        if let Some(key) = k.strip_prefix("auto_size.") {
+                            app.settings.auto_size_profiles.insert(key.to_string(), value == "true");
+                        }
+                    }
                     "partial_magnify" => {
                         // A name, or true/false from before the choice.
                         if let Some(m) = crate::interface_settings::PartialMagnify::parse(value) {
@@ -3737,6 +3753,7 @@ mod tests {
             clear_input_on_send: true,         // default: false
             taskbar_alert: true,               // default: false
             partial_magnify: crate::interface_settings::PartialMagnify::Landscape, // default: Off
+            auto_size_profiles: [("native-linux".to_string(), true), ("app-android".to_string(), false)].into_iter().collect(), // default: empty
             keyboard_always_visible: false,    // default: true
             tabs: TabsMode::Top,               // default: None
             tabs_profiles: [
@@ -3910,6 +3927,7 @@ mod tests {
         assert_eq!(a.clear_input_on_send, b.clear_input_on_send, "{context}: clear_input_on_send");
         assert_eq!(a.taskbar_alert, b.taskbar_alert, "{context}: taskbar_alert");
         assert_eq!(a.partial_magnify, b.partial_magnify, "{context}: partial_magnify");
+        assert_eq!(a.auto_size_profiles, b.auto_size_profiles, "{context}: auto_size_profiles");
         assert_eq!(a.keyboard_always_visible, b.keyboard_always_visible, "{context}: keyboard_always_visible");
         assert_eq!(a.tabs, b.tabs, "{context}: tabs");
         assert_eq!(a.tabs_profiles, b.tabs_profiles, "{context}: tabs_profiles");
@@ -5439,6 +5457,7 @@ pattern=foo
         assert_ne!(non_default.clear_input_on_send, default.clear_input_on_send, "clear_input_on_send should differ");
         assert_ne!(non_default.taskbar_alert, default.taskbar_alert, "taskbar_alert should differ");
         assert_ne!(non_default.partial_magnify, default.partial_magnify, "partial_magnify should differ");
+        assert_ne!(non_default.auto_size_profiles, default.auto_size_profiles, "auto_size_profiles should differ");
         assert_ne!(non_default.keyboard_always_visible, default.keyboard_always_visible, "keyboard_always_visible should differ");
         assert_ne!(non_default.tabs, default.tabs, "tabs should differ");
         assert_ne!(non_default.tabs_profiles, default.tabs_profiles, "tabs_profiles should differ");

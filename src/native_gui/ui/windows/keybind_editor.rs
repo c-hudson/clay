@@ -161,7 +161,10 @@ impl KeybindEditor {
             // settings' keybindings.
             subs.push(cx.subscribe(&m, |this, m, ev: &MainEvent, cx| {
                 if let MainEvent::Settings = ev {
-                    let json = m.read(cx).session.core.settings.as_ref().map(|s| s.keybindings_json.clone()).unwrap_or_default();
+                    let json = m.read(cx).session.core.settings.as_ref()
+                        .filter(|s| !s.keybindings_json.is_empty())
+                        .map(|s| crate::keybindings::KeyBindings::from_server(&s.keybindings_json, s.shell_cycle_keys.as_deref()).to_json())
+                        .unwrap_or_default();
                     if this.loaded && !json.is_empty() {
                         if let Ok(b) = serde_json::from_str(&json) {
                             this.bindings = b;
@@ -279,7 +282,8 @@ impl KeybindEditor {
             return true;
         }
         let Some((code, mods)) = crate::native_gui::ui::keymap::console_key(ks) else { return true };
-        let bound: Vec<String> = self.bindings.keys().cloned().collect();
+        // ^A Space doesn't make ^A wait (src/shell/cycle.rs), here either.
+        let bound: Vec<String> = self.bindings.iter().filter(|(_, action)| action.as_str() != crate::shell::cycle::ACTION).map(|(key, _)| key.clone()).collect();
         if let Captured::Name(name) = self.capture.push(code, mods, &bound, Instant::now()) {
             if capturing_find {
                 self.find.matches = find_matches(&name, &self.bindings, &self.defaults);

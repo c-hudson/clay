@@ -573,7 +573,7 @@ fn auto_login_app(pueblo: bool) -> (App, tokio::sync::mpsc::Receiver<WriteComman
     app.current_world_index = 0;
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let id = app.worlds[0].connection_id;
-    app.handle_world_connect_result("moo", id, ConnectOrigin::Client { report_failure: true, client_id: 0 }, Ok((tx, None, false, None, None)));
+    app.handle_world_connect_result(app.key_of("moo"), id, ConnectOrigin::Client { report_failure: true, client_id: 0 }, Ok((tx, None, false, None, None)));
     (app, rx)
 }
 

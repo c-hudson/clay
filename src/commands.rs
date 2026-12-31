@@ -881,6 +881,9 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             if let Some(idx) = app.find_world_typed(&name) {
                 // World exists - switch to it
                 app.switch_world(idx);
+                if let Some(text) = app.nothing_to_connect(idx) {
+                    app.add_output(&text);
+                }
                 // Connect if not already connected (or connecting: then it only switches)
                 // and has settings
                 if !app.current_world().connected_or_pending()
@@ -1067,7 +1070,9 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
             let connecting_world = app.current_world_index;
             app.set_world_connecting(connecting_world, true);
             let diag = app.current_world_mut().protocol.new_diag();
+            #[cfg(not(target_os = "android"))]
             let world_name = app.current_world().name.clone();
+            let world = app.current_world().key;
             let connect_host = host.clone();
             let connect_fallback = fallback_host.clone();
             let connect_port = port.clone();
@@ -1100,19 +1105,19 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                         None => connect_host.clone(),
                     };
                     match crate::daemon::connect_via_tls_proxy(
-                        &world_name, &proxy_host, &connect_port, &proxy_settings,
+                        world, &world_name, &proxy_host, &connect_port, &proxy_settings,
                         event_tx_connect.clone(), reader_conn_id, true, gmcp_enabled, Some(diag.clone()),
                     ).await {
                         Ok((cmd_tx, proxy_pid, proxy_path)) => {
                             let _ = event_tx_connect.send(AppEvent::WorldConnectResult(
-                                world_name, reader_conn_id, crate::ConnectOrigin::Console,
+                                world, reader_conn_id, crate::ConnectOrigin::Console,
                                 Ok((cmd_tx, None, true, Some(proxy_pid), Some(proxy_path))),
                             )).await;
                             return;
                         }
                         Err(e) => {
                             let _ = event_tx_connect.send(AppEvent::WorldNotice(
-                                world_name.clone(),
+                                world,
                                 format!("{}. Falling back to direct TLS connection...", e),
                             )).await;
                         }
@@ -1122,14 +1127,14 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                 // Every address of the host (then of the fallback host) in turn, IPv4
                 // first - shared with the GUI/daemon connect path.
                 let connect_result = crate::daemon::connect_tcp(
-                    &world_name, &connect_host, connect_fallback.as_deref(), &connect_port, &event_tx_connect,
+                    world, &connect_host, connect_fallback.as_deref(), &connect_port, &event_tx_connect,
                 ).await;
                 match connect_result {
                     Ok((tcp_stream, failed_first)) => {
                         // Addresses that failed before this one: TF's ICONFAILs.
                         if !failed_first.is_empty() {
                             let _ = event_tx_connect.send(AppEvent::ConnectAttemptsFailed(
-                                world_name.clone(), reader_conn_id, failed_first,
+                                world, reader_conn_id, failed_first,
                             )).await;
                         }
                         // Where a TLS failure happened, for TF's CONFAIL text.
@@ -1174,7 +1179,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                                     Ok(sn) => sn,
                                     Err(e) => {
                                         let _ = event_tx_connect.send(AppEvent::ConnectionFailed(
-                                            world_name.clone(),
+                                            world,
                                             reader_conn_id,
                                             crate::daemon::ConnectFailure::at(peer_addr, peer_port, format!("Invalid server name: {}", e)),
                                         )).await;
@@ -1186,7 +1191,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                                     Ok(tls_stream) => {
                                         // TF's CONNECT hook names the cipher.
                                         if let Some(cipher) = crate::daemon::tls_cipher_name(tls_stream.get_ref().1) {
-                                            let _ = event_tx_connect.send(AppEvent::TlsCipher(world_name.clone(), reader_conn_id, cipher)).await;
+                                            let _ = event_tx_connect.send(AppEvent::TlsCipher(world, reader_conn_id, cipher)).await;
                                         }
                                         if let Some(version) = crate::daemon::tls_version_name(tls_stream.get_ref().1) {
                                             diag.set_tls_version(version);
@@ -1213,7 +1218,6 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
 
                                 // Clone for reader task
                                 let event_tx_read = event_tx_connect.clone();
-                                let read_world_name = world_name.clone();
 
                                 // Plan Job 6, 2.4 (investigate-differences-between-tinyfugu-
                                 // fluffy-stallman.md): migrated onto spawn_telnet_reader (see
@@ -1239,7 +1243,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                                     read_half,
                                     cmd_tx.clone(),
                                     event_tx_read,
-                                    TelnetTarget::World(read_world_name),
+                                    TelnetTarget::World(world),
                                     reader_conn_id,
                                     telnet_cfg,
                                 );
@@ -1248,7 +1252,7 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                                 // For TLS, socket_fd should be None (can't preserve across reload)
                                 let final_socket_fd = if is_tls { None } else { socket_fd };
                                 let _ = event_tx_connect.send(AppEvent::ConnectionSuccess(
-                                    world_name,
+                                    world,
                                     reader_conn_id,
                                     cmd_tx,
                                     final_socket_fd,
@@ -1257,13 +1261,13 @@ pub(crate) async fn handle_command(cmd: &str, app: &mut App, event_tx: mpsc::Sen
                             }
                             Err(e) => {
                                 let _ = event_tx_connect.send(AppEvent::ConnectionFailed(
-                                    world_name, reader_conn_id, crate::daemon::ConnectFailure::at(peer_addr, peer_port, e),
+                                    world, reader_conn_id, crate::daemon::ConnectFailure::at(peer_addr, peer_port, e),
                                 )).await;
                             }
                         }
                     }
                     Err(failure) => {
-                        let _ = event_tx_connect.send(AppEvent::ConnectionFailed(world_name, reader_conn_id, failure)).await;
+                        let _ = event_tx_connect.send(AppEvent::ConnectionFailed(world, reader_conn_id, failure)).await;
                     }
                 }
             });
@@ -3196,7 +3200,7 @@ mod telnet_reader_migration_tests {
             match tokio::time::timeout(remaining, event_rx.recv()).await {
                 Ok(Some(AppEvent::Prompt(..))) => panic!("WONT ECHO is not a prompt marker"),
                 Ok(Some(AppEvent::Telnet(TelnetTarget::World(name), TelnetEvent::EchoOn)))
-                    if name == "wonttest" =>
+                    if name == app.worlds[0].key =>
                 {
                     saw_wont_echo = true;
                 }

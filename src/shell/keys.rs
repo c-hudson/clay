@@ -4,7 +4,7 @@
 //! string; the server turns a key into the bytes the program expects with `encode`, which
 //! is the one place that knows xterm's legacy encodings and the emulator's current modes.
 //! `classify` is the carve-out rule every surface shares: in a shell world a key either
-//! switches worlds (the ten switching actions, and nothing else) or goes to the shell.
+//! switches worlds (the switching actions, and nothing else) or goes to the shell.
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -16,7 +16,7 @@ use crate::websocket::ShellKey;
 use crate::websocket::ShellModeMsg;
 
 /// The only Clay actions a key keeps in a shell world: switching between worlds.
-pub const WORLD_SWITCH_ACTIONS: [&str; 10] = [
+pub const WORLD_SWITCH_ACTIONS: [&str; 11] = [
     "world_next",
     "world_prev",
     "world_all_next",
@@ -27,6 +27,7 @@ pub const WORLD_SWITCH_ACTIONS: [&str; 10] = [
     "recent_worlds",
     "world_socket_prev",
     "world_socket_next",
+    "world_shell",
 ];
 
 pub fn is_world_switch(action: &str) -> bool {
