@@ -2977,6 +2977,7 @@
     const IMPORT_USAGE = "Usage: /import [<host[:port]> | <host> <port>]";
     const MAP_USAGE = "Usage: /map [show|hide|area [<name>]|level <n|up|down>|center|go <room>|path <room>|stop|find <text>|here|forget <world>]";
     const MAP_LEVEL_USAGE = "Usage: /map level <n|up|down>";
+    const UPDATE_USAGE = "Usage: /update [-f] [--newest]";
     const GREP_WINDOW_USAGE = "Usage: /window --grep <pattern> [-w <world>] [--regexp]";
     function badArgument(usage, word) {
         if (word.length > 1 && word.startsWith('-')) return usage + ' (no option ' + word + ')';
@@ -5749,7 +5750,7 @@
                         if (androidPath) {
                             if (versionLessThan(localVersion, androidAppVersion)) {
                                 warning = `This Clay app (${localVersion}) is older than the version this server (${remoteVersion}) ` +
-                                    `needs for full compatibility (${androidAppVersion}) - please update the Android app.`;
+                                    `needs for full compatibility (${androidAppVersion}) - please update the Android app` + (appUpdatesItself() ? ' (/update --newest).' : '.');
                             }
                         } else if (localVersion !== remoteVersion) {
                             warning = `Version mismatch: ${localVersion} (local) ≠ ${remoteVersion} (remote).`;
@@ -9236,6 +9237,17 @@
             return;
         }
 
+        // /update: the server's half, then this program's own (updateCommandHere). Only the
+        // page knows both, so the line isn't sent as typed: until 2026-12-31 it was, and the
+        // own half never ran. The WebView GUI running Clay is that one program: sent below.
+        if (!window.WEBVIEW_MASTER && /^\/update(\s|$)/i.test(cmdTrimmed)) {
+            pushHistory(cmd);
+            historyIndex = -1;
+            elements.input.value = '';
+            updateCommandHere(cmdTrimmed.split(/\s+/).slice(1));
+            return;
+        }
+
         // /version where this program has a build of its own: its build and the server's,
         // answered here (showVersionHere); else the server's one line, as before.
         const answeredHere = cmdTrimmed.split(/\s+/)[0].toLowerCase() === '/version' && showVersionHere();
@@ -9691,22 +9703,64 @@
     // Execute a command locally (called from server via ExecuteLocalCommand message).
     // The server's parse_command() is the single source of truth for command parsing.
     // This function only handles the UI/popup side of commands.
-    // /update's flags, in any order: -f/--force and --newest (selfupdate::UpdateWant::parse).
-    // Every update takes the newest stable release unless --newest asks for the newest of
-    // any kind.
+    // /update's flags, in any order: -f/--force and --newest (selfupdate::UpdateWant::parse);
+    // {error} for a word it doesn't take. Every update takes the newest stable release unless
+    // --newest asks for the newest of any kind.
     function parseUpdateWant(args) {
         const want = { force: false, newest: false };
-        (args || []).forEach(function(a) {
+        for (const a of args) {
             if (a === '-f' || a === '--force') want.force = true;
             else if (a === '--newest') want.newest = true;
-        });
+            else return { error: badArgument(UPDATE_USAGE, a) };
+        }
         return want;
+    }
+
+    // /update typed here updates what can be updated (src/selfupdate.rs): the server first,
+    // then - once it has answered, and come back if it reloaded - this program's own. Each
+    // line says which program it is about; the two never run at the same time.
+    function updateCommandHere(args) {
+        const want = parseUpdateWant(args);
+        if (want.error) {
+            appendClientLine(want.error);
+            return;
+        }
+        if (updateFlow) {
+            appendClientLine('An update is already in progress.');
+            return;
+        }
+        // Run on this device: the Clay is the app's own, and is replaced with it.
+        if (window.Android && typeof window.Android.getRunMode === 'function' && window.Android.getRunMode() === 'local') {
+            proceedOwnUpdate(want);
+            return;
+        }
+        updateFlow = {
+            want: want,
+            stage: 'server',
+            timer: setTimeout(function() {
+                if (!updateFlow) return;
+                updateFlow = null;
+                appendClientLine('Server: no answer to the update request; going on with this program\'s own update.');
+                proceedOwnUpdate(want);
+            }, 90000)
+        };
+        if (!send({ type: 'SendCommand', world_index: currentWorldIndex, command: updateCommand(want) })) {
+            clearTimeout(updateFlow.timer);
+            updateFlow = null;
+            appendClientLine('Server: not connected; going on with this program\'s own update.');
+            proceedOwnUpdate(want);
+        }
     }
 
     // The command sent to the server; -f first, since a server before --newest reads only
     // the first argument (UpdateWant::command).
     function updateCommand(want) {
         return '/update' + (want.force ? ' -f' : '') + (want.newest ? ' --newest' : '');
+    }
+
+    // The Android app with its own update in it (android/app/build.gradle clay.selfUpdate).
+    function appUpdatesItself() {
+        return !!window.Android && typeof window.Android.canUpdateApp === 'function' && window.Android.canUpdateApp();
     }
 
     // /update, this program's own half (src/selfupdate.rs): the server's is over.
@@ -9717,7 +9771,11 @@
             // (UpdateWant::from_ipc reads these four bodies).
             sendIpc('update' + (want.force ? '-force' : '') + (want.newest ? '-newest' : ''));
         } else if (window.Android) {
-            appendClientLine('This app: update it by installing the latest clay-android.apk from https://github.com/c-hudson/clay/releases');
+            // AppUpdate.java downloads the release and opens Android's installer, reporting
+            // through showUpdateStatus; a build without it (clay.selfUpdate=false) is a
+            // store's to update.
+            if (appUpdatesItself()) window.Android.updateApp(want.force, want.newest);
+            else appendClientLine('This app: update it from where you installed it.');
         } else {
             appendClientLine('This page: a browser has nothing to update.');
         }
@@ -9868,52 +9926,19 @@
                 }
                 break;
 
-            case '/update': {
-                // /update updates what can be updated (src/selfupdate.rs): the server
-                // first, then - once it has answered, and come back if it reloaded - this
-                // program's own binary (the desktop WebView GUI). Each line says which
-                // program it is about; the two never run at the same time.
-                const want = parseUpdateWant(args);
-                const serverCmd = updateCommand(want);
-                if (fromServer) {
-                    // An older server bounced /update back instead of answering it: it
-                    // can't be updated from here, so go on with our own half - with what
-                    // was asked here, which the echo may not carry whole.
-                    if (updateFlow) {
-                        const asked = updateFlow.want;
-                        clearTimeout(updateFlow.timer);
-                        updateFlow = null;
-                        appendClientLine('Server: this Clay is too old to be updated from a client (before v1.7.5); update it where it runs.');
-                        proceedOwnUpdate(asked);
-                    }
-                    promptAfter = false;
-                    break;
-                }
-                if (window.WEBVIEW_MASTER) {
-                    // This page runs Clay in-process: its /update is the server's own,
-                    // whose hot reload starts this window again.
-                    send({ type: 'SendCommand', world_index: currentWorldIndex, command: serverCmd });
-                    promptAfter = false;
-                    break;
-                }
+            case '/update':
+                // An older server bounced our /update back instead of answering it: it
+                // can't be updated from here, so go on with our own half - with what was
+                // asked here, which the echo may not carry whole.
                 if (updateFlow) {
-                    appendClientLine('An update is already in progress.');
-                    break;
+                    const asked = updateFlow.want;
+                    clearTimeout(updateFlow.timer);
+                    updateFlow = null;
+                    appendClientLine('Server: this Clay is too old to be updated from a client (before v1.7.5); update it where it runs.');
+                    proceedOwnUpdate(asked);
                 }
-                updateFlow = {
-                    want: want,
-                    stage: 'server',
-                    timer: setTimeout(function() {
-                        if (!updateFlow) return;
-                        updateFlow = null;
-                        appendClientLine('Server: no answer to the update request; going on with this program\'s own update.');
-                        proceedOwnUpdate(want);
-                    }, 90000)
-                };
-                send({ type: 'SendCommand', world_index: currentWorldIndex, command: serverCmd });
                 promptAfter = false;
                 break;
-            }
 
             default:
                 // For commands not handled locally, send to server

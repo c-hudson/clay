@@ -110,7 +110,8 @@ of any kind, alphas too), installs it over the
 running binary and hot-reloads, so an update keeps your connections exactly as `/reload` does.
 From a remote client it updates the server you are attached to first and then the
 client's own binary - see `/update` in the **Commands** chapter for how the two steps
-are ordered and how their messages are told apart. `clay --upgrade` installs the newest
+are ordered and how their messages are told apart. The Android app downloads its new version
+too, and Android asks before installing it. `clay --upgrade` installs the newest
 stable release from the command line without starting Clay; a Clay already running from that
 file picks it up at its next `/reload` or restart.
 

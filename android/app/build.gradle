@@ -47,6 +47,16 @@ def clayVersion = {
      code: m.group(1).toInteger() * 1000000 + m.group(2).toInteger() * 1000 + m.group(3).toInteger()]
 }()
 
+// The app's own /update (user request 2026-12-31: in a feature, so a Google Play build can
+// leave it out). clay.selfUpdate in gradle.properties, or -Pclay.selfUpdate=false: off, the
+// app has none of its code, its provider or REQUEST_INSTALL_PACKAGES. Both folders have an
+// AppUpdate class with the same methods.
+def selfUpdate = {
+    def v = (project.findProperty('clay.selfUpdate') ?: 'true').toString()
+    if (!(v in ['true', 'false'])) throw new GradleException("clay.selfUpdate is true or false, not '${v}'")
+    v == 'true'
+}()
+
 android {
     namespace 'com.clay.mudclient'
     compileSdk 34
@@ -66,6 +76,14 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    sourceSets {
+        main.java.srcDir selfUpdate ? 'src/selfupdate/java' : 'src/noselfupdate/java'
+        if (selfUpdate) {
+            main.res.srcDir 'src/selfupdate/res'
+            debug.manifest.srcFile 'src/selfupdate/AndroidManifest.xml'
+            release.manifest.srcFile 'src/selfupdate/AndroidManifest.xml'
         }
     }
     compileOptions {

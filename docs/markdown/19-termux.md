@@ -87,6 +87,13 @@ device. When it first starts it asks how to run: **Run on This Phone** makes the
 complete Clay of its own, and **Connect to a Server** attaches it to a Clay running on
 another machine (see the Web Interface chapter).
 
+### Updating the App
+
+Type `/update` (`/update --newest` for alphas too). The app downloads the new version and
+Android asks before installing it; your settings are kept. See `/update` in the
+**Commands** chapter. An app older than this command has to be updated by hand once, by
+downloading `clay-android.apk` again and opening it.
+
 ### Notifications
 
 Use `/notify` to send notifications:

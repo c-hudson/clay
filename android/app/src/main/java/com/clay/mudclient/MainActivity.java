@@ -494,6 +494,18 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
+        /** Whether this app installs its own updates (clay.selfUpdate, AppUpdate). */
+        @JavascriptInterface
+        public boolean canUpdateApp() {
+            return AppUpdate.available();
+        }
+
+        /** /update, the app's own half; its lines come back through showUpdateLine. */
+        @JavascriptInterface
+        public void updateApp(boolean force, boolean newest) {
+            runOnUiThread(() -> AppUpdate.start(MainActivity.this, force, newest));
+        }
+
         @JavascriptInterface
         public void recordClientEvent(String event, String detail) {
             if (event == null || event.isEmpty()) {
@@ -1297,6 +1309,7 @@ public class MainActivity extends AppCompatActivity {
                 ? " (Activity recreated, process survived)"
                 : " (fresh process)"));
         setContentView(R.layout.activity_main);
+        AppUpdate.cleanUp(this);
         layOutBesideTheCamera();
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -2704,6 +2717,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Wrap a string as a JS single-quoted literal with minimal escaping. */
+    /** A line of /update's in this window's output (app.js showUpdateStatus). */
+    void showUpdateLine(String line) {
+        if (webView == null) return;
+        webView.evaluateJavascript("if (typeof showUpdateStatus === 'function') showUpdateStatus("
+            + jsStr(line.replaceAll("[\\r\\n\\u2028\\u2029]+", " ")) + ");", null);
+    }
+
+    /** Run on this device: the Clay is this app's own (LocalServerManager). */
+    boolean runsClayHere() {
+        return RUN_MODE_LOCAL.equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_RUN_MODE, RUN_MODE_REMOTE));
+    }
+
     private static String jsStr(String s) {
         if (s == null) s = "";
         return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'";
@@ -2866,6 +2891,7 @@ public class MainActivity extends AppCompatActivity {
         recordLifecycle("onResume", "interfaceLoaded=" + interfaceLoaded
             + " localServerRunning=" + ClaySession.isLocalServerRunning()
             + " sshProxyRunning=" + ClaySession.isSshProxyRunning());
+        AppUpdate.onResume(this);
 
         // A window: back on screen, counted as a viewer again, its connection checked. The
         // session (the tunnel, the network watch, the shutdown timer) is the main window's.

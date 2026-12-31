@@ -1,0 +1,28 @@
+# Which release /update installs, run through src/platform.rs and ReleasePick.java
+# (platform::tests::the_android_app_picks_the_same_release).
+#   stable|newest <tag picked, or -> <the list's tags; ! = a draft>
+#   newer <true|false> <remote> <current>
+stable v1.8.0 v1.8.3 v1.8.2 v1.8.0 v1.7.39 v1.7.0 v1.8.1
+newest v1.8.3 v1.8.3 v1.8.2 v1.8.0 v1.7.39 v1.7.0 v1.8.1
+stable v1.8.0 v1.8.1 v1.7.0 v1.7.39 v1.8.0 v1.8.2 v1.8.3
+newest v1.8.3 v1.8.1 v1.7.0 v1.7.39 v1.8.0 v1.8.2 v1.8.3
+stable v1.9.0 v1.9.0 v1.8.7 v1.8.0
+newest v1.9.0 v1.9.0 v1.8.7 v1.8.0
+stable v1.8.0 !v2.0.0 nightly v3 1.9.0 v1.9.0-beta v1.8.0
+newest v1.9.0-beta !v2.0.0 nightly v3 1.9.0 v1.9.0-beta v1.8.0
+newest v1.9.0 v1.9.0-beta v1.9.0
+newest v1.8.0 v1.8.0 v1.8.x v1..9 v1.9.0.1 v1.9 v
+stable - v1.8.2 v1.8.1
+newest v1.8.2 v1.8.2 v1.8.1
+stable -
+newest -
+newest v1.10.0 v1.9.30 v1.10.0 v1.2.99
+stable v1.10.0 v1.9.0 v1.10.0
+newer true 1.0.1 1.0.0
+newer true 1.8.10 1.8.9
+newer true 2.0.0 1.9.9
+newer false 1.0.0 1.0.0
+newer false 1.0.0 1.0.1
+newer true 1.0.0 1.0.0-beta
+newer false 1.0.0-alpha 1.0.0
+newer false 1.0.0-rc1 1.0.0-beta

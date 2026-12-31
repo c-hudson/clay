@@ -479,6 +479,12 @@ unzip -l android/clay-android.apk | grep -c 'lib/arm64-v8a/libclay.so'
 A `0` here means standalone/local-server mode is silently broken in this build (see machines.md's
 Android APK section) — do not upload it.
 
+**And that it can update itself** (`clay.selfUpdate`, on for GitHub's APK; only a Google Play
+build is made with `-Pclay.selfUpdate=false`, and that one is never uploaded here):
+```bash
+~/Android/Sdk/build-tools/35.0.0/aapt2 dump permissions android/clay-android.apk | grep -c REQUEST_INSTALL_PACKAGES   # 1
+```
+
 For a full release:
 
 | Source | Local Path | Asset Name |

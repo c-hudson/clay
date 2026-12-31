@@ -386,8 +386,24 @@ This GUI: updating Clay to v1.7.10 from v1.7.9
 
 The two steps never run at the same time. When the client and the server are the same
 binary on the same machine, the client notices that the server's install already
-replaced its file and simply restarts. A browser page or the Android app has no binary of
-its own to update; a multiuser server is not updated by its users.
+replaced its file and simply restarts. A browser page has no binary of its own to update;
+a multiuser server is not updated by its users.
+
+**In the Android app** the second step downloads the release's `clay-android.apk`, checks
+it, and opens Android's own installer:
+
+- Android always asks before it installs; tap **Update**, and **Open** when it is done. On
+  phones with Google Play, Play Protect may ask too.
+- The first time, Android's **Install unknown apps** setting opens. Allow Clay there and
+  come back; the update goes on. Some Android versions close Clay when you allow it: open
+  it and type `/update` again.
+- Your settings, passwords and keys are kept. Clay closes while it is replaced. With **Run
+  on This Phone**, its connections end, as that Clay is part of the app (so there is no
+  server step either).
+- Android never installs an older version over a newer one, so `/update -f` can't take an
+  alpha back to the stable version; it can install the same version again.
+
+An app from a store that updates its apps itself has no update of its own, and says so.
 
 ### /version
 Show which build of Clay is running.

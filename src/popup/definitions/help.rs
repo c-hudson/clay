@@ -589,6 +589,7 @@ pub fn get_topic_help(topic: &str) -> Option<Vec<String>> {
             "                too (1.8.1, 1.8.2, ...)",
             "In a GUI or console attached to another Clay, the",
             "server is updated first, then this program.",
+            "In the Android app, Android asks before installing.",
             "clay --upgrade installs it from a shell.",
         ],
         "activity" | "act" => vec![

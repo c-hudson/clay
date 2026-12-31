@@ -3166,6 +3166,43 @@ mod tests {
         assert_eq!(pick_release(&[], true), None);
     }
 
+    /// The Android app picks its release in Java (ReleasePick.java): the same table through
+    /// both. The Java half needs a JDK, and says so where there is none.
+    #[test]
+    fn the_android_app_picks_the_same_release() {
+        let table = include_str!("../tests/android/release-pick.txt");
+        let mut cases = 0;
+        for line in table.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            cases += 1;
+            let w: Vec<&str> = line.split_whitespace().collect();
+            if w[0] == "newer" {
+                assert_eq!(is_newer_version(w[2], w[3]).to_string(), w[1], "{line}");
+                continue;
+            }
+            let list: Vec<_> = w[2..].iter().map(|t| json!({ "tag_name": t.trim_start_matches('!'), "draft": t.starts_with('!') })).collect();
+            let picked = pick_release(&list, w[0] == "newest").and_then(|r| r["tag_name"].as_str()).unwrap_or("-");
+            assert_eq!(picked, w[1], "{line}");
+        }
+        assert!(cases > 15);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = std::env::temp_dir().join(format!("clay-release-pick-{}", std::process::id()));
+        let built = std::process::Command::new("javac").arg("-d").arg(&out)
+            .arg(root.join("android/app/src/selfupdate/java/com/clay/mudclient/ReleasePick.java"))
+            .arg(root.join("tests/android/ReleasePickTest.java"))
+            .output();
+        let Ok(built) = built else {
+            println!("no javac here: ReleasePick.java not run");
+            return;
+        };
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let ran = std::process::Command::new("java").arg("-cp").arg(&out).arg("com.clay.mudclient.ReleasePickTest")
+            .arg(root.join("tests/android/release-pick.txt")).output().expect("java");
+        let _ = std::fs::remove_dir_all(&out);
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), format!("{cases} cases"));
+    }
+
     // Simulate the asset-lookup logic from check_and_download_update to verify
     // the exact-match + fallback behaviour without making real HTTP requests.
     fn find_asset<'a>(assets: &'a serde_json::Value, asset_name: &str) -> Option<&'a serde_json::Value> {

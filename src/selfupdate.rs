@@ -162,7 +162,7 @@ pub fn multiuser_refused() -> String {
     format!("{SERVER}: a multiuser server isn't updated from a client; its operator updates it.")
 }
 
-/// Self-update isn't built for this platform (Android, the browser).
+/// Self-update isn't built for this platform (Termux, the bundled Android server).
 pub fn unavailable(label: &str) -> String {
     format!("{label}: update is not available on this platform.")
 }

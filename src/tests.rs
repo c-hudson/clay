@@ -27882,6 +27882,7 @@ fn app_js_reports_a_bad_argument_in_the_servers_words() {
         ("MAP_USAGE", crate::map::app::MAP_USAGE),
         ("MAP_LEVEL_USAGE", crate::map::app::MAP_LEVEL_USAGE),
         ("GREP_WINDOW_USAGE", crate::util::GREP_WINDOW_USAGE),
+        ("UPDATE_USAGE", crate::selfupdate::UPDATE_USAGE),
     ] {
         assert!(js.contains(&format!("const {name} = \"{value}\";")), "app.js {name} drifted");
     }
@@ -27897,6 +27898,43 @@ fn app_js_reports_a_bad_argument_in_the_servers_words() {
     assert_eq!(crate::util::bad_argument("Usage: /x", "-z"), "Usage: /x (no option -z)");
     assert_eq!(crate::util::bad_argument("Usage: /x", "-"), "Usage: /x (unexpected -)");
     assert_eq!(crate::util::bad_argument("Usage: /x", "y"), "Usage: /x (unexpected y)");
+}
+
+/// The Android app's own `/update` (user request 2026-12-31) is in a feature a Google Play
+/// build leaves out: its code, its permission and GitHub's address are only under
+/// selfupdate/, and noselfupdate/ has the same methods. A typed `/update` goes through the
+/// page's two halves: it used to be sent like any line, and the own half never ran.
+#[test]
+fn the_android_app_updates_itself_only_with_its_feature() {
+    let main = concat!(
+        include_str!("../android/app/src/main/java/com/clay/mudclient/MainActivity.java"),
+        include_str!("../android/app/src/main/AndroidManifest.xml"));
+    let on = include_str!("../android/app/src/selfupdate/java/com/clay/mudclient/AppUpdate.java");
+    let off = include_str!("../android/app/src/noselfupdate/java/com/clay/mudclient/AppUpdate.java");
+    let manifest = include_str!("../android/app/src/selfupdate/AndroidManifest.xml");
+    assert!(manifest.contains("android.permission.REQUEST_INSTALL_PACKAGES"));
+    assert!(on.contains("https://api.github.com/repos/c-hudson/clay/releases"));
+    for part in ["REQUEST_INSTALL_PACKAGES", "github.com", "package-archive", "canRequestPackageInstalls"] {
+        assert!(!main.contains(part) && !off.contains(part), "{part} belongs under selfupdate/");
+    }
+    for method in ["static boolean available()", "static void cleanUp(Context context)",
+        "static void start(MainActivity activity, boolean force, boolean newest)", "static void onResume(MainActivity activity)"] {
+        assert!(on.contains(method) && off.contains(method), "{method}");
+    }
+    assert!(include_str!("../android/gradle.properties").contains("\nclay.selfUpdate=true\n"));
+    assert!(include_str!("../android/app/build.gradle").contains("selfUpdate ? 'src/selfupdate/java' : 'src/noselfupdate/java'"));
+    for part in ["public boolean canUpdateApp()", "public void updateApp(boolean force, boolean newest)", "AppUpdate.onResume(this);", "AppUpdate.cleanUp(this);"] {
+        assert!(main.contains(part), "MainActivity.java no longer has {part:?}");
+    }
+
+    let js = include_str!("web/app.js");
+    let typed = &js[js.find("    function sendCommandLine() {").unwrap()..];
+    let here = typed.find("updateCommandHere(cmdTrimmed.split").expect("a typed /update is the page's");
+    assert!(here < typed.find("const sent = answeredHere || send({").unwrap());
+    let flow = &js[js.find("    function updateCommandHere(args) {").unwrap()..];
+    let local = flow.find("window.Android.getRunMode() === 'local') {\n            proceedOwnUpdate(want);\n            return;").expect("on this device there is no server half");
+    assert!(local < flow.find("updateFlow = {").unwrap());
+    assert!(js.contains("if (appUpdatesItself()) window.Android.updateApp(want.force, want.newest);"));
 }
 
 /// `/window --grep`'s words (util::grep_window_problem): a quoted pattern, `-w <world>` and

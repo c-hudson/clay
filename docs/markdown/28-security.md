@@ -282,6 +282,14 @@ on the phone itself (`127.0.0.1`) only, so nothing else can reach it, and none o
 above is needed. Its password is a new random one at every start and never leaves the
 phone.
 
+## The Android app's update
+
+`/update` in the app downloads only from Clay's GitHub releases, over HTTPS. Before
+Android's installer opens, the file must have the size and SHA-256 GitHub lists, be Clay,
+be the version asked for and be signed with the same key as the installed app; Android
+checks the key again itself and always asks you. The app holds Android's permission to
+install apps for this alone, and it does nothing until you allow it.
+
 ## The server builds
 
 - **`clay_multi`** runs a separate Clay for each user, each with its own password and
