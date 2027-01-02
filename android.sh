@@ -59,9 +59,10 @@ KEYSTORE_ALIAS="clay"
 BUNDLETOOL_JAR="$HOME/.local/share/bundletool/bundletool-all.jar"
 [[ -f "$BUNDLETOOL_JAR" ]] || die "bundletool not found: $BUNDLETOOL_JAR (see android.sh comment for one-time setup)"
 
-KEYSTORE_PASS_FILE="$HOME/.clay-keystore-pass"
+# The .aab's key. The APK is signed with the one it replaced too: tools/sign-apk.sh.
+KEYSTORE_PASS_FILE="$HOME/.clay-keystore-pass.new"
 [[ -f "$KEYSTORE_PASS_FILE" ]] || die "Keystore password file not found: $KEYSTORE_PASS_FILE"
-KEYSTORE_FILE="android/clay-release.keystore"
+KEYSTORE_FILE="$HOME/.clay-signing/clay-release-2.keystore"
 [[ -f "$KEYSTORE_FILE" ]] || die "Keystore not found: $KEYSTORE_FILE"
 
 gh auth status >/dev/null 2>&1 || die "Not authenticated with GitHub CLI. Run: gh auth login"
@@ -125,12 +126,8 @@ log "Signing Android APK..."
 rm -f android/clay-android-aligned.apk android/clay-android.apk
 zipalign -v -p 4 "$UNSIGNED_APK" android/clay-android-aligned.apk \
     || die "zipalign failed."
-$APKSIGNER sign \
-    --ks "$KEYSTORE_FILE" \
-    --ks-pass "file:${KEYSTORE_PASS_FILE}" \
-    --out android/clay-android.apk \
-    android/clay-android-aligned.apk \
-    || die "apksigner failed."
+tools/sign-apk.sh android/clay-android-aligned.apk android/clay-android.apk \
+    || die "Signing failed."
 [[ -f "android/clay-android.apk" ]] || die "Signed APK not produced."
 ok "Android APK signed."
 APK_SIZE=$(du -sh "android/clay-android.apk" | cut -f1)

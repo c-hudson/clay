@@ -325,9 +325,9 @@ final class AppUpdate {
         if (!app.getPackageName().equals(theirs.packageName)) return "the download is another app (" + theirs.packageName + ")";
         if (!f.version.split("-", 2)[0].equals(theirs.versionName)) return "the download is v" + theirs.versionName + ", not v" + f.version;
         Set<Signature> ours = signers(pm.getPackageInfo(app.getPackageName(), flags));
-        Set<Signature> signed = signers(theirs);
+        Set<Signature> taken = signersAndBefore(theirs);
         // Some Androids don't read an APK file's certificates; their installer still does.
-        if (!ours.isEmpty() && !signed.isEmpty() && !ours.equals(signed)) {
+        if (!ours.isEmpty() && !taken.isEmpty() && !taken.containsAll(ours)) {
             return "the release is signed with another key than this app";
         }
         return null;
@@ -343,6 +343,17 @@ final class AppUpdate {
         Signature[] s = Build.VERSION.SDK_INT < Build.VERSION_CODES.P ? p.signatures
             : p.signingInfo == null ? null : p.signingInfo.getApkContentsSigners();
         return s == null ? new HashSet<>() : new HashSet<>(Arrays.asList(s));
+    }
+
+    /** The APK's key, and the ones it proves it replaced (tools/sign-apk.sh): an app signed
+     *  with any of them can be updated to it. Before Android 9 there is no such proof. */
+    private static Set<Signature> signersAndBefore(PackageInfo p) {
+        Set<Signature> all = signers(p);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && p.signingInfo != null && !p.signingInfo.hasMultipleSigners()) {
+            Signature[] history = p.signingInfo.getSigningCertificateHistory();
+            if (history != null) all.addAll(Arrays.asList(history));
+        }
+        return all;
     }
 
     private static String installedVersion(Context app) {

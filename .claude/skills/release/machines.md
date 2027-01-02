@@ -234,11 +234,16 @@ the overwrite so this can't happen again:
 BT=~/Android/Sdk/build-tools/35.0.0
 # Align (-f: force-overwrite any stale aligned APK left from a prior run, see above)
 $BT/zipalign -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk android/clay-android-aligned.apk
-# Sign
-$BT/apksigner sign --ks android/clay-release.keystore --ks-pass file:$HOME/.clay-keystore-pass --out android/clay-android.apk android/clay-android-aligned.apk
-# Verify (expect "Verifies")
-$BT/apksigner verify android/clay-android.apk
+# Sign, and check the keys each Android sees (it fails loudly)
+tools/sign-apk.sh android/clay-android-aligned.apk android/clay-android.apk
 ```
+**Never sign with `apksigner` by hand.** The key was replaced on 2027-01-01 (the old one had been
+in the public repo), and an APK signed with one key only still says "Verifies" but can't be
+installed: with the old key alone, phones that have the new one refuse it; with the new key alone,
+phones that have the old one do. The keystores and the lineage are in `~/.clay-signing/`, their
+passwords in `~/.clay-keystore-pass` (old) and `~/.clay-keystore-pass.new` (new), all outside the
+repo. If one is missing, stop and ask: a new one can't take its place. Never print a password
+file, and give a password to a tool only as `file:`.
 Do not treat the Step 7 freshness check as a substitute for this — it catches a stale APK
 *after* the fact (and only because it happens to grep for a string added in the current
 release); `-f` prevents the staleness from being introduced in the first place.

@@ -27926,6 +27926,8 @@ fn the_android_app_updates_itself_only_with_its_feature() {
     for part in ["public boolean canUpdateApp()", "public void updateApp(boolean force, boolean newest)", "AppUpdate.onResume(this);", "AppUpdate.cleanUp(this);"] {
         assert!(main.contains(part), "MainActivity.java no longer has {part:?}");
     }
+    // A release signed with the key that replaced this app's is an update of it.
+    assert!(on.contains("getSigningCertificateHistory()") && on.contains("!taken.containsAll(ours)"));
 
     let js = include_str!("web/app.js");
     let typed = &js[js.find("    function sendCommandLine() {").unwrap()..];
@@ -27935,6 +27937,22 @@ fn the_android_app_updates_itself_only_with_its_feature() {
     let local = flow.find("window.Android.getRunMode() === 'local') {\n            proceedOwnUpdate(want);\n            return;").expect("on this device there is no server half");
     assert!(local < flow.find("updateFlow = {").unwrap());
     assert!(js.contains("if (appUpdatesItself()) window.Android.updateApp(want.force, want.newest);"));
+}
+
+/// The Android signing key was in this public repository until 2027-01-01 and was replaced.
+/// An APK signed with one key only can't be installed over some of the apps out there, so
+/// only tools/sign-apk.sh signs one, with keys kept outside the repository.
+#[test]
+fn the_android_app_is_signed_in_one_place_with_keys_outside_the_repo() {
+    let sign = include_str!("../tools/sign-apk.sh");
+    assert!(sign.contains("KEYS=\"$HOME/.clay-signing\"") && sign.contains("--rotation-min-sdk-version 28"));
+    for (name, text) in [("android.sh", include_str!("../android.sh")),
+        ("machines.md", include_str!("../.claude/skills/release/machines.md"))] {
+        assert!(text.contains("tools/sign-apk.sh android/clay-android-aligned.apk android/clay-android.apk"), "{name}");
+        assert!(!text.contains("apksigner sign") && !text.contains("APKSIGNER sign"), "{name} signs by itself");
+        assert!(!text.contains("android/clay-release"), "{name} takes a key from the repository");
+    }
+    assert!(include_str!("../.gitignore").contains("\n*.keystore\n"));
 }
 
 /// `/window --grep`'s words (util::grep_window_problem): a quoted pattern, `-w <world>` and

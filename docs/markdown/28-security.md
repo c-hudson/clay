@@ -286,9 +286,19 @@ phone.
 
 `/update` in the app downloads only from Clay's GitHub releases, over HTTPS. Before
 Android's installer opens, the file must have the size and SHA-256 GitHub lists, be Clay,
-be the version asked for and be signed with the same key as the installed app; Android
-checks the key again itself and always asks you. The app holds Android's permission to
-install apps for this alone, and it does nothing until you allow it.
+be the version asked for and be signed with the same key as the installed app, or with one
+that proves it replaced that key; Android checks the key again itself and always asks you.
+The app holds Android's permission to install apps for this alone, and it does nothing
+until you allow it.
+
+**The app's signing key was replaced on 2027-01-01.** The first one had been in Clay's
+public repository, protected by a password. On Android 9 and later the next version
+installs over the one you have, keeps its settings, and from then on your phone refuses
+anything signed with the old key alone. v1.8.28's own `/update` doesn't know about a
+replaced key and on most phones says "the release is signed with another key than this
+app": download that one update from the GitHub release page yourself. Android 8 can't
+replace a key and goes on with the old one, so there take Clay only from its GitHub
+releases.
 
 ## The server builds
 

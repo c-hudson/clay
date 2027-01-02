@@ -68,3 +68,8 @@ __pycache__/
 # TLS certificate and private key (teenymush.dynu.net; used by 8bit-map/serve.py), wherever they sit
 cert.pem
 key.pem
+
+# Signing keys: the Android app's are in ~/.clay-signing (tools/sign-apk.sh)
+*.keystore
+*.jks
+*.p12
