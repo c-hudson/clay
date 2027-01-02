@@ -80,6 +80,9 @@ pub mod protocol_state;
 pub mod info;
 pub mod muddler;
 pub mod linkmark;
+pub mod login2;
+#[cfg(any(test, feature = "webview-gui"))]
+pub mod hostlogin;
 pub mod linkmode;
 pub mod pueblo;
 pub mod tfrun;
@@ -14242,6 +14245,7 @@ impl App {
             }
             if changed {
                 self.end_other_sessions(client_id);
+                self.warn_weak_password(client_id);
             }
         }
         // Update web settings — flag a restart if server-affecting settings changed
@@ -19682,8 +19686,9 @@ impl App {
 
     /// Handle WsAuthKeyValidation event.
     fn handle_ws_auth_key_validation(&mut self, client_id: u64, msg: WsMessage, client_ip: &str, challenge: &str) {
+        // The salt is a password's alone: a key's login needs none.
+        let Some(login) = crate::login2::Login::of(&msg, challenge, "") else { return };
         if let WsMessage::AuthRequest {
-            auth_key: Some(key),
             current_world,
             challenge_response: uses_challenge,
             resume,
@@ -19700,19 +19705,8 @@ impl App {
             crate::http::log_remote_event("WS-KEY", client_ip,
                 &format!("challenge={}, has_stored_key={}", uses_challenge, has_key));
 
-            // If challenge_response, client sent SHA256(auth_key + challenge)
-            // We compute SHA256(stored_key + challenge) and compare
-            let is_valid = if let Some(ref ak) = self.settings.websocket_auth_key {
-                // Both compared in constant time (B3).
-                if uses_challenge {
-                    crate::util::constant_time_eq(hash_with_challenge(&ak.key, challenge).as_bytes(), key.as_bytes())
-                } else {
-                    crate::util::constant_time_eq(ak.key.as_bytes(), key.as_bytes())
-                }
-            } else {
-                false
-            };
-            if is_valid {
+            let fits = self.settings.websocket_auth_key.as_ref().and_then(|ak| login.fits(crate::login2::Secret::AuthKey(&ak.key)));
+            if let Some(crate::login2::Fits(login2_proof)) = fits {
                 crate::http::log_remote_event("WS-KEY-OK", client_ip, "accepted");
                 // Clear any accumulated violations so reconnect failures don't ban the client
                 self.ban_list.clear_violations(client_ip);
@@ -19723,6 +19717,7 @@ impl App {
                     error: None,
                     username,
                     multiuser_mode,
+                    login2_proof,
                 });
                 crate::http::log_remote_event("CLIENT-VERSION", client_ip,
                     if client_version.is_empty() { "-" } else { client_version.as_str() });
@@ -19748,6 +19743,7 @@ impl App {
                     error: Some("Invalid auth key".to_string()),
                     username: None,
                     multiuser_mode,
+                    login2_proof: None,
                 });
             }
         }
@@ -19789,6 +19785,21 @@ impl App {
         self.publish_auth_key();
         if had_one {
             self.end_other_sessions(client_id);
+        }
+    }
+
+    /// A new Clay password that is easy to guess: said to whoever set it (0: this console),
+    /// in the world they are in. Never refused.
+    pub(crate) fn warn_weak_password(&mut self, client_id: u64) {
+        let password = &self.settings.websocket_password;
+        if password.is_empty() || !util::weak_password(password) {
+            return;
+        }
+        if client_id == 0 {
+            self.add_output(util::WEAK_PASSWORD);
+        } else {
+            let world = self.ws_client_worlds.get(&client_id).map_or(self.current_world_index, |v| v.world_index);
+            self.ws_tell(client_id, world.min(self.worlds.len().saturating_sub(1)), util::WEAK_PASSWORD);
         }
     }
 
@@ -22490,6 +22501,9 @@ impl App {
                 if login_now != login_before {
                     self.end_other_sessions(client_id);
                 }
+                if login_now.0 != login_before.0 {
+                    self.warn_weak_password(client_id);
+                }
                 persistence::merge_theme_dat(self, &theme_dat);
                 persistence::merge_keybindings_dat(self, &keybindings_dat);
 
@@ -24291,6 +24305,7 @@ pub(crate) fn apply_web_settings(app: &mut App, settings: &WebSettings) {
     }
     if password_changed {
         app.end_other_sessions(0);
+        app.warn_weak_password(0);
     }
 
     let _ = persistence::save_settings(app);
@@ -30249,3 +30264,5 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::R
 mod tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod login2_tests;

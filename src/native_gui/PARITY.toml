@@ -2988,6 +2988,14 @@ feature = "a MUD world's changed TLS certificate: old and new fingerprints; Trus
 note = "app.js showCertMismatchDialog"
 
 [[item]]
+id = "ui:dialog.unknown_server"
+section = "dialogs"
+phase = 4
+status = "done"
+feature = "a first connection to a Clay with only the old login: the certificate's fingerprint, and the user's decision before anything is sent"
+note = "app.js askAboutUnknownServer; ui/mod.rs unknown_server_screen"
+
+[[item]]
 id = "ui:dialog.import"
 section = "dialogs"
 phase = 4

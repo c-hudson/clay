@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use super::client::{CertMismatch, Input, SshPasswordAsk};
+use crate::login2::{Order, Server};
 use crate::websocket::WsMessage;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -178,6 +179,7 @@ enum Command {
     Connect,
     Disconnect,
     Send(Box<WsMessage>),
+    MakeLogin(Box<Order>),
 }
 
 /// The handle the session drives the connection through.
@@ -197,6 +199,11 @@ impl Transport {
 
     pub fn disconnect(&self) {
         let _ = self.tx.unbounded_send(Command::Disconnect);
+    }
+
+    /// `Effect::MakeLogin`: answered with `Input::LoginMade` while the connection is open.
+    pub fn make_login(&self, order: Box<Order>) {
+        let _ = self.tx.unbounded_send(Command::MakeLogin(order));
     }
 
     pub fn send(&self, msg: WsMessage) {
@@ -226,8 +233,8 @@ pub fn spawn(
             let key = key.lock().ok().and_then(|k| k.clone());
             let web_path = path.lock().map(|p| p.clone()).unwrap_or_default();
             match open(&target, key.as_deref(), &web_path, &knock_off).await {
-                Ok((ws, pipe)) => {
-                    if events.unbounded_send(if pipe { Input::OpenedOnPipe } else { Input::Opened }).is_err() {
+                Ok((ws, opened)) => {
+                    if events.unbounded_send(opened).is_err() {
                         return;
                     }
                     let reason = pump(ws, &mut rx, &events).await;
@@ -291,23 +298,23 @@ async fn tcp(target: &Target) -> Result<TcpStream, Failure> {
     }
 }
 
-/// The WebSocket, and whether it runs through a Clay's pipe.
-async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &AtomicBool) -> Result<(Ws, bool), Failure> {
+/// The WebSocket, and how it opened (`Input::Opened*`).
+async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &AtomicBool) -> Result<(Ws, Input), Failure> {
     // The Clay in this process: a pipe like the local one, so the peer login.
     if target.in_process {
         let stream = crate::sshpipe::open_in_process().map_err(Failure::Other)?;
-        return handshake(target, Box::new(stream), web_path).await.map(|ws| (ws, true));
+        return handshake(target, Box::new(stream), web_path).await.map(|(ws, _)| (ws, Input::OpenedOnPipe));
     }
     if target.local {
         let stream = crate::sshpipe::open_local().await
             .map_err(|e| Failure::Other(format!("the Clay running here: {}", e.message())))?;
-        return handshake(target, Box::new(stream), web_path).await.map(|ws| (ws, true));
+        return handshake(target, Box::new(stream), web_path).await.map(|(ws, _)| (ws, Input::OpenedOnPipe));
     }
     // A new pipe channel of the SSH login (made again if it has died).
     #[cfg(feature = "ssh-transport")]
     if let Some(via) = &target.ssh {
         let tunnel = via.0.open(true).await.map_err(|e| ssh_failure(&e, via.0.target()))?;
-        return handshake(target, Box::new(tunnel), web_path).await.map(|ws| (ws, true));
+        return handshake(target, Box::new(tunnel), web_path).await.map(|(ws, _)| (ws, Input::OpenedOnPipe));
     }
     let mut stream = tcp(target).await?;
     if let Some(key) = key.filter(|k| !k.is_empty()) {
@@ -319,16 +326,22 @@ async fn open(target: &Target, key: Option<&str>, web_path: &str, knock_off: &At
             }
         }
     }
-    handshake(target, Box::new(stream), web_path).await.map(|ws| (ws, false))
+    handshake(target, Box::new(stream), web_path).await
 }
 
-/// TLS when the target wants it, then the WebSocket.
-async fn handshake(target: &Target, stream: Box<dyn Duplex>, web_path: &str) -> Result<Ws, Failure> {
+/// TLS when the target wants it, then the WebSocket. A certificate never seen before is
+/// pinned once the login went through (`login2::Verdict::In`), a changed one refused (D7);
+/// the signatures are verified for real.
+async fn handshake(target: &Target, stream: Box<dyn Duplex>, web_path: &str) -> Result<(Ws, Input), Failure> {
     let url = target.url(target.path.as_deref().unwrap_or(web_path));
-    let connector = if target.secure { Connector::Rustls(Arc::new(tls_config(&target.key()))) } else { Connector::Plain };
+    let (config, seen) = crate::platform::danger_rustls::login_config(target.key());
+    let connector = if target.secure { Connector::Rustls(Arc::new(config)) } else { Connector::Plain };
     let handshake = tokio_tungstenite::client_async_tls_with_config(url.as_str(), stream, None, Some(connector));
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
-        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Ok((ws, _))) => {
+            let cert = seen.lock().unwrap_or_else(|e| e.into_inner()).take();
+            Ok((ws, if target.secure { Input::OpenedTls(Server { cert, local: target.is_loopback() }) } else { Input::Opened }))
+        }
         Ok(Err(e)) => {
             if let Some(m) = crate::platform::danger::take_cert_mismatch() {
                 return Err(Failure::Mismatch(CertMismatch { host: m.host, old_fingerprint: m.old_fingerprint, new_fingerprint: m.new_fingerprint }));
@@ -337,12 +350,6 @@ async fn handshake(target: &Target, stream: Box<dyn Duplex>, web_path: &str) -> 
         }
         Err(_) => Err(Failure::Other(format!("{url}: no answer"))),
     }
-}
-
-/// TLS that trusts the server's certificate on first sight and pins it, refusing a
-/// changed one (D7). The signatures are still verified for real.
-fn tls_config(pin_key: &str) -> rustls::ClientConfig {
-    crate::platform::danger_rustls::client_config(pin_key.to_string())
 }
 
 /// CLAY-KNOCK v1, the client side (the server's is `http::run_knock_handshake`; Android's
@@ -428,6 +435,14 @@ async fn pump(mut ws: Ws, commands: &mut mpsc::UnboundedReceiver<Command>, event
                     if let Err(e) = ws.send(Message::Text(text)).await {
                         return format!("connection lost: {e}");
                     }
+                }
+                // On a thread of its own: this task goes on reading meanwhile.
+                Some(Command::MakeLogin(order)) => {
+                    let events = events.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let made = order.make().map(Box::new);
+                        let _ = events.unbounded_send(Input::LoginMade(order, made));
+                    });
                 }
                 Some(Command::Disconnect) | None => {
                     let _ = ws.close(None).await;

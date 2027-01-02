@@ -283,6 +283,10 @@ pub enum WsMessage {
         /// channel it opened to the pipe itself (`ssh::SshSession::open_pipe`).
         #[serde(default)]
         peer_login: bool,
+        /// This server takes the login tied to its certificate (src/login2.rs). Absent: an
+        /// older server, or one that checks no password on this connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login2: Option<crate::login2::Offer>,
     },
 
     // Authentication
@@ -333,6 +337,11 @@ pub enum WsMessage {
         /// older client, or one that never speaks (the editor pages, `/import`).
         #[serde(default)]
         interface_key: String,
+        /// The login tied to the server's certificate (src/login2.rs), answering
+        /// `ServerHello.login2`: `password_hash` and `auth_key` are empty then. An older server
+        /// never offers it, so never sees it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login2: Option<crate::login2::Answer>,
         /// The client build's version string, logged next to WS-AUTH so a single log pull
         /// answers "what is this peer running?".
         ///
@@ -371,6 +380,10 @@ pub enum WsMessage {
         username: Option<String>,  // Confirmed username on success (multiuser mode)
         #[serde(default)]
         multiuser_mode: bool,      // True if server is in multiuser mode
+        /// The server's own proof, answering an `AuthRequest.login2` it took (src/login2.rs):
+        /// a client that sent one goes on only if this is right.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login2_proof: Option<String>,
     },
     // Server sends auth key to client after successful password auth (if requested)
     KeyGenerated {
@@ -4236,8 +4249,19 @@ async fn attach_to(attacher: &Arc<dyn crate::http::Attacher>, who: crate::http::
     }
 }
 
-/// One WebSocket client, shown by the address it connected from
-/// (`handle_ws_client_shown` with nothing else to show).
+/// Check a login, off the async threads if it may take a moment (`Login::is_slow`).
+async fn checked(
+    login: crate::login2::Login,
+    check: impl FnOnce(&crate::login2::Login) -> Option<crate::login2::Fits> + Send + 'static,
+) -> Option<crate::login2::Fits> {
+    if !login.is_slow() {
+        return check(&login);
+    }
+    tokio::task::spawn_blocking(move || check(&login)).await.ok().flatten()
+}
+
+/// One WebSocket client, shown by the address it connected from and offered the old login
+/// only (`handle_ws_client_shown` with neither): what the tests drive.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_ws_client<S>(
     stream: S,
@@ -4255,7 +4279,7 @@ pub async fn handle_ws_client<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    handle_ws_client_shown(stream, client_id, backend, password_hash, password_enabled, allow_list, whitelisted_host, client_addr, ban_list, knocked, peer_verified, None).await
+    handle_ws_client_shown(stream, client_id, backend, password_hash, password_enabled, allow_list, whitelisted_host, client_addr, ban_list, knocked, peer_verified, None, None).await
 }
 
 /// Handle a single WebSocket client connection.
@@ -4290,6 +4314,9 @@ pub async fn handle_ws_client_shown<S>(
     // logs, `%host%`): where an SSH Pipe connection's SSH login came from, as its bridge
     // said (`sshpipe::read_origin`). Shown only - every rule below goes by `client_addr`.
     shown_as: Option<String>,
+    // What the login tied to this server's certificate is checked against (src/login2.rs).
+    // `None`: not offered - the SSH Pipe and clay_web check no password.
+    door: Option<crate::login2::Door>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -4416,7 +4443,7 @@ where
 
     // Send ServerHello immediately to tell client about multiuser mode
     let peer_login = peer_verified && is_single;
-    try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::ServerHello { multiuser_mode, challenge: challenge.clone(), peer_login });
+    try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::ServerHello { multiuser_mode, challenge: challenge.clone(), peer_login, login2: door.as_ref().map(crate::login2::Door::offer) });
 
     // Add client to clients map (auto-authenticated if whitelisted: a login from an
     // address the allow list names lets its next ones in without). A single Clay's rule
@@ -4450,11 +4477,13 @@ where
             error: None,
             username: None,
             multiuser_mode,
+            // Not the answer to a login: src/login2.rs `BY_ADDRESS`.
+            login2_proof: door.as_ref().map(|_| crate::login2::BY_ADDRESS.to_string()),
         };
         try_send_local(&clients, client_id, &tx, &client_ip, response);
         // Create a fake AuthRequest to trigger initial state send
         if let Some(etx) = &event_tx {
-            let _ = etx.send(AppEvent::WsClientMessage(client_id, Box::new(WsMessage::AuthRequest { username: None, password_hash: String::new(), current_world: None, auth_key: None, request_key: false, challenge_response: false, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new() }))).await;
+            let _ = etx.send(AppEvent::WsClientMessage(client_id, Box::new(WsMessage::AuthRequest { username: None, password_hash: String::new(), current_world: None, auth_key: None, request_key: false, challenge_response: false, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(), login2: None }))).await;
         }
     }
 
@@ -4614,11 +4643,13 @@ where
                 match serde_json::from_str::<WsMessage>(&text) {
                     Ok(ws_msg) => {
                     match &ws_msg {
-                        WsMessage::AuthRequest { username, password_hash: client_hash, auth_key, request_key, challenge_response: uses_challenge, ref client_version, .. } => {
-                            let has_key = auth_key.as_ref().map(|k| !k.is_empty()).unwrap_or(false);
-                            let has_pw = !client_hash.is_empty();
+                        WsMessage::AuthRequest { username, password_hash: client_hash, auth_key, request_key, challenge_response: uses_challenge, ref client_version, login2, .. } => {
+                            use crate::login2::{Fits, Kind, Login, Secret};
+                            let login2_kind = login2.as_ref().map(|a| a.kind);
+                            let has_key = auth_key.as_ref().map(|k| !k.is_empty()).unwrap_or(false) || login2_kind == Some(Kind::Key);
+                            let has_pw = !client_hash.is_empty() || login2_kind == Some(Kind::Password);
                             crate::http::log_remote_event("WS-AUTH", &client_ip,
-                                &format!("has_key={}, has_password={}, challenge={}", has_key, has_pw, uses_challenge));
+                                &format!("has_key={}, has_password={}, challenge={}, login2={}", has_key, has_pw, uses_challenge, login2.is_some()));
 
                             // The SSH Pipe: the operating system vouched for the peer being
                             // the account running this Clay, which can read the password's
@@ -4635,6 +4666,7 @@ where
                                     error: None,
                                     username: None,
                                     multiuser_mode,
+                                    login2_proof: None,
                                 });
                                 let wants_key = *request_key;
                                 if let Some(etx) = &event_tx {
@@ -4694,9 +4726,37 @@ where
                                     error: Some("Challenge-response authentication required".to_string()),
                                     username: None,
                                     multiuser_mode,
+                                    login2_proof: None,
                                 });
                                 continue;
                             }
+
+                            // The login tied to the certificate: the client must have seen
+                            // this server's. Another one means someone in between has the
+                            // client's connection and is passing it on (or a proxy ends TLS
+                            // in front of Clay). Nothing was guessed, so nothing strikes.
+                            if let Some(answer) = login2 {
+                                let refusal = match &door {
+                                    Some(door) if answer.binding == door.binding => None,
+                                    Some(door) => {
+                                        crate::http::log_remote_event("WS-BIND-MISMATCH", &client_ip,
+                                            &format!("login made for certificate {}, this server's is {}", answer.binding, door.binding));
+                                        Some("This login was made for another certificate than this server's: someone is between you and it, or a proxy is handling its encryption.")
+                                    }
+                                    None => Some("This login isn't offered here."),
+                                };
+                                if let Some(error) = refusal {
+                                    try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::AuthResponse {
+                                        success: false,
+                                        error: Some(error.to_string()),
+                                        username: None,
+                                        multiuser_mode,
+                                        login2_proof: None,
+                                    });
+                                    continue;
+                                }
+                            }
+                            let Some(login) = Login::of(&ws_msg, &challenge, door.as_ref().map_or("", |d| &d.salt)) else { continue };
 
                             // Try auth_key first (device key authentication)
                             // auth_key validation must happen in the app since keys are stored there
@@ -4715,8 +4775,7 @@ where
                                         // The key names its user (every user's key compared);
                                         // that user's own Clay then validates it and answers,
                                         // exactly as a single Clay does.
-                                        let response = auth_key.as_deref().unwrap_or("");
-                                        let Some(user) = attacher.key_user(&challenge, response, *uses_challenge) else {
+                                        let Some(user) = attacher.key_user(&login) else {
                                             log_ws_auth(&client_ip, false, None);
                                             ban_list.record_auth_failure(&client_ip, "WebSocket: failed key auth");
                                             try_send_local(&clients, client_id, &tx, &client_ip, WsMessage::AuthResponse {
@@ -4724,6 +4783,7 @@ where
                                                 error: Some("Authentication failed".to_string()),
                                                 username: None,
                                                 multiuser_mode,
+                                                login2_proof: None,
                                             });
                                             continue;
                                         };
@@ -4751,6 +4811,7 @@ where
                                                     error: Some(refused.message()),
                                                     username: None,
                                                     multiuser_mode,
+                                                    login2_proof: None,
                                                 }) {
                                                     let _ = ws_sink.send(WsRawMessage::Text(json)).await;
                                                 }
@@ -4778,6 +4839,7 @@ where
                                     error: Some("Password auth not available. Use an auth key.".to_string()),
                                     username: None,
                                     multiuser_mode,
+                                    login2_proof: None,
                                 });
                                 continue;
                             }
@@ -4805,35 +4867,34 @@ where
                                     error: Some("Not authorized from this address".to_string()),
                                     username: None,
                                     multiuser_mode,
+                                    login2_proof: None,
                                 });
                                 continue;
                             }
 
-                            // Password-based authentication
-                            // If challenge_response is true, client sent SHA256(SHA256(password) + challenge)
-                            // We compare by computing SHA256(stored_hash + challenge) on our side
-                            let (auth_success, auth_error, auth_username) = match &backend {
+                            // Password-based authentication: the password's key is slow to
+                            // make the first time, so that check has a thread of its own.
+                            let fits = match &backend {
                                 Backend::Single { .. } => {
-                                    // Single-user mode: just validate password
-                                    // (B3: compared in constant time.)
                                     let stored = stored_hash.unwrap_or_default();
-                                    let expected = if *uses_challenge { hash_with_challenge(&stored, &challenge) } else { stored };
-                                    let matches = crate::util::constant_time_eq(client_hash.as_bytes(), expected.as_bytes());
-                                    if matches {
-                                        (true, None, None)
-                                    } else {
-                                        (false, Some("Authentication failed".to_string()), None)
-                                    }
+                                    checked(login, move |login| login.fits(Secret::PasswordHash(&stored))).await
                                 }
                                 // clay_multi: a username and its password.dat password; an
                                 // unknown user and a wrong password are one answer.
-                                Backend::Multi { attacher, login: MultiLogin::Users } => match username.as_deref().filter(|u| !u.is_empty()) {
-                                    Some(user) if attacher.check_user_password(user, client_hash, &challenge, *uses_challenge) => (true, None, Some(user.to_string())),
-                                    _ => (false, Some("Authentication failed".to_string()), None),
+                                Backend::Multi { attacher, login: MultiLogin::Users } => match username.clone().filter(|u| !u.is_empty()) {
+                                    Some(user) => {
+                                        let attacher = attacher.clone();
+                                        checked(login, move |login| attacher.check_user_password(&user, login)).await
+                                    }
+                                    None => None,
                                 },
                                 // clay_web: anyone who reached the page.
-                                Backend::Multi { login: MultiLogin::Anonymous, .. } => (true, None, None),
+                                Backend::Multi { login: MultiLogin::Anonymous, .. } => Some(Fits(None)),
                             };
+                            let auth_success = fits.is_some();
+                            let login2_proof = fits.and_then(|f| f.0);
+                            let auth_error = (!auth_success).then(|| "Authentication failed".to_string());
+                            let auth_username = username.clone().filter(|_| auth_success && matches!(&backend, Backend::Multi { login: MultiLogin::Users, .. }));
 
                             // A server of many Clays: join the one this login names, starting it
                             // if need be. Refused (too many sessions from this address, the server
@@ -4867,6 +4928,7 @@ where
                                                 error: Some(refused.message()),
                                                 username: None,
                                                 multiuser_mode,
+                                                login2_proof: None,
                                             }) {
                                                 let _ = ws_sink.send(WsRawMessage::Text(json)).await;
                                             }
@@ -4920,6 +4982,7 @@ where
                                 error: auth_error,
                                 username: auth_username,
                                 multiuser_mode,
+                                login2_proof,
                             };
                             try_send_local(&clients, client_id, &tx, &client_ip, response);
 

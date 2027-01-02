@@ -378,6 +378,7 @@
                             error: if auth_success { None } else { Some("Invalid password".to_string()) },
                             username: None,
                             multiuser_mode: false,
+                            login2_proof: None,
                         };
                         let json = serde_json::to_string(&response).unwrap();
                         ws_sink.send(WsRawMessage::Text(json)).await.unwrap();
@@ -399,7 +400,7 @@
         let client_password = "test";
         let client_hash = hash_password(client_password);
         println!("Client sending hash: {}", client_hash);
-        let auth_msg = WsMessage::AuthRequest { password_hash: client_hash, username: None, current_world: None, auth_key: None, request_key: false, challenge_response: false, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new() };
+        let auth_msg = WsMessage::AuthRequest { password_hash: client_hash, username: None, current_world: None, auth_key: None, request_key: false, challenge_response: false, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(), login2: None };
         let json = serde_json::to_string(&auth_msg).unwrap();
         ws_sink.send(WsRawMessage::Text(json)).await.unwrap();
 
@@ -1315,6 +1316,7 @@
             current_world: None, auth_key: None, request_key: false, challenge_response: true,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(),
             client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         sink.send(WsRawMessage::Text(serde_json::to_string(&login).unwrap())).await.unwrap();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1398,6 +1400,7 @@
             request_key: false,
             challenge_response: false,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         let json = serde_json::to_string(&auth_msg).unwrap();
         ws_sink.send(WsRawMessage::Text(json)).await.unwrap();
@@ -1430,11 +1433,11 @@
     }
 
     impl crate::http::Attacher for MockAttacher {
-        fn key_user(&self, _challenge: &str, _response: &str, _uses_challenge: bool) -> Option<String> {
+        fn key_user(&self, _login: &crate::login2::Login) -> Option<String> {
             None
         }
-        fn check_user_password(&self, username: &str, client_hash: &str, challenge: &str, uses_challenge: bool) -> bool {
-            self.creds.check(username, client_hash, challenge, uses_challenge)
+        fn check_user_password(&self, username: &str, login: &crate::login2::Login) -> Option<crate::login2::Fits> {
+            self.creds.check(username, login)
         }
         fn attach(&self, who: crate::http::Principal, _client_id: u64) -> Result<crate::http::Attached, crate::http::Refused> {
             let name = match who {
@@ -1442,7 +1445,7 @@
                 crate::http::Principal::Visitor { ip } => format!("visitor@{ip}"),
             };
             // The one principal this mock turns away, standing in for a full server.
-            if name == "visitor@127.0.0.1" && self.creds.check("refuse-visitors", "", "", false) {
+            if name == "visitor@127.0.0.1" && self.creds.check("refuse-visitors", &crate::login2::Login::old("", "", false)).is_some() {
                 return Err(crate::http::Refused::TooManyFromIp);
             }
             if self.refuse_visitors && name.starts_with("visitor@") {
@@ -1513,11 +1516,12 @@
             current_world: None, auth_key: None, request_key: false,
             challenge_response: true,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         sink.send(WsRawMessage::Text(serde_json::to_string(&auth).unwrap())).await.unwrap();
         match source.next().await {
             Some(Ok(WsRawMessage::Text(t))) => match serde_json::from_str::<WsMessage>(&t).unwrap() {
-                WsMessage::AuthResponse { success, error, username, multiuser_mode } => {
+                WsMessage::AuthResponse { success, error, username, multiuser_mode, .. } => {
                     assert!(success, "multiuser login rejected: {:?}", error);
                     assert_eq!(username, Some("star".to_string()));
                     assert!(multiuser_mode);
@@ -1604,6 +1608,7 @@
             request_key: false,
             challenge_response: false,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         sink1.send(WsRawMessage::Text(serde_json::to_string(&auth1).unwrap())).await.unwrap();
         let error1 = if let Some(Ok(WsRawMessage::Text(text))) = source1.next().await {
@@ -1625,6 +1630,7 @@
             request_key: false,
             challenge_response: false,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         sink2.send(WsRawMessage::Text(serde_json::to_string(&auth2).unwrap())).await.unwrap();
         let error2 = if let Some(Ok(WsRawMessage::Text(text))) = source2.next().await {
@@ -1694,6 +1700,7 @@
             request_key: false,
             challenge_response: false,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         sink.send(WsRawMessage::Text(serde_json::to_string(&auth).unwrap())).await.unwrap();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(5), source.next()).await
@@ -1827,6 +1834,7 @@
             request_key: false,
             challenge_response: false,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         let event = AppEvent::WsAuthKeyValidation(1, Box::new(msg), "10.0.0.1".to_string(), "test_challenge".to_string());
 
@@ -1898,6 +1906,7 @@
             request_key: false,
             challenge_response: false,
             resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         };
         sink.send(WsRawMessage::Text(serde_json::to_string(&auth).unwrap())).await.unwrap();
 
@@ -17041,6 +17050,7 @@ third
             client_uid: "device-with-key".into(),
             instance_id: String::new(),
             interface_key: "app-android".into(),
+            login2: None,
         };
         app.handle_ws_auth_key_validation(client_id, request, "127.0.0.1", challenge);
         assert_eq!(app.ws_client_interface.get(&client_id).map(String::as_str), Some("app-android"), "a key login records its interface too");
@@ -26854,7 +26864,7 @@ fn the_web_client_resumes_a_paused_session_on_use() {
     assert!(js.contains("if (!sessionPaused || !serverResumesSession || resumeAsked) return;"));
     assert!(js.contains("send({ type: 'ResumeSession' })"));
     // Its program, for /pause: two WebView GUIs on one machine share clientUid.
-    assert_eq!(js.matches("client_uid: clientUid, instance_id: clayInstanceId,").count(), 5, "every AuthRequest (clay_web's anonymous one included)");
+    assert_eq!(js.matches("client_uid: clientUid, instance_id: clayInstanceId,").count(), 3, "every AuthRequest: a credential's, AUTO_PASSWORD's, and the one without");
     assert!(include_str!("webview_gui.rs").contains("window.CLAY_INSTANCE_ID = '{}';"));
     assert!(js.contains("['keydown', 'pointerdown', 'touchstart', 'wheel'].forEach(function(type) {\n            window.addEventListener(type, noteUserActive, { capture: true, passive: true });"));
 }
@@ -31495,4 +31505,25 @@ mod renamed_world {
             assert_eq!(file.matches(call).count(), 1, "a server handler lost {call}");
         }
     }
+}
+
+/// The Android app says word for word what src/login2.rs does (HostLogin.java).
+#[test]
+fn the_android_app_says_the_same_of_a_login() {
+    let java = include_str!("../android/app/src/main/java/com/clay/mudclient/HostLogin.java");
+    for text in [crate::login2::NO_PROOF, crate::login2::BAD_OFFER, crate::login2::ASK] {
+        assert!(java.contains(&format!("\"{text}\"")), "{text}");
+    }
+    assert!(crate::login2::ASK.contains(crate::login2::FIRST_VERSION));
+}
+
+/// Opening the login box empties its message, so a refusal's goes in after it: at a first
+/// connection it is the warning that somebody may be in between.
+#[test]
+fn the_web_login_shows_why_it_was_refused() {
+    let js = include_str!("web/app.js");
+    let arm = &js[js.find("case 'AuthResponse':").unwrap() + 5..];
+    let arm = &arm[..arm.find("\n            case '").unwrap()];
+    let after: Vec<bool> = arm.split("showAuthModal(true);").skip(1).map(|then| then.contains("elements.authError.textContent = ")).collect();
+    assert_eq!(after, [true; 3]);
 }

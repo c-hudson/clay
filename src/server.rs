@@ -180,6 +180,13 @@ pub(crate) async fn run(kind: ServerKind) -> io::Result<()> {
                 }
             };
             println!("{title}: {} account(s) in {}", creds.len(), password_path.display());
+            let weak = Credentials::weak_lines(&std::fs::read_to_string(&password_path).unwrap_or_default());
+            if !weak.is_empty() {
+                let lines: Vec<String> = weak.iter().map(usize::to_string).collect();
+                let note = format!("{} line {}: a password that is easy to guess (under 12 characters, or a common one)", Credentials::FILE, lines.join(", "));
+                println!("{title}: {note}");
+                crate::debug_log(true, &note);
+            }
             ManagerKind::Multi { password_path, users_dir: crate::clay_root_config_path("users") }
         }
         ServerKind::WebFront => {

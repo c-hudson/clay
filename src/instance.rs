@@ -357,6 +357,16 @@ impl Credentials {
         (Credentials { users }, problems)
     }
 
+    /// The lines whose password is easy to guess (`util::weak_password`): said once, as the
+    /// server starts - the operator's file, so never which password or user it is.
+    pub fn weak_lines(text: &str) -> Vec<usize> {
+        let weak = |line: &str| {
+            let line = line.trim_end_matches('\r').trim_start();
+            !line.starts_with('#') && line.split_once(' ').is_some_and(|(_, password)| crate::util::weak_password(password))
+        };
+        text.lines().enumerate().filter(|(_, line)| weak(line)).map(|(i, _)| i + 1).collect()
+    }
+
     /// Read the file; problems go to debug.log.
     pub fn load(path: &Path) -> std::io::Result<Credentials> {
         let text = std::fs::read_to_string(path)?;
@@ -367,17 +377,15 @@ impl Credentials {
         Ok(creds)
     }
 
-    /// Does `client_hash` answer for `username`? With a challenge the client sent
-    /// `SHA256(SHA256(password) + challenge)`; from loopback it may send the bare hash.
-    /// An unknown user and a wrong password are the same `false` (no enumeration).
-    pub fn check(&self, username: &str, client_hash: &str, challenge: &str, uses_challenge: bool) -> bool {
-        let Some(stored) = self.users.get(username) else { return false };
-        if uses_challenge {
-            let expected = crate::websocket::hash_with_challenge(stored, challenge);
-            crate::util::constant_time_eq(expected.as_bytes(), client_hash.as_bytes())
-        } else {
-            crate::util::constant_time_eq(stored.as_bytes(), client_hash.as_bytes())
-        }
+    /// Was `login` made with `username`'s password? An unknown user and a wrong password
+    /// are the same `None` and take as long (no enumeration): every password's key is made
+    /// first, and an unknown user's login is checked against a password nobody has.
+    pub fn check(&self, username: &str, login: &crate::login2::Login) -> Option<crate::login2::Fits> {
+        static NOBODYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let stored = self.users.get(username);
+        let nobodys = NOBODYS.get_or_init(|| crate::websocket::new_login_challenge().unwrap_or_default());
+        login.warm(self.users.values().chain([nobodys]));
+        login.fits(crate::login2::Secret::PasswordHash(stored.unwrap_or(nobodys))).filter(|_| stored.is_some())
     }
 
     pub fn has_user(&self, name: &str) -> bool {
@@ -419,17 +427,12 @@ impl KeyIndex {
         }
     }
 
-    /// The user whose key answers a WebSocket key login: `response` is
-    /// `SHA256(key + challenge)` as hex, or the bare key from loopback.
-    pub fn user_for_response(&self, challenge: &str, response: &str, uses_challenge: bool) -> Option<String> {
+    /// The user whose key `login` was made with.
+    pub fn user_for_login(&self, login: &crate::login2::Login) -> Option<String> {
         let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
         let mut found = None;
         for (key, user) in keys.iter() {
-            let matches = if uses_challenge {
-                crate::util::constant_time_eq(crate::websocket::hash_with_challenge(key, challenge).as_bytes(), response.as_bytes())
-            } else {
-                crate::util::constant_time_eq(key.as_bytes(), response.as_bytes())
-            };
+            let matches = login.fits(crate::login2::Secret::AuthKey(key)).is_some();
             if matches && found.is_none() {
                 found = Some(user.clone());
             }
@@ -696,17 +699,24 @@ impl InstanceManager {
 }
 
 impl Attacher for InstanceManager {
-    fn key_user(&self, challenge: &str, response: &str, uses_challenge: bool) -> Option<String> {
-        self.key_index.user_for_response(challenge, response, uses_challenge)
+    fn warm_logins(&self, salt: &str) {
+        let ManagerKind::Multi { password_path, .. } = &self.kind else { return };
+        if let Ok(creds) = Credentials::load(password_path) {
+            crate::login2::warm(salt, creds.users.values());
+        }
     }
 
-    fn check_user_password(&self, username: &str, client_hash: &str, challenge: &str, uses_challenge: bool) -> bool {
-        let ManagerKind::Multi { password_path, .. } = &self.kind else { return false };
+    fn key_user(&self, login: &crate::login2::Login) -> Option<String> {
+        self.key_index.user_for_login(login)
+    }
+
+    fn check_user_password(&self, username: &str, login: &crate::login2::Login) -> Option<crate::login2::Fits> {
+        let ManagerKind::Multi { password_path, .. } = &self.kind else { return None };
         match Credentials::load(password_path) {
-            Ok(creds) => creds.check(username, client_hash, challenge, uses_challenge),
+            Ok(creds) => creds.check(username, login),
             Err(e) => {
                 crate::debug_log(true, &format!("{} unreadable: {e}", Credentials::FILE));
-                false
+                None
             }
         }
     }
@@ -776,6 +786,7 @@ impl Attacher for InstanceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::login2::Login;
 
     /// A `Drop` that runs while a thread's locals are being destroyed may still log (a
     /// writer's, a runtime's): the accessors answer their defaults there instead of
@@ -864,9 +875,9 @@ mod tests {
         let text = "# accounts\nalice secret word\n\n  bob\tpw\ncarol\nd.ave x\n.hidden x\nbad name x\nalice again\nemptypw \n";
         let (creds, problems) = Credentials::parse(text);
         assert_eq!(creds.usernames(), ["alice", "bad", "d.ave"], "{problems:?}");
-        assert!(creds.check("bad", &crate::websocket::hash_password("name x"), "", false), "the first space splits: 'bad' / 'name x'");
-        assert!(creds.check("alice", &crate::websocket::hash_password("again"), "", false), "the later line wins");
-        assert!(!creds.check("alice", &crate::websocket::hash_password("secret word"), "", false));
+        assert!(creds.check("bad", &Login::old("", &crate::websocket::hash_password("name x"), false)).is_some(), "the first space splits: 'bad' / 'name x'");
+        assert!(creds.check("alice", &Login::old("", &crate::websocket::hash_password("again"), false)).is_some(), "the later line wins");
+        assert!(creds.check("alice", &Login::old("", &crate::websocket::hash_password("secret word"), false)).is_none());
         assert!(problems.iter().any(|p| p.starts_with("line 4:")), "bob with a tab, not a space: {problems:?}");
         assert!(problems.iter().any(|p| p.starts_with("line 5:")), "carol alone: {problems:?}");
         assert!(problems.iter().any(|p| p.starts_with("line 7:")), ".hidden: {problems:?}");
@@ -883,11 +894,29 @@ mod tests {
         assert!(creds.has_user("alice") && creds.has_user("d.ave"));
         let challenge = "0123456789abcdef";
         let hash = crate::websocket::hash_password("secret word");
-        assert!(creds.check("alice", &crate::websocket::hash_with_challenge(&hash, challenge), challenge, true));
-        assert!(creds.check("alice", &hash, "", false), "a bare hash (loopback)");
-        assert!(!creds.check("alice", &crate::websocket::hash_password("secret"), "", false), "the first word is not the password");
-        assert!(!creds.check("alice", &crate::websocket::hash_with_challenge(&hash, "other"), challenge, true));
-        assert!(!creds.check("nobody", &hash, "", false));
+        assert!(creds.check("alice", &Login::old(challenge, &crate::websocket::hash_with_challenge(&hash, challenge), true)).is_some());
+        assert!(creds.check("alice", &Login::old("", &hash, false)).is_some(), "a bare hash (loopback)");
+        assert!(creds.check("alice", &Login::old("", &crate::websocket::hash_password("secret"), false)).is_none(), "the first word is not the password");
+        assert!(creds.check("alice", &Login::old(challenge, &crate::websocket::hash_with_challenge(&hash, "other"), true)).is_none());
+        assert!(creds.check("nobody", &Login::old("", &hash, false)).is_none());
+        // The login tied to the certificate: the same, and the right one gets the proof.
+        let door = crate::login2::Door::new("aa11", true);
+        for (user, password, taken) in [("alice", "secret word", true), ("alice", "secret", false), ("nobody", "secret word", false)] {
+            let order = crate::login2::Order {
+                offer: Some(door.offer()), challenge: challenge.into(), binding: door.binding.clone(), username: Some(user.into()),
+                credential: crate::login2::Credential::PasswordHash(crate::websocket::hash_password(password)),
+            };
+            let made = order.make().unwrap();
+            let request = crate::websocket::WsMessage::AuthRequest {
+                username: Some(user.into()), password_hash: String::new(), current_world: None, auth_key: None, request_key: false,
+                challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(),
+                instance_id: String::new(), interface_key: String::new(), login2: made.login2,
+            };
+            let fits = creds.check(user, &Login::of(&request, challenge, &door.salt).unwrap());
+            assert_eq!(fits.is_some(), taken, "{user} {password}");
+            assert!(fits.is_none_or(|f| made.sent.unwrap().server_proved(f.0.as_deref())));
+        }
+        assert_eq!(Credentials::weak_lines("# alice x\nalice short\nbob correct horse battery\n\ncy password1234\r\nnospace\n"), [2, 5]);
         assert!(Credentials::valid_username("a_b.c-d9") && !Credentials::valid_username(".x") && !Credentials::valid_username("a b") && !Credentials::valid_username("") && !Credentials::valid_username(&"a".repeat(33)));
     }
 
@@ -898,19 +927,19 @@ mod tests {
         index.set("bob", Some("key-b"));
         assert_eq!(index.len(), 2);
         let challenge = "feedface";
-        assert_eq!(index.user_for_response(challenge, &crate::websocket::hash_with_challenge("key-b", challenge), true), Some("bob".to_string()));
-        assert_eq!(index.user_for_response("", "key-a", false), Some("alice".to_string()));
-        assert_eq!(index.user_for_response(challenge, "nope", true), None);
+        assert_eq!(index.user_for_login(&Login::old(challenge, &crate::websocket::hash_with_challenge("key-b", challenge), true)), Some("bob".to_string()));
+        assert_eq!(index.user_for_login(&Login::old("", "key-a", false)), Some("alice".to_string()));
+        assert_eq!(index.user_for_login(&Login::old(challenge, "nope", true)), None);
         let knock = [7u8; 32];
         assert_eq!(index.knock_user(&knock, &crate::http::knock_expected_response("key-a", &knock)), Some("alice".to_string()));
         assert_eq!(index.knock_user(&knock, &[0u8; 32]), None);
         // A regenerated key replaces the old one; a deleted key is gone.
         index.set("alice", Some("key-a2"));
-        assert_eq!(index.user_for_response("", "key-a", false), None);
-        assert_eq!(index.user_for_response("", "key-a2", false), Some("alice".to_string()));
+        assert_eq!(index.user_for_login(&Login::old("", "key-a", false)), None);
+        assert_eq!(index.user_for_login(&Login::old("", "key-a2", false)), Some("alice".to_string()));
         index.set("bob", None);
         assert_eq!(index.len(), 1);
-        assert_eq!(index.user_for_response("", "key-b", false), None);
+        assert_eq!(index.user_for_login(&Login::old("", "key-b", false)), None);
     }
 
     fn login_of(user: &str) -> crate::websocket::WsMessage {
@@ -918,6 +947,7 @@ mod tests {
             username: Some(user.to_string()), password_hash: String::new(), current_world: None, auth_key: None,
             request_key: false, challenge_response: false, resume: Vec::new(), resume_epochs: Vec::new(),
             client_version: String::new(), client_uid: "uid".to_string(), instance_id: String::new(), interface_key: String::new(),
+            login2: None,
         }
     }
 
@@ -940,9 +970,9 @@ mod tests {
         std::fs::write(&password_path, "alice pw\n").unwrap();
         let manager = InstanceManager::new(ManagerKind::Multi { password_path, users_dir: users_dir.clone() }, BanList::new());
         assert!(manager.is_multi());
-        assert!(manager.check_user_password("alice", &crate::websocket::hash_password("pw"), "", false));
-        assert!(!manager.check_user_password("alice", &crate::websocket::hash_password("nope"), "", false));
-        assert!(!manager.check_user_password("bob", &crate::websocket::hash_password("pw"), "", false));
+        assert!(manager.check_user_password("alice", &Login::old("", &crate::websocket::hash_password("pw"), false)).is_some());
+        assert!(manager.check_user_password("alice", &Login::old("", &crate::websocket::hash_password("nope"), false)).is_none());
+        assert!(manager.check_user_password("bob", &Login::old("", &crate::websocket::hash_password("pw"), false)).is_none());
         assert!(matches!(manager.attach(Principal::User("../x".into()), 1), Err(Refused::UnknownUser)), "no path tricks");
 
         let attached = manager.attach(Principal::User("alice".into()), 1).expect("alice's Clay starts");

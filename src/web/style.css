@@ -2332,6 +2332,14 @@ body.device-phone .side-tile-label {
     min-height: 1.2em;
 }
 
+/* A first connection's refusal is a few sentences and a fingerprint: wrapped, not a wide box. */
+#auth-error {
+    max-width: 340px;
+    margin-left: auto;
+    margin-right: auto;
+    overflow-wrap: anywhere;
+}
+
 /* Overlay */
 .overlay {
     display: none;

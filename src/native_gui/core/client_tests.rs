@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::selfupdate::UpdateWant;
-use crate::websocket::{TimestampedLine, WorldStateMsg, WsMessage};
+use crate::login2::{Door, Fits, Login, Secret, Server};
+use crate::websocket::{TimestampedLine, WorldStateMsg, WsMessage, hash_with_challenge};
 
 const CHALLENGE: &str = "abc123";
 
@@ -111,8 +112,8 @@ impl H {
         let e = self.core.start(self.now);
         self.keep(e);
         self.input(Input::Opened);
-        self.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
-        self.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false })
+        self.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
+        self.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None })
     }
 
     fn initial(&mut self, worlds: Vec<WorldStateMsg>) -> &mut Self {
@@ -180,7 +181,7 @@ fn logs_in_with_the_password_answering_the_challenge() {
     let e = h.core.start(h.now);
     assert!(e.iter().any(|e| matches!(e, Effect::Connect)));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
     let sent = h.sent();
     let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, client_uid, client_version, interface_key, .. } = auth_request(&sent) else {
         unreachable!()
@@ -191,7 +192,7 @@ fn logs_in_with_the_password_answering_the_challenge() {
     assert!(challenge_response);
     assert_eq!(client_uid, "uid-1");
     assert_eq!(client_version, crate::VERSION);
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     assert!(matches!(h.sent().as_slice(), [WsMessage::ClientTypeDeclaration { client_type: RemoteClientType::RemoteGUI }]));
     assert_eq!(h.core.status(), &Status::Online);
 }
@@ -201,12 +202,12 @@ fn a_stored_key_goes_first_and_a_refused_key_falls_back_to_the_password() {
     let mut h = H::new(Credentials { password: Some("pw".into()), auth_key: Some("k3y".into()), ..Default::default() });
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
     let sent = h.sent();
     let WsMessage::AuthRequest { password_hash, auth_key, .. } = auth_request(&sent) else { unreachable!() };
     assert!(password_hash.is_empty());
     assert_eq!(auth_key.as_deref(), Some(hash_with_challenge("k3y", CHALLENGE).as_str()), "the raw key never goes on the wire");
-    h.msg(WsMessage::AuthResponse { success: false, error: Some("Invalid key".into()), username: None, multiuser_mode: false });
+    h.msg(WsMessage::AuthResponse { success: false, error: Some("Invalid key".into()), username: None, multiuser_mode: false, login2_proof: None });
     let sent = h.sent();
     let WsMessage::AuthRequest { password_hash, auth_key, .. } = auth_request(&sent) else { unreachable!() };
     assert_eq!(password_hash, &hash_with_challenge(&hash_password("pw"), CHALLENGE));
@@ -218,7 +219,7 @@ fn without_credentials_it_asks_and_then_logs_in_on_the_same_connection() {
     let mut h = H::new(Credentials::default());
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
     assert!(h.sent().is_empty());
     assert!(matches!(h.core.status(), Status::NeedLogin { multiuser: false, error: None }));
     let e = h.core.login(Credentials { password: Some("pw".into()), ..Default::default() }, h.now);
@@ -231,8 +232,8 @@ fn a_refused_password_asks_again_and_the_login_screen_is_not_reconnected_under_t
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: false, error: Some("Invalid password".into()), username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: false, error: Some("Invalid password".into()), username: None, multiuser_mode: false, login2_proof: None });
     assert!(matches!(h.core.status(), Status::NeedLogin { error: Some(_), .. }));
     // The server closes the unauthenticated socket; nothing reconnects by itself.
     h.input(Input::Closed("timeout".into()));
@@ -253,18 +254,18 @@ fn through_the_ssh_pipe_it_logs_in_with_no_credential() {
     let mut h = H::new(Credentials { password: Some("pw".into()), auth_key: Some("k3y".into()), ..Default::default() });
     h.core.start(h.now);
     h.input(Input::OpenedOnPipe);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true, login2: None });
     let sent = h.sent();
     let WsMessage::AuthRequest { password_hash, auth_key, .. } = auth_request(&sent) else { unreachable!() };
     assert!(password_hash.is_empty() && auth_key.is_none());
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     assert_eq!(h.core.status(), &Status::Online);
 
     // A peer_login hello on a channel that isn't the pipe is not believed.
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true, login2: None });
     let sent = h.sent();
     let WsMessage::AuthRequest { password_hash, .. } = auth_request(&sent) else { unreachable!() };
     assert_eq!(password_hash, &hash_with_challenge(&hash_password("pw"), CHALLENGE));
@@ -273,9 +274,9 @@ fn through_the_ssh_pipe_it_logs_in_with_no_credential() {
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::OpenedOnPipe);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: true, login2: None });
     h.sent();
-    h.msg(WsMessage::AuthResponse { success: false, error: Some("no".into()), username: None, multiuser_mode: false });
+    h.msg(WsMessage::AuthResponse { success: false, error: Some("no".into()), username: None, multiuser_mode: false, login2_proof: None });
     assert!(h.sent().iter().all(|m| !matches!(m, WsMessage::AuthRequest { .. })), "no password through the pipe");
     assert!(matches!(h.core.status(), Status::Stopped(why) if why.contains("refused")), "{:?}", h.core.status());
 
@@ -283,7 +284,7 @@ fn through_the_ssh_pipe_it_logs_in_with_no_credential() {
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::OpenedOnPipe);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
     assert!(h.sent().iter().all(|m| !matches!(m, WsMessage::AuthRequest { .. })));
     assert!(matches!(h.core.status(), Status::Stopped(_)), "{:?}", h.core.status());
 }
@@ -293,7 +294,7 @@ fn no_challenge_means_no_credentials_on_the_wire() {
     let mut h = H::password();
     h.core.start(h.now);
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: String::new(), peer_login: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: String::new(), peer_login: false, login2: None });
     let effects = h.drain();
     assert!(!effects.iter().any(|e| matches!(e, Effect::Send(m) if matches!(**m, WsMessage::AuthRequest { .. }))));
     assert!(effects.iter().any(|e| matches!(e, Effect::Disconnect)));
@@ -584,12 +585,12 @@ fn a_reconnect_resumes_from_the_frontier_and_keeps_the_buffer() {
     h.advance(Duration::from_secs(2));
     assert!(h.drain().iter().any(|e| matches!(e, Effect::Connect)));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false, login2: None });
     let sent = h.sent();
     let WsMessage::AuthRequest { resume, resume_epochs, .. } = auth_request(&sent) else { unreachable!() };
     assert_eq!(resume, &vec![(0, 5)]);
     assert_eq!(resume_epochs, &vec![(0, 9)]);
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     // The server skips the history the client still holds; whatever it sends is ignored.
     h.initial(vec![world_msg(0, "A", 3..6, 9)]);
     assert_eq!(h.texts(0), vec!["line 0", "line 1", "line 2", "line 3", "line 4", "five"]);
@@ -606,8 +607,8 @@ fn a_resumed_world_whose_replay_never_comes_asks_for_it() {
     h.input(Input::Closed("network".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     h.initial(vec![world_msg(0, "A", 0..5, 9)]);
     h.sent();
     h.advance(Duration::from_secs(16));
@@ -621,8 +622,8 @@ fn a_new_epoch_throws_the_old_buffer_away() {
     h.input(Input::Closed("server restarted".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     h.initial(vec![world_msg(0, "A", 0..2, 10)]);
     assert_eq!(h.texts(0), vec!["line 0", "line 1"]);
     assert_eq!(h.core.worlds[0].seen.ranges(), &[(0, 1)]);
@@ -700,8 +701,8 @@ fn update_waits_for_the_reconnect_when_the_server_reloads() {
     h.drain();
     h.advance(Duration::from_secs(2));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     h.drain();
     h.initial(vec![world_msg(0, "A", 0..1, 9)]);
     assert!(h.drain().iter().any(|e| matches!(e, Effect::SelfUpdate { want } if *want == UpdateWant { force: true, newest: false })), "once connected again");
@@ -851,6 +852,119 @@ fn a_changed_certificate_stops_everything_until_the_user_trusts_it() {
     assert!(!h.drain().iter().any(|e| matches!(e, Effect::Connect)));
     let e = h.core.trust_cert();
     assert!(matches!(e.as_slice(), [Effect::TrustCert { fingerprint, .. }, Effect::Changed, Effect::Connect] if fingerprint == "bb"), "{e:?}");
+}
+
+// ---- the login tied to the server's certificate (src/login2.rs) ----
+
+/// A server on another machine with certificate `aa11`, as this window sees it.
+fn server(known: bool) -> Input {
+    let cert = crate::platform::danger_rustls::LoginCert { host_port: "h:9000".into(), fingerprint: "aa11".into(), known };
+    Input::OpenedTls(Server { cert: Some(cert), local: false })
+}
+
+fn hello(login2: Option<crate::login2::Offer>) -> WsMessage {
+    WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2 }
+}
+
+fn answer(success: bool, proof: Option<&str>) -> WsMessage {
+    let error = (!success).then(|| "Authentication failed".to_string());
+    WsMessage::AuthResponse { success, error, username: None, multiuser_mode: false, login2_proof: proof.map(str::to_string) }
+}
+
+impl H {
+    /// Carry out the `MakeLogin` asked for, as the connection's task does.
+    fn make_login(&mut self) {
+        let order = self.drain().into_iter().find_map(|e| if let Effect::MakeLogin(o) = e { Some(o) } else { None }).expect("a login to make");
+        let made = order.make().map(Box::new);
+        self.input(Input::LoginMade(order, made));
+    }
+
+    /// What a server with that password makes of the login sent.
+    fn checked(&mut self, password: &str) -> Option<Fits> {
+        let sent = self.sent();
+        let hash = hash_password(password);
+        Login::of(auth_request(&sent), CHALLENGE, &Door::new("aa11", true).salt).unwrap().fits(Secret::PasswordHash(&hash))
+    }
+
+    fn pinned(&mut self) -> bool {
+        self.drain().iter().any(|e| matches!(e, Effect::TrustCert { host, fingerprint } if host == "h:9000" && fingerprint == "aa11"))
+    }
+}
+
+#[test]
+fn a_new_servers_certificate_is_pinned_once_it_proved_itself() {
+    let door = Door::new("aa11", true);
+    let mut h = H::password();
+    h.core.start(h.now);
+    h.input(server(false)).msg(hello(Some(door.offer())));
+    assert!(!h.effects.iter().any(|e| matches!(e, Effect::Send(_))), "a password's login is made elsewhere first");
+    h.make_login();
+    let proof = h.checked("pw").expect("the right password").0;
+    // Its state before its proof, or "you're in" to nobody's login: nothing of it counts.
+    h.initial(vec![world_msg(0, "Fake", 0..3, 1)]).msg(answer(true, Some(crate::login2::BY_ADDRESS)));
+    assert!(h.core.worlds.is_empty() && h.core.status() == &Status::LoggingIn && !h.pinned());
+    h.msg(answer(true, proof.as_deref()));
+    assert_eq!(h.core.status(), &Status::Online);
+    assert!(h.pinned());
+}
+
+#[test]
+fn a_server_without_a_proof_is_left_for_good() {
+    for proof in [None, Some("00")] {
+        let mut h = H::password();
+        h.core.start(h.now);
+        h.input(server(false)).msg(hello(Some(Door::new("aa11", true).offer())));
+        h.make_login();
+        h.drain();
+        h.msg(answer(true, proof));
+        assert!(matches!(h.core.status(), Status::Stopped(why) if why == crate::login2::NO_PROOF));
+        assert!(h.effects.iter().any(|e| matches!(e, Effect::Disconnect)) && h.sent().is_empty() && !h.pinned());
+        h.input(Input::Closed("bye".into())).advance(Duration::from_secs(120));
+        assert!(!h.drain().iter().any(|e| matches!(e, Effect::Connect)));
+    }
+}
+
+#[test]
+fn a_refusal_by_a_new_server_names_its_certificate() {
+    let mut h = H::password();
+    h.core.start(h.now);
+    h.input(server(false)).msg(hello(Some(Door::new("aa11", true).offer())));
+    h.make_login();
+    h.msg(answer(false, None));
+    assert!(matches!(h.core.status(), Status::NeedLogin { error: Some(e), .. } if e.contains("aa11") && e.contains("intercepting")), "{:?}", h.core.status());
+    assert!(!h.pinned());
+}
+
+/// A login made for a connection that is gone goes nowhere.
+#[test]
+fn a_login_made_too_late_is_not_sent() {
+    let mut h = H::password();
+    h.core.start(h.now);
+    h.input(server(true)).msg(hello(Some(Door::new("aa11", true).offer())));
+    let Some(Effect::MakeLogin(order)) = h.drain().into_iter().find(|e| matches!(e, Effect::MakeLogin(_))) else { panic!() };
+    h.input(Input::Closed("lost".into())).input(server(true));
+    let made = order.make().map(Box::new);
+    h.input(Input::LoginMade(order, made));
+    assert!(h.sent().is_empty());
+}
+
+/// A server nobody has seen before with only the old login: nothing is sent until the user
+/// says yes, and then it is an old login to a certificate that is known.
+#[test]
+fn an_old_server_nobody_has_seen_is_asked_about_first() {
+    let mut h = H::password();
+    h.core.start(h.now);
+    h.input(server(false)).msg(hello(None));
+    assert_eq!(h.core.status(), &Status::UnknownServer { host: "h:9000".into(), fingerprint: "aa11".into() });
+    assert!(h.sent().is_empty() && !h.pinned());
+    h.input(Input::Closed("bye".into())).advance(Duration::from_secs(120));
+    assert!(!h.drain().iter().any(|e| matches!(e, Effect::Connect)), "nothing happens by itself");
+    let e = h.core.trust_cert();
+    assert!(matches!(e.as_slice(), [Effect::TrustCert { fingerprint, .. }, Effect::Changed, Effect::Connect] if fingerprint == "aa11"), "{e:?}");
+    h.input(server(true)).msg(hello(None));
+    assert!(matches!(auth_request(&h.sent()), WsMessage::AuthRequest { login2: None, password_hash, .. } if !password_hash.is_empty()));
+    h.msg(answer(true, None));
+    assert_eq!(h.core.status(), &Status::Online);
 }
 
 // ---- ▶ ownership ----
@@ -1333,8 +1447,8 @@ fn a_multiuser_logout_returns_to_the_login_screen_on_the_same_connection() {
     let e = t.core.start(t.now);
     t.keep(e);
     t.input(Input::Opened);
-    t.msg(WsMessage::ServerHello { multiuser_mode: true, challenge: CHALLENGE.into(), peer_login: false });
-    t.msg(WsMessage::AuthResponse { success: true, error: None, username: Some("ann".into()), multiuser_mode: true });
+    t.msg(WsMessage::ServerHello { multiuser_mode: true, challenge: CHALLENGE.into(), peer_login: false, login2: None });
+    t.msg(WsMessage::AuthResponse { success: true, error: None, username: Some("ann".into()), multiuser_mode: true, login2_proof: None });
     t.initial(vec![world_msg(0, "w", 0..3, 7)]);
     t.sent();
     let e = t.core.logout();
@@ -1363,7 +1477,7 @@ fn restarting_reconnects_at_once_and_fetches_everything_again() {
     t.input(Input::Closed("closed by the client".into()));
     assert!(t.drain().iter().any(|e| matches!(e, Effect::Connect)), "no backoff");
     t.input(Input::Opened);
-    t.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
+    t.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
     let sent = t.sent();
     assert!(matches!(auth_request(&sent), WsMessage::AuthRequest { resume, .. } if resume.is_empty()), "nothing to resume");
 }
@@ -1546,8 +1660,8 @@ fn a_resumed_worlds_replay_is_marked_as_history() {
     h.input(Input::Closed("network".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     h.initial(vec![world_msg(0, "A", 0..5, 9)]);
     h.msg(WsMessage::ScrollbackLines { world_index: 0, lines: vec![tl(5, "five"), tl(6, "six")], backfill_complete: true, clamped_by_pending: false, request_id: Some(0) });
     let lines = &h.core.worlds[0].lines;
@@ -1649,8 +1763,8 @@ fn reconnect_now_skips_the_countdown_and_only_when_closed() {
     let e = h.core.reconnect_now();
     assert!(!e.iter().any(|e| matches!(e, Effect::Connect)));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     h.initial(vec![world_msg(0, "A", 0..2, 1)]);
     assert_eq!(h.core.initial_states, 2, "a held command waits for this");
 }
@@ -1716,8 +1830,8 @@ fn a_connection_given_up_on_is_reported_once_there_is_one_again() {
     h.advance(Duration::from_secs(5));
     h.sent();
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     let sent = h.sent();
     assert!(
         sent.iter().any(|m| matches!(m, WsMessage::ReportClientLifecycle { event, source, .. } if event == "forceReconnect" && source == SOURCE)),
@@ -1727,8 +1841,8 @@ fn a_connection_given_up_on_is_reported_once_there_is_one_again() {
     h.input(Input::Closed("again".into()));
     h.advance(Duration::from_secs(5));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: CHALLENGE.into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     assert!(!h.sent().iter().any(|m| matches!(m, WsMessage::ReportClientLifecycle { .. })));
 }
 
@@ -1894,8 +2008,8 @@ fn the_worlds_other_windows_show_are_told_once_per_change_and_again_after_a_logi
     assert!(other_views(&h.sent()).is_empty(), "nothing goes out while offline");
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     h.drain();
     h.initial(vec![world_msg(0, "A", 0..2, 9), world_msg(1, "B", 0..2, 9), world_msg(2, "C", 0..2, 9)]);
     assert_eq!(other_views(&h.sent()), vec![vec![2]], "the new connection is told");
@@ -2252,8 +2366,8 @@ fn archive_lines_survive_a_reconnect_and_stay_out_of_the_cache() {
     h.input(Input::Closed("blip".into()));
     h.advance(Duration::from_secs(3));
     h.input(Input::Opened);
-    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false });
-    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false });
+    h.msg(WsMessage::ServerHello { multiuser_mode: false, challenge: "c2".into(), peer_login: false, login2: None });
+    h.msg(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None });
     h.initial(vec![world_msg(0, "A", 108..112, 9)]);
     assert_eq!(h.texts(0)[..4], ["old 0", "old 1", "old 2", "line 100"]);
     assert_eq!(h.core.worlds[0].history_position().0, (None, Some(crate::websocket::ArchiveCursor { wseq: Some(40), ts_ms: 500_000 })));

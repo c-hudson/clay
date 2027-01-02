@@ -110,6 +110,11 @@ web address:
   fall back to one. Only the same machine and the SSH Pipe (whose SSH connection is
   already encrypted) connect without Clay's own encryption.
 - **The password itself is never sent.** Logging in answers a one-time random challenge.
+- **A login is good for one server only** (v1.8.29 and later, on both sides). Clay's own
+  consoles, GUIs and the Android app tie it to the certificate they see, and the server
+  proves that it knows the password too. Someone who intercepts the connection can't pass
+  the login on, can't pose as your server, and needs a slow calculation for every password
+  they want to try. A browser can't do this; see below.
   The server refuses a bare password hash or raw key from anywhere but this machine.
 - **The server never sends its password to anyone,** not even to a logged-in client: Web
   Settings only shows that one is set. Leave the field blank to keep it.
@@ -118,6 +123,19 @@ web address:
 
 A MUD world's password is separate: it goes to the MUD the way the MUD's own connection
 does (unencrypted, unless the world uses SSL).
+
+**Choose a long password.** Clay says so when you set one that is easy to guess (under 12
+characters, or a common one), and `/info` shows it. It still works, but four unrelated words
+are far better.
+
+**Browsers are protected by their own certificate warning.** On a first visit, someone who
+intercepts the connection could send you a page of their own, so check the certificate
+before you accept it, or use one of Clay's own programs on networks you don't trust.
+
+**A proxy that handles HTTPS in front of Clay** shows its own certificate, so Clay's
+programs refuse to log in through it (`WS-BIND-MISMATCH` in `remote.log`). Give Clay the same
+certificate under **Custom Cert File**, or let the proxy pass the connection through
+untouched.
 
 ### Changing the password or the auth key
 
@@ -181,7 +199,14 @@ keys. That covers MUD worlds using SSL and every connection to another Clay (the
 console, the GUIs and the Android app).
 
 - **The first connection** is silent: Clay saves the certificate's fingerprint in
-  `~/.clay/known_hosts.dat` and connects.
+  `~/.clay/known_hosts.dat` and connects. To another Clay it is saved only once the server
+  has proved that it knows your password or key.
+- **A first connection to a Clay older than v1.8.29 asks you first,** since that one can't
+  prove itself. Compare the fingerprint shown with the **Certificate** line of `/info` on a
+  newer server, or connect once from a network you trust. `clay --grep` and `/import` can't
+  ask, so they refuse and show the fingerprint.
+- **If a first login is refused,** the password is wrong or someone is intercepting the
+  connection; the message shows the fingerprint to compare.
 - **If the certificate later changes,** Clay blocks the connection and shows the old and
   new fingerprints, with a **Trust new certificate** button. Press it only if you know
   the server's certificate was renewed; otherwise someone may be intercepting the
@@ -344,6 +369,7 @@ in local time. The ones about security:
 | `KNOCK-HTTP-DENIED` | A knocked connection asked for a page |
 | `WS-PATH-DROP` | An app connection at the wrong path |
 | `WS-REJECT` | A login refused before it was checked (no password set, or not on the allow list) |
+| `WS-BIND-MISMATCH` | A login made for another certificate than this server's: a proxy in front of Clay, or someone passing a login on. Nobody was logged in |
 | `WS-ORIGIN-REJECT` | A page of another web site tried to reach Clay through a browser on this machine |
 | `WS-SESSION-ENDED` | A session ended because the password or auth key changed |
 | `WS-HANDSHAKE-TIMEOUT` | A connection that never finished its first request |

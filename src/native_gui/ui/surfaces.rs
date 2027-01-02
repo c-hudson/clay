@@ -1039,7 +1039,7 @@ impl ClayView {
             Status::LoggingIn => Seen::LoggingIn,
             Status::Online => Seen::Online,
             Status::NeedLogin { .. } | Status::NeedSshPassword(_) => Seen::Login,
-            Status::CertMismatch(_) => Seen::Cert,
+            Status::CertMismatch(_) | Status::UnknownServer { .. } => Seen::Cert,
             Status::Reconnecting { attempt, .. } => Seen::Failed(*attempt),
             Status::Stopped(_) => Seen::Stopped,
         };

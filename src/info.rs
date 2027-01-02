@@ -647,6 +647,16 @@ impl App {
         };
         s.row("Port", self.web_port().to_string());
         s.row("Allow list", if self.settings.websocket_allow_list.trim().is_empty() { "none (password from anywhere)" } else { "set" });
+        let password = &self.settings.websocket_password;
+        s.row("Password", match password {
+            p if p.is_empty() => "none",
+            p if crate::util::weak_password(p) => "set, and easy to guess: a longer one is much safer",
+            _ => "set",
+        });
+        // What a client shows at a first connection, to compare with (src/login2.rs).
+        if let Some(fingerprint) = self.https_server.as_ref().and_then(|h| h.fingerprint.as_deref()) {
+            s.row("Certificate", fingerprint);
+        }
         s.row("Auth key", if self.settings.websocket_auth_key.is_some() { "set" } else { "none" });
         let clients: Vec<(u64, String)> = {
             let guard = ws.clients.read().unwrap_or_else(|e| e.into_inner());

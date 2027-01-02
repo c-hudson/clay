@@ -867,6 +867,13 @@
     let keyAuthFailed = false;   // Set after key rejection so reconnect skips key auth and shows password prompt
     let serverChallenge = '';  // Challenge from ServerHello for challenge-response auth
     let serverHelloSeen = false;  // ServerHello arrived on the current socket (reset on open)
+    // How this page's host logs in to the server (ServerHello.host_login, src/hostlogin.rs):
+    // 'new' (it makes the login, tied to the certificate only it sees), 'old', 'ask' (the
+    // user first), or '' in a browser.
+    let hostLogin = '';
+    let hostTrusts = '';  // the fingerprint the user said yes to, for a connection that closed meanwhile
+    let unknownServerHello = null;  // the ServerHello askAboutUnknownServer asked about
+    let loginStopped = false;  // the login can't be made safely: no reconnect by itself
     let sessionPassword = null;  // Password this session authenticated with; verifies the Android auth-key download locally (the server never sends its password)
     let worlds = [];
     let currentWorldIndex = 0;
@@ -4167,6 +4174,8 @@
         // A challenge belongs to one socket; never answer a new one with a stale value.
         serverChallenge = '';
         serverHelloSeen = false;
+        hostLogin = '';
+        loginStopped = false;
         connectionFailures = 0;
         hideCertWarning();
         setTimeout(hideConnectionLog, 800);
@@ -4374,6 +4383,8 @@
                 w._history.inflight = null;
             }
         }
+
+        if (loginStopped) return;
 
         // clay_web: no retry loop; the page says so and offers Reconnect.
         if (WEB_FRONT) {
@@ -4840,6 +4851,7 @@
                 // Store challenge for challenge-response auth
                 serverChallenge = msg.challenge || '';
                 serverHelloSeen = true;
+                hostLogin = (hostMakesLogins() && msg.host_login) || '';
                 // Server tells us upfront if it's in multiuser mode
                 if (msg.multiuser_mode) {
                     enableMultiuserAuthUI();
@@ -4875,6 +4887,11 @@
                         showAuthModal(true);
                         elements.authError.textContent = "That Clay doesn't offer the SSH Pipe's login (an older Clay?): connect to its port instead.";
                     }
+                    break;
+                }
+                // A server never seen before with only the old login: the user decides.
+                if (hostLogin === 'ask') {
+                    askAboutUnknownServer(msg);
                     break;
                 }
                 // Try auth key first (a clay_multi server names the user by the key).
@@ -4947,6 +4964,13 @@
                     // Java buffered while there was nothing to report them on - including the
                     // onCreate that says whether this was a resume or a rebuild.
                     flushAndroidLifecycleEvents();
+                } else if (msg.host_stopped && hostMakesLogins()) {
+                    // This page's host left the server (src/hostlogin.rs): what was typed or
+                    // saved isn't to blame, and trying again by itself would only repeat it.
+                    loginStopped = true;
+                    authKeyPending = false;
+                    showAuthModal(true);
+                    elements.authError.textContent = msg.error;
                 } else {
                     // If this was a key-based auth failure, show password prompt with key visible
                     if (authKeyPending) {
@@ -4955,12 +4979,11 @@
                         keyAuthFailed = true;  // Prevent key retry on any auto-reconnect
                         // Don't clear the key - show it in the UI so user can see it failed
                         showAuthModal(true);
-                        elements.authError.textContent = 'Auth key rejected - enter password';
+                        // The host's text says what to make of it at a first connection.
+                        elements.authError.textContent = 'Auth key rejected - enter password' + (hostMakesLogins() && msg.error ? '. ' + msg.error : '');
                         elements.authPassword.focus();
                         break;
                     }
-                    elements.authError.textContent = msg.error || 'Authentication failed';
-                    elements.authPassword.value = '';
                     pendingAuthPassword = null;
                     pendingAuthUsername = null;
                     // Password changed or invalid — clear cached credential so we don't loop.
@@ -4977,13 +5000,11 @@
                     if (msg.error === 'Username required' || msg.multiuser_mode) {
                         enableMultiuserAuthUI();
                     }
-                    // Show auth modal (may have been hidden during auto-login attempt)
+                    // Show auth modal (may have been hidden during auto-login attempt); it
+                    // opens empty, so the reason goes in after it.
                     showAuthModal(true);
-                    if (multiuserMode && elements.authUsername) {
-                        elements.authUsername.focus();
-                    } else {
-                        elements.authPassword.focus();
-                    }
+                    elements.authError.textContent = msg.error || 'Authentication failed';
+                    focusLogin();
                 }
                 break;
 
@@ -8622,29 +8643,9 @@
 
         debugLog('tryAuthWithKey: attempting key-based auth');
         authKeyPending = true;
-        // Challenge-response: send SHA256(auth_key + challenge) instead of raw key
         // Never the raw key: without a challenge there is nothing safe to send.
         if (!serverChallenge) { authKeyPending = false; return false; }
-        let keyValue;
-        const usesChallenge = true;
-        try {
-            keyValue = await hashPassword(authKey + serverChallenge);
-        } catch (e) {
-            keyValue = sha256Fallback(authKey + serverChallenge);
-        }
-        const msg = {
-            type: 'AuthRequest',
-            password_hash: '',  // Empty - using key instead
-            auth_key: keyValue,
-            challenge_response: usesChallenge,
-            request_key: false,
-            resume: buildResumeAckListForAuthRequest(), resume_epochs: buildResumeEpochList(), client_version: clientVersion(),
-            client_uid: clientUid, instance_id: clayInstanceId, interface_key: fontProfileKey
-        };
-        if (currentWorldIndex !== undefined) {
-            msg.current_world = currentWorldIndex;
-        }
-        ws.send(JSON.stringify(msg));
+        await sendLogin('key', authKey, null);
         return true;
     }
 
@@ -8715,7 +8716,8 @@
             // If no password but we have an auth key, try key-based auth
             if (!password && authKey) {
                 if (ws && ws.readyState === WebSocket.OPEN) {
-                    tryAuthWithKey();
+                    if (hostLogin === 'ask' && unknownServerHello) askAboutUnknownServer(unknownServerHello);
+                    else tryAuthWithKey();
                 }
                 return;
             }
@@ -8752,6 +8754,16 @@
             return;
         }
 
+        if (hostLogin === 'ask' && unknownServerHello) {
+            deferredAutoLoginPassword = password;
+            deferredAutoLoginUsername = usernameOverride ||
+                (elements.authUsername && elements.authUsernameRow.style.display !== 'none'
+                    ? (elements.authUsername.value.trim() || null)
+                    : null);
+            askAboutUnknownServer(unknownServerHello);
+            return;
+        }
+
         // Store password for saving on success (Android auto-login)
         pendingAuthPassword = password;
 
@@ -8770,36 +8782,83 @@
             lastGoodUsername = username;
         }
 
-        // Hash password with SHA-256, then apply challenge-response
-        hashPassword(password).then(async hash => {
-            // Challenge-response: SHA256(SHA256(password) + challenge)
-            const challengeHash = await hashPassword(hash + serverChallenge);
-            const msg = { type: 'AuthRequest', password_hash: challengeHash, request_key: false, challenge_response: true, resume: buildResumeAckListForAuthRequest(), resume_epochs: buildResumeEpochList(), client_version: clientVersion(), client_uid: clientUid, instance_id: clayInstanceId, interface_key: fontProfileKey };
-            if (username) {
-                msg.username = username;
-            }
-            // On reconnection, tell server which world we're viewing
-            if (currentWorldIndex !== undefined) {
-                msg.current_world = currentWorldIndex;
-            }
-            ws.send(JSON.stringify(msg));
-        }).catch(err => {
-            // Try fallback directly if hashPassword somehow failed
-            const hash = sha256Fallback(password);
-            const challengeHash = sha256Fallback(hash + serverChallenge);
-            const msg = { type: 'AuthRequest', password_hash: challengeHash, request_key: false, challenge_response: true, resume: buildResumeAckListForAuthRequest(), resume_epochs: buildResumeEpochList(), client_version: clientVersion(), client_uid: clientUid, instance_id: clayInstanceId, interface_key: fontProfileKey };
-            if (username) {
-                msg.username = username;
-            }
-            // On reconnection, tell server which world we're viewing
-            if (currentWorldIndex !== undefined) {
-                msg.current_world = currentWorldIndex;
-            }
-            ws.send(JSON.stringify(msg));
-        });
+        hashPassword(password).then(hash => sendLogin('password', hash, username));
     }
 
-    // SHA-256 hash (with fallback for insecure contexts where crypto.subtle is unavailable)
+    // Every login with a credential goes out here. `secret`: the password's SHA-256, or the
+    // auth key. Where this page's host offered to make the login ('new'), it gets the secret
+    // in a frame that never leaves this machine; otherwise the challenge is answered with
+    // SHA256(secret + challenge), which a server can't tell from one passed on by somebody
+    // in between - so never to one the user hasn't been asked about ('ask').
+    async function sendLogin(kind, secret, username) {
+        const socket = ws;
+        const answer = hostLogin === 'new' ? '' : await hashPassword(secret + serverChallenge);
+        if (hostLogin === 'ask' || !socket || socket !== ws) return;
+        const request = {
+            type: 'AuthRequest',
+            password_hash: kind === 'key' ? '' : answer,
+            challenge_response: true,
+            request_key: false,
+            resume: buildResumeAckListForAuthRequest(), resume_epochs: buildResumeEpochList(), client_version: clientVersion(),
+            client_uid: clientUid, instance_id: clayInstanceId, interface_key: fontProfileKey
+        };
+        if (kind === 'key') request.auth_key = answer;
+        if (username) request.username = username;
+        // On reconnection, tell server which world we're viewing
+        if (currentWorldIndex !== undefined) request.current_world = currentWorldIndex;
+        ws.send(JSON.stringify(hostLogin === 'new' ? { type: 'HostLogin', kind: kind, secret: secret, request: request } : request));
+    }
+
+    // Whether this page's connection is held by a host that sees the server's certificate:
+    // the WebView GUI's relay, or the Android app's own socket. Never a browser's, whatever
+    // the server says.
+    function hostMakesLogins() {
+        return window.HOST_LOGIN === true || !!(window.Android && ws && !(ws instanceof WebSocket));
+    }
+
+    function focusLogin() {
+        (multiuserMode && elements.authUsername ? elements.authUsername : elements.authPassword).focus();
+    }
+
+    // ServerHello.host_login 'ask': nothing was sent yet. Yes pins the certificate (the host
+    // does) and goes on with the login where it stood. After a Cancel, a login typed anyway
+    // asks again (authenticate).
+    function askAboutUnknownServer(hello) {
+        unknownServerHello = hello;
+        const password = deferredAutoLoginPassword, username = deferredAutoLoginUsername;
+        deferredAutoLoginPassword = null;
+        deferredAutoLoginUsername = null;
+        loginStopped = true;
+        const cert = hello.host_cert || {};
+        const goOn = function() {
+            hostTrusts = '';
+            loginStopped = false;
+            ws.send(JSON.stringify({ type: 'HostTrust' }));
+            deferredAutoLoginPassword = password;
+            deferredAutoLoginUsername = username;
+            handleMessageImpl(Object.assign({}, hello, { host_login: 'old' }));
+            if (elements.authModal.classList.contains('visible')) focusLogin();
+        };
+        if (hostTrusts && hostTrusts === cert.fingerprint) {
+            goOn();
+            return;
+        }
+        showCertDialog('First Connection',
+            '<b>' + escapeHtml(String(cert.host)) + '</b>: ' + escapeHtml(String(cert.why)),
+            ['Fingerprint: ' + cert.fingerprint], 'Trust it and log in', function() {
+                if (ws && ws.readyState === WebSocket.OPEN && serverChallenge === hello.challenge) {
+                    goOn();
+                } else {
+                    // The server gave up waiting: the next connection goes on.
+                    hostTrusts = cert.fingerprint;
+                    if (password) lastGoodPassword = password;
+                    if (password) lastGoodUsername = username;
+                    forceReconnect();
+                }
+            });
+    }
+
+    // Hash password using SHA-256
     async function hashPassword(password) {
         // Try native crypto.subtle first (only available in secure contexts)
         // Firefox throws errors on insecure contexts even when crypto.subtle exists
@@ -27013,6 +27072,15 @@
     // connection is already blocked server-side; this offers an explicit
     // "Trust new certificate" action that re-pins and reconnects.
     function showCertMismatchDialog(worldIndex, host, oldFingerprint, newFingerprint) {
+        showCertDialog('TLS Certificate Changed',
+            'The certificate for <b>' + escapeHtml(String(host)) + '</b> no longer matches the one pinned on first connect. This could mean the server was reinstalled, or that someone is intercepting your connection.',
+            ['Old: ' + oldFingerprint, 'New: ' + newFingerprint], 'Trust new certificate', function() {
+                send({ type: 'TrustCertificate', world_index: worldIndex, host: host, new_fingerprint: newFingerprint });
+            });
+    }
+
+    // The question about a certificate. `textHtml` is escaped by the caller.
+    function showCertDialog(title, textHtml, fingerprints, trustLabel, onTrust) {
         let dlg = document.getElementById('cert-mismatch-dialog');
         if (!dlg) {
             dlg = document.createElement('div');
@@ -27020,18 +27088,15 @@
             dlg.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:3000;display:flex;align-items:center;justify-content:center;';
             document.body.appendChild(dlg);
         }
-        const safeHost = escapeHtml(String(host));
-        const safeOld = escapeHtml(String(oldFingerprint));
-        const safeNew = escapeHtml(String(newFingerprint));
+        const prints = fingerprints.map(f => '<div style="font-family:monospace;font-size:0.85em;word-break:break-all;margin-bottom:6px;">' + escapeHtml(String(f)) + '</div>').join('');
         dlg.innerHTML = sanitizeHtml(`
             <div class="modal-content js-dialog js-dialog-danger" style="max-width:500px;width:90%;">
-                <div class="js-dialog-title danger">TLS Certificate Changed</div>
-                <div style="margin-bottom:10px;">The certificate for <b>${safeHost}</b> no longer matches the one pinned on first connect. This could mean the server was reinstalled, or that someone is intercepting your connection.</div>
-                <div style="font-family:monospace;font-size:0.85em;word-break:break-all;margin-bottom:6px;">Old: ${safeOld}</div>
-                <div style="font-family:monospace;font-size:0.85em;word-break:break-all;margin-bottom:16px;">New: ${safeNew}</div>
-                <div style="display:flex;gap:10px;justify-content:flex-end;">
+                <div class="js-dialog-title danger">${title}</div>
+                <div style="margin-bottom:10px;">${textHtml}</div>
+                ${prints}
+                <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px;">
                     <button id="cert-mismatch-cancel" class="btn">Cancel</button>
-                    <button id="cert-mismatch-trust" class="btn btn-danger">Trust new certificate</button>
+                    <button id="cert-mismatch-trust" class="btn btn-danger">${trustLabel}</button>
                 </div>
             </div>
         `);
@@ -27041,8 +27106,8 @@
             hideCertMismatchDialog();
         };
         document.getElementById('cert-mismatch-trust').onclick = function() {
-            send({ type: 'TrustCertificate', world_index: worldIndex, host: host, new_fingerprint: newFingerprint });
             hideCertMismatchDialog();
+            onTrust();
         };
     }
 

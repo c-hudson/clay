@@ -127,6 +127,24 @@ pub fn process_instance_id() -> &'static str {
     })
 }
 
+/// Whether a Clay password is easy to guess: said where one is set, never refused. The login
+/// makes each guess slow (src/login2.rs), which helps a fair password and not one that is
+/// among the first million tried.
+pub fn weak_password(password: &str) -> bool {
+    const COMMON: [&str; 16] = [
+        "password", "passwordpassword", "passw0rd", "qwertyuiop", "qwertyuiopasdfghjkl", "qwerty", "letmein", "iloveyou",
+        "administrator", "welcome", "changeme", "trustno", "sunshine", "abcdefghijkl", "football", "superman",
+    ];
+    let lower = password.to_lowercase();
+    // "Password2026!" is "password" with the usual tail.
+    let word = lower.trim_end_matches(|c: char| !c.is_alphabetic());
+    let distinct: std::collections::HashSet<char> = lower.chars().collect();
+    password.chars().count() < 12 || distinct.len() < 5 || word.chars().count() < 4 || COMMON.contains(&word)
+}
+
+/// What is said of one (`App::warn_weak_password`).
+pub const WEAK_PASSWORD: &str = "That password is easy to guess: it is under 12 characters, or a common one. It works, but a longer one, such as four unrelated words, is much safer.";
+
 /// Constant-time byte comparison — avoids leaking a secret's length or
 /// prefix-match progress via timing. Unlike a naive `a == b` (or a compare
 /// that early-returns on a length mismatch), this always walks the full
@@ -1684,6 +1702,16 @@ mod tests {
 
 
     // --- constant_time_eq ---
+
+    #[test]
+    fn an_easy_password_is_told_from_a_good_one() {
+        for weak in ["", "short", "elevenchars", "password1234", "Passwordpassword!", "QWERTYUIOP12", "aaaaaaaaaaaaaaa", "123456789012345", "abababababab"] {
+            assert!(weak_password(weak), "{weak:?}");
+        }
+        for good in ["correct horse battery", "x7Kq-92mVbTz", "1984-was-a-book", "häuser am see 7"] {
+            assert!(!weak_password(good), "{good:?}");
+        }
+    }
 
     #[test]
     fn constant_time_eq_sanity() {

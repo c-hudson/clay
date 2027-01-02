@@ -140,6 +140,46 @@ pub mod danger_rustls {
             .with_no_client_auth()
     }
 
+    /// The certificate a client saw on its way to log in to a Clay, and whether it was
+    /// already pinned. One never seen before is pinned by `trust`, once the server has
+    /// proved itself (src/login2.rs), not by the handshake: a second try after a refused
+    /// login would otherwise find it known.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct LoginCert {
+        pub host_port: String,
+        pub fingerprint: String,
+        pub known: bool,
+    }
+
+    impl LoginCert {
+        pub fn trust(&self) {
+            if !self.known && crate::persistence::get_pin(&self.host_port).is_none() {
+                crate::persistence::add_pin(&self.host_port, &self.fingerprint);
+            }
+        }
+    }
+
+    /// Where `login_config`'s handshake leaves the certificate it saw.
+    pub type LoginCertSlot = Arc<std::sync::Mutex<Option<LoginCert>>>;
+
+    /// `client_config` for a connection that logs in to another Clay: a changed certificate
+    /// is refused the same way, a new one is reported instead of pinned (`LoginCert`).
+    pub fn login_config(host_port: String) -> (rustls::ClientConfig, LoginCertSlot) {
+        let seen = LoginCertSlot::default();
+        let config = rustls::ClientConfig::builder_with_provider(crypto_provider().clone())
+            .with_safe_default_protocol_versions()
+            .expect("ring has TLS 1.2 and 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TofuVerifier { host_port, login: Some(seen.clone()) }))
+            .with_no_client_auth();
+        (config, seen)
+    }
+
+    /// The fingerprint a client pins for a server with this certificate.
+    pub fn fingerprint(cert: &CertificateDer<'_>) -> String {
+        sha256_hex(cert.as_ref())
+    }
+
     /// The TLS settings of Clay's own web server.
     pub fn server_config(
         certs: Vec<CertificateDer<'static>>, key: rustls::pki_types::PrivateKeyDer<'static>,
@@ -156,11 +196,14 @@ pub mod danger_rustls {
     #[derive(Debug)]
     pub struct TofuVerifier {
         host_port: String,
+        /// A login to another Clay: the certificate is reported here, and a new one is not
+        /// pinned yet (`login_config`).
+        login: Option<LoginCertSlot>,
     }
 
     impl TofuVerifier {
         pub fn new(host_port: impl Into<String>) -> Self {
-            Self { host_port: host_port.into() }
+            Self { host_port: host_port.into(), login: None }
         }
     }
 
@@ -174,6 +217,14 @@ pub mod danger_rustls {
             _now: UnixTime,
         ) -> Result<ServerCertVerified, Error> {
             let fingerprint = sha256_hex(end_entity.as_ref());
+            if let Some(slot) = &self.login {
+                let known = crate::persistence::get_pin(&self.host_port).is_some();
+                let host_port = self.host_port.clone();
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(LoginCert { host_port, fingerprint: fingerprint.clone(), known });
+                if !known {
+                    return Ok(ServerCertVerified::assertion());
+                }
+            }
             match check_pin(&self.host_port, &fingerprint) {
                 Ok(()) => Ok(ServerCertVerified::assertion()),
                 Err(msg) => Err(Error::General(msg)),

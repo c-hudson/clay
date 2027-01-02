@@ -470,3 +470,56 @@ fixes were also run against the build before them, over the LAN address.
 
 **Left as it is:** everyone behind the whitelisted host's address (one NAT) skips the
 login; `clay` is a publicly known default Web Path.
+
+### D11. The login tied to the server's certificate (2027-01-02)
+
+A review called the login (`SHA256(SHA256(password) + challenge)`) cheap to guess against for
+whoever intercepts a first, unpinned connection. It was worse: nothing in the answer says
+which server it is for, so someone in between could pass the real server's challenge on and
+the answer back, and be logged in (password or auth key). Shown on the build before, over
+TLS with a relay of its own certificate (`src/login2_tests.rs`).
+
+**The login** (`src/login2.rs`; `Login2.java` in Java, both held to `tests/android/login2.txt`):
+
+- **Fields**, all optional, ignored by older peers: `ServerHello.login2 { salt }`,
+  `AuthRequest.login2 { kind, nonce, binding, proof }`, `AuthResponse.login2_proof`.
+- **Key:** `PBKDF2-HMAC-SHA256(hex SHA256(password), salt, 600 000)`, or the auth key itself
+  (128 random bits). It starts from the SHA-256 every Clay already keeps, so nothing stored
+  changes. The count is part of the protocol and never sent: someone in between would lower
+  it. The salt comes from the certificate's fingerprint, so it needs no setting.
+- **Proof:** `HMAC-SHA256(key, label, challenge, nonce, binding, username)`, each part with
+  its length in front; the label names the side and the kind.
+- **Binding:** the SHA-256 of the server's certificate as that side sees it, `plain` without
+  TLS (this machine only). The server compares it first: another one is refused, logged
+  (`WS-BIND-MISMATCH`) and **no strike**, as nothing was guessed.
+- **The server proves itself too.** A client without the right proof leaves before it sends
+  or shows anything. `login2_proof: ""` (`BY_ADDRESS`) marks the whitelisted host's "you're
+  in", which answers no login and counts only from a known certificate.
+
+**The client's rule** (`login2::way`, `verdict`):
+
+| Certificate | Offers this login | Only the old one |
+|---|---|---|
+| Pinned, or this machine's own address | this login | the old login |
+| Never seen | this login; pinned once it has proved itself | the user is asked, with the fingerprint; `--grep` and `/import` refuse |
+
+A first certificate is **not pinned by the handshake** any more (`danger_rustls::login_config`,
+`CertPinning.Seen`): the second try after a refused login would find it known. This is the
+one change to D7's silent first connection; MUD worlds keep it.
+
+**Who makes it.** The server: `websocket::handle_ws_client_shown`'s `Door`, every check
+through `login2::Login::fits`. The consoles, `--grep`, `/import`: `remote_client.rs`. The
+native GUI: `Effect::MakeLogin`, off its UI thread. A page can't see the certificate, so its
+host does it: the WebView GUI's relay (`src/hostlogin.rs`) and the Android app
+(`HostLogin.java`); app.js hands the secret over in a `HostLogin` frame that is never passed
+on. clay_multi makes every password's key at the start and before each check, so an unknown
+user takes as long as a known one.
+
+**Left as it is:** browsers and the editor pages use the old login, which the server goes on
+taking: whoever intercepts a browser's first visit supplies the page itself. A weak password
+stays guessable, only far more slowly: setting one says so (`util::weak_password`), never
+refuses. A proxy that ends TLS in front of Clay must use Clay's own certificate (Custom Cert
+File set to the proxy's makes them one), or no Clay client can log in through it.
+
+**A PAKE later** would be another field beside `login2` in the same three messages, in Rust
+and Java, and would take away even the slow guessing.

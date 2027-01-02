@@ -1332,6 +1332,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rodio",
  "rusqlite",
  "russh",

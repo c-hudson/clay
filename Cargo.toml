@@ -51,6 +51,8 @@ serde_json = "1"
 
 # Password hashing for WebSocket authentication
 sha2 = "0.10"
+# PBKDF2 and HMAC for the login (src/login2.rs): the ring rustls already builds.
+ring = "0.17"
 hex = "0.4"
 
 # Async recursion support for Rust 1.75

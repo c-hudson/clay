@@ -188,6 +188,7 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, out
                 let _ = session.tick();
                 match session.core.status() {
                     Status::NeedLogin { .. } => fail("the server wants a login: set CLAY_PASSWORD"),
+                    Status::UnknownServer { .. } => fail("the server has never been connected to and has only the old login"),
                     Status::CertMismatch(m) => fail(&format!("the certificate of {} has changed", m.host)),
                     // CLAY_SNAPSHOT_SSH_ASK=1: open the window at the question, for steps
                     // that type the password (`text:`, `key:enter`, `pump:`).

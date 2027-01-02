@@ -27,11 +27,12 @@ use std::time::{Duration, Instant};
 use super::cache::{CacheKey, CachedLine, CachedWorld};
 use super::seq::SeenRanges;
 use crate::actions::Action;
+use crate::login2::{Credential, Made, Offer, Order, Sent, Server, THIS_MACHINE, Verdict, Way};
 use crate::stats::StatEntry;
 use crate::tf::status::StatusView;
 use crate::websocket::{
     ArchiveCursor, ArchiveLine, GlobalSettingsMsg, RemoteClientType, TimestampedLine, WorldSettingsMsg, WorldStateMsg,
-    WsMessage, hash_password, hash_with_challenge,
+    WsMessage, hash_password,
 };
 
 /// What this client calls itself in the diagnostics it sends (`ReportGap` and friends).
@@ -109,6 +110,9 @@ pub enum Status {
     NeedLogin { multiuser: bool, error: Option<String> },
     /// The server's certificate changed: nothing more happens until the user decides.
     CertMismatch(CertMismatch),
+    /// A server never seen before that offers only the old login (`login2::Way::Ask`):
+    /// nothing was sent to it, and nothing more happens until the user decides.
+    UnknownServer { host: String, fingerprint: String },
     /// The SSH login needs a password: nothing more happens until one is typed.
     NeedSshPassword(SshPasswordAsk),
     Reconnecting { at: Instant, attempt: u32, reason: String },
@@ -124,6 +128,8 @@ pub enum Effect {
     /// Close the open connection; a `Closed` input follows.
     Disconnect,
     Send(Box<WsMessage>),
+    /// Make this login away from the UI's thread (it takes a moment): `Input::LoginMade`.
+    MakeLogin(Box<Order>),
     /// Trust this certificate from now on (`persistence::replace_pin`).
     TrustCert { host: String, fingerprint: String },
     /// The server handed this client its auth key: keep it for the next login.
@@ -152,8 +158,10 @@ pub enum WorldRequest {
 /// What the transport reports.
 #[derive(Clone, Debug)]
 pub enum Input {
-    /// A connection is open (TLS and WebSocket handshakes done).
+    /// A connection is open (the WebSocket handshake done) without TLS, on this machine.
     Opened,
+    /// A connection is open over TLS: what was seen of the server (src/login2.rs).
+    OpenedTls(Server),
     /// A connection is open through a Clay's pipe (src/sshpipe.rs), over SSH or on this
     /// machine: its login is the one with no credential (`ServerHello.peer_login`) and
     /// never anything else; honoured only here.
@@ -164,6 +172,8 @@ pub enum Input {
     CertMismatch(CertMismatch),
     /// The SSH login needs a password (`--ssh`).
     SshPassword(SshPasswordAsk),
+    /// `Effect::MakeLogin` is done (`None`: the server's offer made no sense).
+    LoginMade(Box<Order>, Option<Box<Made>>),
     Message(Box<WsMessage>),
 }
 
@@ -465,6 +475,13 @@ pub struct ClientCore {
     /// Never reconnect on our own until the user acts (bad login, changed certificate).
     held: bool,
     challenge: String,
+    /// The server as this connection sees it, and its offer of the login tied to that.
+    server: Server,
+    offer: Option<Offer>,
+    /// The challenge a login is being made for (`Effect::MakeLogin`).
+    making: Option<String>,
+    /// The login sent, when it was that kind: what the server's answer is judged with.
+    sent: Option<Sent>,
     multiuser: bool,
     key_failed: bool,
     /// This connection runs through the server's SSH Pipe (`Input::OpenedOnPipe`).
@@ -605,6 +622,10 @@ impl ClientCore {
             client_uid,
             client_version: crate::VERSION.to_string(),
             phase: Phase::Idle,
+            server: THIS_MACHINE,
+            offer: None,
+            making: None,
+            sent: None,
             status: Status::Idle,
             held: false,
             challenge: String::new(),
@@ -1053,10 +1074,15 @@ impl ClientCore {
         self.take()
     }
 
-    /// The user chose to trust a changed certificate.
+    /// The user chose to trust a changed certificate, or an unknown server's.
     pub fn trust_cert(&mut self) -> Vec<Effect> {
-        if let Status::CertMismatch(m) = self.status.clone() {
-            self.out.push(Effect::TrustCert { host: m.host, fingerprint: m.new_fingerprint });
+        let trusted = match self.status.clone() {
+            Status::CertMismatch(m) => Some((m.host, m.new_fingerprint)),
+            Status::UnknownServer { host, fingerprint } => Some((host, fingerprint)),
+            _ => None,
+        };
+        if let Some((host, fingerprint)) = trusted {
+            self.out.push(Effect::TrustCert { host, fingerprint });
             self.held = false;
             self.connect();
         }
@@ -1426,8 +1452,11 @@ impl ClientCore {
     pub fn handle(&mut self, input: Input, now: Instant) -> Vec<Effect> {
         let on_pipe = matches!(input, Input::OpenedOnPipe);
         match input {
-            Input::Opened | Input::OpenedOnPipe => {
+            Input::Opened | Input::OpenedOnPipe | Input::OpenedTls(_) => {
                 self.on_pipe = on_pipe;
+                self.server = if let Input::OpenedTls(server) = input { server } else { THIS_MACHINE };
+                self.making = None;
+                self.sent = None;
                 self.peer_offered = false;
                 self.phase = Phase::AwaitHello;
                 self.challenge.clear();
@@ -1447,6 +1476,16 @@ impl ClientCore {
                 self.phase = Phase::Closed;
                 self.reconnect_at = None;
                 self.set_status(Status::NeedSshPassword(ask));
+            }
+            Input::LoginMade(order, made) => {
+                // One made for a connection that is gone answers nothing.
+                if self.making.as_ref() == Some(&order.challenge) {
+                    self.making = None;
+                    match made {
+                        Some(made) => self.send_login(*made, order.username),
+                        None => self.stop(crate::login2::BAD_OFFER),
+                    }
+                }
             }
             Input::Message(msg) => {
                 self.last_rx = now;
@@ -1555,8 +1594,12 @@ impl ClientCore {
     }
 
     fn on_message(&mut self, msg: WsMessage, now: Instant) {
+        // Nothing from a server that hasn't proved itself yet (src/login2.rs).
+        if self.server.unknown().is_some() && !matches!(msg, WsMessage::ServerHello { .. } | WsMessage::AuthResponse { .. }) {
+            return;
+        }
         match msg {
-            WsMessage::ServerHello { multiuser_mode, challenge, peer_login } => {
+            WsMessage::ServerHello { multiuser_mode, challenge, peer_login, login2 } => {
                 self.hello_deadline = None;
                 self.multiuser = multiuser_mode;
                 // Only on a channel this client opened as the pipe, whatever a hello says; and
@@ -1576,9 +1619,34 @@ impl ClientCore {
                     return;
                 }
                 self.challenge = challenge;
+                self.offer = login2;
+                if let (Way::Ask, Some(cert)) = (crate::login2::way(self.offer.as_ref(), &self.server), self.server.unknown()) {
+                    let (host, fingerprint) = (cert.host_port.clone(), cert.fingerprint.clone());
+                    self.held = true;
+                    self.set_status(Status::UnknownServer { host, fingerprint });
+                    self.out.push(Effect::Disconnect);
+                    return;
+                }
                 self.authenticate();
             }
-            WsMessage::AuthResponse { success, error, multiuser_mode, .. } => self.on_auth_response(success, error, multiuser_mode),
+            WsMessage::AuthResponse { success, error, multiuser_mode, login2_proof, .. } => {
+                match crate::login2::verdict(&self.server, self.sent.as_ref(), success, error.as_deref(), login2_proof.as_deref()) {
+                    Verdict::In => {
+                        if let Some(cert) = self.server.cert.as_mut().filter(|c| !c.known) {
+                            cert.known = true;
+                            self.out.push(Effect::TrustCert { host: cert.host_port.clone(), fingerprint: cert.fingerprint.clone() });
+                        }
+                        self.on_auth_response(true, None, multiuser_mode);
+                    }
+                    Verdict::Unasked => {}
+                    // `error` as the server said it where something looks at its text.
+                    Verdict::Refused(why) => {
+                        self.multiuser |= error.as_deref() == Some("Username required");
+                        self.on_auth_response(false, Some(why), multiuser_mode);
+                    }
+                    Verdict::NoProof => self.stop(crate::login2::NO_PROOF),
+                }
+            }
             WsMessage::KeyGenerated { auth_key } => self.adopt_key(auth_key),
             WsMessage::ThemeCssVarsUpdated { colors_json, .. } => {
                 // A live theme edit (the theme editor): the colours as the settings carry them.
@@ -1989,7 +2057,15 @@ impl ClientCore {
         }
     }
 
-    fn authenticate(&mut self) {
+    /// Nothing more goes to this server, and nothing reconnects by itself.
+    fn stop(&mut self, why: &str) {
+        self.held = true;
+        self.set_status(Status::Stopped(why.into()));
+        self.out.push(Effect::Disconnect);
+    }
+
+    /// The login, and where this window was (what it has of each world).
+    fn send_login(&mut self, made: Made, username: Option<String>) {
         let resume = self.ack_list();
         let resume_epochs: Vec<(usize, u64)> = self
             .worlds
@@ -2000,15 +2076,16 @@ impl ClientCore {
             .collect();
         self.resume_sent =
             resume.iter().filter_map(|&(i, _)| self.worlds.get(i).map(|w| (w.name.clone(), i))).collect();
-        let base = |password_hash: String, auth_key: Option<String>, username: Option<String>| WsMessage::AuthRequest {
+        self.sent = made.sent;
+        self.send(WsMessage::AuthRequest {
             username,
-            password_hash,
+            password_hash: made.password_hash,
             current_world: None,
-            auth_key,
+            auth_key: made.auth_key,
             request_key: false,
             challenge_response: true,
-            resume: resume.clone(),
-            resume_epochs: resume_epochs.clone(),
+            resume,
+            resume_epochs,
             client_version: self.client_version.clone(),
             client_uid: self.client_uid.clone(),
             // This GUI's other windows share the connection; another GUI on this machine
@@ -2016,29 +2093,47 @@ impl ClientCore {
             instance_id: crate::util::process_instance_id().to_string(),
             // This GUI's text-to-speech is kept under its key (its program on its OS).
             interface_key: crate::font_profile::native_key().to_string(),
+            login2: made.login2,
+        });
+    }
+
+    fn authenticate(&mut self) {
+        let order = |credential: Credential, username: Option<String>| Order {
+            offer: self.offer.clone(),
+            challenge: self.challenge.clone(),
+            binding: self.server.binding().to_string(),
+            username,
+            credential,
         };
         // Through the SSH Pipe: no credential at all (src/sshpipe.rs).
         if self.peer_offered {
-            let msg = base(String::new(), None, None);
             self.phase = Phase::AwaitAuth { with_key: false };
-            self.send(msg);
+            self.send_login(Made { password_hash: String::new(), auth_key: None, login2: None, sent: None }, None);
             return;
         }
         let key = self.creds.auth_key.clone().filter(|k| !k.is_empty());
         // A key logs in on a clay_multi server too: the server names the user by it.
         if let (Some(key), false) = (key, self.key_failed) {
-            let msg = base(String::new(), Some(hash_with_challenge(&key, &self.challenge)), None);
+            let made = order(Credential::AuthKey(key), None).make();
             self.phase = Phase::AwaitAuth { with_key: true };
-            self.send(msg);
+            match made {
+                Some(made) => self.send_login(made, None),
+                None => self.stop(crate::login2::BAD_OFFER),
+            }
             return;
         }
         let username = self.creds.username.clone().filter(|u| !u.is_empty());
         match self.creds.password.clone() {
             Some(pw) if !self.multiuser || username.is_some() => {
-                let hash = hash_with_challenge(&hash_password(pw.trim()), &self.challenge);
-                let msg = base(hash, None, if self.multiuser { username } else { None });
+                let order = order(Credential::PasswordHash(hash_password(pw.trim())), if self.multiuser { username } else { None });
                 self.phase = Phase::AwaitAuth { with_key: false };
-                self.send(msg);
+                // A password's own key takes a moment to make: not here.
+                if self.offer.is_some() {
+                    self.making = Some(self.challenge.clone());
+                    self.out.push(Effect::MakeLogin(Box::new(order)));
+                } else if let Some(made) = order.make() {
+                    self.send_login(made, order.username);
+                }
             }
             _ => {
                 self.phase = Phase::NeedLogin;
@@ -2062,7 +2157,7 @@ impl ClientCore {
             self.set_status(Status::Online);
             return;
         }
-        self.multiuser |= multiuser_mode || error.as_deref() == Some("Username required");
+        self.multiuser |= multiuser_mode;
         if self.peer_offered {
             // The SSH Pipe's login refused: through a pipe there is no other.
             self.peer_offered = false;

@@ -1571,6 +1571,7 @@ impl ClayView {
             Status::LoggingIn => "Logging in…".into(),
             Status::NeedLogin { .. } => "Log in".into(),
             Status::CertMismatch(_) => "The server's certificate has changed".into(),
+            Status::UnknownServer { .. } => "First connection to this server".into(),
             Status::NeedSshPassword(ask) => format!("SSH password for {}", ask.login),
             Status::Reconnecting { at, reason, .. } => {
                 let secs = at.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64;
@@ -1745,16 +1746,31 @@ impl ClayView {
                 .child(mono(old))
                 .child(div().text_size(px(13.0)).child("Now:"))
                 .child(mono(new))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(Button::new("trust").label("Trust the new certificate").on_click(cx.listener(|this, _, _w, cx| {
-                            let fx = this.session.trust_cert();
-                            this.after(fx, cx);
-                        })))
-                        .child(Button::new("quit").primary().label("Don't connect").on_click(|_, _w, cx| cx.quit())),
-                ),
+                .child(self.trust_buttons("Trust the new certificate", cx)),
+        )
+    }
+
+    fn trust_buttons(&self, trust: &'static str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .gap_2()
+            .child(Button::new("trust").label(trust).on_click(cx.listener(|this, _, _w, cx| {
+                let fx = this.session.trust_cert();
+                this.after(fx, cx);
+            })))
+            .child(Button::new("quit").primary().label("Don't connect").on_click(|_, _w, cx| cx.quit()))
+    }
+
+    /// `Status::UnknownServer` (app.js `askAboutUnknownServer`).
+    fn unknown_server_screen(&self, host: &str, fingerprint: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().items_center().justify_center().child(
+            self.panel()
+                .w(px(560.0))
+                .child(div().text_size(px(18.0)).child(format!("First connection to {host}")))
+                .child(div().text_size(px(14.0)).child(crate::login2::ASK))
+                .child(div().text_size(px(13.0)).child("Its certificate's fingerprint:"))
+                .child(div().font_family(self.fonts.primary.clone()).text_size(px(12.0)).child(fingerprint.to_string()))
+                .child(self.trust_buttons("Trust it and log in", cx)),
         )
     }
 }
@@ -1833,11 +1849,12 @@ impl Render for ClayView {
             window.focus(&self.focus, cx);
         }
         let body = match self.session.core.status().clone() {
-            // The main window logs in and answers a changed certificate for every window.
-            Status::NeedLogin { .. } | Status::CertMismatch(_) | Status::NeedSshPassword(_) if self.is_follower() => self.leader_screen().into_any_element(),
+            // The main window logs in and answers for the certificate for every window.
+            Status::NeedLogin { .. } | Status::CertMismatch(_) | Status::UnknownServer { .. } | Status::NeedSshPassword(_) if self.is_follower() => self.leader_screen().into_any_element(),
             Status::NeedLogin { multiuser, error } => self.login_screen(multiuser, error, cx).into_any_element(),
             Status::NeedSshPassword(ask) => self.ssh_password_screen(&ask, cx).into_any_element(),
             Status::CertMismatch(m) => self.mismatch_screen(&m.host, &m.old_fingerprint, &m.new_fingerprint, cx).into_any_element(),
+            Status::UnknownServer { host, fingerprint } => self.unknown_server_screen(&host, &fingerprint, cx).into_any_element(),
             _ => self.panes_body(window, cx),
         };
         // A grep window shows its matches and nothing else (app.js GREP_MODE).
@@ -1874,7 +1891,7 @@ impl Render for ClayView {
             Some(false) => self.in_other_pane(|this| this.status_bar(false, window, cx)).unwrap_or_else(|| self.status_bar(true, window, cx)),
             _ => self.status_bar(true, window, cx),
         });
-        let show_input = !grep && !hides_chrome && !matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_) | Status::NeedSshPassword(_));
+        let show_input = !grep && !hides_chrome && !matches!(self.session.core.status(), Status::NeedLogin { .. } | Status::CertMismatch(_) | Status::UnknownServer { .. } | Status::NeedSshPassword(_));
         let input_bar = show_input.then(|| self.input_bar(window, cx));
         // With no input field painted there would be no input handler at all this frame
         // (GPUI keeps the ones registered while painting), so no IME: one more, here.

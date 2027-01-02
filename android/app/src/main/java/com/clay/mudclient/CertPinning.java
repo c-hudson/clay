@@ -45,6 +45,31 @@ final class CertPinning {
 
     private CertPinning() {}
 
+    /**
+     * The certificate one connection showed, and whether it was pinned already. One never
+     * seen before is pinned by {@link #trust}, once the login showed that the server knows
+     * the secret too (HostLogin, src/login2.rs), not by the handshake: a second try after a
+     * refused login would otherwise find it known.
+     */
+    static final class Seen {
+        private final Context context;
+        volatile String hostPort;
+        /** Null on a connection without TLS. */
+        volatile String fingerprint;
+        volatile boolean known;
+
+        Seen(Context context) {
+            this.context = context.getApplicationContext();
+        }
+
+        synchronized void trust() {
+            if (fingerprint == null || known) return;
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(hostPort, fingerprint).apply();
+            known = true;
+            Log.i(TAG, "Pinned new certificate for " + hostPort);
+        }
+    }
+
     /** Thrown when a pinned host presents a certificate that doesn't match its stored pin. */
     static final class PinMismatchException extends CertificateException {
         final String hostPort;
@@ -85,13 +110,13 @@ final class CertPinning {
     }
 
     /**
-     * Builds an {@link X509ExtendedTrustManager} that pins the first certificate seen per
-     * host:port and rejects any later mismatch. Uses the extended (Socket/SSLEngine-aware)
+     * Builds an {@link X509ExtendedTrustManager} that reports the certificate to {@code seen}
+     * and rejects one that isn't the host:port's pinned one. Uses the extended (Socket/SSLEngine-aware)
      * trust manager API specifically so the actual target hostname is available at
      * verification time — a plain {@code X509TrustManager} has no way to know which host the
      * certificate is even for.
      */
-    static X509ExtendedTrustManager createTofuTrustManager(Context context) {
+    static X509ExtendedTrustManager createTofuTrustManager(Context context, final Seen seen) {
         final Context appContext = context.getApplicationContext();
         return new X509ExtendedTrustManager() {
             @Override
@@ -136,14 +161,13 @@ final class CertPinning {
                 String fingerprint = sha256Hex(chain[0]);
                 SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 String pinned = prefs.getString(hostPort, null);
-                if (pinned == null) {
-                    // First time seeing this host:port - trust on first use, and pin it.
-                    prefs.edit().putString(hostPort, fingerprint).apply();
-                    Log.i(TAG, "Pinned new certificate for " + hostPort);
-                } else if (!pinned.equals(fingerprint)) {
+                if (pinned != null && !pinned.equals(fingerprint)) {
                     Log.w(TAG, "Certificate mismatch for " + hostPort);
                     throw new PinMismatchException(hostPort, pinned, fingerprint);
                 }
+                seen.hostPort = hostPort;
+                seen.fingerprint = fingerprint;
+                seen.known = pinned != null;
             }
 
             @Override

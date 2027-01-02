@@ -34,6 +34,7 @@ use crate::{
     websocket, popup, keybindings, tf, platform, persistence,
 };
 use crate::input_handler::*;
+use crate::login2::{Credential, Made, Order, Sent, Server, THIS_MACHINE, Verdict, Way};
 use crate::rendering::*;
 use crate::platform::*;
 
@@ -191,8 +192,8 @@ pub(crate) async fn run_grep(host: Option<String>, ssh: bool, opts: GrepOptions)
         GrepRoute::Pipe => {
             let label = "The Clay running here";
             let Some(stream) = opened else { unreachable!("grep_route answers Pipe only for an opened pipe") };
-            let (ws_write, ws_read) = connected_or_exit(pipe_websocket(stream).await);
-            run_grep_client(ws_write, ws_read, GrepLogin::Peer, label, &opts).await
+            let connection = connected_or_exit(pipe_websocket(stream).await);
+            run_grep_client(connection, GrepLogin::Peer, label, &opts).await
         }
         GrepRoute::Ssh(target) => {
             #[cfg(feature = "ssh-transport")]
@@ -203,8 +204,8 @@ pub(crate) async fn run_grep(host: Option<String>, ssh: bool, opts: GrepOptions)
                     std::process::exit(1);
                 };
                 let label = target.spec();
-                let (ws_write, ws_read) = connected_or_exit(ConnectTarget::Ssh { link }.open(true).await);
-                run_grep_client(ws_write, ws_read, GrepLogin::Peer, &label, &opts).await
+                let connection = connected_or_exit(ConnectTarget::Ssh { link }.open(true).await);
+                run_grep_client(connection, GrepLogin::Peer, &label, &opts).await
             }
             #[cfg(not(feature = "ssh-transport"))]
             {
@@ -236,15 +237,15 @@ pub(crate) async fn run_grep(host: Option<String>, ssh: bool, opts: GrepOptions)
             }
             let fallback_url = (try_fallback && plaintext_ok).then(|| remote.url("ws"));
             let mut target = ConnectTarget::Direct { ws_url, fallback_url, remote };
-            let (ws_write, ws_read) = connected_or_exit(target.open(true).await);
-            run_grep_client(ws_write, ws_read, GrepLogin::Password(password), &addr, &opts).await
+            let connection = connected_or_exit(target.open(true).await);
+            run_grep_client(connection, GrepLogin::Password(password), &addr, &opts).await
         }
     }
 }
 
 /// The connection `clay --grep` searches through, or the reason it has none, said, and the
 /// process ended: a changed certificate is never trusted from here (the console asks).
-fn connected_or_exit(result: Result<(BoxedWsWrite, BoxedWsRead), ConnectError>) -> (BoxedWsWrite, BoxedWsRead) {
+fn connected_or_exit(result: Result<Opened, ConnectError>) -> Opened {
     match result {
         Ok(pair) => pair,
         Err(ConnectError::CertChanged(mismatch)) => {
@@ -304,12 +305,11 @@ fn grep_archive_file(opts: &GrepOptions) -> io::Result<()> {
     Ok(())
 }
 
-/// Searches a Clay's output through `ws_write`/`ws_read` and prints the matching lines to
+/// Searches a Clay's output through `connection` and prints the matching lines to
 /// stdout; with `-D` (`opts.archive`) its archive too (`GrepArchive`). `label` names the
 /// Clay in what is said on stderr.
 async fn run_grep_client(
-    ws_write: BoxedWsWrite,
-    mut ws_read: BoxedWsRead,
+    (ws_write, mut ws_read, mut server): Opened,
     login: GrepLogin,
     label: &str,
     opts: &GrepOptions,
@@ -333,37 +333,29 @@ async fn run_grep_client(
     // Messages to the server go through this channel to the writer task.
     let (ws_tx, _ws_write_handle) = spawn_ws_writer(ws_write);
 
-    // Wait for ServerHello to get challenge
-    let (server_challenge, peer_login) = loop {
-        match ws_read.next().await {
-            Some(Ok(Message::Text(text))) => {
-                if let Ok(WsMessage::ServerHello { challenge, peer_login, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                    break (challenge, peer_login);
-                }
-            }
-            Some(Ok(Message::Close(_))) | None => {
-                eprintln!("Connection closed before authentication");
-                std::process::exit(1);
-            }
-            _ => {}
-        }
+    let fail = |why: String| -> ! {
+        eprintln!("{why}");
+        std::process::exit(1)
     };
+    let Some(hello) = wait_hello(&mut ws_read).await else { fail("Connection closed before authentication".to_string()) };
 
     // Through a pipe the peer login is the only one (a password is never asked there);
-    // otherwise the challenge answered with the password's hash.
-    let password_hash = match &login {
-        GrepLogin::Peer if !peer_login => {
-            eprintln!("{label} doesn't offer the SSH Pipe's login (an older Clay?): search it through its port instead, --grep=host[:port] with CLAY_PASSWORD.");
-            std::process::exit(1);
+    // otherwise the password's.
+    let made = match &login {
+        GrepLogin::Peer if !hello.peer_login => {
+            fail(format!("{label} doesn't offer the SSH Pipe's login (an older Clay?): search it through its port instead, --grep=host[:port] with CLAY_PASSWORD."))
         }
-        GrepLogin::Peer => String::new(),
-        GrepLogin::Password(password) => hash_with_challenge(&hash_password(password), &server_challenge),
+        GrepLogin::Peer => no_credential(),
+        GrepLogin::Password(password) => {
+            let credential = Credential::PasswordHash(hash_password(password));
+            make_login(credential, None, &hello, &server).await.unwrap_or_else(|why| fail(why))
+        }
     };
     // `resume` is intentionally empty: this process holds no prior per-world seq state at
     // this point (it's a one-shot invocation, not a reconnect - there is no persisted
     // client-side state to resume from). See docs/design/PROTOCOL-ROADMAP.md Step 6.
     let _ = ws_tx.send(WsMessage::AuthRequest {
-        password_hash,
+        password_hash: made.password_hash,
         username: None,
         current_world: None,
         auth_key: None,
@@ -377,26 +369,14 @@ async fn run_grep_client(
         client_uid: String::new(),
         instance_id: String::new(),
         interface_key: String::new(),
+        login2: made.login2,
     });
 
-    // Wait for auth response
-    loop {
-        match ws_read.next().await {
-            Some(Ok(Message::Text(text))) => {
-                if let Ok(WsMessage::AuthResponse { success, error, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                    if !success {
-                        eprintln!("Authentication failed: {}", printable(&error.unwrap_or_default()));
-                        std::process::exit(1);
-                    }
-                    break;
-                }
-            }
-            Some(Ok(Message::Close(_))) | None => {
-                eprintln!("Connection closed during authentication");
-                std::process::exit(1);
-            }
-            _ => {}
-        }
+    match wait_login_answer(&mut ws_read, &mut server, made.sent.as_ref()).await {
+        Ok(()) => {}
+        Err(LoginError::Closed) => fail("Connection closed during authentication".to_string()),
+        Err(LoginError::Refused(why)) => fail(format!("Authentication failed: {why}")),
+        Err(LoginError::NoProof) => fail(crate::login2::NO_PROOF.to_string()),
     }
 
     // Wait for InitialState
@@ -788,11 +768,11 @@ pub(crate) async fn run_import_client(
     let host_port_key = addr_with_port.clone();
     let ws_url = remote.url("wss");
 
-    let ws_stream = {
+    let (ws_stream, mut server) = {
         let attempt = tokio::time::timeout(IMPORT_NET_TIMEOUT, connect_wss(&ws_url, &host_port_key)).await;
 
         match attempt {
-            Ok(Ok((stream, _))) => stream,
+            Ok(Ok(opened)) => opened,
             Ok(Err(e)) => {
                 // A pin mismatch means the target's certificate changed since we last trusted
                 // it (possible MITM, or a reinstalled/re-keyed server) — never silently fall
@@ -816,7 +796,7 @@ pub(crate) async fn run_import_client(
                 }
                 let fallback_url = remote.url("ws");
                 match tokio::time::timeout(IMPORT_NET_TIMEOUT, connect_async(&fallback_url)).await {
-                    Ok(Ok((stream, _))) => stream,
+                    Ok(Ok((stream, _))) => (stream, THIS_MACHINE),
                     Ok(Err(e2)) => return Err(ImportClientError::ConnectFailed(format!("Failed to connect to {}: {} (after wss:// failed: {})", fallback_url, e2, e))),
                     Err(_) => return Err(ImportClientError::ConnectFailed(format!("Timed out connecting to {}", fallback_url))),
                 }
@@ -837,84 +817,43 @@ pub(crate) async fn run_import_client(
         }
     });
 
-    // Wait for ServerHello to get the auth challenge.
-    let server_challenge = match tokio::time::timeout(IMPORT_NET_TIMEOUT, async {
-        loop {
-            match ws_read.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    if let Ok(WsMessage::ServerHello { challenge, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                        return Some(challenge);
-                    }
-                }
-                Some(Ok(Message::Close(_))) | None => return None,
-                _ => {}
-            }
-        }
-    }).await {
-        Ok(Some(challenge)) => challenge,
+    let hello = match tokio::time::timeout(IMPORT_NET_TIMEOUT, wait_hello(&mut ws_read)).await {
+        Ok(Some(hello)) => hello,
         Ok(None) => return Err(ImportClientError::ConnectFailed("Connection closed before authentication".to_string())),
         Err(_) => return Err(ImportClientError::ConnectFailed("Timed out waiting for server hello".to_string())),
     };
 
-    // Authenticate: auth-key path takes precedence when both are supplied, matching the
-    // server's own routing in websocket.rs (checks `auth_key.is_some()` first). The stored
-    // auth-key is never sent in the clear — only its challenge-response hash — mirroring
-    // `handle_ws_auth_key_validation`'s `hash_with_challenge(&ak.key, challenge) == key` check.
-    // `resume` is empty in both branches below: this client never touches world/scrollback
-    // state at all (it only fetches settings/theme/keybindings for /import), so there is
-    // nothing to resume.
-    let auth_request = if let Some(key) = auth_key {
-        WsMessage::AuthRequest {
-            password_hash: String::new(),
-            username: None,
-            current_world: None,
-            auth_key: Some(hash_with_challenge(key, &server_challenge)),
-            request_key: false,
-            challenge_response: true,
-            resume: Vec::new(),
-            resume_epochs: Vec::new(),
-            client_version: crate::VERSION.to_string(),
-            // /import client: fetches settings only, renders nothing, owns no ▶ markers.
-            client_uid: String::new(),
-            instance_id: String::new(),
-            interface_key: String::new(),
-        }
-    } else {
-        let password_hash = hash_password(password.unwrap_or_default());
-        WsMessage::AuthRequest {
-            password_hash: hash_with_challenge(&password_hash, &server_challenge),
-            username: None,
-            current_world: None,
-            auth_key: None,
-            request_key: false,
-            challenge_response: true,
-            resume: Vec::new(),
-            resume_epochs: Vec::new(),
-            client_version: crate::VERSION.to_string(),
-            // /import client: fetches settings only, renders nothing, owns no ▶ markers.
-            client_uid: String::new(),
-            instance_id: String::new(),
-            interface_key: String::new(),
-        }
+    // The auth key goes first when both are supplied, as the server has it. Neither is ever
+    // sent itself. `resume` is empty: this client never touches world/scrollback state at
+    // all (it only fetches settings/theme/keybindings for /import), so there is nothing to
+    // resume.
+    let credential = match auth_key {
+        Some(key) => Credential::AuthKey(key.to_string()),
+        None => Credential::PasswordHash(hash_password(password.unwrap_or_default())),
     };
-    let _ = ws_tx.send(auth_request);
+    let made = make_login(credential, None, &hello, &server).await.map_err(ImportClientError::ConnectFailed)?;
+    let _ = ws_tx.send(WsMessage::AuthRequest {
+        password_hash: made.password_hash,
+        username: None,
+        current_world: None,
+        auth_key: made.auth_key,
+        request_key: false,
+        challenge_response: true,
+        resume: Vec::new(),
+        resume_epochs: Vec::new(),
+        client_version: crate::VERSION.to_string(),
+        // /import client: fetches settings only, renders nothing, owns no ▶ markers.
+        client_uid: String::new(),
+        instance_id: String::new(),
+        interface_key: String::new(),
+        login2: made.login2,
+    });
 
-    match tokio::time::timeout(IMPORT_NET_TIMEOUT, async {
-        loop {
-            match ws_read.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    if let Ok(WsMessage::AuthResponse { success, error, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                        return Some((success, error));
-                    }
-                }
-                Some(Ok(Message::Close(_))) | None => return None,
-                _ => {}
-            }
-        }
-    }).await {
-        Ok(Some((true, _))) => {}
-        Ok(Some((false, error))) => return Err(ImportClientError::AuthFailed(error.unwrap_or_else(|| "Authentication failed".to_string()))),
-        Ok(None) => return Err(ImportClientError::ConnectFailed("Connection closed during authentication".to_string())),
+    match tokio::time::timeout(IMPORT_NET_TIMEOUT, wait_login_answer(&mut ws_read, &mut server, made.sent.as_ref())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(LoginError::Refused(why))) => return Err(ImportClientError::AuthFailed(why)),
+        Ok(Err(LoginError::NoProof)) => return Err(ImportClientError::ConnectFailed(crate::login2::NO_PROOF.to_string())),
+        Ok(Err(LoginError::Closed)) => return Err(ImportClientError::ConnectFailed("Connection closed during authentication".to_string())),
         Err(_) => return Err(ImportClientError::ConnectFailed("Timed out waiting for authentication response".to_string())),
     }
 
@@ -1006,19 +945,29 @@ impl SavedLogin {
         SavedLogin { username: None, password_hash: String::new(), auth_key: None, peer: true }
     }
 
-    /// The login answering `challenge`: the auth key's answer when there is one, else the
-    /// password's - neither ever sent as itself - or nothing through the SSH Pipe.
-    fn auth_request(&self, challenge: &str) -> WsMessage {
-        let (password_hash, auth_key) = match &self.auth_key {
-            _ if self.peer => (String::new(), None),
-            Some(key) => (String::new(), Some(hash_with_challenge(key, challenge))),
-            None => (hash_with_challenge(&self.password_hash, challenge), None),
+    /// The login answering `hello`: the auth key's when there is one, else the password's -
+    /// neither ever sent as itself - or nothing through the SSH Pipe. With it, what its
+    /// answer is judged with (`wait_login_answer`). `Err`: nothing may be sent to it.
+    async fn auth_request(&self, hello: &Hello, server: &Server) -> Result<(WsMessage, Option<Sent>), String> {
+        let made = if self.peer {
+            no_credential()
+        } else {
+            let credential = match &self.auth_key {
+                Some(key) => Credential::AuthKey(key.clone()),
+                None => Credential::PasswordHash(self.password_hash.clone()),
+            };
+            make_login(credential, self.username.clone(), hello, server).await?
         };
-        WsMessage::AuthRequest {
-            password_hash,
+        // `resume` is empty: a reconnect gets the server's whole state again
+        // (apply_initial_state replaces the mirrored worlds), so there is no per-world state
+        // to resume from. Live gap recovery for a connection that stays up is handled
+        // separately via `ResyncRequired` in `App::handle_remote_ws_message`
+        // (docs/design/PROTOCOL-ROADMAP.md Step 6).
+        let request = WsMessage::AuthRequest {
+            password_hash: made.password_hash,
             username: self.username.clone(),
             current_world: None,
-            auth_key,
+            auth_key: made.auth_key,
             request_key: false,
             challenge_response: true,
             resume: Vec::new(),
@@ -1028,6 +977,98 @@ impl SavedLogin {
             instance_id: String::new(),
             // This console's own text-to-speech is kept under this key.
             interface_key: crate::REMOTE_CONSOLE_REVEAL_KEY.to_string(),
+            login2: made.login2,
+        };
+        Ok((request, made.sent))
+    }
+}
+
+/// An open connection, and what was seen of the server on the way (src/login2.rs).
+type Opened = (BoxedWsWrite, BoxedWsRead, Server);
+
+/// The server's first message.
+struct Hello {
+    multiuser: bool,
+    challenge: String,
+    peer_login: bool,
+    login2: Option<crate::login2::Offer>,
+}
+
+/// Waits for it; `None`: the connection closed first.
+async fn wait_hello<R>(read: &mut R) -> Option<Hello>
+where
+    R: futures::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        match read.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(WsMessage::ServerHello { multiuser_mode, challenge, peer_login, login2 }) = serde_json::from_str::<WsMessage>(&text) {
+                    return Some(Hello { multiuser: multiuser_mode, challenge, peer_login, login2 });
+                }
+            }
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+            _ => {}
+        }
+    }
+}
+
+/// The login answering `hello`, made on a thread of its own (src/login2.rs). `Err`: nothing
+/// may be sent to this server, and why.
+async fn make_login(credential: Credential, username: Option<String>, hello: &Hello, server: &Server) -> Result<Made, String> {
+    if let (Way::Ask, Some(cert)) = (crate::login2::way(hello.login2.as_ref(), server), server.unknown()) {
+        return Err(crate::login2::ask_refused(cert));
+    }
+    let order = Order { offer: hello.login2.clone(), challenge: hello.challenge.clone(), binding: server.binding().to_string(), username, credential };
+    tokio::task::spawn_blocking(move || order.make()).await.ok().flatten().ok_or_else(|| crate::login2::BAD_OFFER.to_string())
+}
+
+/// The SSH Pipe's login: the request itself and nothing else.
+fn no_credential() -> Made {
+    Made { password_hash: String::new(), auth_key: None, login2: None, sent: None }
+}
+
+/// Why a login didn't get in.
+enum LoginError {
+    /// The connection closed.
+    Closed,
+    /// What the server said (`printable`), and the fingerprint at a first connection.
+    Refused(String),
+    /// `login2::NO_PROOF`.
+    NoProof,
+}
+
+/// What an `AuthResponse` in `text` means (`login2::verdict`), its certificate pinned if it
+/// lets this client in; `None` for anything else, and for an answer to no login of ours.
+fn judge(text: &str, server: &mut Server, sent: Option<&Sent>) -> Option<Result<(), LoginError>> {
+    let Ok(WsMessage::AuthResponse { success, error, login2_proof, .. }) = serde_json::from_str::<WsMessage>(text) else { return None };
+    let error = error.map(|e| printable(&e));
+    match crate::login2::verdict(server, sent, success, error.as_deref(), login2_proof.as_deref()) {
+        Verdict::In => {
+            server.trust();
+            Some(Ok(()))
+        }
+        Verdict::Unasked => None,
+        Verdict::Refused(why) => Some(Err(LoginError::Refused(why))),
+        Verdict::NoProof => Some(Err(LoginError::NoProof)),
+    }
+}
+
+/// Waits for the server's answer to the login just sent.
+async fn wait_login_answer<R>(read: &mut R, server: &mut Server, sent: Option<&Sent>) -> Result<(), LoginError>
+where
+    R: futures::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        match read.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Some(answer) = judge(&text, server, sent) {
+                    return answer;
+                }
+            }
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(LoginError::Closed),
+            _ => {}
         }
     }
 }
@@ -1041,19 +1082,19 @@ impl ConnectTarget {
 
     /// The WebSocket, over TLS (or plain `ws://` to this machine) or the SSH tunnel.
     /// `first`: the console's first connect, which may print progress (the TUI isn't up).
-    async fn open(&mut self, first: bool) -> Result<(BoxedWsWrite, BoxedWsRead), ConnectError> {
+    async fn open(&mut self, first: bool) -> Result<Opened, ConnectError> {
         use tokio_tungstenite::connect_async;
         match self {
             ConnectTarget::Direct { ws_url, fallback_url, remote } => {
                 let result = if ws_url.starts_with("wss://") {
                     connect_wss(ws_url, &remote.host_port).await
                 } else {
-                    connect_async(ws_url.as_str()).await.map_err(Box::new)
+                    connect_async(ws_url.as_str()).await.map(|(stream, _)| (stream, THIS_MACHINE)).map_err(Box::new)
                 };
                 match result {
-                    Ok((stream, _)) => {
+                    Ok((stream, server)) => {
                         let (w, r) = stream.split();
-                        Ok((Box::new(w), Box::new(r)))
+                        Ok((Box::new(w), Box::new(r), server))
                     }
                     Err(e) => {
                         // A changed certificate, as opposed to an ordinary network error, is
@@ -1071,7 +1112,7 @@ impl ConnectTarget {
                         match connect_async(fallback.as_str()).await {
                             Ok((stream, _)) => {
                                 let (w, r) = stream.split();
-                                Ok((Box::new(w), Box::new(r)))
+                                Ok((Box::new(w), Box::new(r), THIS_MACHINE))
                             }
                             Err(e2) => Err(ConnectError::Failed(format!("Failed to connect to {}: {}{}", fallback, e2, remote.path_hint(&e2)))),
                         }
@@ -1101,7 +1142,7 @@ impl ConnectTarget {
                 match tokio_tungstenite::client_async("ws://localhost/", tunnel).await {
                     Ok((stream, _)) => {
                         let (w, r) = stream.split();
-                        Ok((Box::new(w), Box::new(r)))
+                        Ok((Box::new(w), Box::new(r), THIS_MACHINE))
                     }
                     Err(e) => Err(ConnectError::Failed(format!("WebSocket handshake over SSH failed: {e}"))),
                 }
@@ -1120,27 +1161,30 @@ impl ConnectTarget {
 
 /// The WebSocket through this account's pipe (`sshpipe::open_local`): plain `ws://`, the
 /// operating system having vouched for both ends.
-async fn pipe_websocket(stream: crate::sshpipe::PipeStream) -> Result<(BoxedWsWrite, BoxedWsRead), ConnectError> {
+async fn pipe_websocket(stream: crate::sshpipe::PipeStream) -> Result<Opened, ConnectError> {
     match tokio_tungstenite::client_async("ws://localhost/", stream).await {
         Ok((stream, _)) => {
             let (w, r) = stream.split();
-            Ok((Box::new(w), Box::new(r)))
+            Ok((Box::new(w), Box::new(r), THIS_MACHINE))
         }
         Err(e) => Err(ConnectError::Failed(format!("WebSocket handshake through the pipe failed: {e}"))),
     }
 }
 
 /// `wss://` with Clay's trust-on-first-use pinning (`~/.clay/known_hosts.dat`, see
-/// platform::danger_rustls) rather than CA verification: Clay's own server is self-signed.
-/// The error is boxed: tungstenite's is large, and these results are passed around.
+/// platform::danger_rustls) rather than CA verification: Clay's own server is self-signed. A
+/// certificate never seen before is not pinned here but once the login went through
+/// (`login2::Server::trust`). The error is boxed: tungstenite's is large, and these results are passed around.
 async fn connect_wss(ws_url: &str, host_port_key: &str) -> Result<
     (tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-     tokio_tungstenite::tungstenite::handshake::client::Response),
+     Server),
     Box<tokio_tungstenite::tungstenite::Error>,
 > {
-    let tls_config = platform::danger_rustls::client_config(host_port_key.to_string());
+    let (tls_config, seen) = platform::danger_rustls::login_config(host_port_key.to_string());
     let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_config));
-    tokio_tungstenite::connect_async_tls_with_config(ws_url, None, false, Some(connector)).await.map_err(Box::new)
+    let (stream, _) = tokio_tungstenite::connect_async_tls_with_config(ws_url, None, false, Some(connector)).await.map_err(Box::new)?;
+    let cert = seen.lock().unwrap_or_else(|e| e.into_inner()).take();
+    Ok((stream, Server { cert, local: crate::util::is_loopback_host(crate::util::host_of_addr(host_port_key)) }))
 }
 
 /// The task that writes this connection's messages to its socket, and the sender for it
@@ -1177,36 +1221,28 @@ async fn reconnect_once(
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let result = async {
-        let (mut write, mut read) = target.open(false).await?;
+        let (mut write, mut read, mut server) = target.open(false).await?;
         let failed = |what: &str| ConnectError::Failed(what.to_string());
-        let (multiuser, challenge, peer_login) = tokio::time::timeout(RECONNECT_STEP_TIMEOUT, async {
-            loop {
-                match read.next().await {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(WsMessage::ServerHello { multiuser_mode, challenge, peer_login }) = serde_json::from_str::<WsMessage>(&text) {
-                            return Ok((multiuser_mode, challenge, peer_login));
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => return Err(failed("the connection closed before the login")),
-                    Some(Err(e)) => return Err(ConnectError::Failed(e.to_string())),
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .map_err(|_| failed("no answer from the server"))??;
-        if multiuser && login.username.is_none() {
+        let hello = tokio::time::timeout(RECONNECT_STEP_TIMEOUT, wait_hello(&mut read)).await
+            .map_err(|_| failed("no answer from the server"))?
+            .ok_or_else(|| failed("the connection closed before the login"))?;
+        if hello.multiuser && login.username.is_none() {
             return Err(ConnectError::Refused("the server now asks for a user name".to_string()));
         }
         // Through a pipe the login is the peer login or nothing: a Clay that doesn't offer it
         // is a refusal, not a prompt nobody is there to answer.
-        if login.peer && !peer_login {
+        if login.peer && !hello.peer_login {
             return Err(ConnectError::Refused("the Clay no longer offers the SSH Pipe's login".to_string()));
         }
-        let auth = login.auth_request(&challenge);
+        let (auth, sent) = login.auth_request(&hello, &server).await.map_err(ConnectError::Refused)?;
         let json = serde_json::to_string(&auth).map_err(|e| ConnectError::Failed(e.to_string()))?;
         write.send(Message::Text(json)).await.map_err(|e| ConnectError::Failed(e.to_string()))?;
         let initial = tokio::time::timeout(RECONNECT_STEP_TIMEOUT, async {
+            wait_login_answer(&mut read, &mut server, sent.as_ref()).await.map_err(|e| match e {
+                LoginError::Closed => failed("the connection closed during the login"),
+                LoginError::Refused(why) => ConnectError::Refused(why),
+                LoginError::NoProof => ConnectError::Refused(crate::login2::NO_PROOF.to_string()),
+            })?;
             loop {
                 match read.next().await {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<WsMessage>(&text) {
@@ -1413,9 +1449,9 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
         ConnectTarget::Direct { ws_url, fallback_url, remote }
     };
 
-    let (ws_write, mut ws_read) = loop {
+    let (ws_write, mut ws_read, mut server) = loop {
         match target.open(true).await {
-            Ok(pair) => break pair,
+            Ok(opened) => break opened,
             Err(ConnectError::CertChanged(mismatch)) => {
                 // Prompt interactively: the TUI isn't up yet.
                 eprintln!();
@@ -1443,21 +1479,29 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
     // Messages to the server go through this channel to the writer task.
     let (mut ws_tx, mut ws_write_handle) = spawn_ws_writer(ws_write);
 
-    // Wait for ServerHello to know if we're in multiuser mode and get challenge
-    let (multiuser_mode, server_challenge, peer_login) = loop {
-        match ws_read.next().await {
-            Some(Ok(Message::Text(text))) => {
-                if let Ok(WsMessage::ServerHello { multiuser_mode: is_multiuser, challenge, peer_login }) = serde_json::from_str::<WsMessage>(&text) {
-                    break (is_multiuser, challenge, peer_login);
-                }
-            }
-            Some(Ok(Message::Close(_))) | None => {
-                eprintln!("Connection closed before authentication");
-                return Ok(());
-            }
-            _ => {}
-        }
+    let Some(hello) = wait_hello(&mut ws_read).await else {
+        eprintln!("Connection closed before authentication");
+        return Ok(());
     };
+    let (multiuser_mode, peer_login) = (hello.multiuser, hello.peer_login);
+
+    // A server never seen before with nothing but the old login, which would be as good to
+    // someone in between as to the server: the user's decision (src/login2.rs).
+    if let (Way::Ask, Some(cert)) = (crate::login2::way(hello.login2.as_ref(), &server), server.unknown()) {
+        eprintln!();
+        eprintln!("*** FIRST CONNECTION TO {} ***", cert.host_port);
+        eprintln!("  certificate fingerprint: {}", cert.fingerprint);
+        eprintln!("{}", crate::login2::ASK);
+        eprint!("Trust this certificate and log in? [y/N] ");
+        let _ = io::stderr().flush();
+        let mut answer = String::new();
+        let _ = io::stdin().read_line(&mut answer);
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            eprintln!("Not logging in; nothing was sent.");
+            return Ok(());
+        }
+        server.trust();
+    }
 
     // The login this machine saved for the server (src/clientconf.rs, Settings > Remote):
     // tried first; a refused one falls back to the prompts below.
@@ -1486,35 +1530,31 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
     };
     if let Some(kept) = first_try {
         let user = kept.username.clone();
-        let _ = ws_tx.send(kept.auth_request(&server_challenge));
-        let answer = tokio::time::timeout(RECONNECT_STEP_TIMEOUT, async {
-            loop {
-                match ws_read.next().await {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(WsMessage::AuthResponse { success, error, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                            return Some((success, error.unwrap_or_default()));
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => return None,
-                    _ => {}
-                }
+        let (request, sent) = match kept.auth_request(&hello, &server).await {
+            Ok(made) => made,
+            Err(why) => {
+                eprintln!("{why}");
+                return Ok(());
             }
-        }).await;
-        match answer {
-            Ok(Some((true, _))) => {
+        };
+        let _ = ws_tx.send(request);
+        match tokio::time::timeout(RECONNECT_STEP_TIMEOUT, wait_login_answer(&mut ws_read, &mut server, sent.as_ref())).await {
+            Ok(Ok(())) => {
                 username = user;
                 saved_login = Some(kept);
             }
-            Ok(Some((false, error))) => {
-                let error = printable(&error);
-                let error = if error.is_empty() { "no reason given".to_string() } else { error };
+            Ok(Err(LoginError::Refused(error))) => {
                 if kept.peer {
                     eprintln!("The SSH Pipe's login was refused ({error}).");
                     return Ok(());
                 }
                 println!("The login saved for this server was refused ({error}); asking instead.");
             }
-            Ok(None) => {
+            Ok(Err(LoginError::NoProof)) => {
+                eprintln!("{}", crate::login2::NO_PROOF);
+                return Ok(());
+            }
+            Ok(Err(LoginError::Closed)) => {
                 eprintln!("Connection closed during the login");
                 return Ok(());
             }
@@ -1572,6 +1612,7 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
 
     // Prompt for password
     let mut event_stream = EventStream::new();
+    let mut typed_login: Option<SavedLogin> = None;
     if saved_login.is_none() {
         print!("Password? ");
         let _ = io::stdout().flush();
@@ -1588,18 +1629,9 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                             KeyCode::Enter => {
                                 disable_raw_mode()?;
                                 println!(); // Move to next line after password
-                                // Send authentication with challenge-response
                                 let password_hash = hash_password(&password);
                                 password.clear();
-                                let challenge_hash = hash_with_challenge(&password_hash, &server_challenge);
-                                saved_login = Some(SavedLogin { username: username.clone(), password_hash, auth_key: None, peer: false });
-                                // `resume` is empty: a reconnect gets the server's whole state
-                                // again (apply_initial_state replaces the mirrored worlds), so
-                                // there is no per-world state to resume from. Live gap recovery
-                                // for a connection that stays up is handled separately via
-                                // `ResyncRequired` in `App::handle_remote_ws_message`
-                                // (docs/design/PROTOCOL-ROADMAP.md Step 6).
-                                let _ = ws_tx.send(WsMessage::AuthRequest { password_hash: challenge_hash, username: username.clone(), current_world: None, auth_key: None, request_key: false, challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(), client_uid: String::new(), instance_id: String::new(), interface_key: crate::REMOTE_CONSOLE_REVEAL_KEY.to_string() });
+                                typed_login = Some(SavedLogin { username: username.clone(), password_hash, auth_key: None, peer: false });
                                 break;
                             }
                             // Ctrl+C and Ctrl+D give up, as Esc does: raw mode swallows the
@@ -1627,15 +1659,16 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                 msg = ws_read.next() => {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
-                            if let Ok(WsMessage::AuthResponse { success, error, .. }) = serde_json::from_str::<WsMessage>(&text) {
-                                if !success {
+                            // Before anything was typed: in by this machine's address.
+                            match judge(&text, &mut server, None) {
+                                Some(Ok(())) => break,
+                                Some(Err(LoginError::Refused(why))) => {
                                     disable_raw_mode()?;
                                     println!();
-                                    eprintln!("Authentication failed: {}", printable(&error.unwrap_or_default()));
+                                    eprintln!("Authentication failed: {why}");
                                     return Ok(());
                                 }
-                                // Auth success - continue to wait for InitialState
-                                break;
+                                _ => {}
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
@@ -1659,6 +1692,25 @@ pub(crate) async fn run_console_client(addr: &str, ssh: Option<crate::ssh::SshTa
                 }
             }
         }
+    }
+    if let Some(typed) = typed_login {
+        let refused = match typed.auth_request(&hello, &server).await {
+            Err(why) => Some(why),
+            Ok((request, sent)) => {
+                let _ = ws_tx.send(request);
+                match wait_login_answer(&mut ws_read, &mut server, sent.as_ref()).await {
+                    Ok(()) => None,
+                    Err(LoginError::Refused(why)) => Some(format!("Authentication failed: {why}")),
+                    Err(LoginError::NoProof) => Some(crate::login2::NO_PROOF.to_string()),
+                    Err(LoginError::Closed) => Some("Connection closed during the login".to_string()),
+                }
+            }
+        };
+        if let Some(why) = refused {
+            eprintln!("{why}");
+            return Ok(());
+        }
+        saved_login = Some(typed);
     }
     let saved_login = saved_login.unwrap_or(SavedLogin { username, password_hash: String::new(), auth_key: None, peer: false });
 
@@ -4407,16 +4459,22 @@ mod tests {
         assert_eq!(printable(&"x".repeat(500)).len(), 200);
     }
 
+    /// `login`'s request to a server of this machine's with only the old login.
+    async fn request(login: &SavedLogin, challenge: &str) -> WsMessage {
+        let hello = Hello { multiuser: false, challenge: challenge.into(), peer_login: login.peer, login2: None };
+        login.auth_request(&hello, &THIS_MACHINE).await.unwrap().0
+    }
+
     /// The login a console logs in and reconnects with: a saved auth key's challenge
     /// answer when there is one (never the key), else the password's.
-    #[test]
-    fn a_saved_login_answers_the_challenge_with_its_key_first() {
+    #[tokio::test]
+    async fn a_saved_login_answers_the_challenge_with_its_key_first() {
         let key = SavedLogin { username: None, password_hash: hash_password("pw"), auth_key: Some("the-key".into()), peer: false };
-        let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, .. } = key.auth_request("c1") else { panic!() };
+        let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, .. } = request(&key, "c1").await else { panic!() };
         assert_eq!(auth_key.as_deref(), Some(hash_with_challenge("the-key", "c1").as_str()));
         assert!(password_hash.is_empty() && challenge_response);
         let pw = SavedLogin { username: Some("alice".into()), password_hash: hash_password("pw"), auth_key: None, peer: false };
-        let WsMessage::AuthRequest { password_hash, auth_key, username, .. } = pw.auth_request("c2") else { panic!() };
+        let WsMessage::AuthRequest { password_hash, auth_key, username, .. } = request(&pw, "c2").await else { panic!() };
         assert_eq!(password_hash, hash_with_challenge(&hash_password("pw"), "c2"));
         assert!(auth_key.is_none());
         assert_eq!(username.as_deref(), Some("alice"));
@@ -4424,9 +4482,9 @@ mod tests {
 
     /// Through the SSH Pipe the login is the request alone: no password, no key - it is
     /// sent only where the hello offered it on a pipe channel (`ConnectTarget::on_pipe`).
-    #[test]
-    fn the_ssh_pipes_login_carries_no_credential() {
-        let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, .. } = SavedLogin::peer().auth_request("c3") else { panic!() };
+    #[tokio::test]
+    async fn the_ssh_pipes_login_carries_no_credential() {
+        let WsMessage::AuthRequest { password_hash, auth_key, challenge_response, .. } = request(&SavedLogin::peer(), "c3").await else { panic!() };
         assert!(password_hash.is_empty() && auth_key.is_none() && challenge_response);
     }
 

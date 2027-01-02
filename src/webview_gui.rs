@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
+use crate::hostlogin::{HostLogin, Pass};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{WindowBuilder, WindowId};
@@ -340,6 +341,9 @@ struct WebViewParams {
     /// port, and through the pipe the login needs no password. The page is also told it is
     /// on a pipe (`window.CLAY_PIPE`), the only place it honours `peer_login`.
     pipe_token: Option<String>,
+    /// The page's connection goes through this program's TLS relay, which makes its login
+    /// (`window.HOST_LOGIN`, src/hostlogin.rs).
+    host_login: bool,
 }
 
 /// Read the gui_theme name from ~/.clay/settings.dat (defaults to "dark").
@@ -634,6 +638,7 @@ pub fn run_master_webgui() -> io::Result<()> {
         server_secure: false,
         saved_login: None,
         pipe_token: Some(token),
+        host_login: false,
     };
 
     let result = create_webview_window("Clay", &params, Some(gui_to_app_tx));
@@ -728,6 +733,7 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: 
             server_secure: true,
             saved_login: None,
             pipe_token: Some(token),
+            host_login: false,
         };
 
         let result = create_webview_window("Clay", &params, None);
@@ -807,6 +813,7 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: 
             server_secure: true,
             saved_login: saved_login.clone(),
             pipe_token: None,
+            host_login: true,
         };
 
         let result = create_webview_window("Clay", &params, None);
@@ -825,6 +832,7 @@ pub fn run_remote_webgui(addr: &str, ssh: Option<crate::ssh::SshTarget>, local: 
             server_secure: false,
             saved_login: saved_login.clone(),
             pipe_token: None,
+            host_login: false,
         };
 
         create_webview_window("Clay", &params, None)
@@ -980,6 +988,9 @@ async fn ws_proxy_bridge(
     let local_ws = tokio_tungstenite::accept_hdr_async(local_stream, check).await?;
     let (mut local_sink, mut local_source) = local_ws.split();
 
+    // The login is made here, where the certificate is seen (src/hostlogin.rs); a pipe's needs
+    // none.
+    let mut host = None;
     let (mut remote_sink, mut remote_source): (BoxedRemoteSink, BoxedRemoteSource) = if let Some(pipe) = pipe {
         let stream = pipe.open().await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         // Plaintext ws:// through the pipe: it never leaves this account (or SSH's channel).
@@ -993,13 +1004,17 @@ async fn ws_proxy_bridge(
                 // The pin is kept under host:port, without the URL's path.
                 let host_port_key = wss_url.trim_start_matches("wss://").trim_start_matches("ws://")
                     .split('/').next().unwrap_or_default().to_string();
-                let tls_config = crate::platform::danger_rustls::client_config(host_port_key.clone());
+                let (tls_config, seen) = crate::platform::danger_rustls::login_config(host_port_key.clone());
+                let local = crate::util::is_loopback_host(crate::util::host_of_addr(&host_port_key));
                 let connector = tokio_tungstenite::Connector::Rustls(
                     std::sync::Arc::new(tls_config)
                 );
-                match tokio_tungstenite::connect_async_tls_with_config(
+                let opened = tokio_tungstenite::connect_async_tls_with_config(
                     wss_url, None, false, Some(connector),
-                ).await {
+                ).await;
+                let cert = seen.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| opened.is_ok());
+                host = Some(HostLogin::new(crate::login2::Server { cert, local }));
+                match opened {
                     Ok((ws, _)) => ws,
                     Err(e) => {
                         // Do NOT silently fall back to plaintext ws:// if the WSS failure was a
@@ -1026,24 +1041,58 @@ async fn ws_proxy_bridge(
         (Box::new(s), Box::new(r))
     };
 
-    // Forward messages in both directions
+    // Forward messages in both directions, each past the login's host (never held across an
+    // await).
+    use tokio_tungstenite::tungstenite::Message;
+    let host = std::sync::Mutex::new(host);
+    let past = |msg: Message, step: fn(&mut HostLogin, String) -> Pass| -> Result<Message, Pass> {
+        match (host.lock().unwrap_or_else(|e| e.into_inner()).as_mut(), msg) {
+            (Some(host), Message::Text(text)) => match step(host, text) {
+                Pass::On(text) => Ok(Message::Text(text)),
+                other => Err(other),
+            },
+            (_, msg) => Ok(msg),
+        }
+    };
+    // What the page is told of a login that can't be made, before the connection ends.
+    let mut told = None;
     let local_to_remote = async {
         while let Some(Ok(msg)) = local_source.next().await {
             if msg.is_close() { break; }
-            if remote_sink.send(msg).await.is_err() { break; }
+            let mut pass = past(msg, HostLogin::from_page);
+            if let Err(Pass::Make(order, request)) = pass {
+                let made = tokio::task::spawn_blocking(move || order.make()).await.ok().flatten();
+                pass = match host.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|h| h.made(request, made)) {
+                    Some(Pass::On(text)) => Ok(Message::Text(text)),
+                    Some(other) => Err(other),
+                    None => Err(Pass::Drop),
+                };
+            }
+            match pass {
+                Ok(msg) => if remote_sink.send(msg).await.is_err() { break; },
+                Err(Pass::Stop(text)) => { told = Some(text); break; }
+                Err(_) => {}
+            }
         }
     };
 
     let remote_to_local = async {
         while let Some(Ok(msg)) = remote_source.next().await {
             if msg.is_close() { break; }
-            if local_sink.send(msg).await.is_err() { break; }
+            match past(msg, HostLogin::from_server) {
+                Ok(msg) => if local_sink.send(msg).await.is_err() { break; },
+                Err(Pass::Stop(text)) => { let _ = local_sink.send(Message::Text(text)).await; break; }
+                Err(_) => {}
+            }
         }
     };
 
     tokio::select! {
         _ = local_to_remote => {},
         _ = remote_to_local => {},
+    }
+    if let Some(text) = told {
+        let _ = local_sink.send(Message::Text(text)).await;
     }
 
     Ok(())
@@ -1096,6 +1145,13 @@ fn build_html(params: &WebViewParams) -> String {
         html = html.replace(
             &format!("window.WS_PROTOCOL = '{}';", params.ws_protocol),
             &format!("window.WS_PROTOCOL = '{}';\n        window.WS_TOKEN = {};\n        window.CLAY_PIPE = true;", params.ws_protocol, js_str(token)),
+        );
+    }
+
+    if params.host_login {
+        html = html.replace(
+            &format!("window.WS_PROTOCOL = '{}';", params.ws_protocol),
+            &format!("window.WS_PROTOCOL = '{}';\n        window.HOST_LOGIN = true;", params.ws_protocol),
         );
     }
 
@@ -2440,6 +2496,7 @@ mod settings_window_tests {
             ws_host: "127.0.0.1".into(), ws_port: 1, ws_protocol: "ws".into(), auto_password: None,
             theme_css: String::new(), server_host: None, server_port: None, server_secure: false, saved_login: None,
             pipe_token: None,
+            host_login: false,
         };
         let marker = "window.WS_PROTOCOL = 'ws';";
         let html = build_html(&params).replace(marker, &format!("{marker}\n        {}", lock_world_js(marker)));

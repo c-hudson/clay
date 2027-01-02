@@ -20,6 +20,7 @@ fn login(password_hash: String, auth_key: Option<String>) -> WsMessage {
         username: None, password_hash, current_world: None, auth_key, request_key: false,
         challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(), client_version: String::new(),
         client_uid: String::new(), instance_id: String::new(), interface_key: String::new(),
+        login2: None,
     }
 }
 
@@ -224,10 +225,10 @@ struct Seats {
 }
 
 impl Attacher for Seats {
-    fn key_user(&self, _: &str, response: &str, _: bool) -> Option<String> {
-        (response == "stale").then(|| "alice".to_string())
+    fn key_user(&self, login: &crate::login2::Login) -> Option<String> {
+        (login.response() == "stale").then(|| "alice".to_string())
     }
-    fn check_user_password(&self, _: &str, _: &str, _: &str, _: bool) -> bool { false }
+    fn check_user_password(&self, _: &str, _: &crate::login2::Login) -> Option<crate::login2::Fits> { None }
     fn attach(&self, _: Principal, _: u64) -> Result<Attached, Refused> {
         let mut taken = self.taken.lock().unwrap();
         *taken += 1;

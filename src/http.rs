@@ -957,6 +957,8 @@ async fn route_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // true only for an IP genuinely in the allow list or matching whitelisted_host
     // (never true merely because the allow list is empty/open-mode).
     in_allow_list: bool,
+    // The certificate's (`None`: a server without one), for the login (src/login2.rs).
+    fingerprint: Option<&str>,
 ) {
     let client_ip = client_addr.ip().to_string();
     let is_localhost = client_addr.ip().is_loopback();
@@ -1029,7 +1031,8 @@ async fn route_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let pw_enabled = *ws_state.password_enabled.read().unwrap();
             let prefixed = PrefixedStream::new(buf[..n].to_vec(), stream);
             let _ws_guard = ws_guard;
-            let _ = crate::websocket::handle_ws_client(
+            let door = fingerprint.filter(|_| ws_state.takes_logins()).map(|f| crate::login2::Door::new(f, is_https));
+            let _ = crate::websocket::handle_ws_client_shown(
                 prefixed,
                 client_id,
                 ws_state.backend.clone(),
@@ -1041,6 +1044,8 @@ async fn route_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 ws_state.ban_list.clone(),
                 knocked,
                 false,
+                None,
+                door,
             ).await;
         } else {
             // WebSocket not configured (no password set)
@@ -1187,10 +1192,14 @@ impl Refused {
 /// start an instance (a thread, an App, its files), so `handle_ws_client` runs it off the
 /// async workers.
 pub trait Attacher: Send + Sync {
-    /// The user whose auth key answered `response` to `challenge` (`KeyIndex`).
-    fn key_user(&self, challenge: &str, response: &str, uses_challenge: bool) -> Option<String>;
-    /// Does `client_hash` answer for `username` (password.dat, re-read each time)?
-    fn check_user_password(&self, username: &str, client_hash: &str, challenge: &str, uses_challenge: bool) -> bool;
+    /// Makes what `check_user_password` needs of every user (`login2::warm`), on a thread of
+    /// its own as the server starts.
+    fn warm_logins(&self, _salt: &str) {}
+    /// The user whose auth key `login` was made with (`KeyIndex`).
+    fn key_user(&self, login: &crate::login2::Login) -> Option<String>;
+    /// Was `login` made with `username`'s password (password.dat, re-read each time)? May
+    /// take a moment (`Login::is_slow`).
+    fn check_user_password(&self, username: &str, login: &crate::login2::Login) -> Option<crate::login2::Fits>;
     /// Join `who`'s instance, starting it if need be.
     fn attach(&self, who: Principal, client_id: u64) -> Result<Attached, Refused>;
     /// The connection with `ticket` ended.
@@ -1218,6 +1227,11 @@ pub struct WsConnectionState {
 }
 
 impl WsConnectionState {
+    /// Whether anything is checked at the login: on all but clay_web.
+    fn takes_logins(&self) -> bool {
+        !matches!(self.backend, Backend::Multi { login: MultiLogin::Anonymous, .. })
+    }
+
     pub fn next_client_id(&self) -> u64 {
         let mut id = self.next_client_id.lock().unwrap();
         let current = *id;
@@ -1316,6 +1330,9 @@ pub struct HttpsServer {
     /// crash successor (`port_released_by_predecessor`), or `restart_http_server` dropping its own
     /// old listener. Off, a cold start's bind answers at once.
     pub bind_retry: bool,
+    /// The certificate's, once started: what a client sees of this server, and its login is
+    /// tied to (src/login2.rs).
+    pub fingerprint: Option<Arc<str>>,
 }
 
 impl HttpsServer {
@@ -1325,6 +1342,7 @@ impl HttpsServer {
             shutdown_tx: None,
             port,
             bind_retry: false,
+            fingerprint: None,
         }
     }
 }
@@ -1342,9 +1360,11 @@ pub async fn start_https_server(
     theme_css_vars: String,
     gate: SecurityGate,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut fingerprint: Option<Arc<str>> = None;
     let tls_acceptor = match tls {
         Some((cert_file, key_file)) => {
             let (certs, key) = crate::websocket::load_pem_cert_and_key(cert_file, key_file)?;
+            fingerprint = certs.first().map(|c| crate::platform::danger_rustls::fingerprint(c).into());
             let config = crate::platform::danger_rustls::server_config(certs, key)
                 .map_err(|e| format!("Failed to build TLS config: {}", e))?;
             Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
@@ -1354,9 +1374,15 @@ pub async fn start_https_server(
 
     let listener = bind_listener(if tls_acceptor.is_some() { "HTTPS" } else { "HTTP" }, server.port, server.bind_retry).await?;
 
+    if let (Some(fp), Some(Backend::Multi { attacher, .. })) = (&fingerprint, ws_state.as_ref().map(|s| &s.backend)) {
+        let (attacher, salt) = (attacher.clone(), crate::login2::Door::new(fp, true).salt);
+        tokio::task::spawn_blocking(move || attacher.warm_logins(&salt));
+    }
+
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     server.shutdown_tx = Some(shutdown_tx);
 
+    server.fingerprint = fingerprint.clone();
     let server_port = server.port;
     let running = Arc::clone(&server.running);
     *running.write().await = true;
@@ -1409,6 +1435,7 @@ pub async fn start_https_server(
                             crate::platform::enable_tcp_keepalive(&stream);
                             crate::platform::not_inherited(&stream);
                             let tls_acceptor = tls_acceptor.clone();
+                            let fingerprint = fingerprint.clone();
                             let theme_css_vars = theme_css_vars.clone();
                             let ws_state = ws_state.clone();
                             let ws_counter = ws_counter.clone();
@@ -1433,7 +1460,7 @@ pub async fn start_https_server(
                                                 // HTTPS (D2/D6: reuses decide_route via
                                                 // gate/in_allow_list, see redirect_http_to_https).
                                                 if addr.ip().is_loopback() || tls_acceptor.is_none() {
-                                                    route_connection(stream, ws_state, false, &theme_css_vars, addr, false, guard, &ws_counter, &gate, knocked, in_allow_list).await;
+                                                    route_connection(stream, ws_state, false, &theme_css_vars, addr, false, guard, &ws_counter, &gate, knocked, in_allow_list, fingerprint.as_deref()).await;
                                                 } else {
                                                     redirect_http_to_https(stream, server_port, false, in_allow_list, knocked, &gate, &client_ip).await;
                                                 }
@@ -1445,7 +1472,7 @@ pub async fn start_https_server(
                                         let Some(tls_acceptor) = tls_acceptor else {
                                             // A ClientHello on a plain server: route_connection
                                             // sees the 0x16, logs TLS-ON-PLAIN and ends it.
-                                            route_connection(stream, ws_state, false, &theme_css_vars, addr, false, guard, &ws_counter, &gate, knocked, in_allow_list).await;
+                                            route_connection(stream, ws_state, false, &theme_css_vars, addr, false, guard, &ws_counter, &gate, knocked, in_allow_list, fingerprint.as_deref()).await;
                                             return;
                                         };
                                         match tokio::time::timeout(
@@ -1453,7 +1480,7 @@ pub async fn start_https_server(
                                             tls_acceptor.accept(stream),
                                         ).await {
                                             Ok(Ok(tls_stream)) => {
-                                                route_connection(tls_stream, ws_state, true, &theme_css_vars, addr, true, guard, &ws_counter, &gate, knocked, in_allow_list).await;
+                                                route_connection(tls_stream, ws_state, true, &theme_css_vars, addr, true, guard, &ws_counter, &gate, knocked, in_allow_list, fingerprint.as_deref()).await;
                                             }
                                             Ok(Err(e)) => {
                                                 log_remote_event("TLS-ERROR", &client_ip, &format!("{}", e));

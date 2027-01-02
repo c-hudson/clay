@@ -172,6 +172,7 @@ where
         false,
         true,
         origin,
+        None,
     ).await;
 }
 
@@ -1010,6 +1011,7 @@ mod tests {
             request_key: false, challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(),
             client_version: String::new(), client_uid: String::new(), instance_id: String::new(),
             interface_key: String::new(),
+            login2: None,
         };
         sink.send(Raw::Text(serde_json::to_string(&login).unwrap())).await.unwrap();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1110,6 +1112,7 @@ mod tests {
                 request_key: false, challenge_response: true, resume: Vec::new(), resume_epochs: Vec::new(),
                 client_version: String::new(), client_uid: String::new(), instance_id: String::new(),
                 interface_key: String::new(),
+                login2: None,
             };
             sink.send(Raw::Text(serde_json::to_string(&login).unwrap())).await.unwrap();
             let answer = tokio::time::timeout(std::time::Duration::from_secs(2), async {

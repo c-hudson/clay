@@ -139,6 +139,9 @@ pub fn run(mut session: Session, mut events: mpsc::UnboundedReceiver<Input>, sec
                 let _ = session.apply(fx);
                 match session.core.status() {
                     Status::NeedLogin { error, .. } => return fail(&format!("login needed: {}", error.clone().unwrap_or_else(|| "set CLAY_PASSWORD".into()))),
+                    Status::UnknownServer { host, fingerprint } => {
+                        return fail(&format!("{host} has never been connected to and has only the old login (certificate {fingerprint})"))
+                    }
                     Status::CertMismatch(m) => return fail(&format!("the certificate of {} has changed (refused)", m.host)),
                     Status::NeedSshPassword(ask) => return fail(&format!("the SSH login {} needs a password (save it on the Remote Server page)", ask.login)),
                     Status::Stopped(why) => return fail(why),

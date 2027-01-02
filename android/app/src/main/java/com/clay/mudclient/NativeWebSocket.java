@@ -55,6 +55,8 @@ public class NativeWebSocket {
     private OkHttpClient client;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WebSocketCallback callback;
+    /// Makes this connection's login for the page and judges the server's answer.
+    private volatile HostLogin hostLogin;
     private boolean isConnected = false;
     /// Set by close(): distinguishes "we asked for this" from a socket that died on its own.
     /// Without it, every loser of the connect race would report as an unexplained death.
@@ -120,7 +122,8 @@ public class NativeWebSocket {
             // (like the Rust side): the per-host-keyed pin itself is what provides the
             // protection, and many self-hosted Clay servers use ad hoc self-signed certs
             // without proper SANs.
-            final X509ExtendedTrustManager tofuTrustManager = CertPinning.createTofuTrustManager(appContext);
+            final CertPinning.Seen seen = new CertPinning.Seen(appContext);
+            final X509ExtendedTrustManager tofuTrustManager = CertPinning.createTofuTrustManager(appContext, seen);
 
             final SSLContext sslContext = SSLContext.getInstance("TLS");
             sslContext.init(null, new TrustManager[]{tofuTrustManager}, new java.security.SecureRandom());
@@ -154,6 +157,8 @@ public class NativeWebSocket {
                 .url(url)
                 .build();
 
+            final HostLogin login = new HostLogin(seen, isThisPhone(request.url().host()));
+            hostLogin = login;
             webSocket = client.newWebSocket(request, new WebSocketListener() {
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
@@ -168,11 +173,9 @@ public class NativeWebSocket {
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
-                    mainHandler.post(() -> {
-                        if (callback != null) {
-                            callback.onMessage(text);
-                        }
-                    });
+                    HostLogin.Pass pass = login.fromServer(text);
+                    if (pass.text != null) toPage(pass.text);
+                    if (pass.stop) webSocket.close(1000, "login");
                 }
 
                 @Override
@@ -295,11 +298,40 @@ public class NativeWebSocket {
         this.callback = null;
     }
 
+    private void toPage(String text) {
+        mainHandler.post(() -> {
+            if (callback != null) {
+                callback.onMessage(text);
+            }
+        });
+    }
+
+    /** This phone's own address: nobody is in between. */
+    private static boolean isThisPhone(String host) {
+        return host.equals("localhost") || host.equals("::1") || host.startsWith("127.");
+    }
+
     public void send(String message) {
-        if (webSocket != null && isConnected) {
-            webSocket.send(message);
-        } else {
+        WebSocket socket = webSocket;
+        HostLogin login = hostLogin;
+        if (socket == null || login == null || !isConnected) {
             Log.w(TAG, "Cannot send message: WebSocket not connected");
+        } else if (HostLogin.isOwn(message)) {
+            // A login takes a moment to make: neither the page nor the screen waits for it.
+            // (A typed line that merely reads like one goes the same way.)
+            new Thread(() -> pass(socket, login.fromPage(message)), "clay-login").start();
+        } else {
+            pass(socket, login.fromPage(message));
+        }
+    }
+
+    /** What HostLogin made of a message of the page's. */
+    private void pass(WebSocket socket, HostLogin.Pass pass) {
+        if (pass.stop) {
+            toPage(pass.text);
+            socket.close(1000, "login");
+        } else if (pass.text != null) {
+            socket.send(pass.text);
         }
     }
 

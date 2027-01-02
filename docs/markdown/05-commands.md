@@ -552,8 +552,10 @@ normally hidden, and about Clay itself.
 - **Memory:** what the process uses now and at its peak, threads and open files, the output
   kept across worlds, TinyFugue's macros and variables, the archive (`scrollback.db`), the
   map file and the media cache.
-- **Web server and clients:** the port and each client attached, with where it connects
-  from, how long it has been attached and what it shows.
+- **Web server and clients:** the port, whether a password is set and easy to guess, the
+  certificate's fingerprint (what a client shows at a first connection, to compare), and
+  each client attached, with where it connects from, how long it has been attached and what
+  it shows.
 
 The console prints the report into the output area. The GUIs and the web page show it in a
 window of its own. Copy puts it on the clipboard as text.

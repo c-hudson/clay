@@ -139,6 +139,7 @@ impl Session {
                     }
                     transport.send(*msg)
                 }
+                Effect::MakeLogin(order) => transport.make_login(order),
                 Effect::TrustCert { host, fingerprint } => crate::persistence::replace_pin(&host, &fingerprint),
                 Effect::StoreAuthKey(key) => {
                     store::set_auth_key(&self.target.key(), &key);
@@ -302,8 +303,8 @@ mod tests {
         // As a leader's copy is: logged in, with the worlds.
         let _ = s.core.start(now);
         let _ = s.core.handle(Input::Opened, now);
-        let _ = s.core.handle(Input::Message(Box::new(WsMessage::ServerHello { multiuser_mode: false, challenge: "abc123".into(), peer_login: false })), now);
-        let _ = s.core.handle(Input::Message(Box::new(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false })), now);
+        let _ = s.core.handle(Input::Message(Box::new(WsMessage::ServerHello { multiuser_mode: false, challenge: "abc123".into(), peer_login: false, login2: None })), now);
+        let _ = s.core.handle(Input::Message(Box::new(WsMessage::AuthResponse { success: true, error: None, username: None, multiuser_mode: false, login2_proof: None })), now);
         let mut app = crate::App::new();
         app.worlds = vec![crate::World::new("Mini")];
         let _ = s.core.handle(Input::Message(Box::new(app.build_initial_state(0))), now);
